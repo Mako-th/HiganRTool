@@ -23,7 +23,7 @@ use crate::return_flow::Why;
 use crate::room_input::{Edit, RoomBuf, RoomInput};
 use crate::spectate_room::{JOINER_GIVE_UP_MS, JoinerFailure, JoinerPhase, JoinerStatus};
 use crate::ui_layout::RowStyle;
-use crate::update::BUILD_NUMBER;
+use crate::update::wire_build;
 use crate::update_notice::{Found, Version};
 use crate::vpn_net::{VpnSet, VpnTool};
 use crate::watch_list::{ListStatus, WATCH_NAME_MAX, WatchRow, WatchSnapshot};
@@ -239,9 +239,11 @@ texts! {
     T_OTHER_VER_MID = "・相手 ", ", them ";
     T_OTHER_VER_CLOSE = "）。", ").";
     T_OTHER_VER_NEXT = "相手と同じzipのHiganRToolを使ってください。", "Use the same HiganRTool zip as your opponent.";
-    /// 相手のHiganRToolのビルド（`update::BUILD_NUMBER`。配ったzipごとの数）が違う（`Conn::OtherBuild`・`Event::OtherBuild`・`Event::SpectateOtherBuild`）。
+    /// 相手のHiganRToolのビルド（`update::wire_build()`。配ったzipごとの数）が違う（`Conn::OtherBuild`・`Event::OtherBuild`・`Event::SpectateOtherBuild`）。
     /// プロトコルのバージョンの違いと並べ、2行目・区切り・閉じは同じ文字を使う。2つのビルドは画面から読めないので出す（書き方は`push_build`）。
     T_OTHER_BUILD_OPEN = "相手とバージョンが違います（自分 ", "Version mismatch (you ";
+    /// ビルド番号は同じでビルドの識別だけが違う（ファイルを改変したビルド）。日時を並べても同じ値になるので出さない。
+    T_OTHER_FILES = "相手とファイルの中身が違います。", "Your files differ from the opponent's.";
     /// 開発用のビルド（ビルド番号0。配布用のツールを通さずに建てた物）の書き方（`push_build`）。
     T_BUILD_DEV = "開発版", "dev";
     /// マッチ中の行の語（`hud_line`）。全部ASCII。項目の区切りは空白2つ。
@@ -1489,7 +1491,7 @@ pub enum Conn {
     Unmatched(NoMatch),
     /// 相手のHiganRToolのバージョンが違うので接続する前にネットワークが終わった（`handshake::FailReason::OtherVersion`。`theirs`は相手のバージョン、自分のバージョンは`wire::PROTO_VER`）。
     OtherVersion { theirs: u8 },
-    /// 相手のビルドが違うので接続する前にネットワークが終わった（`handshake::FailReason::OtherBuild`。`theirs`は相手のビルド番号、自分は`update::BUILD_NUMBER`）。
+    /// 相手のビルドが違うので接続する前にネットワークが終わった（`handshake::FailReason::OtherBuild`。`theirs`は相手のビルド番号、自分は`update::wire_build()`）。
     OtherBuild { theirs: u32 },
     /// マッチの最中にCHECKが食い違い、そのマッチを止めている状態（自分が見つけた場合と相手のBYE(同期ズレ)を受けた場合）。
     /// ゲームの更新は進めずEscを待つ。
@@ -1588,7 +1590,7 @@ fn seat_text(w: SeatWish, lang: Lang) -> &'static str {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Item {
-    /// 「ランダムマッチ」（対戦の先頭。開いたときのカーソルはここ。ルームサーバーがあるときだけ）。
+    /// 「ランダムマッチ」（対戦の先頭。起動して最初に開いたときのカーソルはここ。ルームサーバーがあるときだけ）。
     Random,
     /// 対戦の「ルームマッチ」。
     Room,
@@ -1624,6 +1626,25 @@ pub enum Item {
     LanWatch,
     /// 「設定　<今のプレイヤー名>」（1つ下の階層の画面へ入る）。
     Settings,
+}
+
+impl Item {
+    /// 対戦・観戦の待機や接続を始める項目かどうか。
+    fn starts_link(self) -> bool {
+        matches!(
+            self,
+            Item::Random
+                | Item::Room
+                | Item::SpectateRandom
+                | Item::SpectateCode
+                | Item::Spectate
+                | Item::Create
+                | Item::Paste
+                | Item::LanHost
+                | Item::LanClient
+                | Item::LanWatch
+        )
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1890,8 +1911,10 @@ pub struct Menu {
     vpn: VpnSet,
     /// 画面の言語（呼び手が`with_lang`で渡す。「言語」の行で替えると自分で更新して`Cmd::Lang`を返す）。
     lang: Lang,
-    /// 開いた直後でカーソルをまだ初めの項目（先頭の「ランダムマッチ」。ルームサーバーが無ければ「コード作成」）へ合わせていない。
+    /// 開いた直後でカーソルをまだ初めの項目（`last`があればその項目。無ければ先頭）へ合わせていない。
     home: bool,
+    /// 入口のメニューで最後に決定した接続の項目（`Item::starts_link`）。次に開いたときのカーソルをここへ合わせる。起動中だけ覚える。
+    last: Option<Item>,
     /// `home`のときカーソルを初めの項目でなく「設定」へ合わせる（プレイヤー名が既定のまま起動して最初に開いたときだけ）。
     land_on_settings: bool,
     /// 一度でも開いた（`open`を呼んだ）かどうか。
@@ -2041,6 +2064,7 @@ impl Menu {
             home: false,
             land_on_settings: false,
             opened_before: false,
+            last: None,
             at: None,
             watch_sel: WatchSel::Auto,
             watch_top: 0,
@@ -2802,18 +2826,21 @@ impl Menu {
         (v, n)
     }
 
-    /// 今の項目の並びに合わせたカーソルの位置。開いた直後は先頭の項目へ合わせる（プレイヤー名が既定のまま最初に開いたときだけ「設定」）。
+    /// 今の項目の並びに合わせたカーソルの位置。開いた直後は前回決定した接続の項目へ合わせる（プレイヤー名が既定のまま最初に開いたときだけ「設定」）。
+    /// その項目が並びに無ければ先頭。
     /// 行が出入りしたときは前に指していた項目の今の位置へ動かして同じ項目に残す（その項目が消えたら元の位置の近く）。
     fn settled_cursor(&self, items: &Items) -> usize {
         let (list, n) = items;
         let last = n.saturating_sub(1);
         if self.home {
-            let landing = if self.land_on_settings {
-                list.iter().take(*n).position(|&it| it == Item::Settings)
+            let want = if self.land_on_settings {
+                Some(Item::Settings)
             } else {
-                None
+                self.last
             };
-            return landing.unwrap_or(0);
+            return want
+                .and_then(|w| list.iter().take(*n).position(|&it| it == w))
+                .unwrap_or(0);
         }
         if let Some(at) = self.at
             && let Some(i) = list.iter().take(*n).position(|&it| it == at)
@@ -3136,6 +3163,9 @@ impl Menu {
                         }
                     }
                 } else if pressed & DECIDE_BITS != 0 {
+                    if cur.starts_link() {
+                        self.last = Some(cur);
+                    }
                     match cur {
                         Item::Random => out.cmd = Some(Cmd::Random),
                         Item::Room => out.cmd = self.start_room(EditFor::Wait),
@@ -3942,7 +3972,7 @@ fn event_lines(note: &Note, lang: Lang, out: &mut [LineBuf], warn: &mut [bool]) 
             });
         }
         Event::OtherBuild | Event::SpectateOtherBuild => {
-            line(&mut |l| other_build_line(l, lang, BUILD_NUMBER, note.peer_build));
+            line(&mut |l| other_build_line(l, lang, wire_build(), note.peer_build));
             line(&mut |l| {
                 l.push_str(T_OTHER_VER_NEXT.get(lang));
             });
@@ -4508,9 +4538,11 @@ pub fn other_version_text(mine: u8, theirs: u8) -> String {
     other_version_text_in(Lang::Ja, mine, theirs)
 }
 
-/// ビルド番号を画面の形で足す: 日本の時刻の`YYYYMMDD-HHMM`（`update::build_stamp`）。0（開発用）は「開発版」。確保しない。
-pub fn push_build(line: &mut LineBuf, lang: Lang, build: u32) {
-    let Some((y, mo, d, h, mi)) = crate::update::build_stamp(build) else {
+/// ビルドの識別（`update::wire_build`）を画面の形で足す: 番号に戻した日本の時刻の`YYYYMMDD-HHMM`（`update::build_stamp`）。0（開発用）は「開発版」。確保しない。
+pub fn push_build(line: &mut LineBuf, lang: Lang, wire: u32) {
+    let Some((y, mo, d, h, mi)) =
+        crate::update::build_stamp(crate::update::wire_build_number(wire))
+    else {
         line.push_str(T_BUILD_DEV.get(lang));
         return;
     };
@@ -4530,8 +4562,14 @@ pub fn push_build(line: &mut LineBuf, lang: Lang, build: u32) {
     }
 }
 
-/// 「相手とバージョンが違います（自分 20261008-2100・相手 開発版）。」（`mine`は自分のビルド）。
+/// 「相手とバージョンが違います（自分 20261008-2100・相手 開発版）。」（`mine`・`theirs`はビルドの識別。`mine`が自分）。
+/// ビルド番号が同じなら「相手とファイルの中身が違います。」。
 pub fn other_build_line(line: &mut LineBuf, lang: Lang, mine: u32, theirs: u32) {
+    use crate::update::wire_build_number as number;
+    if number(mine) == number(theirs) {
+        line.clear().push_str(T_OTHER_FILES.get(lang));
+        return;
+    }
     line.clear().push_str(T_OTHER_BUILD_OPEN.get(lang));
     push_build(line, lang, mine);
     line.push_str(T_OTHER_VER_MID.get(lang));
@@ -4625,7 +4663,7 @@ fn status_lines(
             2
         }
         Conn::OtherBuild { theirs } => {
-            other_build_line(&mut out[0], lang, BUILD_NUMBER, theirs);
+            other_build_line(&mut out[0], lang, wire_build(), theirs);
             out[1].clear().push_str(T_OTHER_VER_NEXT.get(lang));
             warn[0] = true;
             warn[1] = true;
@@ -5011,7 +5049,7 @@ pub fn corner_lines(
             2
         }
         Conn::OtherBuild { theirs } => {
-            other_build_line(&mut out[0], lang, BUILD_NUMBER, theirs);
+            other_build_line(&mut out[0], lang, wire_build(), theirs);
             out[1].push_str(T_OTHER_VER_NEXT.get(lang));
             styles[0] = RowStyle::Warn;
             styles[1] = RowStyle::Warn;
@@ -11797,8 +11835,29 @@ mod tests {
         );
         found_line(&mut line, Lang::En, false, 599);
         assert_eq!(line.as_str(), "Opponent found (closes in 9:59)");
-        other_build_line(&mut line, Lang::En, BUILD_NUMBER, 0);
+        other_build_line(&mut line, Lang::En, 404_000 << 8, 0);
         assert!(line.as_str().ends_with(", them dev)."), "{}", line.as_str());
+        // ビルド番号が同じで識別だけ違うときは日時を並べない。
+        other_build_line(&mut line, Lang::En, 404_000 << 8, (404_000 << 8) | 1);
+        assert_eq!(line.as_str(), "Your files differ from the opponent's.");
+        other_build_line(
+            &mut line,
+            Lang::Ja,
+            (404_000 << 8) | 0x6a,
+            (404_000 << 8) | 0xf5,
+        );
+        assert_eq!(line.as_str(), "相手とファイルの中身が違います。");
+        assert_eq!(
+            other_build_text((404_000 << 8) | 0x6a, (404_000 << 8) | 0xf5),
+            "相手とファイルの中身が違います。相手と同じzipのHiganRToolを使ってください。"
+        );
+        other_build_line(&mut line, Lang::Ja, 404_000 << 8, 404_001 << 8);
+        assert!(
+            line.as_str()
+                .starts_with("相手とバージョンが違います（自分 "),
+            "{}",
+            line.as_str()
+        );
         hud_line(
             &mut line,
             Lang::En,
@@ -11853,14 +11912,21 @@ mod tests {
             Conn::Unmatched(NoMatch::PeerHasNoGate),
             Conn::Unmatched(NoMatch::PeerLeft),
             Conn::OtherVersion { theirs: 255 },
-            Conn::OtherBuild { theirs: 404_000 },
+            Conn::OtherBuild {
+                theirs: 404_000 << 8,
+            },
             Conn::OtherBuild { theirs: 0 },
             Conn::Desynced,
         ];
         for lang in Lang::ALL {
             // 配布するバージョンでは自分も相手も日付と時刻（20261008-2100の形）で出るので、いちばん長い組み合わせを直接測る。
             let mut line = LineBuf::new();
-            for (mine, theirs) in [(404_000, 404_000), (404_000, 0), (0, 404_000)] {
+            for (mine, theirs) in [
+                (404_000 << 8, 405_000 << 8),
+                (404_000 << 8, (404_000 << 8) | 1),
+                (404_000 << 8, 0),
+                (0, 404_000 << 8),
+            ] {
                 other_build_line(&mut line, lang, mine, theirs);
                 let w = crate::ui_layout::text_width(&game, line.as_str());
                 assert!(
@@ -12190,6 +12256,78 @@ mod tests {
         d.m.open(0);
         let t = d.text();
         assert_eq!(t[1], format!("> {}", T_RANDOM.ja), "{t:?}");
+    }
+
+    /// 開いた直後のカーソルが指す項目。
+    fn landing(d: &Driver) -> Item {
+        let (v, n) = d.m.items(d.conn, d.note.state);
+        v[d.m.settled_cursor(&(v, n))]
+    }
+
+    #[test]
+    fn a_reopened_menu_puts_the_cursor_on_the_link_item_decided_last() {
+        for item in [
+            Item::Random,
+            Item::Room,
+            Item::SpectateRandom,
+            Item::Spectate,
+            Item::Create,
+            Item::Paste,
+            Item::SpectateCode,
+            Item::LanHost,
+            Item::LanClient,
+            Item::LanWatch,
+        ] {
+            let mut d = full_menu_driver();
+            d.cursor_to(item);
+            d.tap(Z);
+            // 接続が終わった後の戻り道と同じ閉じ方。
+            d.m.reset();
+            d.m.open(0);
+            assert_eq!(landing(&d), item);
+        }
+    }
+
+    #[test]
+    fn deciding_an_item_that_starts_no_link_does_not_move_where_the_menu_opens() {
+        for item in [Item::RoomName, Item::Settings, Item::Back] {
+            let mut d = full_menu_driver();
+            d.cursor_to(item);
+            d.tap(Z);
+            d.m.reset();
+            d.m.open(0);
+            assert_eq!(landing(&d), Item::Random, "{item:?}");
+            // 接続の項目を決定した後も、ほかの項目の決定では変わらない。
+            d.cursor_to(Item::Room);
+            d.tap(Z);
+            d.m.reset();
+            d.m.open(0);
+            d.cursor_to(item);
+            d.tap(Z);
+            d.m.reset();
+            d.m.open(0);
+            assert_eq!(landing(&d), Item::Room, "{item:?}");
+        }
+    }
+
+    #[test]
+    fn a_reopened_menu_opens_on_the_top_when_the_item_decided_last_is_not_listed() {
+        let mut d = full_menu_driver();
+        d.cursor_to(Item::SpectateRandom);
+        d.tap(Z);
+        d.m.reset();
+        // 待機中は観戦の項目が並ばない。
+        d.note.state = CodeState::Offered;
+        d.m.open(0);
+        assert_eq!(landing(&d), Item::Random);
+        let mut d = full_menu_driver();
+        d.cursor_to(Item::Room);
+        d.tap(Z);
+        d.m.reset();
+        d.m.open(0);
+        d.cursor_to(Item::Settings);
+        d.tap(Z);
+        assert_eq!(landing(&d), Item::Name, "設定の画面は先頭から");
     }
 
     #[test]
@@ -13575,10 +13713,11 @@ mod tests {
     #[test]
     fn without_with_lobby_the_room_decision_sends_the_old_commands_immediately() {
         // 設定済みのルーム名（iniの`room`）で決定する。
-        let mut m = Menu::new(ini()).with_room(RoomItem::On(abc()));
-        m.open(0);
-        let mut cmds = Vec::new();
         for (downs, want) in [(1, Cmd::Room(abc())), (4, Cmd::Spectate(abc()))] {
+            // ↓の回数は先頭から数えるのでメニューは毎回作り直す。
+            let mut m = Menu::new(ini()).with_room(RoomItem::On(abc()));
+            m.open(0);
+            let mut cmds = Vec::new();
             for key in std::iter::repeat_n(DOWN, downs).chain([Z]) {
                 for w in [key, 0] {
                     cmds.extend(m.tick(&input(w, quiet(), Conn::Waiting)).cmd);
@@ -13586,7 +13725,6 @@ mod tests {
             }
             assert_eq!(cmds.last(), Some(&want));
             assert!(m.wants_lobby().is_none());
-            m.open(0);
         }
         // 入力で決定する。
         let mut d = Driver::open_room_input();

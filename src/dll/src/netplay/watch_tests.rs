@@ -1684,7 +1684,19 @@ fn the_screen_eight_walk_does_not_fire_when_the_game_is_where_the_record_starts(
 /// 1回選んで2回再戦する3試合（各50フレーム）。観戦者は2試合目（再戦のseg 1）の途中で入る。
 /// `bare_tail`の意味は`run_rig_full`と同じ（最後のsegを出た後の選択の記録を積まず、`End`が`Seg`の直後に来る）。
 fn rematch_run(bare_tail: bool) -> Out {
-    let (pa, pb) = plans();
+    rematch_run_on(bare_tail, false)
+}
+
+/// `rematch_run`の、マップを「解放済みから1つ」（一覧の最後の項目）で決める形。
+fn rematch_run_on(bare_tail: bool, random_map: bool) -> Out {
+    use higanr_core::input_model::keys::{DOWN, UP};
+    let (pa, mut pb) = plans();
+    if random_map {
+        // マップの画面のカーソルを動かす向きを逆にすると一覧の最後の項目に止まる。
+        for act in pb.iter_mut().filter(|a| a.screen == 16 && a.word == UP) {
+            act.word = DOWN;
+        }
+    }
     let round0 = |p: Vec<Act>| p.into_iter().filter(|a| a.round == 0).collect::<Vec<_>>();
     let mut a = MenuGame::new(
         0,
@@ -1740,6 +1752,50 @@ fn rematch_selects(recs: &[Record]) -> Vec<(u16, [wire::Select; 2])> {
         }
     }
     out
+}
+
+#[test]
+fn a_random_map_is_rerolled_on_every_rematch_for_both_players_and_a_late_watcher() {
+    let o = rematch_run_on(false, true);
+    assert_eq!(
+        o.b.decided_maps.last(),
+        Some(&-2),
+        "前提: マップは「解放済みから 1 つ」で決めた"
+    );
+    let rolls = &o.a.map_writes;
+    assert_eq!(rolls.len(), 2, "再戦 2 回で 2 回選び直す");
+    assert!(rolls.iter().all(|&m| m <= 13), "{rolls:?}");
+    assert_eq!(&o.b.map_writes, rolls, "ゲストのマップがホストと違う");
+    // 途中から入る観戦者へ積み直すSelectも選び直した値にする。
+    let sels = rematch_selects(&o.rig.recs);
+    assert_eq!(
+        [sels[1].1[0].map, sels[2].1[0].map],
+        rolls[..],
+        "積み直しの Select のマップ"
+    );
+    // seg 1の途中から入った観戦者: seg 1は積み直しのSelectで書き、seg 2への再戦は自分で同じ値を選ぶ。
+    let wg = &o.rig.wg;
+    assert_eq!(wg.watched[0][0].map, rolls[0]);
+    // 観戦者の偽ゲームは入ってから2回再戦する形なので、最後のマッチの後にもう1回書く。比べるのは1回目。
+    assert_eq!(
+        wg.map_writes.first(),
+        Some(&rolls[1]),
+        "観戦者のマップが 2 人と違う"
+    );
+    assert_eq!(wg.played, o.a.played[50..]);
+}
+
+#[test]
+fn a_fixed_map_is_never_rewritten_on_a_rematch() {
+    let o = rematch_run(false);
+    assert_eq!(o.a.played.len(), 150, "A が 3 試合していない");
+    assert!(
+        o.b.decided_maps.last().is_some_and(|&m| m >= 0),
+        "前提: マップは具体の値で決めた {:?}",
+        o.b.decided_maps
+    );
+    assert!(o.a.map_writes.is_empty() && o.b.map_writes.is_empty());
+    assert!(o.rig.wg.map_writes.is_empty());
 }
 
 #[test]
@@ -2958,7 +3014,7 @@ fn the_slot_and_the_log_remember_the_family_the_first_stream_came_over() {
             ff_max: higanr_core::spectate_pace::FF_UPDATES_DEFAULT as u8,
             nonce: 0xAB,
             name,
-            build: higanr_core::update::BUILD_NUMBER,
+            build: higanr_core::update::wire_build(),
             public: higanr_core::seal::Ephemeral::from_seed(&SPEC_WATCHER_SEED).public(),
             tree: wire::JoinTree::NONE,
         });

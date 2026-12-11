@@ -286,7 +286,7 @@ fn a_watch_code_starts_the_join_without_a_room_and_gives_up_after_ten_seconds() 
     let now = 5_000_000u64;
     let mut k = code_kit(Ok(Some(format!(
         "\u{FEFF}{}\r\n",
-        watch_code(now + 1_800, higanr_core::update::BUILD_NUMBER)
+        watch_code(now + 1_800, higanr_core::update::wire_build())
     ))));
     k.runner.step(1_000, now);
     assert_ne!(k.slot.generation(), 0, "観戦者の設定を置いていない");
@@ -320,7 +320,7 @@ fn a_watch_code_starts_the_join_without_a_room_and_gives_up_after_ten_seconds() 
 fn a_watch_code_that_met_a_full_host_ends_with_the_full_sentence() {
     let now = 5_000_000u64;
     for expires in [now + 1_800, now - 1] {
-        let text = watch_code(expires, higanr_core::update::BUILD_NUMBER);
+        let text = watch_code(expires, higanr_core::update::wire_build());
         let mut k = code_kit(Ok(Some(text)));
         k.runner.step(0, now);
         k.slot.mark_full_before_join();
@@ -356,7 +356,7 @@ fn a_watch_that_was_refused_full_after_joining_says_so_instead_of_finished() {
 #[test]
 fn an_expired_watch_code_still_tries_and_names_the_expiry_only_when_nobody_answers() {
     let now = 5_000_000u64;
-    let text = watch_code(now - 1, higanr_core::update::BUILD_NUMBER);
+    let text = watch_code(now - 1, higanr_core::update::wire_build());
     let mut k = code_kit(Ok(Some(text.clone())));
     k.runner.step(0, now);
     assert_ne!(k.slot.generation(), 0, "期限切れで繋ぎに行かなかった");
@@ -388,7 +388,7 @@ fn an_unusable_watch_code_ends_with_its_own_event_and_never_joins() {
         expires: now + 1_800,
     })
     .unwrap();
-    let good = watch_code(now + 1_800, higanr_core::update::BUILD_NUMBER);
+    let good = watch_code(now + 1_800, higanr_core::update::wire_build());
     let mut broken: Vec<char> = good.chars().collect();
     let mid = broken.len() / 2;
     broken[mid] = if broken[mid] == 'A' { 'B' } else { 'A' };
@@ -405,7 +405,7 @@ fn an_unusable_watch_code_ends_with_its_own_event_and_never_joins() {
         };
         code::write_spectate(&c, &[0x41; 32]).unwrap()
     };
-    let other_build = higanr_core::update::BUILD_NUMBER.wrapping_add(1);
+    let other_build = higanr_core::update::wire_build().wrapping_add(1);
     type ClipRead = Result<Option<String>, String>;
     let cases: [(&str, ClipRead, Event); 7] = [
         ("空", Ok(None), Event::SpectateCodeEmpty),
@@ -452,7 +452,7 @@ fn a_watch_code_link_can_be_cancelled() {
     let now = 5_000_000u64;
     let mut k = code_kit(Ok(Some(watch_code(
         now + 1_800,
-        higanr_core::update::BUILD_NUMBER,
+        higanr_core::update::wire_build(),
     ))));
     k.link.send(Cmd::SpectateCode);
     k.runner.step(0, now);

@@ -72,8 +72,8 @@ pub enum LangSetting {
 }
 
 pub const SECTION: &str = "ui";
-/// `[ui]`の知っているキー。`status_side`の値は`status_side::from_ini`が見る。
-const KEYS: [&str; 2] = ["lang", crate::status_side::KEY];
+/// `[ui]`の知っているキー。`status_side`と`chime_volume`の値はそれぞれのモジュールの`from_ini`が見る。
+const KEYS: [&str; 3] = ["lang", crate::status_side::KEY, crate::chime_volume::KEY];
 
 /// `[ui]`の`lang`を読む。節か`lang`が無ければ`Auto`。知らないキー・`auto` / `ja` / `en`以外の値は断る。
 pub fn setting_in_ini(ini: &Ini) -> Result<LangSetting, String> {

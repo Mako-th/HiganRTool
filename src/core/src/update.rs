@@ -133,6 +133,77 @@ pub fn new_name(name: &str) -> String {
 /// このビルド番号。配布するバージョンのビルド時だけ環境変数`HIGANR_BUILD_NUMBER`から入る。無い・読めない値は0。
 pub const BUILD_NUMBER: u32 = parse_build_number(option_env!("HIGANR_BUILD_NUMBER"));
 
+// ビルドの識別は上位24ビットに番号を載せるので番号が2^24以上のビルドは作らせない。
+const _: () = assert!(BUILD_NUMBER < (1 << 24), "HIGANR_BUILD_NUMBER が 2^24 以上");
+
+/// DLLのファイルを読めないときのビルドの識別。どの配布版の値とも一致しない（上位24ビットが番号でなく全部1）。
+pub const WIRE_BUILD_UNKNOWN: u32 = 0xFFFF_FFFF;
+/// ハッシュの用途を分けるための固定の文字列。
+const WIRE_BUILD_CONTEXT: &[u8] = b"HiganRTool wire build v1\n";
+
+static WIRE_BUILD: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+
+/// ビルドの識別（接続のときに相手へ伝える数）。番号が0（開発用）なら0。
+/// 配布のビルドは`(番号 << 8) | DLLのファイルのハッシュの先頭1バイト`。改造したDLLは番号を同じに書いても識別が一致しない。
+pub fn wire_build_of(build: u32, dll_sha256: &[u8; 32]) -> u32 {
+    if build == 0 {
+        return 0;
+    }
+    let mut h = Sha256::new();
+    h.update(WIRE_BUILD_CONTEXT);
+    h.update(build.to_le_bytes());
+    h.update(dll_sha256);
+    let d = h.finalize();
+    (build << 8) | u32::from(d[0])
+}
+
+/// ビルドの識別からビルド番号に戻す（画面の表示用）。0は0。
+pub const fn wire_build_number(wire: u32) -> u32 {
+    wire >> 8
+}
+
+/// 起動時に1回だけDLLのファイルから計算したビルドの識別を設定する。2回目以降は無視して`false`。
+/// 番号が0のビルドは何を渡しても[`wire_build`]は0のまま。
+pub fn set_wire_build(wire: u32) -> bool {
+    WIRE_BUILD.set(wire).is_ok()
+}
+
+/// このプロセスのビルドの識別。
+/// 未設定のとき番号が0のビルドは0。配布のビルドは[`WIRE_BUILD_UNKNOWN`]（計算し忘れで配布版の値を伝えない）。
+pub fn wire_build() -> u32 {
+    resolve_wire_build(BUILD_NUMBER, WIRE_BUILD.get().copied())
+}
+
+fn resolve_wire_build(build: u32, set: Option<u32>) -> u32 {
+    if build == 0 {
+        return 0;
+    }
+    set.unwrap_or(WIRE_BUILD_UNKNOWN)
+}
+
+/// DLLのファイルのハッシュが未設定の配布のビルドが鍵に混ぜる値（計算し忘れで配布版と同じ鍵を作らない）。
+const KEY_MIX_UNKNOWN: [u8; 32] = [0xFF; 32];
+
+static DLL_DIGEST: std::sync::OnceLock<[u8; 32]> = std::sync::OnceLock::new();
+
+/// 起動時に1回だけ自分のDLLのファイルのSHA-256を設定する。2回目以降は無視して`false`。
+pub fn set_dll_digest(digest: [u8; 32]) -> bool {
+    DLL_DIGEST.set(digest).is_ok()
+}
+
+/// 相手との向きごとの鍵に混ぜる値（`seal::Ephemeral::dir_keys`）。DLLのファイルが違う相手とは鍵が合わなくなる。
+/// 番号が0（開発用）のビルドは混ぜない。確保しない。
+pub fn key_mix() -> Option<[u8; 32]> {
+    resolve_key_mix(BUILD_NUMBER, DLL_DIGEST.get().copied())
+}
+
+fn resolve_key_mix(build: u32, set: Option<[u8; 32]>) -> Option<[u8; 32]> {
+    if build == 0 {
+        return None;
+    }
+    Some(set.unwrap_or(KEY_MIX_UNKNOWN))
+}
+
 /// 10進の数字だけの文字列をu32にする（空・数字以外・u32を越える値は0）。constで`BUILD_NUMBER`を作るための関数。
 pub const fn parse_build_number(s: Option<&str>) -> u32 {
     let Some(s) = s else { return 0 };
@@ -580,6 +651,101 @@ mod tests {
         assert_eq!(build_stamp(403_920 + 179), Some((2026, 10, 8, 23, 59)));
         assert_eq!(build_stamp(1_136_160), Some((2028, 2, 29, 9, 0)));
         assert!(build_stamp(u32::MAX).is_some());
+    }
+
+    fn hash_with_h8(build: u32, want: impl Fn(u8) -> bool) -> [u8; 32] {
+        (0..=255u8)
+            .map(|i| sha256(&[i]))
+            .find(|h| want(wire_build_of(build, h) as u8))
+            .expect("条件に合うハッシュがある")
+    }
+
+    #[test]
+    fn wire_build_is_deterministic_and_keeps_the_number_in_the_upper_24_bits() {
+        let h = sha256(b"dll");
+        let w = wire_build_of(403_920, &h);
+        assert_eq!(w, wire_build_of(403_920, &h));
+        assert_eq!(w >> 8, 403_920);
+        assert_eq!(wire_build_number(w), 403_920);
+        assert_eq!(wire_build_number(wire_build_of(1, &h)), 1);
+        assert_eq!(
+            wire_build_number(wire_build_of((1 << 24) - 1, &h)),
+            (1 << 24) - 1
+        );
+        let w2 = wire_build_of(403_921, &h);
+        assert_ne!(w >> 8, w2 >> 8);
+    }
+
+    #[test]
+    fn wire_build_matches_values_computed_outside_this_code() {
+        // Pythonのhashlibで`sha256(文脈 || build LE4 || sha256(dll))`の先頭1バイトから求めた値。
+        assert_eq!(
+            wire_build_of(403_920, &sha256(b"HiganRTool dll sample")),
+            0x0629_d045
+        );
+        assert_eq!(wire_build_of(1, &sha256(b"")), 0x0000_016a);
+    }
+
+    #[test]
+    fn wire_build_changes_when_the_dll_hash_differs() {
+        // 先頭の1バイトが違うハッシュの組で下位の1バイトが違うことを見る。
+        let a = sha256(b"dll a");
+        let wa = wire_build_of(500_000, &a);
+        let other = hash_with_h8(500_000, |b| b != wa as u8);
+        assert_ne!(other, a);
+        let wb = wire_build_of(500_000, &other);
+        assert_ne!(wa, wb);
+        assert_eq!(wa >> 8, wb >> 8);
+        // 混ぜ方がハッシュ全体を使うなら1ビットだけ違うハッシュのどれかで下位の1バイトが変わる。
+        let changed = (0..256).any(|bit| {
+            let mut x = a;
+            x[bit / 8] ^= 1 << (bit % 8);
+            wire_build_of(500_000, &x) != wa
+        });
+        assert!(changed, "ハッシュの内容が識別に効いていない");
+    }
+
+    #[test]
+    fn wire_build_depends_on_the_build_in_the_hash_too() {
+        // 番号違いで下位の1バイトが同じになる確率は1/256。全ハッシュの先頭を見て番号を混ぜていることを見る。
+        let differs = (0..=255u8).any(|i| {
+            let h = sha256(&[i]);
+            wire_build_of(1, &h) as u8 != wire_build_of(2, &h) as u8
+        });
+        assert!(differs, "番号がハッシュに混ざっていない");
+    }
+
+    #[test]
+    fn wire_build_of_zero_is_zero_and_unset_is_never_a_real_value() {
+        let h = sha256(b"x");
+        assert_eq!(wire_build_of(0, &h), 0);
+        assert_eq!(resolve_wire_build(0, None), 0);
+        assert_eq!(resolve_wire_build(0, Some(0x1234_5678)), 0);
+        assert_eq!(resolve_wire_build(403_920, None), WIRE_BUILD_UNKNOWN);
+        assert_eq!(resolve_wire_build(403_920, Some(7)), 7);
+        assert_ne!(wire_build_of(403_920, &h), WIRE_BUILD_UNKNOWN);
+    }
+
+    #[test]
+    fn key_mix_is_absent_in_the_dev_build_and_never_empty_in_a_released_one() {
+        let d = sha256(b"dll");
+        assert_eq!(resolve_key_mix(0, None), None);
+        assert_eq!(resolve_key_mix(0, Some(d)), None);
+        assert_eq!(resolve_key_mix(403_920, Some(d)), Some(d));
+        assert_eq!(resolve_key_mix(403_920, None), Some(KEY_MIX_UNKNOWN));
+        assert_ne!(d, KEY_MIX_UNKNOWN);
+        assert_eq!(wire_build_number(0), 0);
+    }
+
+    #[test]
+    fn wire_build_of_the_dev_build_is_zero() {
+        assert_eq!(
+            BUILD_NUMBER, 0,
+            "検査は開発用のビルド（番号0）で実行する前提"
+        );
+        assert_eq!(wire_build(), 0);
+        let _ = set_wire_build(0x1234_5600);
+        assert_eq!(wire_build(), 0);
     }
 
     #[test]

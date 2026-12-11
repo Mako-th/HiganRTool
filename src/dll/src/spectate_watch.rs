@@ -459,6 +459,8 @@ pub struct WatchPlay {
     menu_active: bool,
     aligned: Option<u8>,
     map_decided: bool,
+    /// 対戦する2人が今のマッチのマップを「解放済みから1つ」で決めたかどうか（再戦のたびに2人と同じ値を選び直す）。
+    random_map: bool,
     hold_run: u32,
     /// 先頭の`Step`の次の記録（そのtickの`Menu`）を待ったtickの数。
     pair_wait: u32,
@@ -563,6 +565,7 @@ impl WatchPlay {
             menu_active: false,
             aligned: None,
             map_decided: false,
+            random_map: false,
             hold_run: 0,
             pair_wait: 0,
             seg_steps: 0,
@@ -1402,7 +1405,10 @@ impl WatchPlay {
             self.aligned = Some(st.screen);
         }
         match outcome_of(st.screen, st.kind) {
-            Outcome::MapDecided => self.map_decided = true,
+            Outcome::MapDecided => {
+                self.map_decided = true;
+                self.random_map = net_select::decides_random_any(st);
+            }
             Outcome::LeftToMode => self.menu_active = false,
             Outcome::Stay => {}
         }
@@ -1501,6 +1507,11 @@ impl WatchPlay {
             return a;
         }
         if cur == SCENE_MATCH && REQ_REBUILD_MATCH.contains(&next) {
+            if self.random_map {
+                // 対戦する2人と同じ乱数の状態から同じマップを選ぶ。
+                let rng = game.check_values().0;
+                game.write_map(net_select::reroll_map(rng));
+            }
             self.leave_seg();
             self.phase = Phase::Loading;
             return self.zero(game);

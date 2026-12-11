@@ -204,6 +204,11 @@ fn load_net(host: &mut dyn ScriptHost, out: &mut dyn Write) -> Option<NetSetting
             }
             decide_lang(host, &text, out);
             let _ = writeln!(out, "ネットワーク: 設定を読み込みました（{}）", s.text());
+            let _ = writeln!(
+                out,
+                "通知音の音量: {}",
+                crate::notify_win::set_volume(s.chime_volume)
+            );
             Some(s)
         }
         Err(e) => {
@@ -1910,6 +1915,23 @@ mod tests {
             assert!(
                 s.net_armed.is_some(),
                 "言語の決め方がネットワークを止めた: {log}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_chime_volume_from_the_ini_is_passed_on_and_logged() {
+        for (line, want) in [("", 100), ("chime_volume = 35\n", 35)] {
+            let mut env = Fake::all_match();
+            let mut h = fake_hook_three_writable();
+            let mut s = FakeScript {
+                ini: Some(format!("{NET_INI}\n[ui]\n{line}")),
+                ..net_script()
+            };
+            let (_, log) = run_with(&mut env, &mut h, SITES, &mut s);
+            assert!(
+                log.contains(&format!("通知音の音量: {want}\n")),
+                "{line:?}: {log}"
             );
         }
     }

@@ -339,7 +339,7 @@ fn feed_watch_list(on: bool) {
     match crate::watch_feed::WatchFeed::start(
         Arc::clone(&lazy.link),
         RoomOptions::product(base),
-        higanr_core::update::BUILD_NUMBER,
+        higanr_core::update::wire_build(),
     ) {
         Ok(f) => *g = Some(f),
         Err(e) => {
@@ -373,7 +373,7 @@ fn feed_lobby_list(req: Option<(higanr_core::room_input::RoomBuf, u32)>) -> bool
     match crate::lobby_feed::LobbyFeed::start(
         Arc::clone(&lazy.link),
         RoomOptions::product(base),
-        higanr_core::update::BUILD_NUMBER,
+        higanr_core::update::wire_build(),
         room,
         generation,
     ) {
@@ -570,7 +570,7 @@ fn lan_env(lazy: &'static LazyNet) -> LanEnv {
         link: Arc::clone(&lazy.link),
         ver: Ver {
             proto: higanr_core::wire::PROTO_VER,
-            build: higanr_core::update::BUILD_NUMBER,
+            build: higanr_core::update::wire_build(),
         },
         watch_ok: s.spectate.is_some(),
         port,

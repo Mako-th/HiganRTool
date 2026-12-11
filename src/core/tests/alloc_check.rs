@@ -908,7 +908,7 @@ fn spectate_tree_edges_never_allocate() {
             ff_max: 8,
             nonce: 0x900 + k as u64,
             name: [0; 32],
-            build: higanr_core::update::BUILD_NUMBER,
+            build: higanr_core::update::wire_build(),
             public,
             tree: JoinTree {
                 epoch: 1,

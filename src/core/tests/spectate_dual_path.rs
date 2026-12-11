@@ -60,7 +60,7 @@ fn join_bytes(nonce: u64) -> Vec<u8> {
         ff_max: higanr_core::spectate_pace::FF_UPDATES_DEFAULT as u8,
         nonce,
         name,
-        build: higanr_core::update::BUILD_NUMBER,
+        build: higanr_core::update::wire_build(),
         public: Ephemeral::from_seed(&wseed(nonce)).public(),
         tree: wire::JoinTree::NONE,
     });

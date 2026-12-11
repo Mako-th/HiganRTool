@@ -7,9 +7,9 @@
 use higanr_core::input_model::keys;
 use higanr_core::lockstep::by_seat;
 use higanr_core::menu_model::{
-    APPLY_CLEAR_BITS, MAP_ITEM_RANDOM_OF_TWO, MAP_LIST_EMPTY, SCREEN_CHARA, SCREEN_DIFFICULTY,
-    SCREEN_MAP, TRANSITION_BITS, chara_value, chara_value_parts, is_human_selection,
-    peer_chara_word, press_kind, reads_presses,
+    APPLY_CLEAR_BITS, MAP_ITEM_RANDOM_ANY, MAP_ITEM_RANDOM_OF_TWO, MAP_LIST_EMPTY, SCREEN_CHARA,
+    SCREEN_DIFFICULTY, SCREEN_MAP, TRANSITION_BITS, chara_value, chara_value_parts,
+    is_human_selection, peer_chara_word, press_kind, reads_presses,
 };
 use higanr_core::selection::{PeerCursor, Press};
 use higanr_core::wire::{CURSOR_NONE, Seat, Step, StepKind};
@@ -355,10 +355,46 @@ pub fn pick_any_map(list: &[u8; 16], seed: u16) -> u8 {
         .unwrap_or((-1i8) as u8)
 }
 
+/// マップの数（0〜13）。
+const MAP_COUNT: u16 = 14;
+
+/// マップの画面で「解放済みから1つ」（−2）を決定した押下かどうか。
+pub fn decides_random_any(st: &Step) -> bool {
+    st.kind == StepKind::Decide && st.screen == SCREEN_MAP && st.value & 0x0F == MAP_ITEM_RANDOM_ANY
+}
+
+/// 再戦のたびにマップを選び直す（ゲームは −2のまま再戦すると乱数で選び直すが、ツールは具体の値を書いているので選び直されない）。
+/// 再戦の切替のtickの乱数の状態は両者と観戦者で同じなので、取り交わさずに同じ値になる。解放状況は見ず全部のマップから選ぶ。
+pub fn reroll_map(rng: u16) -> u8 {
+    (rng % MAP_COUNT) as u8
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use higanr_core::menu_model::{CANCEL_BITS, DECIDE_BITS};
+
+    #[test]
+    fn reroll_stays_inside_the_maps_and_follows_the_rng() {
+        assert_eq!(reroll_map(0), 0);
+        assert_eq!(reroll_map(13), 13);
+        assert_eq!(reroll_map(14), 0);
+        assert!((0..=u16::MAX).all(|r| reroll_map(r) <= 13));
+    }
+
+    #[test]
+    fn only_the_random_any_decision_on_the_map_screen_asks_for_a_reroll() {
+        let st = |kind, screen, value| Step {
+            step: 0,
+            kind,
+            value,
+            screen,
+        };
+        assert!(decides_random_any(&st(StepKind::Decide, SCREEN_MAP, 15)));
+        assert!(!decides_random_any(&st(StepKind::Decide, SCREEN_MAP, 14)));
+        assert!(!decides_random_any(&st(StepKind::Cancel, SCREEN_MAP, 15)));
+        assert!(!decides_random_any(&st(StepKind::Decide, SCREEN_CHARA, 15)));
+    }
 
     #[test]
     fn picks_an_unlocked_map_for_random_any() {

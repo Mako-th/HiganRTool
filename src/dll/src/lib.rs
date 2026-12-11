@@ -174,6 +174,8 @@ mod upnp;
 mod vsync_answer_win;
 mod watch_feed;
 mod win;
+// ビルドの識別の初期化（DLLのファイルのハッシュ。読み取りのスレッドが起動時に1回）。
+mod wire_build_init;
 // ウィンドウモードのウィンドウを作る呼び出しの差し替え（iniの`[window]`。DllMainの中で書くのでunsafeはこの中だけ）。
 mod window_win;
 

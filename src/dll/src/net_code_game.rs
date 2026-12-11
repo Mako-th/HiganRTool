@@ -34,7 +34,7 @@ use higanr_core::room_queue::{AssignedRoom, QueueEvent};
 use higanr_core::room_rejoin::{Situation, should_rejoin, should_requeue};
 use higanr_core::seat_pick::SeatAsk;
 use higanr_core::spectate::MAX_SPECTATORS;
-use higanr_core::update::BUILD_NUMBER;
+use higanr_core::update::wire_build;
 use higanr_core::watch_list::{Posting, WatchName};
 use higanr_core::wire::{Arrival, Mode, Seat};
 
@@ -192,7 +192,7 @@ pub(crate) struct GameWatcher {
     last_requeue: Option<Instant>,
     /// 今の接続の相手とランダムマッチで会ったかどうか。ホストなら割り当てたルーム名から観戦用のルームの名を導いて観戦の一覧に載せる（`start_casting`）。
     random_met: bool,
-    /// 待ち列の鍵のビルド番号（製品は`update::BUILD_NUMBER`。検査が替える）。
+    /// 待ち列の鍵のビルド番号（製品は`update::wire_build()`。検査が替える）。
     build: u32,
     /// LANで、相手のコードを読み始めた時刻（`LAN_LINK_LIMIT`の起点）。
     lan_started: Option<Instant>,
@@ -258,7 +258,7 @@ impl GameWatcher {
             random_order: None,
             last_requeue: None,
             random_met: false,
-            build: BUILD_NUMBER,
+            build: wire_build(),
             lan_started: None,
             refuser: None,
             lobby: None,
@@ -4776,7 +4776,7 @@ mod tests {
             }
             connected |= npa.connected().is_some() && npb.connected().is_some();
             if listed.is_empty() {
-                listed = srv.watch_items(BUILD_NUMBER);
+                listed = srv.watch_items(wire_build());
             }
             if npa.phase() == Phase::Ended && npb.phase() == Phase::Ended {
                 after_end += 1;
@@ -4802,7 +4802,7 @@ mod tests {
         // 一覧に載るのは接続した後の監視の処理のポーリング1回ぶん遅れる。載るはずの実行は少し待つ。
         let t_list = Instant::now();
         while expect_listing && listed.is_empty() && t_list.elapsed() < Duration::from_secs(3) {
-            listed = srv.watch_items(BUILD_NUMBER);
+            listed = srv.watch_items(wire_build());
             std::thread::sleep(Duration::from_millis(20));
         }
         // 配信側のスレッドを止める（止めないとテストの後も一覧と観戦用のルームへ入り直し続ける）。
@@ -4974,7 +4974,7 @@ mod tests {
             "ホストが観戦用のルームへ入っていない: {paths:?}"
         );
         assert!(
-            paths.contains(&format!("/v0/watch/{BUILD_NUMBER}/post")),
+            paths.contains(&format!("/v0/watch/{}/post", wire_build())),
             "載せるエンドポイントのパス: {paths:?}"
         );
         assert!(
@@ -5374,7 +5374,7 @@ mod tests {
             (l.posting.mode, l.posting.delay, l.posting.cap),
             (Mode::Rollback, 2, 10)
         );
-        assert_eq!(l.build, BUILD_NUMBER);
+        assert_eq!(l.build, wire_build());
         // 自分が2P: 相手・自分の順（サイドの順に並べる）。
         let s = side("alice", 41_134, 0xF000, T);
         let mut s = s;
@@ -5826,7 +5826,7 @@ mod tests {
         let watch_got: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
         let ver = Ver {
             proto: higanr_core::wire::PROTO_VER,
-            build: BUILD_NUMBER,
+            build: wire_build(),
         };
         let env = |link: &Arc<UiLink>,
                    opened: &Arc<Mutex<Option<Opened>>>,
@@ -6696,7 +6696,7 @@ mod tests {
         }
         // 一覧を見る観戦者（ランダムマッチのときだけ。メニューの一覧の画面と同じ見るエンドポイント）。
         let mut view = random.then(|| {
-            crate::net_room::ViewListConn::start_view(&room_opts(&base_view), BUILD_NUMBER)
+            crate::net_room::ViewListConn::start_view(&room_opts(&base_view), wire_build())
                 .expect("一覧の見るエンドポイント")
         });
         let mut list_rows: Vec<higanr_core::watch_list::WatchRow> = Vec::new();

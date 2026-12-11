@@ -15,6 +15,7 @@ pub mod candidate;
 pub mod check;
 pub mod chime;
 pub mod chime_lost;
+pub mod chime_volume;
 pub mod code;
 pub mod code_files;
 pub mod d3d8_module;

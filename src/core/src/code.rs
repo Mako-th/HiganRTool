@@ -21,7 +21,7 @@ use crate::lang::Lang;
 use crate::nat::NatMark;
 use crate::net_menu::{T_SPAN_MIN, T_SPAN_SEC};
 use crate::seal::PUBLIC_LEN;
-use crate::update::BUILD_NUMBER;
+use crate::update::wire_build;
 use crate::wire::{NAME_MAX, PROTO_VER};
 /// 始める側の検算の長さ（B）。
 pub const CHECK_LEN: usize = 4;
@@ -195,7 +195,7 @@ pub fn b64_decode(text: &str) -> Result<Vec<u8>, CodeError> {
 // ---------------- バイト列 ----------------
 
 /// 末尾（検算かタグ）の前までを作る。
-/// `build`はふつう`BUILD_NUMBER`。
+/// `build`はふつう`wire_build()`。
 /// `host_public`は観戦用だけ（他の種別はNone）。合わなければ`Inconsistent`。
 fn body_bytes(
     c: &Code,
@@ -257,7 +257,7 @@ fn tag_of(secret: &Secret, session_id: u32, body: &[u8]) -> [u8; CODE_TAG_LEN] {
 /// 始める側のコードを書く（`c.side`は`Initiator`、`c.secret`はSome）。
 pub fn write_initiator(c: &Code) -> Result<String, CodeError> {
     want_side(c, Side::Initiator)?;
-    write_with_build(c, BUILD_NUMBER, None, None)
+    write_with_build(c, wire_build(), None, None)
 }
 
 /// 書く関数と`c.side`が違えば書かない（取り違えを書く側で止める）。
@@ -273,13 +273,13 @@ fn want_side(c: &Code, want: Side) -> Result<(), CodeError> {
 /// 形は始める側と同じ。違うのは種別とホストの公開鍵`host_public`。
 pub fn write_spectate(c: &Code, host_public: &[u8; PUBLIC_LEN]) -> Result<String, CodeError> {
     want_side(c, Side::Spectate)?;
-    write_with_build(c, BUILD_NUMBER, None, Some(host_public))
+    write_with_build(c, wire_build(), None, Some(host_public))
 }
 
 /// 返す側のコードを書く（`c.side`は`Responder`、`c.secret`はNone）。`secret`は始める側のコードの秘密の乱数。
 pub fn write_reply(c: &Code, secret: &Secret) -> Result<String, CodeError> {
     want_side(c, Side::Responder)?;
-    write_with_build(c, BUILD_NUMBER, Some(secret), None)
+    write_with_build(c, wire_build(), Some(secret), None)
 }
 
 /// 観戦者の返答を書く（`c.side`は`SpectateReply`、`c.secret`はNone）。
@@ -287,12 +287,12 @@ pub fn write_reply(c: &Code, secret: &Secret) -> Result<String, CodeError> {
 /// 普通は[`write_spectate_reply_to`]を使う。
 pub fn write_spectate_reply(c: &Code, secret: &Secret) -> Result<String, CodeError> {
     want_side(c, Side::SpectateReply)?;
-    write_with_build(c, BUILD_NUMBER, Some(secret), None)
+    write_with_build(c, wire_build(), Some(secret), None)
 }
 
 /// 任意の種別を`build`指定で書く。
 /// `tag_secret`は返す側・観戦者の返答だけ。`host_public`は観戦用だけ。
-/// **`BUILD_NUMBER`以外の`build`は検査が別ビルドのコードを作るためだけ**。種別と引数が合わなければ`Inconsistent`。
+/// **`wire_build()`以外の`build`は検査が別ビルドのコードを作るためだけ**。種別と引数が合わなければ`Inconsistent`。
 #[doc(hidden)]
 pub fn write_with_build(
     c: &Code,
@@ -374,7 +374,7 @@ fn head(b: &[u8], want: Side) -> Result<(), CodeError> {
 
 fn same_build(body: &[u8]) -> Result<(), CodeError> {
     let theirs = le_u32(body.get(1..5).ok_or(CodeError::TooShort)?);
-    if theirs != BUILD_NUMBER {
+    if theirs != wire_build() {
         return Err(CodeError::OtherBuild { theirs });
     }
     Ok(())
@@ -1305,7 +1305,11 @@ mod tests {
 
     #[test]
     fn codes_of_another_build_are_refused_with_its_build() {
-        assert_eq!(BUILD_NUMBER, 0, "検査は開発用の建て方（build 0）で回す前提");
+        assert_eq!(
+            crate::update::BUILD_NUMBER,
+            0,
+            "検査は開発用のビルド（番号0）で実行する前提"
+        );
         let other = 403_920u32;
         let want = Err(CodeError::OtherBuild { theirs: other });
         assert_eq!(read_initiator(INIT_TEXT_B403920, EXPIRES), want);
@@ -1370,7 +1374,7 @@ mod tests {
             name: [0; NAME_MAX],
             seat_wish: crate::wire::SeatWish::P1,
             arrival: crate::wire::Arrival::Unknown,
-            build: BUILD_NUMBER,
+            build: wire_build(),
             public: [0; PUBLIC_LEN],
             host_pick: false,
             nat: crate::nat::NatMark::UNKNOWN,
@@ -1398,17 +1402,17 @@ mod tests {
         }
         // 書いた物のバージョンが今の数（10）である。数を上げるならgoldenも一緒に直す。
         assert_eq!(packet_ver, 10);
-        // ビルド番号もコードとHELLOで同じ数（`BUILD_NUMBER`）。コードはoffset 1、HELLOは本文の +46。
+        // ビルド番号もコードとHELLOで同じ数（`wire_build`）。コードはoffset 1、HELLOは本文の +46。
         for (what, b) in [
             ("始める側", &code),
             ("観戦用", &spectate),
             ("返す側", &reply),
             ("観戦者の返し", &spectate_reply),
         ] {
-            assert_eq!(le_u32(&b[1..5]), BUILD_NUMBER, "{what}のビルド");
+            assert_eq!(le_u32(&b[1..5]), wire_build(), "{what}のビルド");
         }
         let hb = crate::wire::HEADER_LEN + 46;
-        assert_eq!(le_u32(&buf[hb..hb + 4]), BUILD_NUMBER, "HELLO のビルド");
+        assert_eq!(le_u32(&buf[hb..hb + 4]), wire_build(), "HELLO のビルド");
     }
 
     #[test]
@@ -2170,7 +2174,7 @@ mod tests {
             if i % 2 == 0 && n >= 6 {
                 // バージョン・ビルドと種別だけは通して中身を読む所まで届かせる（検算も付け直す）。
                 b[0] = PROTO_VER;
-                b[1..5].copy_from_slice(&BUILD_NUMBER.to_le_bytes());
+                b[1..5].copy_from_slice(&wire_build().to_le_bytes());
                 b[5] = 1;
                 let t = init_text_of(&b);
                 let _ = read_initiator(&t, 0);

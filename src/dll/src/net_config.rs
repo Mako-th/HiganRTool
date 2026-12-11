@@ -419,6 +419,8 @@ pub struct NetSettings {
     pub head_wait: bool,
     /// マッチ中の通信の状態の行を左右どちらに置くか（iniの`[ui] status_side`。節は`[netplay]`でない）。ネットワークに載せない。
     pub status_side: StatusSide,
+    /// 接続時と切断時の知らせの音の音量（iniの`[ui] chime_volume`。0〜100。0は鳴らさない）。
+    pub chime_volume: u8,
     /// ローカルの人間 対 人間でキーボード2台を1P・2Pに分けるかどうか（iniの`[input] split_keyboards`）。
     pub split_keyboards: bool,
     /// 書いてあったが読まなかった古いキー（`OLD_DELAY_KEYS`。書いた順）。読んだ側が本ログに1行ずつ出す（`old_key_notes`）。
@@ -1059,6 +1061,14 @@ pub fn from_ini(ini: &Ini) -> Result<Option<NetSettings>, String> {
         higanr_core::status_side::from_ini(ini),
         StatusSide::default(),
     );
+    let chime_volume = soft(
+        &mut notes,
+        ini,
+        higanr_core::lang::SECTION,
+        higanr_core::chime_volume::KEY,
+        higanr_core::chime_volume::from_ini(ini),
+        higanr_core::chime_volume::DEFAULT,
+    );
     let split_keyboards = soft(
         &mut notes,
         ini,
@@ -1106,6 +1116,7 @@ pub fn from_ini(ini: &Ini) -> Result<Option<NetSettings>, String> {
         lan_host,
         head_wait,
         status_side,
+        chime_volume,
         split_keyboards,
         old_keys,
         ini_notes: notes,
@@ -2247,6 +2258,28 @@ mod tests {
                 .map(|n| (n.section.as_str(), n.key.as_str()))
                 .collect::<Vec<_>>(),
             vec![("ui", "status_side")]
+        );
+    }
+
+    #[test]
+    fn chime_volume_defaults_to_full_and_a_bad_value_falls_back_with_a_note() {
+        assert_eq!(from_text(OK).unwrap().unwrap().chime_volume, 100);
+        for (v, want) in [("0", 0), ("35", 35), ("100", 100)] {
+            let s = from_text(&format!("{OK}[ui]\nchime_volume = {v}\n"))
+                .unwrap()
+                .unwrap();
+            assert_eq!((s.chime_volume, s.ini_notes.len()), (want, 0), "{v}");
+        }
+        let s = from_text(&format!("{OK}[ui]\nchime_volume = 101\n"))
+            .unwrap()
+            .unwrap();
+        assert_eq!(s.chime_volume, 100, "読めない行は既定の100");
+        assert_eq!(
+            s.ini_notes
+                .iter()
+                .map(|n| (n.section.as_str(), n.key.as_str()))
+                .collect::<Vec<_>>(),
+            vec![("ui", "chime_volume")]
         );
     }
 

@@ -303,7 +303,7 @@ Each type has a fixed body length, and packets of the wrong length are dropped.
 
 | Value | Name | Direction | Content |
 |---:|---|---|---|
-| 1 | HELLO | Both | Starts the connection. Name, preferred netcode, random number that decides the coordinator, seat preference, whether spectators are accepted, whether the host-selection method is used, build number, ephemeral public key, NAT type, D for rollback |
+| 1 | HELLO | Both | Starts the connection. Name, preferred netcode, random number that decides the coordinator, seat preference, whether spectators are accepted, whether the host-selection method is used, build identification, ephemeral public key, NAT type, D for rollback |
 | 2 | HELLO_ACK | Both | Reply to HELLO, including the sender's public key and the public key of the HELLO it answers |
 | 10 | AGREE | Coordinator → peer (the peer echoes the same content back) | Fixed 14 bytes. The host's seat, netcode, delay (or D), which side is the host, and the upstream bandwidth and NAT type of both sides used to decide |
 | 3 | INPUT | Both | seg, ack (the next apply_frame needed from the peer), first apply_frame, inputs (up to 32), delay change schedule, timestamps for measuring the round trip (own send time, plus the send time of the last INPUT received from the peer and how long it was held) |
@@ -317,7 +317,7 @@ Each type has a fixed body length, and packets of the wrong length are dropped.
 | 22 | PROBE | Both (before the connection only) | A 1200-byte packet for measuring upstream bandwidth, sent 10 times back to back. The body is a sequence number (0 to 9) and zero padding |
 | 23 | PROBE_RESULT | Non-coordinator → coordinator (before the connection only) | The upstream bandwidth of the coordinator, estimated from the PROBE train (B/s; 0 means it could not be measured) |
 | 15 | BYE | Both | End (finished, disconnected, desync, cancelled) |
-| 13 | SPECTATE_JOIN | Spectator → host or relay | Request to spectate. Name, fast-forward speed (updates per drawn frame, derived from `ff_fps`), build number, public key, relay fields (public key for relaying, NAT type, number of parent changes (epoch), record number to resume from, candidate addresses) |
+| 13 | SPECTATE_JOIN | Spectator → host or relay | Request to spectate. Name, fast-forward speed (updates per drawn frame, derived from `ff_fps`), build identification, public key, relay fields (public key for relaying, NAT type, number of parent changes (epoch), record number to resume from, candidate addresses) |
 | 14 | SPECTATE_STREAM | Host or relay → spectator | Spectator records (up to 16). To a spectator that has not acknowledged yet, also a cookie (8 bytes) |
 | 19 | SPECTATE_ACK | Spectator → host or relay | What was received (end of the contiguous range, plus a bitmap of up to 511 records after it), relay status (number of descendants, and "do not introduce"), number of the last admission request received, and the cookie (echoed unchanged if the last STREAM received carried one) |
 | 24 | SPECTATE_INTRO | Host → spectator | Introduction of a relay. The spectator's nonce and epoch, the relay's public key for relaying, the relay's candidate addresses |
@@ -362,13 +362,14 @@ tag      = first 16 bytes of HMAC-SHA256(K, header || body)        (HELLO, HELLO
 
 shared   = X25519(own private key, peer public key)
 64 bytes = HKDF-SHA256(ikm = shared, salt = K,
-                       info = "HGRT v5 keys" || session_id || first public key || second public key)
+                       info = "HGRT v5 keys" || session_id || first public key || second public key || DLL hash)
            first 32 bytes = key for "first → second", last 32 bytes = key for "second → first"
 packet   = header (12 bytes) || nonce field (8 bytes) || encrypted body || tag (16 bytes)   (ChaCha20-Poly1305; the header is associated data)
 nonce    = 4 zero bytes || sender id (1 byte) || sequence number (7 bytes)
 ```
 
 `||` means concatenation; session_id and the sequence number are little-endian.
+The DLL hash is the SHA-256 (32 bytes) of your own `HiganRTool.dll` file, and only released builds append it (4-4).
 
 - **Ephemeral keys**: A new X25519 private key is generated from the OS random number generator for each connection, and the public keys are exchanged in HELLO / HELLO_ACK. "First" is the side with the larger HELLO random number for a match, and the side that forwards (the host, or a relay) for spectating.
 - **No nonce reuse**: The sender id is fixed per sending thread, and each sender's sequence number counts up from 0 and is never reset, so the same nonce is never used twice with the same key.
@@ -384,14 +385,23 @@ The key between a relay and its child is derived with the same formula from a th
 **What this does not protect against**:
 
 - Someone who has seen the starting side's connection code (which contains the secret) and can get onto the network path can mount a man-in-the-middle attack by substituting public keys. In room matches the code passes through the room server, so the same applies to whoever operates the server. Someone who has seen the code still cannot decrypt traffic that was recorded earlier.
-- HELLO, HELLO_ACK and SPECTATE_JOIN are not encrypted, so names, build numbers and public keys can be read on the path. The content of a connection code (name, candidate IP addresses and ports) is not encrypted either; it is only base64url-encoded.
+- HELLO, HELLO_ACK and SPECTATE_JOIN are not encrypted, so names, build identifications and public keys can be read on the path. The content of a connection code (name, candidate IP addresses and ports) is not encrypted either; it is only base64url-encoded.
 - Because players connect directly, your opponent and spectators can see your global IP address.
 - A spectator acting as a relay handles the relayed records in decrypted form. The records include both players' inputs, names and selection results. A relay and its child spectators can see each other's global IP addresses, and the relay can also see the child's spectator name.
 
 ### 4-4. Version and build number
 
 - **Protocol version** (currently 10; `wire::PROTO_VER`): Carried in the header, in HELLO and at the start of the connection code. A peer with a different version is refused before connecting, as "the peer's version is different", after its tag has been verified. There is no backward compatibility.
-- **Build number** (`update::BUILD_NUMBER`): An increasing number assigned to each released zip. It is carried in connection codes, HELLO and SPECTATE_JOIN, and a mismatch is refused before a single packet is encrypted. Synchronization depends on both players running the same code, so different builds never connect. Your own builds (number 0) connect only with other number-0 builds.
+- **Build number** (`update::BUILD_NUMBER`): An increasing number assigned to each released zip. It is used for the automatic update comparison and the replay mark. Your own builds get 0.
+- **Build identification** (`update::wire_build()`): The 32-bit value presented when connecting. The upper 24 bits are the build number, and the lower 8 bits are the first byte of `SHA-256("HiganRTool wire build v1\n" || build number (4 bytes, little-endian) || DLL hash)`.
+  It is carried in connection codes, HELLO, SPECTATE_JOIN and the room server paths, and a mismatch is refused before a single packet is encrypted.
+  Synchronization depends on both players running the same code, so different builds never connect.
+  The DLL hash is computed once at startup from the file of the loaded DLL.
+- **Mixing into the keys**: Released builds append the whole DLL hash (32 bytes) to the info of the key derivation (4-3).
+  Even if two build identifications happen to match (the lower 8 bits match with probability 1/256), different DLL files give different keys, the encrypted packets cannot be decrypted, and the connection times out.
+- **Your own builds** (number 0): The build identification stays 0 and the hash is not mixed into the keys. They connect only with other number-0 builds.
+  If you distribute a modified build, set a number (below 2^24) with the `HIGANR_BUILD_NUMBER` environment variable at build time. Then only people using the same files connect to each other (see "12. Building and testing" and the additional terms in `LICENSE`).
+- **What this cannot prevent**: The identification and the keys are computed and presented by each player's own PC, so a build that rewrites the computation to present the values of an official release cannot be stopped technically. This is prohibited by the additional terms in `LICENSE`.
 
 
 ## 5. Connecting
@@ -401,13 +411,13 @@ The key between a relay and its child is derived with the same formula from a th
 A connection code is a string that carries everything needed to connect (`src/core/src/code.rs`).
 In room matches the room server passes it along; with the connection code method, the players copy and send it to each other.
 
-- **Starting side's code**: Version, build number, kind, session_id, expiry, name, **16-byte secret**, network type flags, and candidate addresses (up to 8). It ends with the first 4 bytes of a SHA-256 checksum to catch copy errors.
+- **Starting side's code**: Version, build identification, kind, session_id, expiry, name, **16-byte secret**, network type flags, and candidate addresses (up to 8). It ends with the first 4 bytes of a SHA-256 checksum to catch copy errors.
 - **Replying side's code**: Has no secret and ends with the first 16 bytes of `HMAC-SHA256(K, body)`. A third party who does not know the secret cannot forge a reply code to substitute the candidates.
 - **Spectating code**: Same layout as the starting side's code, with a secret drawn separately from the match and the host's spectating public key. A spectator's reply has the same layout as a replying side's code.
 
 The text is base64url (without `=`). Codes expire after 30 minutes.
 A spectator's reply expires at the same time as the watch code it answers (the expiry the host set when it posted that code). The host checks it against its own clock, so a spectator's clock being off does not make the reply expire.
-They are read in the order "characters → length → version → kind → checksum or tag → build number → content → expiry", so that copy errors, version mismatches and expired codes are not confused with one another.
+They are read in the order "characters → length → version → kind → checksum or tag → build identification → content → expiry", so that copy errors, version mismatches and expired codes are not confused with one another.
 
 ### 5-2. Candidate addresses and STUN
 
@@ -494,9 +504,9 @@ Room matches, the room-name list, random matches and the spectator list all run 
 | Path | Durable Object | Purpose |
 |---|---|---|
 | `/v0/rooms/<room name>` | `Room` (one per room name) | Relays connection codes between two players |
-| `/v0/lobby/<build number>/<room name>` | `Lobby` (one per build number and room name) | Room-name list (waiting players and pairs in a match; 6-3) |
-| `/v0/random/<build number>` | `RandomQueue` (one per build number) | Random-match queue |
-| `/v0/watch/<build number>/post` / `view` | `WatchList` (one per build number) | List of random matches in progress (posting side / viewing side) |
+| `/v0/lobby/<build identification>/<room name>` | `Lobby` (one per build identification and room name) | Room-name list (waiting players and pairs in a match; 6-3) |
+| `/v0/random/<build identification>` | `RandomQueue` (one per build identification) | Random-match queue |
+| `/v0/watch/<build identification>/post` / `view` | `WatchList` (one per build identification) | List of random matches in progress (posting side / viewing side) |
 | `/update/manifest`, `/update/files/<name>` | None | 302 redirect to the update manifest and files |
 
 Connection counting uses a separate `ConnectLimiter` (one per IP).
@@ -546,7 +556,7 @@ The room's host / guest (the side that makes the code / the side that replies) i
 
 For room matches, this list shows the players waiting and the pairs in a match under the same room name (`src/server/src/lobby.ts`).
 
-- There is one Durable Object per pair of build number and normalized room name (normalized as in 6-2). Players on other builds are not shown.
+- There is one Durable Object per pair of build identification and normalized room name (normalized as in 6-2). Players on other builds are not shown.
   The entry point refuses a normalized name starting with `w.`, `q.` or `r.` with 400 `bad_room_name`.
 - As soon as the connection opens, the whole list arrives, and the whole list is sent again whenever it changes (at most once per second). A connection that sends nothing only views the list.
 - If the first message is one of the following, the connection becomes a listed entry (and no longer receives the list).
@@ -564,7 +574,7 @@ For room matches, this list shows the players waiting and the pairs in a match u
 
 ### 6-4. Random match
 
-- There is one queue per build number, so players on different builds are never paired.
+- There is one queue per build identification, so players on different builds are never paired.
 - Players are paired two at a time in order of arrival. Each pair gets a new room name (`q.` + 120 random bits as 30 hex digits), sent to both, and the queue connection is closed.
 - The two players then enter that room as in 6-2, and from there it works like a room match. An assigned room expires after 1 minute.
 - The client refuses names starting with `w.`, `q.` or `r.`, so assigned room names never collide with names typed by people, and they cannot be guessed.
@@ -833,7 +843,7 @@ Player names, room names and seat tickets are never written to the logs in the f
 
 ### 10-3. What others can see
 
-- **Opponent and spectators**: Your global IP address, player name and build number.
+- **Opponent and spectators**: Your global IP address, player name and build identification.
 - **Spectators among themselves**: In the spectator relay tree (7), a relay and its child spectators can see each other's global IP addresses. The relay can also see the child's spectator name.
 - **Random match**: Strangers can see your IP address. Anyone can watch a match from the list when both players accept spectators, so the host's IP address is visible to unknown spectators too.
 - **Room server**: Room names, connection codes (including the name, candidate addresses and the secret) and the connecting IP address. The server does not store them (6-6).
@@ -954,6 +964,9 @@ The target and the static CRT are set in `.cargo/config.toml`.
 
 - Released zips are built by a separate procedure that embeds the build number and enables the `dist` feature (which turns on automatic updates, embeds the shipped settings file, and leaves out strings used only in development logs, such as references to the notes for each hook point).
 - Your own builds get build number 0 and cannot connect to the released zip. Number-0 builds can connect to each other.
+- If you distribute a modified build, build it with your own number (below 2^24) in the `HIGANR_BUILD_NUMBER` environment variable.
+  Then only people using the same files connect to each other (4-4).
+  Presenting the build identification of an official release is prohibited by the additional terms in `LICENSE`.
 - This repository runs tests with GitHub Actions on every push and pull request (`.github/workflows/tests.yml`): the Rust tests (`cargo test --workspace`), the release build, and the server tests (vitest).
   Locally, run `cargo test --workspace`, and `npm ci` and `npm test` in `src/server`, to run the same set.
 - Dependabot checks for updates of dependencies (Rust crates, the npm packages in `src/server` and GitHub Actions) weekly and opens pull requests.

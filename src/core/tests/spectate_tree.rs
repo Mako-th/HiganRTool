@@ -1666,7 +1666,7 @@ impl Fake {
             ff_max: 8,
             nonce: nonce_of(self.n),
             name,
-            build: higanr_core::update::BUILD_NUMBER,
+            build: higanr_core::update::wire_build(),
             public: self.public(),
             tree,
         });

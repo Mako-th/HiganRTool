@@ -3,8 +3,10 @@
 //! 接続コードの監視スレッド（`net_code`の`higanr-code`）が接続を見た1回だけ`connected`を呼ぶ（ゲームのスレッドでは呼ばない）。
 //! ゲームのウィンドウが前面に無ければ`FlashWindowEx`で点滅させる。`higanr_core::chime`の合成音は`PlaySoundW`で鳴らす（約0.9秒。鳴り終わるまで待つ）。
 //! 試合の後に接続が切れた知らせ（`lost`）は音だけ（`chime_lost`。約0.3秒）。ゲームのスレッドが作った短いスレッドが鳴らす。他のプロセスのウィンドウには触らない。
+//! 2つの音の音量はiniの`[ui] chime_volume`（`set_volume`）。0なら鳴らさない。
 
 use core::ffi::c_void;
+use core::sync::atomic::{AtomicU8, Ordering};
 
 use windows_sys::Win32::Foundation::{HWND, LPARAM};
 use windows_sys::Win32::Media::Audio::{PlaySoundW, SND_MEMORY, SND_NODEFAULT, SND_SYNC};
@@ -77,8 +79,24 @@ fn flash() -> &'static str {
     "ゲームのウィンドウを点滅させた（前面に来たら止まる）"
 }
 
+/// 知らせの音の音量（0〜100）。ini読み込み時に1回書く。読むのは音を鳴らすスレッド。
+static VOLUME: AtomicU8 = AtomicU8::new(higanr_core::chime_volume::DEFAULT);
+
+/// iniの`[ui] chime_volume`を反映し、反映した値を返す（本ログに出す）。
+pub fn set_volume(v: u8) -> u8 {
+    VOLUME.store(v, Ordering::Relaxed);
+    v
+}
+
+fn volume() -> u8 {
+    VOLUME.load(Ordering::Relaxed)
+}
+
 fn chime() -> &'static str {
-    if play(&higanr_core::chime::connected_wav()) {
+    let v = volume();
+    if v == 0 {
+        "音なし（chime_volume = 0）"
+    } else if play(&higanr_core::chime::connected_wav(v)) {
         "音を鳴らした"
     } else {
         "音を鳴らせなかった（PlaySoundW が 0 を返した）"
@@ -99,11 +117,12 @@ fn play(wav: &[u8]) -> bool {
     r != 0
 }
 
-/// 接続が切れた知らせの音。鳴り終わるまで待つのでゲームのスレッドでは呼ばない。鳴らせなければfalse。
+/// 接続が切れた知らせの音。鳴り終わるまで待つのでゲームのスレッドでは呼ばない。鳴らせなければfalse（音量0で鳴らさないときはtrue）。
 // 検査のビルドでは呼び出し元（`script_win::play_lost_chime`）が音を鳴らさずに数えるだけなので呼ばれない。
 #[cfg_attr(test, allow(dead_code))]
 pub fn lost() -> bool {
-    play(&higanr_core::chime_lost::lost_wav())
+    let v = volume();
+    v == 0 || play(&higanr_core::chime_lost::lost_wav(v))
 }
 
 /// 接続した知らせ（点滅 → 音）。本ログの「ネットワークの外」の行へ足す文を返す。監視スレッドから1回だけ呼ぶ。

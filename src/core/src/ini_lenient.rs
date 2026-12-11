@@ -12,7 +12,9 @@
 use std::collections::BTreeSet;
 
 use crate::ini::{self, IniError};
-use crate::{autosave, lang, log_cfg, pacing, pad_dirs, split_kb, status_side, window_size};
+use crate::{
+    autosave, chime_volume, lang, log_cfg, pacing, pad_dirs, split_kb, status_side, window_size,
+};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum NoteKind {
@@ -102,7 +104,8 @@ const CHECKED: [(&str, Check); 7] = [
     (lang::SECTION, |t| {
         let ini = parsed(t)?;
         lang::setting_in_ini(&ini)?;
-        status_side::from_ini(&ini).map(|_| ())
+        status_side::from_ini(&ini)?;
+        chime_volume::from_ini(&ini).map(|_| ())
     }),
     (log_cfg::SECTION, |t| {
         log_cfg::choose(Some(t), false).note.map_or(Ok(()), Err)
@@ -279,9 +282,12 @@ mod tests {
 
     #[test]
     fn the_ui_section_keeps_lang_and_status_side_independently() {
-        let ok = clean("[ui]\nlang = en\nstatus_side = self\n");
+        let ok = clean("[ui]\nlang = en\nstatus_side = self\nchime_volume = 30\n");
         assert_eq!(ok.notes, vec![]);
-        assert_eq!(ok.text, "[ui]\nlang = en\nstatus_side = self\n");
+        assert_eq!(
+            ok.text,
+            "[ui]\nlang = en\nstatus_side = self\nchime_volume = 30\n"
+        );
         for (text, dropped, kept) in [
             (
                 "[ui]\nlang = en\nstatus_side = middle\n",
@@ -297,6 +303,11 @@ mod tests {
                 "[ui]\nlang = en\nstatus_sid = 2p\n",
                 (3, "status_sid"),
                 ("lang", "en"),
+            ),
+            (
+                "[ui]\nstatus_side = 2p\nchime_volume = 150\n",
+                (3, "chime_volume"),
+                ("status_side", "2p"),
             ),
         ] {
             let c = clean(text);

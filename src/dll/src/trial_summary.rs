@@ -143,7 +143,7 @@ pub enum Refusal {
     OtherVersion {
         theirs: u8,
     },
-    /// 相手のコードのビルド番号が違う（`theirs`はコードの値。自分は`update::BUILD_NUMBER`）。
+    /// 相手のコードのビルド番号が違う（`theirs`はコードの値。自分は`update::wire_build()`）。
     OtherBuild {
         theirs: u32,
     },
@@ -156,7 +156,7 @@ impl Refusal {
         }
         if let Refusal::OtherBuild { theirs } = self {
             return higanr_core::net_menu::other_build_text(
-                higanr_core::update::BUILD_NUMBER,
+                higanr_core::update::wire_build(),
                 theirs,
             );
         }
@@ -759,7 +759,7 @@ fn link_failure(s: &NetSnapshot) -> String {
     }
     if s.end == crate::net_watch::END_OTHER_BUILD {
         return higanr_core::net_menu::other_build_text(
-            higanr_core::update::BUILD_NUMBER,
+            higanr_core::update::wire_build(),
             s.end_detail,
         );
     }
@@ -772,7 +772,7 @@ fn link_failure(s: &NetSnapshot) -> String {
     let hint = if s.recv_in == 0 {
         "相手から 1 通も届いていない。相手のコードのアドレスが合っているか、相手が起動しているか、ファイアウォールとルーターを確かめる"
     } else if s.recv_bad_tag > 0 {
-        "タグの誤りが届いている。2 人のコードが揃っていない（コードを取り違えていないか）"
+        "タグの誤りが届いている。2 人のコードが揃っていない（コードを取り違えていないか）、または HiganRTool.dll が相手と違う"
     } else if s.recv_wrong_session > 0 {
         "別のセッションの通信が届いている。前回のコードで接続していないか"
     } else if s.recv_foreign > 0 {
@@ -1125,7 +1125,7 @@ pub fn end_item(name: &'static str, end: u32, d: u32) -> Item {
         ),
         12 => bad(
             name,
-            higanr_core::net_menu::other_build_text(higanr_core::update::BUILD_NUMBER, d),
+            higanr_core::net_menu::other_build_text(higanr_core::update::wire_build(), d),
         ),
         _ => bad(name, format!("終わりの種類が読めない（{end}）")),
     }

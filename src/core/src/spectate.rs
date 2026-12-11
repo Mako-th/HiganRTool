@@ -652,7 +652,7 @@ pub struct SpectateHost {
     /// 枠のクッキーを生成する鍵（`cookie_key`）と次に使う番号（枠ごとに違う値にする）。
     cookie_key: [u8; 32],
     cookie_no: u64,
-    /// 自分のビルド番号（JOINの値と比べる。既定は`update::BUILD_NUMBER`）。
+    /// 自分のビルド番号（JOINの値と比べる。既定は`update::wire_build()`）。
     build: u32,
     ring: Vec<Record>,
     head: u32,
@@ -733,7 +733,7 @@ impl SpectateHost {
             seq,
             cookie_key,
             cookie_no: 0,
-            build: crate::update::BUILD_NUMBER,
+            build: crate::update::wire_build(),
             ring: vec![Record::FILLER; cap.max(1)],
             head: 0,
             seg_start: 0,
@@ -768,7 +768,7 @@ impl SpectateHost {
         self.eph.public()
     }
 
-    /// 検査が違うビルドのホストを作るため。既定は`update::BUILD_NUMBER`。
+    /// 検査が違うビルドのホストを作るため。既定は`update::wire_build()`。
     pub fn set_build(&mut self, build: u32) {
         self.build = build;
     }
@@ -2200,7 +2200,7 @@ pub struct Watcher {
     keys: Option<DirKeys>,
     /// 送信者`Sender::Spectator`の通し番号（秘密鍵と同じ寿命）。
     seq: Seq,
-    /// 自分のビルド番号（JOINに載せる。既定は`update::BUILD_NUMBER`）。
+    /// 自分のビルド番号（JOINに載せる。既定は`update::wire_build()`）。
     build: u32,
     /// 早送りの速さ（JOINに載せる。既定`FF_UPDATES_DEFAULT`）。
     ff_max: u8,
@@ -2246,7 +2246,7 @@ impl Watcher {
             eph,
             keys,
             seq: Seq::new(),
-            build: crate::update::BUILD_NUMBER,
+            build: crate::update::wire_build(),
             ff_max: FF_UPDATES_DEFAULT as u8,
             nat: NatMark::UNKNOWN,
             nonce: cfg.nonce,
@@ -2271,7 +2271,7 @@ impl Watcher {
         self.tree.joined_once
     }
 
-    /// 検査が違うビルドの観戦者を作るため。既定は`update::BUILD_NUMBER`。
+    /// 検査が違うビルドの観戦者を作るため。既定は`update::wire_build()`。
     pub fn set_build(&mut self, build: u32) {
         self.build = build;
     }

@@ -83,8 +83,11 @@ pub fn wav(rate: u32, samples: &[i16]) -> Vec<u8> {
     b
 }
 
-pub fn connected_wav() -> Vec<u8> {
-    wav(RATE, &connected_samples())
+/// `volume`は`[ui] chime_volume`の0〜100。
+pub fn connected_wav(volume: u8) -> Vec<u8> {
+    let mut s = connected_samples();
+    crate::chime_volume::apply(&mut s, volume);
+    wav(RATE, &s)
 }
 
 #[cfg(test)]

@@ -3839,7 +3839,7 @@ mod tests {
             name,
             seat_wish: wire::SeatWish::P1,
             arrival: wire::Arrival::Unknown,
-            build: crate::update::BUILD_NUMBER,
+            build: crate::update::wire_build(),
             public: public_of(nonce),
             host_pick: false,
             nat: crate::nat::NatMark::UNKNOWN,
@@ -4045,7 +4045,7 @@ mod tests {
         let mut now_ver = hello_v0_signed();
         now_ver.truncate(now_ver.len() - wire::TAG_LEN);
         now_ver.extend_from_slice(&[0, 0]); // seat_wish = おまかせ・arrival = 名乗らない
-        now_ver.extend_from_slice(&crate::update::BUILD_NUMBER.to_le_bytes());
+        now_ver.extend_from_slice(&crate::update::wire_build().to_le_bytes());
         now_ver.extend_from_slice(&public_of(7));
         now_ver.extend_from_slice(&[0, 0]); // ネットワーク種別のフラグ = 不明・D = 0
         now_ver.extend_from_slice(&[0; wire::TAG_LEN]); // `relabel`が落として付け直す
@@ -5165,7 +5165,7 @@ mod tests {
         assert_eq!(
             a.handshake_state(),
             handshake::State::Failed(FailReason::OtherBuild {
-                theirs: crate::update::BUILD_NUMBER
+                theirs: crate::update::wire_build()
             })
         );
         assert_eq!(

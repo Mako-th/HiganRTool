@@ -43,7 +43,7 @@ fn read_error(e: CodeError) -> String {
             higanr_core::net_menu::other_version_text(higanr_core::wire::PROTO_VER, theirs)
         }
         CodeError::OtherBuild { theirs } => {
-            higanr_core::net_menu::other_build_text(higanr_core::update::BUILD_NUMBER, theirs)
+            higanr_core::net_menu::other_build_text(higanr_core::update::wire_build(), theirs)
         }
         e => format!("観戦用のコードとして読めない: {e:?}（コピー間違い・途中で切れた・壊れたコード）"),
     }

@@ -7161,9 +7161,10 @@ mod tests {
         g.scenes = (SCENE_MENU, 0);
         g.step(&mut ui, &f, Z);
         g.step(&mut ui, &f, 0);
+        // 開き直したときのカーソルは前回決定した観戦の「ルームマッチ」。
         let rows = menu_rows(b);
-        assert_eq!(rows[1], "> ランダムマッチ", "{rows:?}");
-        assert_eq!(rows[2], "  ルームマッチ", "{rows:?}");
+        assert_eq!(rows[1], "  ランダムマッチ", "{rows:?}");
+        assert_eq!(rows[2], "> ルームマッチ", "{rows:?}");
         assert_eq!(rows[5], "  観戦コード入力", "{rows:?}");
         shot(b, "7_menu_failure");
         assert_eq!(
@@ -7224,7 +7225,9 @@ mod tests {
             // 前の回の終わりの状態のままだと項目が観戦者のものになるので、何も待っていない状態から始める。
             seq += 1;
             link.publish(&note(seq, CodeState::Idle, Event::None));
-            for w in [Z, 0, DOWN, 0, DOWN, 0, Z, 0, 0, 0, 0, 0, 0, 0, 0] {
+            // 2回目に開いたときのカーソルは前回決定した観戦の「ルームマッチ」なので「ルーム名」へは上へ動かす。
+            let to_name = if round == 0 { DOWN } else { UP };
+            for w in [Z, 0, to_name, 0, to_name, 0, Z, 0, 0, 0, 0, 0, 0, 0, 0] {
                 g.word = w;
                 let _ = ui.tick(&mut g, &f);
             }

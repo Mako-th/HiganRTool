@@ -355,7 +355,7 @@ pub struct Hello {
     pub seat_wish: SeatWish,
     /// ルームに先にいたかの名乗り（+45）。
     pub arrival: Arrival,
-    /// ビルド番号（+46。`update::BUILD_NUMBER`）。違えば接続する前に断る（0と0は同じ）。
+    /// ビルド番号（+46。`update::wire_build()`）。違えば接続する前に断る（0と0は同じ）。
     pub build: u32,
     /// 使い捨ての鍵の公開鍵（+50。`seal.rs`）。
     pub public: [u8; PUBLIC_LEN],

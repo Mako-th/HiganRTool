@@ -1590,7 +1590,7 @@ impl NetSnapshot {
             other_version_text(PROTO_VER, u8::try_from(self.end_detail).unwrap_or(u8::MAX))
         } else if self.end == END_OTHER_BUILD {
             higanr_core::net_menu::other_build_text(
-                higanr_core::update::BUILD_NUMBER,
+                higanr_core::update::wire_build(),
                 self.end_detail,
             )
         } else {
@@ -1964,7 +1964,7 @@ mod tests {
             name: [0; NAME_MAX],
             seat_wish: wire::SeatWish::P1,
             arrival: wire::Arrival::Unknown,
-            build: higanr_core::update::BUILD_NUMBER,
+            build: higanr_core::update::wire_build(),
             public: higanr_core::seal::Ephemeral::from_seed(&higanr_core::seal::KeySeed(
                 [0x77; 32],
             ))
@@ -2267,7 +2267,7 @@ mod tests {
                 name: [0; NAME_MAX],
                 seat_wish: wire::SeatWish::P1,
                 arrival: wire::Arrival::Unknown,
-                build: higanr_core::update::BUILD_NUMBER,
+                build: higanr_core::update::wire_build(),
                 public: higanr_core::seal::Ephemeral::from_seed(&higanr_core::seal::KeySeed(
                     [0x77; 32],
                 ))

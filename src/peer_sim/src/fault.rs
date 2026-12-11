@@ -500,7 +500,7 @@ mod tests {
             name: [0; NAME_MAX],
             seat_wish: wire::SeatWish::P1,
             arrival: wire::Arrival::Unknown,
-            build: higanr_core::update::BUILD_NUMBER,
+            build: higanr_core::update::wire_build(),
             public: [0x09; 32],
             host_pick: false,
             nat: higanr_core::nat::NatMark::UNKNOWN,

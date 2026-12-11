@@ -188,7 +188,7 @@ pub enum FailReason {
     /// 接続のセッションがタグの合ったパケットの`wire::DecodeError::BadVersion`を見て`Handshake::refuse_version`で設定する。
     /// 何度作り直しても同じ答えなので作り直さない。
     OtherVersion { theirs: u8 },
-    /// 相手のHELLOのビルド番号（`theirs`）が自分（`update::BUILD_NUMBER`。`Handshake::set_build`）と違う（0と0は同じ）。
+    /// 相手のHELLOのビルド番号（`theirs`）が自分（`update::wire_build()`。`Handshake::set_build`）と違う（0と0は同じ）。
     /// プロトコルのバージョンが同じでも配布したzipが違う相手とは接続前に断る。作り直さない。
     OtherBuild { theirs: u32 },
 }
@@ -332,7 +332,7 @@ pub struct Handshake {
     /// 自分の使い捨ての鍵の公開鍵（HELLO / HELLO_ACKに載せる。`set_public`。接続のセッションが`Link::new`で設定する）。
     /// 設定しなければ0の32 Bになる。これはセッションを通らない検査の形で、相手はこれから鍵を作れないので封じたパケットは交わせない。
     public: [u8; PUBLIC_LEN],
-    /// 自分のビルド番号（既定は`update::BUILD_NUMBER`）。
+    /// 自分のビルド番号（既定は`update::wire_build()`）。
     build: u32,
     start: u32,
     state: State,
@@ -387,7 +387,7 @@ impl Handshake {
             listable: false,
             seat: SeatAsk::plain(cfg.host_seat),
             public: [0; PUBLIC_LEN],
-            build: crate::update::BUILD_NUMBER,
+            build: crate::update::wire_build(),
             start: now,
             state: State::Connecting,
             role: None,
@@ -1232,7 +1232,7 @@ mod tests {
             name: n.bytes,
             seat_wish: ask.wish,
             arrival: ask.arrival,
-            build: crate::update::BUILD_NUMBER,
+            build: crate::update::wire_build(),
             public: [0; PUBLIC_LEN],
             host_pick: false,
             nat: crate::nat::NatMark::UNKNOWN,

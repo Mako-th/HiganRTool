@@ -49,10 +49,10 @@ pub fn summary(rep: &Report) -> String {
             "接続できなかった: {}",
             higanr_core::net_menu::other_version_text(rep.proto_ver, theirs)
         ),
-        // 相手のビルドが違う（バージョン5）: dllと同じ文字（自分は`update::BUILD_NUMBER`）。
+        // 相手のビルドが違う（バージョン5）: dllと同じ文字（自分は`update::wire_build()`）。
         End::HandshakeFailed(FailReason::OtherBuild { theirs }) => format!(
             "接続できなかった: {}",
-            higanr_core::net_menu::other_build_text(higanr_core::update::BUILD_NUMBER, theirs)
+            higanr_core::net_menu::other_build_text(higanr_core::update::wire_build(), theirs)
         ),
         End::HandshakeFailed(r) => format!("接続できなかった: {r:?}"),
         End::PeerBye(r) => format!("終える前に相手が BYE を出した: {r:?}"),

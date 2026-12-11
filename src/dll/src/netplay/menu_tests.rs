@@ -154,6 +154,8 @@ pub struct MenuGame {
     /// ゲームが決定した値（止める地点でSELECTが書き直す前）。両サイドが揃ったときの両サイドのキャラと、決定したマップ。
     pub decided_chars: Vec<[u8; 2]>,
     pub decided_maps: Vec<i32>,
+    /// 再戦の切替のtickにdllが書いたマップ。
+    pub map_writes: Vec<u8>,
     /// `on_input`の中の割り当て・解放の回数（ゲームのスレッドの規則: 0であること）。
     pub on_input_allocs: u64,
     /// `Some`なら毎tick入力の地点の後に`hud_facts`を呼び、その戻り値を順に溜める。
@@ -312,6 +314,8 @@ impl MenuGame {
             pending_auto8: false,
             decided_chars: Vec::new(),
             decided_maps: Vec::new(),
+            // `on_input`の中からpushするので先に広げておく。
+            map_writes: Vec::with_capacity(16),
             on_input_allocs: 0,
             hud_log: None,
             menu_fed: false,
@@ -1035,6 +1039,14 @@ impl Game for MenuGame {
     fn map_list(&mut self) -> [u8; 16] {
         self.map_list
     }
+    fn write_map(&mut self, map: u8) {
+        assert!(
+            self.cur == 2 && self.next == 10,
+            "再戦の切替の tick の外でマップを書いた"
+        );
+        self.map = i32::from(map);
+        self.map_writes.push(map);
+    }
     fn cursor_se(&mut self) -> bool {
         self.dll_cursor_se.push(self.tick_no);
         true
@@ -1359,6 +1371,68 @@ fn both_sides_walk_the_same_screens() {
     // カーソルを違う値へ書いた回が本当にあった（0なら立ち絵の検査は空振り）。
     assert!(total_jumps > 10, "カーソルを書いた回 {total_jumps}");
     assert!(total_applied > 100, "{total_applied}");
+}
+
+#[test]
+fn enter_becomes_decide_in_a_match_only_while_the_end_menu_or_the_pause_is_up() {
+    use crate::netplay::match_local_word;
+    use higanr_core::end_pick::View;
+    let w = keys::ENTER | keys::LEFT;
+    let playing = View::default();
+    let end = View {
+        shown: true,
+        ..playing
+    };
+    let paused = View {
+        paused: true,
+        ..playing
+    };
+    assert_eq!(match_local_word(w, playing), keys::LEFT);
+    assert_eq!(match_local_word(w, end), keys::LEFT | keys::Z);
+    assert_eq!(match_local_word(w, paused), keys::LEFT | keys::Z);
+    assert_eq!(match_local_word(keys::LEFT, end), keys::LEFT);
+}
+
+#[test]
+fn enter_decides_on_the_selection_screens_like_z() {
+    let go = |enter: bool| {
+        let (mut pa, mut pb) = plans();
+        if enter {
+            for act in pa.iter_mut().chain(pb.iter_mut()) {
+                // 画面6（モード）はネットワークの選択の外で、この偽ゲームはそこのEnterを読まない。
+                if act.screen != 6 && act.word & keys::Z != 0 {
+                    act.word = (act.word & !keys::Z) | keys::ENTER;
+                }
+            }
+        }
+        let mut a = MenuGame::new(0, pa, &[0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13]);
+        let mut b = MenuGame::new(1, pb, &[0, 2, 5, 9]);
+        a.max_matches = 2;
+        b.max_matches = 2;
+        run(a, b, 5_000, 0, 0, 20_000)
+    };
+    let steps = |np: &NetPlay| {
+        np.step_log()
+            .iter()
+            .map(|s| (s.step.step, s.step.kind, s.step.value, s.step.screen))
+            .collect::<Vec<_>>()
+    };
+    let (z, e) = (go(false), go(true));
+    assert_eq!((e.a.matches, e.b.matches), (2, 2), "Enter で試合に入れない");
+    assert_eq!(
+        steps(&e.npa),
+        steps(&z.npa),
+        "Enter の押下が Z と違う列になった"
+    );
+    assert_eq!(steps(&e.npb), steps(&z.npb));
+    // 相手へ送る入力ワードにEnterのビットは載らない。
+    assert!(
+        e.a.fed_menu
+            .iter()
+            .chain(&e.b.fed_menu)
+            .all(|w| w.iter().all(|x| x & keys::ENTER == 0)),
+        "Enter のビットがゲームへ渡った"
+    );
 }
 
 #[test]

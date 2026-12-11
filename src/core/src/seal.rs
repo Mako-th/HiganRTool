@@ -115,7 +115,15 @@ impl Ephemeral {
         } else {
             (peer, &self.public)
         };
-        let okm = expand_keys(shared.as_bytes(), k.k(), session_id, first, second);
+        let mix = crate::update::key_mix();
+        let okm = expand_keys(
+            shared.as_bytes(),
+            k.k(),
+            session_id,
+            first,
+            second,
+            mix.as_ref(),
+        );
         let (mut a, mut b) = ([0u8; 32], [0u8; 32]);
         a.copy_from_slice(okm.get(..32)?);
         b.copy_from_slice(okm.get(32..64)?);
@@ -128,18 +136,21 @@ impl Ephemeral {
 }
 
 /// HKDF-SHA256で64 Bを生成する。式だけを切り出したのは、検査がcrateの外で計算した値と比べられるようにするため。
+/// `mix`は配布のビルドが混ぜる自分のDLLのファイルのハッシュ（`update::key_mix`）。無ければinfoは混ぜる前と同じ。
 fn expand_keys(
     shared: &[u8; 32],
     salt: &[u8; 32],
     session_id: u32,
     first: &[u8; PUBLIC_LEN],
     second: &[u8; PUBLIC_LEN],
+    mix: Option<&[u8; 32]>,
 ) -> [u8; 64] {
     let hk = Hkdf::<Sha256>::new(Some(salt), shared);
     let mut okm = [0u8; 64];
+    let mix: &[u8] = mix.map_or(&[], |m| m);
     // 64 BはHKDFの上限（255 × 32 B）より短いので誤りは返らない。返っても全部0のままにして相手と食い違わせる。
     let _ = hk.expand_multi_info(
-        &[KEYS_LABEL, &session_id.to_le_bytes(), first, second],
+        &[KEYS_LABEL, &session_id.to_le_bytes(), first, second, mix],
         &mut okm,
     );
     okm
@@ -431,6 +442,20 @@ pub(crate) mod tests {
         assert_ne!(a.dir_keys(&b.public(), true, 0x1122_3345, &k2).unwrap(), ka);
         let k3 = AuthKey::derive(&Secret([9; 16]), 0x1122_3344);
         assert_ne!(a.dir_keys(&b.public(), true, 0x1122_3344, &k3).unwrap(), ka);
+    }
+
+    #[test]
+    fn a_different_dll_digest_gives_different_keys_and_none_keeps_the_golden() {
+        let (shared, salt) = ([3u8; 32], [4u8; 32]);
+        let (first, second) = (arr32(ALICE), arr32(BOB));
+        let keys = |mix: Option<&[u8; 32]>| expand_keys(&shared, &salt, 7, &first, &second, mix);
+        let (a, mut b) = ([0x11u8; 32], [0x11u8; 32]);
+        b[31] ^= 1;
+        assert_eq!(keys(Some(&a)), keys(Some(&a)));
+        assert_ne!(keys(Some(&a)), keys(Some(&b)), "末尾の 1 ビット");
+        assert_ne!(keys(Some(&a)), keys(None));
+        assert_ne!(keys(Some(&a))[..32], keys(Some(&b))[..32], "前 → 後ろ");
+        assert_ne!(keys(Some(&a))[32..], keys(Some(&b))[32..], "後ろ → 前");
     }
 
     #[test]

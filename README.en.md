@@ -215,7 +215,7 @@ The item each player is choosing is outlined in red for 1P and blue for 2P.
 <img src="images/menu_guide_en.png" width="640" alt="What the menu shows">
 <!-- /zip:skip -->
 
-1. **Play**: Random match and Room match. The cursor starts on Random match when the menu opens.
+1. **Play**: Random match and Room match. The cursor starts on Random match when the menu opens (once you have chosen a connection method, it starts on the one you chose last).
 2. **Watch**: Watch random matches and room matches.
 3. **Connect code**: Create play code, Paste play code (while waiting for the reply: Paste reply code) and Paste watch code. Connect without the server (a backup feature).
 4. **LAN**: Host, Client and Watch. Connect inside the same LAN without the server.
@@ -415,6 +415,7 @@ All settings are listed in the table below.
 | [input] | split_keyboards | Split two keyboards between 1P and 2P in "人間 対 人間". `1` (split; default) / `0` (do not split) |
 | [ui] | lang | Language of the tool's screens. `auto` (Windows display language) / `ja` / `en` |
 | | status_side | Position of the connection status and delay row during a match. `1p` (bottom left; default) / `2p` (bottom right) / `self` (bottom left if you are 1P, bottom right if 2P) / `opponent` (bottom right if you are 1P, bottom left if 2P). Spectators always see it at the bottom left |
+| | chime_volume | Volume of the notification sounds. `0`–`100` (default `100`) |
 | [log] | detail | Amount of logging. `0` (brief; default) / `1` (detailed; use it when a problem occurs) |
 | [loader] | game | The location of the game's `th09.exe` (if empty, a window to choose the folder opens) |
 | | update_check | Update check before starting, and the new-version notice while playing. `1` (check; default) / `0` (do not check) |
@@ -555,7 +556,8 @@ cargo build --release
 This produces `higanrtool_loader.exe` (launcher) and `higanrtool.dll` (main part) in `target\i686-pc-windows-msvc\release\`.
 Rename them to `HiganRTool.exe` and `HiganRTool.dll` and put them in the same folder.
 
-- Your own builds cannot connect to the released zip (the build number is compared before connecting). Your own builds can connect to each other.
+- Your own builds cannot connect to the released zip (the build identification is compared before connecting). Your own builds can connect to each other.
+- If you distribute a modified build, set your own build number with the `HIGANR_BUILD_NUMBER` environment variable (see "License" and [TECHNICAL.en.md](TECHNICAL.en.md)).
 - The room server (`src/server`) runs on Cloudflare Workers.
 - This repository runs tests with GitHub Actions on every push and pull request (the Rust tests, the release build and the server tests).
   Some tests, such as verification on the actual game, run only in the development environment (the data they read is not in this repository).
@@ -572,6 +574,15 @@ Rename them to `HiganRTool.exe` and `HiganRTool.dll` and put them in the same fo
 GPL-3.0 (with an exception for Team Shanghai Alice; see `LICENSE.txt`).
 -->
 Team Shanghai Alice may use, modify and redistribute this software without being bound by the terms of the GPL.
+
+Modified versions are subject to additional terms under GPL-3.0 section 7(c) (the authoritative text is in `LICENSE`).
+
+- Modified versions must not misrepresent themselves as the original.
+  In particular, a modified version must not present the build identification of an official release (the build number and the values derived from the official binaries) to other users or to the room server.
+- Modified versions must be clearly marked as different from the original, for example by a different name or version name.
+- The room server is run by the developer.
+  Modified versions may use it only if they do not change how the connection works and they follow the terms above.
+  The developer may refuse connections when these terms are not followed or when the use causes problems for the server.
 <!-- zip:only
 Licenses of other software bundled with this tool are in `THIRD_PARTY_LICENSES.txt`.
 -->

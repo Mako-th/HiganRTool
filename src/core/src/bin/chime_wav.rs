@@ -15,7 +15,7 @@ fn main() -> ExitCode {
         eprintln!("{USAGE}");
         return ExitCode::from(2);
     };
-    let bytes = chime::connected_wav();
+    let bytes = chime::connected_wav(higanr_core::chime_volume::DEFAULT);
     let written = std::fs::OpenOptions::new()
         .write(true)
         .create_new(true)

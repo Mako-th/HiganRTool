@@ -132,7 +132,7 @@ fn hello(nonce: u64) -> Message {
         name,
         seat_wish: wire::SeatWish::P1,
         arrival: wire::Arrival::Unknown,
-        build: higanr_core::update::BUILD_NUMBER,
+        build: higanr_core::update::wire_build(),
         public: public_of(nonce),
         host_pick: false,
         nat: higanr_core::nat::NatMark::UNKNOWN,

@@ -481,10 +481,10 @@ fn peer_error_text(e: PeerError) -> (String, String) {
         // 相手のビルドが違う。本ログは日本語。ウィンドウは今の言語（文字の原本は`net_menu`の表）。
         PeerError::Code(CodeError::OtherBuild { theirs }) => {
             let log =
-                higanr_core::net_menu::other_build_text(higanr_core::update::BUILD_NUMBER, theirs);
+                higanr_core::net_menu::other_build_text(higanr_core::update::wire_build(), theirs);
             let show = higanr_core::net_menu::other_build_text_in(
                 lang,
-                higanr_core::update::BUILD_NUMBER,
+                higanr_core::update::wire_build(),
                 theirs,
             );
             return (log, show);

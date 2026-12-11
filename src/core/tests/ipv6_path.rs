@@ -90,7 +90,7 @@ fn hello(nonce: u64) -> Message {
         name,
         seat_wish: wire::SeatWish::P1,
         arrival: wire::Arrival::Unknown,
-        build: higanr_core::update::BUILD_NUMBER,
+        build: higanr_core::update::wire_build(),
         public: higanr_core::seal::Ephemeral::from_seed(&higanr_core::seal::KeySeed(
             [nonce as u8; 32],
         ))

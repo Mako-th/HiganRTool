@@ -1070,7 +1070,7 @@ fn join_msg_ff(nonce: u64, ff_max: u8) -> Message {
         ff_max,
         nonce,
         name,
-        build: higanr_core::update::BUILD_NUMBER,
+        build: higanr_core::update::wire_build(),
         public: Ephemeral::from_seed(&wseed(nonce)).public(),
         tree: wire::JoinTree::NONE,
     })
@@ -2058,7 +2058,7 @@ fn a_spectator_of_another_build_is_refused_and_counted() {
     host2.set_build(403_920);
     assert_eq!(
         host2.on_datagram(addr(1), &to_host(&join_msg(1)), 0, &mut sink),
-        HostEvent::Dropped(DropReason::OtherBuild(higanr_core::update::BUILD_NUMBER))
+        HostEvent::Dropped(DropReason::OtherBuild(higanr_core::update::wire_build()))
     );
     let mut w = watcher(1, &[HOST]);
     w.poll(0, &mut sink);

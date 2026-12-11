@@ -14,6 +14,16 @@ pub const SEND_MASK: u16 = 0x00FF;
 /// Presentのラッパを呼ぶ間だけゲーム自身の判定のビットを立てて撮らせる（DLLの`shot_key_win`）。
 pub const MATCH_SEND_MASK: u16 = SEND_MASK | keys::CTRL;
 
+/// メニューの間の自分の入力ワードのEnterを決定（Z）に読み替える。
+/// ゲームのメニューはZとEnterのどちらでも決定する（`+0x06 & 0x1001`）。Enterのビットは`MATCH_SEND_MASK`の外で送れない。
+pub fn enter_as_decide(word: u16) -> u16 {
+    if word & keys::ENTER != 0 {
+        word | keys::Z
+    } else {
+        word
+    }
+}
+
 /// 台本の`p1=`/`p2=`に名前で書けるキーの値（InputManagerの`+0x00`のワードのビット）。
 /// 方向は分岐表`0x0041C89C`をexeから読んだ値（実測の向きの一致97.80%、母数1,152,165 tick）。
 /// `ESC`は`0x0042BABC`を根拠に実測済み。`Z`・`X`・`SHIFT`は逆アセンブルの読みで実機とは未照合。

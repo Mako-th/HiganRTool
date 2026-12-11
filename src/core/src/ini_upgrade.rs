@@ -17,7 +17,7 @@ use crate::ini::{self, Ini, strip_comment};
 /// これまでに配布したバージョンの配布用ini（値の比べ先）。
 /// 配布用のzipを作るときにそのバージョンの`scripts/dist/HiganRTool.ini`を`ini_templates/`へ足す。
 /// さらにここへ1行足す（足し忘れは`every_old_template_file_is_listed`が落とす）。
-pub const OLD_TEMPLATES: [&str; 7] = [
+pub const OLD_TEMPLATES: [&str; 8] = [
     include_str!("ini_templates/v1.0.0.ini"),
     include_str!("ini_templates/v1.1.0.ini"),
     include_str!("ini_templates/v1.1.1.ini"),
@@ -25,6 +25,7 @@ pub const OLD_TEMPLATES: [&str; 7] = [
     include_str!("ini_templates/v1.2.1.ini"),
     include_str!("ini_templates/v1.2.2.ini"),
     include_str!("ini_templates/v1.3.0.ini"),
+    include_str!("ini_templates/v1.3.1.ini"),
 ];
 
 /// 名前を替えたキー: (節, 古いキー, 新しいキー, 値の読み替え)。表に無い値はそのまま移す（読めない値ならdllがその行を使わない）。

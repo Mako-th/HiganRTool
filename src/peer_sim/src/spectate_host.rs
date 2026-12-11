@@ -203,7 +203,7 @@ mod tests {
             ff_max: higanr_core::spectate_pace::FF_UPDATES_DEFAULT as u8,
             nonce,
             name,
-            build: higanr_core::update::BUILD_NUMBER,
+            build: higanr_core::update::wire_build(),
             public: higanr_core::seal::Ephemeral::from_seed(&crate::keys::fresh_seed()).public(),
             tree: wire::JoinTree::NONE,
         });

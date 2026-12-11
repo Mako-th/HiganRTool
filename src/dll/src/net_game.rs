@@ -634,6 +634,12 @@ impl Game for NetGame<'_> {
         read_check_values(&mut IoRead(&mut *self.io))
     }
 
+    fn write_map(&mut self, map: u8) {
+        if map <= MAP_MAX as u8 {
+            self.io.write_data_u32(MAP, map.into());
+        }
+    }
+
     fn play_view(&mut self) -> Option<PlayView> {
         // 読むのは戻り道の間と観戦者のEscのtick・ゲームのポーズの間だけ（ふだんの試合のtickには呼ばれない）なので、どれも例外を出さない読み方でよい。
         let loading = self.io.safe_u32(LOADING)? != 0;

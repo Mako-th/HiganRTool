@@ -27,7 +27,7 @@ use higanr_core::end_pick::{self, EndPick};
 use higanr_core::handshake::{self, FailReason, ModeWish, Restart};
 use higanr_core::host_pick::{Basis, PickNote};
 use higanr_core::input_model::keys::ESC;
-use higanr_core::input_model::{InputState, MATCH_SEND_MASK};
+use higanr_core::input_model::{InputState, MATCH_SEND_MASK, enter_as_decide};
 use higanr_core::link::{self, Connected, FormatSwitch, Link, Outlet, Recv, SelExit};
 use higanr_core::liveness;
 use higanr_core::lockstep::{self, Applied, CaptureError, LatError, Role, by_seat};
@@ -536,6 +536,8 @@ pub trait Game {
     fn map_list(&mut self) -> [u8; 16] {
         [MAP_LIST_EMPTY; 16]
     }
+    /// マップ`0x4A7EC8`へ0〜13を書く（再戦の切替のtick。読み込みスレッドが読む前）。
+    fn write_map(&mut self, _map: u8) {}
     /// キャラ選択でサイド`seat`のカーソルを`cursor`に書いた直後に、立ち絵とサイドの目印を追わせる（ゲームの移動の経路が呼ぶ3本の関数。`net_portrait`）。
     /// `v`は書く前に読んだ画面。関数を持たない偽物はいつも`Refused`。
     fn follow_portrait(
@@ -887,6 +889,17 @@ impl SpecSteps {
     }
 }
 
+/// マッチの中で相手へ送る自分の入力ワード。
+/// マッチ終了時のメニューと一時停止のメニューの間だけEnterを決定にする（試合の操作には足さない）。
+pub(crate) fn match_local_word(word: u16, v: end_pick::View) -> u16 {
+    let w = if v.shown || v.paused {
+        enter_as_decide(word)
+    } else {
+        word
+    };
+    w & MATCH_SEND_MASK
+}
+
 /// 入力の地点の判断。`Local` = 元の飛び先へ、`Zero` / `Played` = poll_all を呼ばずに戻る、`RenderOnly` = 戻りアドレスを`0x00431259`へ。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Action {
@@ -1128,6 +1141,8 @@ pub struct NetPlay {
     pre_link_decide_held: bool,
     decisions: Decisions,
     map_decided: bool,
+    /// 今のマッチのマップを「解放済みから1つ」で決めたかどうか（再戦のたびに選び直す）。
+    random_map: bool,
     menu_hold_run: u32,
     menu_retry: Option<(Press, u32)>,
     steps: StepLog,
@@ -1300,6 +1315,7 @@ impl NetPlay {
             pre_link_decide_held: false,
             decisions: Decisions::default(),
             map_decided: false,
+            random_map: false,
             menu_hold_run: 0,
             menu_retry: None,
             steps: StepLog::new(),
@@ -2380,6 +2396,19 @@ impl NetPlay {
         next_seg
     }
 
+    /// 再戦の切替のtickに、ランダムで決めたマップを選び直して書く。観戦者へ積み直す`Select`も新しい値にする。
+    /// 遅延の増分は0（乱数を1回読んで1回書くだけ）。
+    fn reroll_map<G: Game>(&mut self, game: &mut G) {
+        if !self.random_map {
+            return;
+        }
+        let map = net_select::reroll_map(game.check_values().0);
+        game.write_map(map);
+        if let Some(a) = self.agreed.as_mut() {
+            a.map = map;
+        }
+    }
+
     /// 観戦: 再戦の`Seg`の後ろに最後の選択の押下と`Select`をもう一度積む。
     /// 再戦の途中から入った観戦者はここから選択を辿り再戦の頭から観る（1戦目まで遡らない）。
     /// 再戦はシードを置き直さず乱数を引き継ぐ。そのためシードは切替のtickの入力の地点の値にする（止める地点で読むのと同じ所）。
@@ -2478,7 +2507,7 @@ impl NetPlay {
         }
         // 選択の画面の入力ワードも試合と同じマスク（`MATCH_SEND_MASK`。Ctrlを含む）で相手へ送る。
         // Ctrl（キャラ・マップの「ランダム」。Ctrl+数字・Ctrl+Tabを含む）は落とさず、自分のゲームと相手へ届く。
-        let raw = game.local_input(seat) & MATCH_SEND_MASK;
+        let raw = enter_as_decide(game.local_input(seat)) & MATCH_SEND_MASK;
         let pressed = if entering { 0 } else { raw & !self.menu_prev };
         self.menu_prev = raw;
         let my = net_select::seat_index(seat);
@@ -2778,6 +2807,7 @@ impl NetPlay {
             if let Some(d) = self.decisions.difficulty {
                 s.difficulty = d;
             }
+            self.random_map = self.decisions.map_item == Some(MAP_ITEM_RANDOM_ANY);
             if let Some(m) = self.decisions.map_item {
                 s.map = if role == Role::Host && m == MAP_ITEM_RANDOM_ANY {
                     net_select::pick_any_map(&game.map_list(), s.rng_seed)
@@ -2858,6 +2888,7 @@ impl NetPlay {
         let (cur, next) = game.scenes();
         if cur == SCENE_MATCH && REQ_REBUILD_MATCH.contains(&next) {
             if self.leave_seg() {
+                self.reroll_map(game);
                 self.spec_rematch(game);
             }
             self.phase = Phase::Loading;
@@ -2973,7 +3004,8 @@ impl NetPlay {
             Some(w) => w,
             None => {
                 self.stats.local_reads = self.stats.local_reads.saturating_add(1);
-                game.local_input(c.seat()) & MATCH_SEND_MASK
+                let w = game.local_input(c.seat());
+                match_local_word(w, game.end_view())
             }
         };
         // 作った値（と、最初のマッチの始まりの推奨値）をネットワークの側へ渡す。ホストは次の取得（この取得）で切替に結び付け、ゲストはホストへ要求する。

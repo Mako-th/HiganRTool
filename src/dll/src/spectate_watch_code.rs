@@ -278,10 +278,10 @@ fn refusal(e: CodeError) -> (String, String, Option<Refusal>) {
         // ホストのビルドが違う。本ログの文は日本語。ウィンドウの文は今の言語。
         CodeError::OtherBuild { theirs } => {
             let log =
-                higanr_core::net_menu::other_build_text(higanr_core::update::BUILD_NUMBER, theirs);
+                higanr_core::net_menu::other_build_text(higanr_core::update::wire_build(), theirs);
             let show = higanr_core::net_menu::other_build_text_in(
                 lang,
-                higanr_core::update::BUILD_NUMBER,
+                higanr_core::update::wire_build(),
                 theirs,
             );
             (log, show, Some(Refusal::OtherBuild { theirs }))

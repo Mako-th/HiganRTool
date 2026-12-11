@@ -628,7 +628,7 @@ impl Conn<RoomClient> {
 }
 
 impl Conn<QueueClient> {
-    /// ランダム対戦の待ち列へ接続し始める（待たない）。`build`は`update::BUILD_NUMBER`（同じビルドの人どうしだけがペアになる）。
+    /// ランダム対戦の待ち列へ接続し始める（待たない）。`build`は`update::wire_build()`（同じビルドの人どうしだけがペアになる）。
     /// ペアになると[`QueueEvent::Paired`]で割り当てられたルーム名が届き、手順はそこで終わる。ルームへは[`RoomConn::start`]で入り直す。
     pub fn start_queue(opts: &RoomOptions, build: u32) -> Result<QueueConn, String> {
         let id = client_id();

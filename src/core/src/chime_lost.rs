@@ -52,8 +52,11 @@ pub fn lost_samples() -> Vec<i16> {
     raw.iter().map(|v| (v * scale).round() as i16).collect()
 }
 
-pub fn lost_wav() -> Vec<u8> {
-    wav(RATE, &lost_samples())
+/// `volume`は`[ui] chime_volume`の0〜100。
+pub fn lost_wav(volume: u8) -> Vec<u8> {
+    let mut s = lost_samples();
+    crate::chime_volume::apply(&mut s, volume);
+    wav(RATE, &s)
 }
 
 #[cfg(test)]
@@ -111,9 +114,29 @@ mod tests {
 
     #[test]
     fn the_wav_wraps_the_samples() {
-        let b = lost_wav();
+        let b = lost_wav(100);
         assert_eq!(&b[0..4], b"RIFF");
         assert_eq!(b.len(), 44 + lost_samples().len() * 2);
-        assert_ne!(b, crate::chime::connected_wav());
+        assert_ne!(b, crate::chime::connected_wav(100));
+    }
+
+    #[test]
+    fn the_volume_reaches_both_wavs() {
+        let peak = |b: &[u8]| {
+            b[44..]
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|c| i16::from_le_bytes(*c).unsigned_abs())
+                .max()
+                .unwrap()
+        };
+        for wav_of in [lost_wav, crate::chime::connected_wav] {
+            let (full, half) = (peak(&wav_of(100)), peak(&wav_of(50)));
+            assert!((i32::from(full) - i32::from(PEAK)).abs() <= 1, "{full}");
+            assert!((i32::from(half) - i32::from(PEAK / 4)).abs() <= 1, "{half}");
+            assert_eq!(peak(&wav_of(0)), 0);
+            assert_eq!(wav_of(0).len(), wav_of(100).len());
+        }
     }
 }

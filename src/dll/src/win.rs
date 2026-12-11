@@ -568,6 +568,10 @@ fn run_probe_thread(module: HMODULE) {
         let _ = writeln!(file, "環境: Wine {v}");
     }
     log_prng_fallback_once(&mut file);
+    // ビルドの識別。ネットワークを開くより前（`session::run`の前）に読む。ここはゲームのスレッドでもDllMainでもない。
+    if let Some(line) = crate::wire_build_init::init(dll.as_deref()) {
+        let _ = writeln!(file, "{line}");
+    }
     // クラッシュしたときの`d3d8.dll+RVA`がOSのものか差し替えかを判別できるように。
     let _ = writeln!(file, "{}", crate::d3d8_info_win::d3d8_line());
     if let Some(line) = &seed_line {

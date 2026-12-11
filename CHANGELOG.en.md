@@ -6,6 +6,28 @@ Different versions cannot connect to each other.
 Use the same version as your opponent.
 
 
+## v1.3.1
+
+### Added
+
+- You can now change the volume of the notification sounds with `chime_volume` under `[ui]` in `HiganRTool.ini` (`0`–`100`, default `100`).
+  Use it to match the volume of the game's sound effects.
+
+### Changed
+
+- The menu now opens with the cursor on the connection method you chose last (Random match, Room match and so on).
+  After a match, you can connect the same way again without moving the cursor.
+- The build identification presented when connecting is now derived automatically from the build number and the contents of the files.
+  A build with modified files does not connect to the released zip.
+- Added terms for modified versions to `LICENSE` (do not present a modified version as the original; mark it as different from the original). See "License" in the README.
+
+### Fixed
+
+- Fixed the map staying the same on every rematch when "Random" was selected on the map screen.
+  The map is now picked again on each rematch.
+- Fixed Enter not working as the confirm key in netplay on the selection screens (difficulty, character and map), the end-of-match menu and the pause menu.
+
+
 ## v1.3.0
 
 ### Added
