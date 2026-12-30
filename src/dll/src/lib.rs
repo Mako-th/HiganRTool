@@ -227,14 +227,14 @@ pub extern "system" fn DllMain(module: HINSTANCE, reason: u32, _reserved: *mut c
 mod dev_assets_guard {
     use std::path::Path;
 
-    /// 資料があるかどうかは判定の関数を使わずに解析のメモのフォルダを見て決める。判定がいつも偽になったときに気付けるようにするため。
+    /// 台本の有無は`cfg`を決める処理を使わずに調べる。同じ処理を使うと、それがいつもfalseになっても気付けない。
     #[test]
     fn dev_asset_checks_are_compiled_when_the_dev_files_exist() {
         let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
         assert_eq!(
             cfg!(dev_assets),
-            root.join("analysis").join("notes").is_dir(),
-            "cfg dev_assets と資料の有無が食い違う"
+            root.join("scripts").join("runs").is_dir(),
+            "cfg dev_assets と台本の有無が食い違う"
         );
     }
 }

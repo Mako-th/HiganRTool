@@ -21,7 +21,7 @@ import { freshIp } from "./helpers";
 const BASE = "https://dist.example/releases/latest/download/";
 
 // ファイル名の規則の例。src/core/src/update.rsのNAME_RULE_ACCEPT / NAME_RULE_REJECTと同じ表にする。
-// tools/make_dist.pyが2つを比べ、違えば止まる。
+// 配布用のzipを作るときに2つを比べ、違えば止める。
 const ACCEPT: readonly string[] = [
   "HiganRTool.exe",
   "HiganRTool.dll",

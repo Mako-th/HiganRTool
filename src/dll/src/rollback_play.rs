@@ -2528,8 +2528,6 @@ pub(crate) mod tests {
         ARENA_BASE, ARENA_BYTES, FakeGame, LIST_OUTSIDE, STATE, TINT_TICKS,
     };
     use crate::test_code::MapCode;
-    #[cfg(dev_assets)]
-    use crate::th09_addr::ROLLBACK_EXCLUDED_CALLERS;
     use crate::th09_addr::{
         ASCII_COUNT, FORBIDDEN, FPS_BASE_MS, FPS_DRAWS, FPS_SHOWN, PACING_SITES, REGISTRY_TAIL_OBJ,
         ROLLBACK_BLOCKS, ROLLBACK_DATA, ROLLBACK_PLAY_DATA, SE_ID_CUTIN, SE_ID_CUTIN_SPELL,
@@ -2540,9 +2538,6 @@ pub(crate) mod tests {
     use higanr_core::rollback::Config;
     use higanr_core::wire::{MAX_WORDS, Seat};
     use std::collections::BTreeMap;
-
-    #[cfg(dev_assets)]
-    const NOTE: &str = include_str!("../../../analysis/notes/th09_rollback_E1.md");
 
     /// 進め直しの仕組みの検査はカットインの音を使うのでカットインを`Live`（すぐ鳴らす）にして始める。既定の動きの検査は`the_default_waits_for_both_se_kinds`。
     fn play_state_cutin_live() -> PlayState {
@@ -5060,33 +5055,6 @@ pub(crate) mod tests {
         assert_eq!(check_table(&all, FORBIDDEN), Ok(()));
     }
 
-    #[cfg(dev_assets)]
-    #[test]
-    fn play_values_appear_in_the_note() {
-        let start = NOTE.find("## 30. ").expect("ノートに §30 が無い");
-        let sec = &NOTE[start..];
-        let c = &CALLOC_SITES[0];
-        assert!(
-            sec.contains(&format!("`0x{:08X}`", c.addr)),
-            "calloc のアドレス"
-        );
-        assert!(
-            sec.contains(&hex_bytes(c.expected)),
-            "calloc の期待バイト列 {}",
-            hex_bytes(c.expected)
-        );
-        assert!(sec.contains("`0x004ACFC8`〜`0x004AD008`"), "つなぎ");
-        assert!(
-            sec.contains(&format!("`0x{REGISTRY_TAIL_OBJ:08X}`")),
-            "レジストリの後ろの 16 B"
-        );
-        let shot = ROLLBACK_EXCLUDED_CALLERS
-            .iter()
-            .find(|r| r.start == 0x0042_F540)
-            .expect("スクリーンショットの行");
-        assert!(sec.contains(&format!("`0x{:08X}`〜`0x{:08X}`", shot.start, shot.end)));
-    }
-
     /// 書き換える5か所の期待するバイト列を置いた偽のコード。ほかのスレッドはない。
     pub(crate) fn play_code() -> MapCode {
         MapCode::new(play_sites().map(|(_, d)| d), 0, 0x1111_0000)
@@ -6185,31 +6153,5 @@ pub(crate) mod tests {
         assert_eq!(d.kind, RegionKind::VmArray(1));
         assert_eq!(d.now, None, "長さが違うのに今のアドレスを言った");
         assert!(d.text(&Tables::th09_play()).contains("p2_bgscroll"));
-    }
-
-    #[cfg(dev_assets)]
-    #[test]
-    fn m8_7_values_appear_in_the_note() {
-        use crate::th09_addr::{
-            FPS_TIMING_END, FPS_TIMING_START, STAGE_BG_VM_COUNT, STAGE_BG_VMS, VM_CLOCK,
-            VM_CUR_INSTR,
-        };
-        let start = NOTE.find("## 31. ").expect("ノートに §31 が無い");
-        let sec = &NOTE[start..];
-        for want in [
-            format!("`0x{FPS_TIMING_START:08X}`〜`0x{FPS_TIMING_END:08X}`"),
-            format!("`0x{FPS_DRAWS:08X}`"),
-            format!("`0x{FPS_SHOWN:08X}`"),
-            "`0x004316C2`〜`0x004317F3`".to_string(),
-            format!("`+0x{STAGE_BG_VMS:X}`"),
-            format!("`+0x{STAGE_BG_VM_COUNT:X}`"),
-            format!("`+0x{VM_CLOCK:X}`"),
-            format!("`+0x{VM_CUR_INSTR:X}`"),
-            format!("{BG_VM_MAX} 本"),
-            "`0x402628 call 0x401340`".to_string(),
-            "`0x401241 call 0x436f30`".to_string(),
-        ] {
-            assert!(sec.contains(&want), "ノート §31 に {want} が無い");
-        }
     }
 }

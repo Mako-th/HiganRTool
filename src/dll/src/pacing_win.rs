@@ -526,8 +526,8 @@ impl RealPacingHost {
     }
 }
 
-/// 書き出しのスレッドがCSVを開くまで待つ上限。
-const WRITER_OPEN_WAIT: Duration = Duration::from_secs(5);
+/// 書き出しのスレッドがCSVを開くまで待つ上限。テストは実行する環境が数秒止まっても落ちないように長くする。
+const WRITER_OPEN_WAIT: Duration = Duration::from_secs(if cfg!(test) { 60 } else { 5 });
 
 /// CSVを書かないときにファイル名の代わりに本ログの`ペース:`の行に出す文。
 pub const NO_CSV_NAME: &str = "（書かない）";

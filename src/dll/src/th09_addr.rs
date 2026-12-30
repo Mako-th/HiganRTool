@@ -10,6 +10,7 @@
 //!
 //! 「入口」はフックの飛び先になるこのDLLの関数、「照合だけ」は比べるだけで書き換えない行を指す。
 //! 各行の`source`には値の根拠（解析のノートの節と逆アセンブルの行）を書く。ノートにない値は書かない。
+//! ノートと逆アセンブルは開発用の環境だけにあり、公開用のリポジトリには入っていない。
 #![forbid(unsafe_code)]
 
 use higanr_core::patch::AddrRange;
@@ -99,7 +100,6 @@ pub const IM_GAME: u32 = 0x2C;
 /// ゲームがスクリーンショットを撮るかを決めるワード（合成`[2]`の押した瞬間 = `0x004ACF3A`）と、P・Homeのビット。
 /// 見るのはPresentのラッパ`0x0042DB50`の中の`0x0042DBAA`（`[2]+0x06 & 0x0800`。逆アセンブルの読みで実機とは未照合）。
 /// 自分のPCでP・Homeを押すと、`shot_key_win`がそのtickのラッパを呼ぶ間だけこのビットを立てて戻す。
-#[cfg_attr(all(test, not(dev_assets)), allow(dead_code))] // 製品の経路だけが使う。使う検査は開発側の資料を読むものだけ
 pub const SHOT_WORD: u32 = INPUT_MANAGERS[2] + IM_DOWN;
 pub const SHOT_BIT: u16 = higanr_core::input_model::keys::SHOT;
 
@@ -302,10 +302,8 @@ pub const OPTIONS_COPY_PTR: u32 = 0x004A_7E78;
 /// ブロックとコピーの中のチャージ型（u8。`+0xB4` = 1P、`+0xB5` = 2P。自分の値は`+0xB4`）。0 = 通常、1 = チャージ（ショットの長押しで低速になる）
 pub const OPT_CHARGE: u32 = 0xB4;
 /// ブロックの中の入力機器（`+0xB7` = 1P、`+0xB8` = 2P）。0と1 = パッド、2〜4 = キーボードの配置。読むだけ。
-#[cfg_attr(all(test, not(dev_assets)), allow(dead_code))] // 製品の経路だけが使う。使う検査は開発側の資料を読むものだけ
 pub const OPT_INPUT_DEVICE: u32 = 0xB7;
 /// 1Pの入力機器（`0x004B353F`）。
-#[cfg_attr(all(test, not(dev_assets)), allow(dead_code))] // 製品の経路だけが使う。使う検査は開発側の資料を読むものだけ
 pub const INPUT_DEVICE_P1: u32 = OPTIONS_BLOCK + OPT_INPUT_DEVICE;
 /// ブロックの中の意味の分からないフィールドの範囲（`[始め, 終わり)`）。両者で違っていないかを見るためSELECTのダイジェストに含める。
 pub const OPTION_DIGEST_RANGES: [(u32, u32); 4] =
@@ -1304,8 +1302,8 @@ pub const STAGE_TINT_RESET_CODE: &[u8] = &[
     0x88, 0x87, 0x2D, 0x64, 0x00, 0x00, // mov %al,0x642d(%edi)
     0x88, 0x87, 0x2C, 0x64, 0x00, 0x00, // mov %al,0x642c(%edi)
 ];
-/// `STAGE_TINT_RESET_CODE`の命令の長さ（検査が1命令ずつ読んでノートと突き合わせる）。
-#[cfg(all(test, dev_assets))]
+/// `STAGE_TINT_RESET_CODE`の命令の長さ（検査が1命令ずつ読んで書き込む値を求める）。
+#[cfg(test)]
 pub const STAGE_TINT_RESET_LENS: &[usize] = &[2, 7, 6, 6, 6];
 /// 描画の後のStageの色（`+0x642C`〜`+0x642F`の順）。
 pub const STAGE_TINT_AFTER: [u8; 4] = [0x80, 0x80, 0x80, 0x00];
@@ -1437,7 +1435,7 @@ pub const MENU_SAVE_SITES: &[SiteDef] = &[
 #[cfg(test)]
 mod end_menu_se_tests;
 
-#[cfg(all(test, dev_assets))]
+#[cfg(test)]
 mod menu_save_tests;
 
 // ---- ネット対戦の「リプレイを保存して終了」で保存の画面を飛ばす（`higanr_core::save_skip`）----
@@ -1456,7 +1454,7 @@ pub const SAVE_SKIP_SITE: SiteDef = SiteDef {
 /// ゲームが立てるのはStoryのコンティニュー（`0x00435268 orl $0x2000,0x4a7ec4`）だけで、読むのは上の分岐だけ。
 pub const CONTINUED_BIT: u32 = 0x2000;
 
-#[cfg(all(test, dev_assets))]
+#[cfg(test)]
 mod save_skip_tests;
 
 #[cfg(test)]
@@ -1616,16 +1614,16 @@ pub const ANM_QUAD_VB_STRIDE: u32 = 0x14;
 // `stream0_to_restore`はキャッシュから頂点バッファまでを1回で読む。そのためこの順に並び、バッファが4バイトの境界にあること。
 const _: () = assert!(ANM_VTX_FORMAT < ANM_QUAD_VB && ANM_QUAD_VB.is_multiple_of(4));
 
-#[cfg(all(test, dev_assets))]
+#[cfg(test)]
 mod pacing_tests;
 
-#[cfg(all(test, dev_assets))]
+#[cfg(test)]
 mod resim_tests;
 
 #[cfg(test)]
 mod game_font_tests;
 
-#[cfg(all(test, dev_assets))]
+#[cfg(test)]
 mod screen_effect_tests;
 
 #[cfg(test)]
@@ -1671,7 +1669,7 @@ const _: () =
     assert!(WINDOW_CREATE_SITES[0].addr + WINDOW_CREATE_CALL_OFFSET as u32 == WINDOW_CREATE_CALL);
 const _: () = assert!(WINDOW_CREATE_SITES[0].expected.len() == WINDOW_CREATE_CALL_OFFSET + 6);
 
-#[cfg(all(test, dev_assets))]
+#[cfg(test)]
 mod window_size_tests;
 
 // ---- 起動の計測の守り（起動直後のリフレッシュレートの計測`0x42F1A0`のBeginScene）----
@@ -1699,7 +1697,7 @@ pub const CALIB_GUARD_SITES: &[SiteDef] = &[SiteDef {
 }];
 const _: () = assert!(CALIB_GUARD_SITES[0].expected.len() == CALIB_GUARD_LEN);
 
-#[cfg(all(test, dev_assets))]
+#[cfg(test)]
 mod calib_guard_tests;
 
 // ---- フルスクリーンの垂直同期（`[pacing] vsync`）と、デバイスが失われている間のメインループ ----
@@ -1708,7 +1706,6 @@ mod calib_guard_tests;
 /// custom.exeの設定「垂直同期を取らない」を返す関数（ecx = Supervisor。`[ecx+0x450]`のbit 5）。
 pub const VSYNC_FLAG_FN: u32 = 0x0042_ED50;
 /// 設定が入っているワード（Supervisor `0x4B3100`の`+0x450`）とビット。1 = 垂直同期を取らない
-#[cfg_attr(all(test, not(dev_assets)), allow(dead_code))] // 製品の経路だけが使う。使う検査は開発側の資料を読むものだけ
 pub const VSYNC_OFF_WORD: u32 = 0x004B_3550;
 pub const VSYNC_OFF_BIT: u32 = 0x20;
 /// `call 0x42ed50`の2か所の照合の表（起動時の設定の読み込みと、起動の計測の終わりの判定）。
@@ -1820,7 +1817,7 @@ pub const LOAD_FILE_MARK_LEN: u32 = 4;
 /// ゲームのヒープのオブジェクト。解放の関数のecxに渡す。
 pub const GAME_HEAP: u32 = 0x004A_D018;
 
-#[cfg(all(test, dev_assets))]
+#[cfg(test)]
 mod fullscreen_vsync_tests;
 
 // ---- fpsの表示の測り（`0x4316B0`）----
@@ -1973,5 +1970,5 @@ pub const PAD_SITES: &[SiteDef] = &[
     },
 ];
 
-#[cfg(all(test, dev_assets))]
+#[cfg(test)]
 mod pad_tests;

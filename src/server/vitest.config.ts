@@ -1,5 +1,5 @@
 // 検査はWorkersの実行環境（このPCで動くminiflare / workerd）の中で走る。外へは接続しない。
-import { cloudflareTest } from "@cloudflare/vitest-pool-workers";
+import { cloudflareTest } from "@cloudflare/vitest-plugin";
 import { defineConfig } from "vitest/config";
 
 /** 検査用のSEAT_KEY。本物の鍵はwrangler secretで設定し、リポジトリには書かない。 */

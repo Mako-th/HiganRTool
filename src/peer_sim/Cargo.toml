@@ -1,14 +1,14 @@
 [package]
 name = "peer_sim"
-description = "偽の対戦相手。花映塚を使わずプロトコルだけ話す。検査と、1 台での lockstep の確かめに使う"
+description = "模擬の対戦相手。花映塚を使わずに通信だけを行う。テストと1台のPCでのlockstepの検証に使う"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 publish.workspace = true
 
-# 本体は lib に置き、exe（main.rs）は引数を読んで lib を呼ぶだけにする。
-# `tests/` の組み上がりの検査が、同じ本体を 2 本のスレッドで直に呼べるように。
+# 本体はlibに置き、exe（main.rs）は引数を読んでlibを呼ぶだけにする。
+# `tests/`の結合テストが同じ本体を2つのスレッドで直接呼べるようにするため。
 [lints]
 workspace = true
 
@@ -23,5 +23,5 @@ path = "src/main.rs"
 higanr_core = { path = "../core" }
 
 [build-dependencies]
-# 開発側の資料を読む検査の cfg を出す（自作。成果物には入らない）。
+# 検証の台本を読むテストのcfgを出す（自作。成果物には入らない）。
 higanr_build_res = { path = "../build_res" }

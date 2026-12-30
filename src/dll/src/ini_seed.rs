@@ -148,7 +148,7 @@ mod tests {
             .collect()
     }
 
-    /// 埋めた中身が、配布用のiniの原本をmake_distと同じにCRLFへ変換したものと1バイトずつ同じ。
+    /// 埋め込んだ中身が、配布用のiniの原本を配布用のzipと同じようにCRLFへ変換したものと1バイトずつ同じ。
     #[test]
     fn embedded_text_is_the_dist_ini_with_crlf() {
         let raw = std::fs::read(concat!(

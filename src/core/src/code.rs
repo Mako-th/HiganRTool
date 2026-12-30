@@ -1342,7 +1342,7 @@ mod tests {
         }
         // 書いた物のバージョンが今の数（10）である。数を上げるならgoldenも一緒に直す。
         assert_eq!(packet_ver, 10);
-        // ビルド番号もコードとHELLOで同じ数（`wire_build`）。コードはoffset 1、HELLOは本文の +46。
+        // ビルドの識別もコードとHELLOで同じ数（`wire_build`）。コードはoffset 1、HELLOは本文の +46。
         for (what, b) in [
             ("始める側", &code),
             ("観戦用", &spectate),

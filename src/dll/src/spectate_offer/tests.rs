@@ -967,7 +967,7 @@ fn a_random_host_lists_the_match_follows_the_spectator_count_and_leaves_when_sto
     let paths = srv.seen.paths.lock().unwrap().clone();
     assert!(
         paths.contains(&format!("/v0/watch/{LIST_BUILD}/post")),
-        "載せるエンドポイントのパスにビルド番号: {paths:?}"
+        "載せるエンドポイントのパスにビルドの識別: {paths:?}"
     );
     assert!(
         !paths.iter().any(|p| p == &format!("/v0/rooms/{Q_NAME}")),

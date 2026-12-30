@@ -125,6 +125,7 @@ It does only the following and returns.
    - The startup measurement, vsync, the wait while the device is lost, and the fps measurement
    - The gamepad D-pad entry
    - The two calls that save a replay, and the call that draws the items of the end-of-match menu
+   - The fix for the bug where the game closes when you reach stage 9 of Story or Extra with Lyrica in her 2P color (`[bugs] lyrica_2p_color`; `src/dll/src/lyrica_color_win.rs`)
 3. It starts one thread that handles logging and installs hooks. It also starts one thread for the gamepad D-pad queries and one for the replay mark.
 
 The first of the threads in step 3 verifies and installs all other hooks.
@@ -596,7 +597,7 @@ Room matches, the room-name list, random matches and the spectator list all run 
 | `/v0/lobby/<build identification>/<room name>` | `Lobby` (one per build identification and room name) | Room-name list (waiting players and pairs in a match; 6-3) |
 | `/v0/random/<build identification>` | `RandomQueue` (one per build identification) | Random-match queue |
 | `/v0/watch/<build identification>/post` / `view` | `WatchList` (one per build identification) | List of random matches in progress (posting side / viewing side) |
-| `/update/manifest`, `/update/files/<name>` | None | 302 redirect to the update manifest and files |
+| `/update/manifest`, `/update/files/<name>` | None | Returns the update manifest; 302 redirect to the files |
 
 Rate limiting uses a separate `ConnectLimiter` (one per IP).
 
@@ -1076,10 +1077,10 @@ This is so that replays from the normal modes can also be recognized as having b
 
 In released builds, the loader checks for a new version before starting the game (`src/core/src/update.rs`, `src/loader/src/update.rs`).
 
-1. It fetches the manifest from the room server's `/update/manifest`. The server only redirects with 302 to the distribution location (the latest GitHub Release).
+1. It fetches the manifest from the room server's `/update/manifest`. The server returns the manifest exactly as it gets it from the distribution location (the latest GitHub Release), and caches it for 5 minutes. If it cannot get it within 1 second, it redirects with 302 instead.
 2. It verifies the Ed25519 signature on the manifest's last line with the public key built into the exe. The signature covers the body with a fixed string (`"HiganRTool update manifest v1\n"`) in front, so signatures made for other purposes cannot be reused. The body is read only after the signature checks out.
 3. If the version is newer, it asks in a window whether to update.
-4. On "Yes", it downloads every file and verifies that each size and SHA-256 matches the manifest.
+4. On "Yes", it downloads every file (the server's `/update/files/<name>` only redirects with 302 to the distribution location) and verifies that each size and SHA-256 matches the manifest.
 5. It writes each downloaded file to `<name>.new`, reads it back and verifies it.
 6. It replaces the files one by one: "current file → `.old`", then "`.new` → real name". If a step fails, it undoes the steps in reverse order. Its own exe is replaced last, and the new exe is started with the same arguments.
 
@@ -1269,7 +1270,6 @@ The target and the static CRT are set in `.cargo/config.toml`.
 - The following run only in the development environment. The data they use is not in this repository, so these tests are not built here.
   - Verification on the actual game
   - Tests that check its preparation (test settings and procedures)
-  - Tests that compare against the analysis notes
 - Real-time tests (`#[ignore]`) can be run locally with `cargo test --workspace -- --ignored`.
 
 

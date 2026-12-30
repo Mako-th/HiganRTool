@@ -274,7 +274,7 @@ pub struct Watcher {
     pub(super) keys: Option<DirKeys>,
     /// 送信者`Sender::Spectator`の通し番号。鍵と同じだけ使い続ける。
     pub(super) seq: Seq,
-    /// 自分のビルド番号。JOINに載せる。
+    /// 自分のビルドの識別。JOINに載せる。
     pub(super) build: u32,
     /// 早送りの速さ（1表示あたりの更新の数）。JOINに載せる。
     pub(super) ff_max: u8,
@@ -345,7 +345,7 @@ impl Watcher {
         self.tree.joined_once
     }
 
-    /// ビルド番号を変える。違うビルドの観戦者を作る検査に使う。
+    /// ビルドの識別を変える。違うビルドの観戦者を作る検査に使う。
     pub fn set_build(&mut self, build: u32) {
         self.build = build;
     }

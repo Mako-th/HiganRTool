@@ -1,5 +1,5 @@
 {
-  "about": "ランダム対戦の割り当てルーム名 q.… から観戦用のルーム名 w.… を導く見本。w. ＋ SHA-256(ルーム名の ASCII 小文字) の先頭 8 B の 16 進。検査対象のコードとは別の実装（標準の SHA-256）で作った値。サーバー（src/server/src/rules.ts の spectateRoomName）と core（src/core/src/room.rs の RoomName::spectate_of）が同じ値を出すことを、両方の検査が見る。",
+  "about": "ランダムマッチで割り当てるルーム名 q.… から観戦用のルーム名 w.… を導く見本。w. ＋ SHA-256(ルーム名の ASCII 小文字) の先頭 8 B の 16 進。検査対象のコードとは別の実装（標準の SHA-256）で作った値。サーバー（src/server/src/rules.ts の spectateRoomName）と core（src/core/src/room.rs の RoomName::spectate_of）が同じ値を出すことを、両方の検査が見る。",
   "q0": "q.000000000000000000000000000000",
   "w0": "w.f3fac66478f9c120",
   "q1": "q.ffffffffffffffffffffffffffffff",

@@ -1,4 +1,4 @@
-// ルーム名ごとの一覧の検査。入口（index.tsの /v0/lobby/<ビルド番号>/<ルーム名>）から一覧（lobby.ts）までを、ローカルのworkerdの上で本物のWebSocketを使って通す。
+// ルーム名ごとの一覧の検査。入口（index.tsの /v0/lobby/<ビルドの識別>/<ルーム名>）から一覧（lobby.ts）までを、ローカルのworkerdの上で本物のWebSocketを使って通す。
 import { env } from "cloudflare:workers";
 import { runDurableObjectAlarm, runInDurableObject } from "cloudflare:test";
 import { describe, expect, it } from "vitest";
@@ -41,7 +41,7 @@ import {
 const R_RE = /^r\.[0-9a-f]{30}$/;
 const W_RE = /^w\.[0-9a-f]{16}$/;
 
-/** 検査ごとに別の一覧（別のビルド番号・別のルーム名）。 */
+/** 検査ごとに別の一覧（別のビルドの識別・別のルーム名）。 */
 function freshLobby(): { build: number; name: string } {
   return { build: freshBuild(), name: freshRoom("lb") };
 }
@@ -588,8 +588,8 @@ describe("期限（載せた人が生きているか）", () => {
   });
 });
 
-describe("一覧はルーム名とビルド番号ごと", () => {
-  it("ビルド番号が違う・名前が違う一覧は混ざらない。揃えた名（全角・大文字・前後の空白）が同じなら同じ一覧", async () => {
+describe("一覧はルーム名とビルドの識別ごと", () => {
+  it("ビルドの識別が違う・名前が違う一覧は混ざらない。揃えた名前（全角・大文字・前後の空白）が同じなら同じ一覧", async () => {
     const x = freshLobby();
     const a = await create(x, "OnX");
     const otherBuild = await create({ build: freshBuild(), name: x.name }, "OtherBuild");
@@ -600,7 +600,7 @@ describe("一覧はルーム名とビルド番号ごと", () => {
     for (const c of [a.c, otherBuild.c, otherName.c, alias]) c.close();
   });
 
-  it("一覧の Durable Object は b<ビルド番号>:<揃えた名> ごと", () => {
+  it("一覧の Durable Object は b<ビルドの識別>:<揃えた名前> ごと", () => {
     const l = freshLobby();
     expect(lobbyStub(l.build, l.name).id.equals(lobbyStub(l.build, l.name.toUpperCase()).id)).toBe(true);
     expect(lobbyStub(l.build, l.name).id.equals(lobbyStub(l.build + 1, l.name).id)).toBe(false);
@@ -612,7 +612,7 @@ describe("一覧はルーム名とビルド番号ごと", () => {
 describe("入口で断るもの", () => {
   const path = (b: string | number, name: string) => `/v0/lobby/${b}/${encodeURIComponent(name)}`;
 
-  it("GET 以外は 405・WebSocket でなければ 426・道の形が違えば 404・ビルド番号が悪ければ 400 bad_build", async () => {
+  it("GET 以外は 405・WebSocket でなければ 426・パスの形が違えば 404・ビルドの識別が悪ければ 400 bad_build", async () => {
     for (const method of ["POST", "PUT", "DELETE"]) {
       const r = await rawConnect(path(1, "a"), { method, upgrade: false });
       expect(r.status, method).toBe(405);
@@ -696,7 +696,7 @@ describe("r.… の 2 席のルーム", () => {
 });
 
 describe("parseLobbyPath（入口と同じ読み方）", () => {
-  it("組み立て・ビルド番号・名前の決まりを分けて返し、名は揃えた形", () => {
+  it("組み立て・ビルドの識別・名前の決まりを分けて返し、名前は揃えた形", () => {
     expect(parseLobbyPath("/v0/lobby/403920/Room%20A")).toEqual({ kind: "ok", build: 403920, name: "room a" });
     expect(parseLobbyPath("/v0/lobby/0/%EF%BC%A1")).toEqual({ kind: "ok", build: 0, name: "a" });
     expect(parseLobbyPath("/v0/lobby/403920")).toEqual({ kind: "not_found" });

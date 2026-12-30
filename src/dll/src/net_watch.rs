@@ -744,7 +744,7 @@ pub(crate) fn phase_code(p: Phase) -> u32 {
     }
 }
 
-/// 接続の手順をやめた理由を終わりの値にする。`END_NO_LINK`では0〜2、`END_OTHER_VERSION`と`END_OTHER_BUILD`では相手のバージョンかビルド番号。
+/// 接続の手順をやめた理由を終わりの値にする。`END_NO_LINK`では0〜2、`END_OTHER_VERSION`と`END_OTHER_BUILD`では相手のバージョンかビルドの識別。
 fn fail_code(r: FailReason) -> u32 {
     match r {
         FailReason::SameNonce => 0,
@@ -778,7 +778,7 @@ pub(crate) const END_PEER_NO_GATE: u32 = 9;
 pub(crate) const END_GATE_PEER_LEFT: u32 = 10;
 /// 相手のHiganRToolのバージョンが違うので接続しなかった（相手のバージョン）。
 pub(crate) const END_OTHER_VERSION: u32 = 11;
-/// 相手のHiganRToolのビルドが違うので接続しなかった（相手のビルド番号）。
+/// 相手のHiganRToolのビルドが違うので接続しなかった（相手のビルドの識別）。
 pub(crate) const END_OTHER_BUILD: u32 = 12;
 
 /// 観戦者の終わりを対戦と同じ番号（`END_*`）にする。同じ番号がないものは近いものに当てる。

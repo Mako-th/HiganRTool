@@ -3375,7 +3375,7 @@ mod tests {
 
     #[test]
     fn silence_after_ping_is_unresponsive() {
-        assert_eq!(PONG_TIMEOUT_MS, 90_000, "§5-2 の (1): 3 周 = 90 秒");
+        assert_eq!(PONG_TIMEOUT_MS, 90_000, "30 秒ごとの ping の 3 周 = 90 秒");
         let mut c = RoomClient::new();
         joined(&mut c, ROOM_OFFER, 0);
         assert_eq!(c.silence_deadline_at(), None, "ping の前は数えない");

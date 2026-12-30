@@ -92,8 +92,8 @@ export const TICKET_MAC_CHARS = 43;
 export const SEAT_KEY_MIN_CHARS = 32;
 
 /**
- * ランダムマッチの待ち列のパス`/v0/random/<ビルド番号>`。違うビルドどうしは接続できないのでビルド番号ごとに待ち列を分ける。
- * 番号は0〜4294967295の10進。先頭に0を付けた書き方は断る。同じ番号の待ち列が2つできないようにするため。
+ * ランダムマッチの待ち列のパス`/v0/random/<ビルドの識別>`。違うビルドどうしは接続できないのでビルドの識別ごとに待ち列を分ける。
+ * 値は0〜4294967295の10進。先頭に0を付けた書き方は断る。同じ値の待ち列が2つできないようにするため。
  */
 export const RANDOM_PATH_PREFIX = "/v0/random/";
 const RANDOM_BUILD_RE = /^(0|[1-9][0-9]{0,9})$/;
@@ -117,7 +117,7 @@ export const RANDOM_ROOM_HEX_LEN = 30;
 const RANDOM_ROOM_RE = /^q\.[0-9a-f]{30}$/;
 
 /**
- * ルーム名ごとの一覧のパス`/v0/lobby/<ビルド番号>/<ルーム名>`（lobby.ts）。一覧を見る・待機中を載せる（create）・試合中を載せる（post）を1つのパスで受ける。
+ * ルーム名ごとの一覧のパス`/v0/lobby/<ビルドの識別>/<ルーム名>`（lobby.ts）。一覧を見る・待機中を載せる（create）・試合中を載せる（post）を1つのパスで受ける。
  * 待機中の1件ごとに2人用のルームを割り当てる。名前は`r.` ＋ 乱数120 bitの16進30文字（`q.`と同じ作り）。クライアントは`r.`で始まる名前も断る。
  */
 export const LOBBY_PATH_PREFIX = "/v0/lobby/";
@@ -135,9 +135,9 @@ export const LOBBY_VIEW_TTL_MS = 10 * 60 * 1000;
 export const LOBBY_LIST_MAX_BYTES = 8 * 1024;
 
 /**
- * 進行中のランダムマッチの一覧のパス（watch_list.ts）。違うビルドの対戦は観戦できないのでビルド番号ごとに一覧を分ける。
- * - `/v0/watch/<ビルド番号>/post`: 対戦のホストが試合を載せる。載せている間は接続を持ち続ける
- * - `/v0/watch/<ビルド番号>/view`: 観戦者が一覧を見る。開いている間だけ接続を持つ
+ * 進行中のランダムマッチの一覧のパス（watch_list.ts）。違うビルドの対戦は観戦できないのでビルドの識別ごとに一覧を分ける。
+ * - `/v0/watch/<ビルドの識別>/post`: 対戦のホストが試合を載せる。載せている間は接続を持ち続ける
+ * - `/v0/watch/<ビルドの識別>/view`: 観戦者が一覧を見る。開いている間だけ接続を持つ
  */
 export const WATCH_PATH_PREFIX = "/v0/watch/";
 export const WATCH_POST_SEGMENT = "post";
@@ -283,7 +283,7 @@ export type LobbyPath =
   | { kind: "bad_room_name" };
 
 /**
- * パス`/v0/lobby/<ビルド番号>/<ルーム名>`を読む。nameは揃えたルーム名。ok以外のkindは入口（index.ts）がそのままerrorとして返す（not_foundは404、ほかは400）。
+ * パス`/v0/lobby/<ビルドの識別>/<ルーム名>`を読む。nameは揃えたルーム名。ok以外のkindは入口（index.ts）がそのままerrorとして返す（not_foundは404、ほかは400）。
  * 揃えた名前がRESERVED_ROOM_PREFIXESのどれかで始まればbad_room_name。
  */
 export function parseLobbyPath(pathname: string): LobbyPath {
@@ -298,7 +298,7 @@ export function parseLobbyPath(pathname: string): LobbyPath {
   return { kind: "ok", build, name };
 }
 
-/** パス`/v0/watch/<ビルド番号>/<post|view>`を読む。決まりに合わない部分はnull。 */
+/** パス`/v0/watch/<ビルドの識別>/<post|view>`を読む。決まりに合わない部分はnull。 */
 export function parseWatchPath(pathname: string): { build: number | null; kind: "post" | "view" | null } {
   const rest = pathname.slice(WATCH_PATH_PREFIX.length);
   const parts = rest.split("/");
@@ -307,7 +307,7 @@ export function parseWatchPath(pathname: string): { build: number | null; kind: 
   return { build: parseBuildSegment(parts[0]), kind };
 }
 
-/** パスの中のビルド番号を読む。決まりに合わなければnull（入口が400 bad_buildを返す）。 */
+/** パスの中のビルドの識別を読む。決まりに合わなければnull（入口が400 bad_buildを返す）。 */
 export function parseBuildSegment(seg: string): number | null {
   if (!RANDOM_BUILD_RE.test(seg)) return null;
   const n = Number(seg);

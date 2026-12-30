@@ -444,55 +444,9 @@ impl Default for BornSet {
 mod tests {
     use super::*;
 
-    #[cfg(dev_assets)]
-    const NOTE: &str = include_str!("../../../analysis/notes/th09_rollback_E1.md");
-
-    #[cfg(dev_assets)]
     #[test]
-    fn rollback_values_appear_in_the_note() {
+    fn every_known_structure_size_is_in_the_block_table() {
         use crate::th09_addr as a;
-        let start = NOTE.find("## 11. ").expect("ノートに §11 が無い");
-        let sec = &NOTE[start..];
-        let row = |name: &str| {
-            sec.lines()
-                .find(|l| l.starts_with(&format!("| `{name}` ")))
-                .unwrap_or_else(|| panic!("ノート §11 の表に {name} の行が無い"))
-        };
-        let hex = |v: u32| format!("`0x{v:08X}`");
-        for b in a::ROLLBACK_BLOCKS {
-            let l = row(b.name);
-            assert!(l.contains(&hex(b.ptr_at)), "{}: {l}", b.name);
-            assert!(l.contains(&format!("`0x{:X}`", b.size)), "{}: {l}", b.name);
-        }
-        for e in a::ROLLBACK_EFFECT_ARRAYS {
-            let l = row(e.name);
-            assert!(l.contains(&hex(e.sys_ptr_at)), "{}: {l}", e.name);
-            assert!(
-                l.contains(&format!("`0x{:X}` ＋ {}", e.count, e.extra)),
-                "{}: {l}",
-                e.name
-            );
-        }
-        for d in a::ROLLBACK_DATA {
-            let l = row(d.name);
-            assert!(l.contains(&hex(d.start)), "{}: {l}", d.name);
-            assert!(l.contains(&hex(d.end)), "{}: {l}", d.name);
-        }
-        for c in a::ROLLBACK_EXCLUDED_CALLERS {
-            assert!(
-                sec.contains(&format!("{}〜{}", hex(c.start), hex(c.end))),
-                "除く呼び出し元 {:08X}",
-                c.start
-            );
-        }
-        for v in [
-            a::GAME_CODE_START,
-            a::GAME_CODE_END,
-            a::ALLOC_WRAP_RET,
-            a::UPDATE_REGISTRY,
-        ] {
-            assert!(sec.contains(&hex(v)), "{v:08X} が §11 に無い");
-        }
         for (part, size) in [
             ("Stage", 0x65C4),
             ("Player", 0x30F70),
@@ -504,11 +458,6 @@ mod tests {
             ("Gui", 0x1293C),
             ("ReplayManager", 0x164),
         ] {
-            let l = NOTE
-                .lines()
-                .find(|l| l.starts_with(&format!("| {part} |")))
-                .unwrap_or_else(|| panic!("§1-3 に {part} が無い"));
-            assert!(l.contains(&format!("0x{size:X}")), "{part}: {l}");
             assert!(
                 a::ROLLBACK_BLOCKS.iter().any(|b| b.size == size),
                 "{part} の大きさが表に無い"

@@ -2168,15 +2168,9 @@ impl Worker {
 pub(crate) mod tests {
     use super::*;
     pub(crate) use crate::test_dir::temp_dir;
-    #[cfg(dev_assets)]
     use crate::th09_addr::{
-        EXE_DIR, GAME_MODE, LOADING, MATCH_END_MENU, MENU_SAVE_EST_LOOP, P1_WINS, P2_WINS,
-        REPLAY_HEADER_PTR, REPLAY_HEADER_STAGE_FLAGS, REPLAY_MANAGER_PTR, REPLAY_MODE,
-        REPLAY_NODE_NEXT, REPLAY_SAVE_FN, REPLAY_SAVE_FRAME_SHIFT, REPLAY_SAVE_SIG,
-        REPLAY_STAGE_NODES, REPLAY_STAGE_STRIDE, ROUNDS_REQUIRED, SAVE_EST_BASE_SITE,
-        SAVE_EST_FLAGS_EBP,
+        EXE_DIR_LEN, P1_WINS, P2_WINS, REPLAY_SAVE_FRAME_SHIFT, REPLAY_SAVE_SIG, SAVE_EST_BASE,
     };
-    use crate::th09_addr::{EXE_DIR_LEN, SAVE_EST_BASE};
     use higanr_core::ansi::EncodingAnsi;
     use higanr_core::autosave::NAME_LEN;
     use higanr_core::replay_detail::{SyncKind, Winner};
@@ -4820,53 +4814,8 @@ pub(crate) mod tests {
         }
     }
 
-    #[cfg(dev_assets)]
     #[test]
-    fn addresses_appear_in_the_note() {
-        const NOTE: &str = include_str!("../../../analysis/notes/th09_replay_save_M5b.md");
-        let sig = REPLAY_SAVE_SIG
-            .iter()
-            .map(|b| format!("{b:02X}"))
-            .collect::<Vec<_>>()
-            .join(" ");
-        let base = SAVE_EST_BASE.to_le_bytes();
-        let want = [
-            format!("`0x{REPLAY_SAVE_FN:08X}`"),
-            format!("`{sig}`"),
-            format!("`0x{MATCH_END_MENU:X}`"),
-            format!("`0x{EXE_DIR:X}`（`char[0x{EXE_DIR_LEN:X}]`）"),
-            format!(
-                "`0x{:X}` の 5 バイトが `B9 {:02X} {:02X} {:02X} {:02X}`",
-                SAVE_EST_BASE_SITE, base[0], base[1], base[2], base[3]
-            ),
-            format!(
-                "`0x{:X} mov -0x{SAVE_EST_FLAGS_EBP:x}(%ebp,%esi,4),%eax`",
-                MENU_SAVE_EST_LOOP
-            ),
-            format!("`0x00420CAB add $0x{SAVE_EST_PER_STAGE:x},%ecx`"),
-            format!("`0x00420CB7 add $0x{SAVE_EST_PER_CHUNK:x},%ecx`"),
-            format!("`0x00420CC5 cmp $0x{STAGES:x},%esi`"),
-            format!("`0x00420CDA mov 0x{REPLAY_HEADER_PTR:x}(%edi),%esi`"),
-            format!("0x{:X} 語", REPLAY_HEADER_LEN / 4),
-            format!("= `+0x{REPLAY_HEADER_STAGE_FLAGS:X}`"),
-            format!("`0x00420C8C lea 0x{REPLAY_STAGE_NODES:x}(%edi),%edx`"),
-            format!("`0x00420CC2 add $0x{REPLAY_STAGE_STRIDE:x},%edx`"),
-            format!("`0x00420CB4 mov 0x{REPLAY_NODE_NEXT:x}(%eax),%eax`"),
-            format!("`0x00415D8A mov 0x{P1_WINS:x}(,%edi,4),%edx`"),
-            format!("`0x00415D99 mov 0x{ROUNDS_REQUIRED:x},%ecx`"),
-            format!("2P `0x{P2_WINS:X}`"),
-            format!(
-                "`[E − 0x{:X} + 4i]`",
-                REPLAY_SAVE_FRAME_SHIFT + SAVE_EST_FLAGS_EBP
-            ),
-            format!("`[esi+4]+1 == {MENU_SETTLE_TICKS}`"),
-            format!("`0x{GAME_MODE:X}` が {GAME_MODE_MATCH}（Match"),
-            format!("`[0x{REPLAY_MANAGER_PTR:X}]` が 0 でない / `+0x{REPLAY_MODE:X}` が 0"),
-            format!("読み込み `0x{LOADING:X}`"),
-        ];
-        for w in want {
-            assert!(NOTE.contains(&w), "ノートに {w} が無い");
-        }
+    fn save_values_fit_the_function_head() {
         // 署名の先頭はpush ebp; mov ebp,esp（ebp = call の時点の esp − 8 の根拠）。
         assert_eq!(REPLAY_SAVE_SIG[..3], [0x55, 0x8B, 0xEC]);
         assert_eq!(REPLAY_SAVE_FRAME_SHIFT, 8);

@@ -16,7 +16,7 @@ use crate::watch_list::{Pings, wake_min};
 
 // ---------------- サーバーの決まり（見本tests/fixtures/room/rules.jsonのrandom_*） ----------------
 
-/// 待ち列のパスの先頭。後ろにビルド番号（10進）を付ける。違うビルドどうしは接続できないので待ち列はビルドごとに分かれている。
+/// 待ち列のパスの先頭。後ろにビルドの識別（10進）を付ける。違うビルドどうしは接続できないので待ち列はビルドごとに分かれている。
 pub const RANDOM_PATH_PREFIX: &str = "/v0/random/";
 /// 待ち列の期限。ルームの期限と同じ。
 pub const RANDOM_QUEUE_TTL_MS: u64 = ROOM_TTL_MS;
@@ -29,8 +29,8 @@ pub const RANDOM_ROOM_HEX_LEN: usize = 30;
 
 const _: () = assert!(RANDOM_ROOM_PREFIX.len() + RANDOM_ROOM_HEX_LEN == ROOM_NAME_MAX);
 
-/// 待ち列に接続するパス（`/v0/random/<ビルド番号>`）。`id`があればルームと同じクエリ`?cid=…`を付ける。
-/// ビルド番号の先頭に0を付けない。サーバーは1通りの書き方だけを受ける。
+/// 待ち列に接続するパス（`/v0/random/<ビルドの識別>`）。`id`があればルームと同じクエリ`?cid=…`を付ける。
+/// ビルドの識別の先頭に0を付けない。サーバーは1通りの書き方だけを受ける。
 pub fn random_path(build: u32, id: Option<&[u8; CLIENT_ID_BYTES]>) -> String {
     let mut out = format!("{RANDOM_PATH_PREFIX}{build}");
     if let Some(id) = id {

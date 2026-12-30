@@ -1419,11 +1419,11 @@ pub(crate) mod fake {
         knobs: Arc<Knobs>,
         seen: Arc<Seen>,
         rooms: Mutex<HashMap<String, Vec<Member>>>,
-        /// ビルド番号ごとの待ち列（入った順）。
+        /// ビルドの識別ごとの待ち列（入った順）。
         queues: Mutex<HashMap<u32, Vec<QMember>>>,
-        /// ビルド番号ごとの一覧（載せた順）とそれを見ている人。
+        /// ビルドの識別ごとの一覧（載せた順）とそれを見ている人。
         watch: Mutex<HashMap<u32, WatchBook>>,
-        /// ルーム名ごとの一覧。キーは`b<ビルド番号>:<揃えたルーム名>`。
+        /// ルーム名ごとの一覧。キーは`b<ビルドの識別>:<揃えたルーム名>`。
         lobbies: Mutex<HashMap<String, LobbyBook>>,
         next_id: AtomicUsize,
         passed: AtomicUsize,
@@ -2034,7 +2034,7 @@ pub(crate) mod fake {
 
     // ---- ランダム対戦の待ち列（random_queue.tsと同じ）----
 
-    /// 待ち列への接続を受ける（index.tsの入口と`RandomQueue.fetch`）。待ち列はビルド番号ごと。2人揃えば割り当てたルーム名を送って閉じる。
+    /// 待ち列への接続を受ける（index.tsの入口と`RandomQueue.fetch`）。待ち列はビルドの識別ごと。2人揃えば割り当てたルーム名を送って閉じる。
     fn serve_queue(inner: &Inner, mut s: TcpStream, head: &Head, path: &str) {
         let rules = &inner.rules;
         if head.method != "GET" {
@@ -3599,7 +3599,7 @@ mod tests {
         assert_eq!(
             b.submit_code(ANSWER_CODE),
             Ok(()),
-            "返す側の Ok = answer を渡し終えた（§5-2 の (2) で P2P を始める時点）"
+            "返す側の Ok = answer を渡し終えた（ここで P2P を始める）"
         );
         let evs_a = pump(&mut a, 0, Duration::from_secs(5), |e| {
             e.contains(&Event::Held)
@@ -4632,7 +4632,7 @@ mod tests {
         std::thread::sleep(Duration::from_millis(250));
         assert!(a.poll().is_empty() && b.poll().is_empty());
         assert!(f.seen.assigned.lock().unwrap().is_empty());
-        // 同じビルド番号の人が来ればその人とペアになる。
+        // 同じビルドの識別の人が来ればその人とペアになる。
         let mut c = start_queue(&f, 8);
         pump_queue(&mut c, 0, Duration::from_secs(5), |e| paired(e).is_some());
         pump_queue(&mut b, 0, Duration::from_secs(5), |e| paired(e).is_some());

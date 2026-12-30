@@ -261,7 +261,7 @@ pub enum DropReason {
     Undecodable,
     /// ヘッダのバージョンが`wire::PROTO_VER`でない（中は相手のバージョン）。観戦用のコードを読むときに先に断るので普段は来ない。
     OtherVersion(u8),
-    /// JOINのビルド番号がホストと違う（中は観戦者の値）。
+    /// JOINのビルドの識別がホストと違う（持つ値は観戦者のビルドの識別）。
     OtherBuild(u32),
     /// JOINの公開鍵が弱い点なので鍵を作れない。
     WeakKey,
@@ -675,7 +675,7 @@ pub struct SpectateHost {
     /// クッキーを作る鍵と、次のクッキーに使う番号。番号を変えて枠ごとに違うクッキーにする。
     cookie_key: [u8; 32],
     cookie_no: u64,
-    /// 自分のビルド番号。JOINのビルド番号が違えば断る。
+    /// 自分のビルドの識別。JOINのビルドの識別が違えば断る。
     build: u32,
     ring: Vec<Record>,
     /// リングバッファに残っている最も古い記録の番号。
@@ -793,7 +793,7 @@ impl SpectateHost {
         self.eph.public()
     }
 
-    /// 自分のビルド番号を変える。検査で違うビルドのホストを作るため。
+    /// 自分のビルドの識別を変える。検査で違うビルドのホストを作るため。
     pub fn set_build(&mut self, build: u32) {
         self.build = build;
     }

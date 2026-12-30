@@ -24,7 +24,7 @@ use crate::wire::Mode;
 
 // ---------------- サーバーの決まり（見本tests/fixtures/room/rules.jsonのwatch_*） ----------------
 
-/// 一覧のパスの先頭。後ろにビルド番号（10進）と`post`か`view`が付く（`rules.ts`の`WATCH_PATH_PREFIX`）。
+/// 一覧のパスの先頭。後ろにビルドの識別（10進）と`post`か`view`が付く（`rules.ts`の`WATCH_PATH_PREFIX`）。
 pub const WATCH_PATH_PREFIX: &str = "/v0/watch/";
 pub const WATCH_POST_SEGMENT: &str = "post";
 pub const WATCH_VIEW_SEGMENT: &str = "view";
@@ -51,12 +51,12 @@ pub fn may_list(own: bool, peer: bool) -> bool {
     own && peer
 }
 
-/// 載せる接続のパス（`/v0/watch/<ビルド番号>/post`）。
+/// 試合を一覧に載せる接続のパス（`/v0/watch/<ビルドの識別>/post`）。
 pub fn watch_post_path(build: u32) -> String {
     format!("{WATCH_PATH_PREFIX}{build}/{WATCH_POST_SEGMENT}")
 }
 
-/// 見る接続のパス（`/v0/watch/<ビルド番号>/view`）。
+/// 一覧を見る接続のパス（`/v0/watch/<ビルドの識別>/view`）。
 pub fn watch_view_path(build: u32) -> String {
     format!("{WATCH_PATH_PREFIX}{build}/{WATCH_VIEW_SEGMENT}")
 }

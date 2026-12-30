@@ -1,4 +1,4 @@
-// ランダム対戦の検査。入口（index.tsの /v0/random/<ビルド番号>）→ 待ち列（random_queue.ts）→ 割り当てたルーム（room.ts）を順に通す。
+// ランダムマッチの検査。入口（index.tsの /v0/random/<ビルドの識別>）→ 待ち列（random_queue.ts）→ 割り当てたルーム（room.ts）を順に通す。
 // ローカルのworkerdの上で本物のWebSocketを使って叩く。
 import { env } from "cloudflare:workers";
 import { runDurableObjectAlarm, runInDurableObject } from "cloudflare:test";
@@ -337,8 +337,8 @@ describe("待ち列に残ったまま", () => {
   });
 });
 
-describe("ビルド番号", () => {
-  it("違うビルド番号の人どうしは組にならない。同じビルド番号の人とは組になる", async () => {
+describe("ビルドの識別", () => {
+  it("違うビルドの識別の人どうしは組にならない。同じビルドの識別の人とは組になる", async () => {
     const x = freshBuild();
     const y = freshBuild();
     const { c: a } = await join(x);
@@ -351,7 +351,7 @@ describe("ビルド番号", () => {
     expect(await b.silentFor(100)).toBeNull();
   });
 
-  it("番号の書き方: 0 と最大値は通り、先頭の 0・符号・小数・桁あふれ・文字は 400 bad_build", async () => {
+  it("識別の書き方: 0 と最大値は通り、先頭の 0・符号・小数・桁あふれ・文字は 400 bad_build", async () => {
     for (const ok of ["0", "1", "403920", "4294967295"]) {
       const res = await rawConnect(`/v0/random/${ok}`);
       expect(res.status, ok).toBe(101);
@@ -492,7 +492,7 @@ describe("割り当てるルーム名", () => {
     host.close();
   });
 
-  it("待ち列の Durable Object はビルド番号ごと: 同じ番号の道は同じ待ち列", async () => {
+  it("待ち列の Durable Object はビルドの識別ごと: 同じ識別のパスは同じ待ち列", async () => {
     const build = freshBuild();
     expect(queueStub(build).id.equals(queueStub(build).id)).toBe(true);
     expect(queueStub(build).id.equals(queueStub(build + 1).id)).toBe(false);

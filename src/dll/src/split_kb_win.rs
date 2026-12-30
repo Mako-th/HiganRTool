@@ -1229,10 +1229,13 @@ mod tests {
         assert_eq!(test_mode().0, REG_FOREIGN, "NULL の送り先で無効にならない");
         assert_eq!(list_now(), before, "登録を変えた");
         assert!(status_text().contains("無効"));
-        // 壊れたウィンドウの手続きは差し替えられない。差し替えが断られたら無効にする。
-        assert!(install_hook(0x10 as HWND).is_err());
+        // 破棄したウィンドウの手続きは差し替えられない。差し替えが断られたら無効にする。
+        // 小さい数を決め打ちしない。32bitのプロセスでは下16ビットだけのハンドルが実在のウィンドウに当たることがある。
+        let gone = test_window();
+        destroy(gone);
+        assert!(install_hook(gone).is_err());
         test_set_registered(false);
-        assert_eq!(hook_outcome(game, 0x10, Err(5)), "無効");
+        assert_eq!(hook_outcome(game, gone as usize, Err(5)), "無効");
         assert_eq!(test_mode(), (REG_FOREIGN, 0));
         // 無効なら`refresh`を呼んでも何も起きない。
         refresh();

@@ -13,10 +13,10 @@ workspace = true
 [lib]
 path = "src/lib.rs"
 
-# Win32 の宣言だけ（MIT OR Apache-2.0。dll・loader と同じ版）。
+# Win32の宣言だけ（MIT OR Apache-2.0。dll・loaderと同じバージョン）。
 #   Foundation            HMODULE
 #   System_LibraryLoader  GetModuleHandleW / GetProcAddress / LoadLibraryW
-#   System_Performance    QueryPerformanceCounter（乱数が引けないときの最後の手の種）
+#   System_Performance    QueryPerformanceCounter（乱数を取得できないときの最後の手段の種）
 #   System_SystemInformation  GetTickCount64（同上）
 #   System_Threading      GetCurrentProcessId / GetCurrentThreadId（同上）
 [dependencies.windows-sys]

@@ -1,6 +1,6 @@
 [package]
 name = "higanr_runfile"
-description = "実機の検証の定義 scripts/runs/*.run の読み方と組み合わせの検査。結合テストだけが使う"
+description = "実機の検証に使う定義ファイル（公開リポジトリには入っていない）を読み、組み合わせをチェックする。開発用の結合テストだけが使う"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

@@ -1,6 +1,6 @@
 //! 各クレートのbuild.rsが使う関数。配布する成果物には入らない。
 //! - `emit`: exeとDLLに付けるバージョン情報（VS_VERSIONINFO）の`.res`を`OUT_DIR`に作り、リンカーに渡す
-//! - `emit_dev_assets_cfg`: 開発リポジトリでだけcfg `dev_assets`を有効にする。公開側にない資料を読む検査を外すため
+//! - `emit_dev_assets_cfg`: 開発リポジトリでだけcfg `dev_assets`を有効にする。公開側にない検証の台本を読むテストを外すため
 //!
 //! `.res`はrc.exeを使わずに自分でバイト列を組む。Windows SDKの場所を探さなくてよく、Linuxでも同じバイト列を作れる。
 //! link.exeは`.res`をそのまま受け付ける。バイト列が正しいかは`tests/against_llvm_rc.rs`がllvm-rcの出力と比べる。
@@ -238,23 +238,23 @@ pub fn emit(info: &VersionInfo<'_>, artifact: Artifact) {
     println!("cargo:rustc-link-arg-{kind}={}", out.display());
 }
 
-/// 開発リポジトリにだけある資料（ルートからのパスの要素）。実機の検証の定義・解析のメモ・設計資料。
+/// 開発リポジトリにだけあるデータ（ルートからのパスの要素）。実機の検証の台本と定義。
 /// 公開用のツリーには`scripts/dist`と`tests/fixtures`しかないのでこれらがあるかどうかで見分ける。
-const DEV_DIRS: [&[&str]; 2] = [&["scripts", "runs"], &["analysis", "notes"]];
-const DEV_FILES: [&[&str]; 1] = [&["docs", "Design_Architecture.md"]];
+const DEV_DIRS: [&[&str]; 1] = [&["scripts", "runs"]];
+const DEV_FILES: [&[&str]; 1] = [&["scripts", "two_02_host.txt"]];
 
 fn join_parts(root: &Path, parts: &[&str]) -> PathBuf {
     parts.iter().fold(root.to_path_buf(), |p, s| p.join(s))
 }
 
-/// 開発リポジトリにだけある資料が`repo_root`の下に全部あるかどうか。
+/// 開発リポジトリにだけあるデータが`repo_root`の下に全部あるかどうか。
 pub fn dev_assets_present(repo_root: &Path) -> bool {
     DEV_DIRS.iter().all(|d| join_parts(repo_root, d).is_dir())
         && DEV_FILES.iter().all(|f| join_parts(repo_root, f).is_file())
 }
 
-/// 開発リポジトリの資料が全部あればcfg `dev_assets`を有効にする。build.rsから呼ぶ。
-/// 資料を`include_str!`で読む検査は`#[cfg(dev_assets)]`の下に書く。資料のない公開側ではビルドしない。
+/// 開発リポジトリのデータが全部あればcfg `dev_assets`を有効にする。build.rsから呼ぶ。
+/// 検証の台本を`include_str!`で読むテストには`#[cfg(dev_assets)]`を付ける。台本のない公開側ではビルドしない。
 /// クレートが`<repo>/src/<name>/`にある前提で`CARGO_MANIFEST_DIR`の2つ上をリポジトリのルートとみなす。
 pub fn emit_dev_assets_cfg() {
     println!("cargo::rerun-if-changed=build.rs");

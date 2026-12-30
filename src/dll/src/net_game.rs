@@ -482,7 +482,7 @@ impl Game for NetGame<'_> {
 
     fn menu_words(&mut self, seat: Seat) -> [u16; 3] {
         // 台本が動いている間と、同じtickにもう読み終えているときは`local_input`の1ワードを使う。
-        // ここで本物の入力を読むと台本の検査（`scripts/runs/m1c3_*.run`）の結果が人の操作や機器で変わる。
+        // ここで本物の入力を読むと台本を使う検査の結果が人の操作や機器で変わる。
         let scripted = self.stashed.is_some()
             || self.peeked.is_some()
             || self

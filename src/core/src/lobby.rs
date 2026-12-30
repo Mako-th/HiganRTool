@@ -22,7 +22,7 @@ use crate::wire::Mode;
 
 // ---------------- サーバーの決まり（見本tests/fixtures/room/rules.jsonのlobby_*） ----------------
 
-/// 一覧のパスの先頭。後ろにビルド番号（10進）とルーム名（パーセント符号化）が続く（`rules.ts`の`LOBBY_PATH_PREFIX`）。
+/// 一覧のパスの先頭。後ろにビルドの識別（10進）とルーム名（パーセント符号化）が続く（`rules.ts`の`LOBBY_PATH_PREFIX`）。
 pub const LOBBY_PATH_PREFIX: &str = "/v0/lobby/";
 /// 待機中の1件に割り当てる2人用のルームの名前の形。先頭の`r.`に乱数の16進30文字が続く（`rules.ts`の`LOBBY_ROOM_PREFIX`・`LOBBY_ROOM_HEX_LEN`）。
 /// 利用者は`r.`で始まるルーム名を使えない（[`RoomName::parse`]が断る）ので利用者のルームとは重ならない。
@@ -35,7 +35,7 @@ pub const LOBBY_LIST_MAX_BYTES: usize = 8 * 1024;
 
 const _: () = assert!(LOBBY_ROOM_PREFIX.len() + LOBBY_ROOM_HEX_LEN == crate::room::ROOM_NAME_MAX);
 
-/// 一覧へ接続するパス（`/v0/lobby/<ビルド番号>/<ルーム名>`）。ビルド番号の先頭に0は付けない。
+/// 一覧へ接続するパス（`/v0/lobby/<ビルドの識別>/<ルーム名>`）。ビルドの識別の先頭に0は付けない。
 /// ルーム名は打った文字のまま渡す。表記の違いはサーバーが揃える。
 pub fn lobby_path(build: u32, name: &RoomName) -> String {
     let mut out = format!("{LOBBY_PATH_PREFIX}{build}/");

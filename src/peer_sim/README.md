@@ -1,12 +1,12 @@
 # src/peer_sim
 
-偽の対戦相手です（クレート`peer_sim`。成果物は`peer_sim.exe`）。
+模擬の対戦相手（ピアシミュレータ）です（クレート`peer_sim`。成果物は`peer_sim.exe`）。
 花映塚を使わずに、HiganRToolのプロトコルだけを話します。
-検査のための道具で、配布するzipには入りません。
+テスト用のツールで、配布するzipには入りません。
 
-- `peer_sim`どうしを同じPCのloopbackで接続し、`src/core`の状態機械（接続 → 選択 → 試合と同期の確かめ → 切断）が本物のUDPの上で通しで動くかを見ます。
-- 本物の花映塚（DLL）を相手にするときは`--follow`を付けます。試合の長さを自分で決めず、DLLが進めたフレームまでだけを使い、DLLが再戦や選択へ移ったら付いていきます。
-- プロトコルの決まりはここには無く、すべて`src/core`にあります（受けたパケットの振り分けと呼ぶ順は`src/core/src/link.rs`）。ここにあるのは、道具の決め事（時計・送る入力・わざと壊す・記録・いつ終えるか）だけです。
+- `peer_sim`どうしを同じPCのloopbackで接続し、`src/core`のステートマシン（接続 → 選択 → 試合と同期チェック → 切断）が本物のUDPの上で通しで動くかどうかを見ます。
+- 本物の花映塚（DLL）を相手にするときは`--follow`を付けます。試合の長さを自分で決めず、DLLが進めたフレームまでだけを使い、DLLが再戦や選択へ移ったら同じように移ります。
+- プロトコルの決まりはここにはなく、すべて`src/core`にあります（受信したパケットの振り分けと呼ぶ順は`src/core/src/link.rs`）。ここにあるのは、ツールとしての動き（時計・送る入力・わざと起こす乱れ・記録・いつ終えるか）だけです。
 - 接続してよいアドレスは`--scope loopback | lan | internet`で決めます（既定はloopbackだけ）。範囲の外の宛先と受信ソケットは、起動のときに断ります。名前（`localhost`など）も受けません（DNSを引くためです）。
 - `unsafe`はありません。外のパッケージも使っていません（標準ライブラリと`higanr_core`だけです）。
 
@@ -17,15 +17,15 @@
 
 - `src/sim.rs`: 本体です。1msごとに受信を取り出し、1フレームの枠でフレームを進め、`higanr_core::link`（DLLと同じもの）を呼びます。
 - `src/cli.rs`: 起動の引数。
-- `src/fault.rs`: わざと壊す（落とす・遅らせる・重ねる・揺らす・別のバージョンを名乗る）。
+- `src/fault.rs`: 通信をわざと乱します（落とす・遅らせる・重ねる・揺らす・別のバージョンを名乗る）。
 - `src/record.rs`: 記録（フレームごとの列と要約）。回ごとに別の名前で書き、上書きしません。花映塚のフォルダとその下には書きません。
 - `src/menu_plan.rs`: 選択の台本（下の「選択の台本」）。
 - `src/shape.rs`: 本物の花映塚2台の間に挟む、遅延とロスを掛ける中継（`--shape`）。
-- `src/spectate_host.rs`・`src/watch.rs`・`src/spectate_code.rs`: 観戦の配る側・観戦者・観戦用のコードの書き換え。
+- `src/spectate_host.rs`・`src/watch.rs`・`src/spectate_code.rs`: 観戦を配信する側・観戦者・観戦用のコードの書き換え。
 - `src/compare.rs`・`src/compare2.rs`・`src/compare_spectate.rs`・`src/csv_input.rs`: 記録の突き合わせ（`--compare`・`--compare2`・`--compare-spectate`）。
-- `src/stun_fake.rs`: 検査用の偽のSTUN。
+- `src/stun_fake.rs`: テスト用の偽のSTUN。
 - `src/keys.rs`: 使い捨ての鍵の種の用意。
-- `tests/`: 組み上がりの検査です。実時間の待ちを使うものは`#[ignore]`にしてあり、`cargo test -p peer_sim --test loopback -- --ignored`で走らせます。
+- `tests/`: 2つ以上の`peer_sim`を接続する結合テストです。実時間の待ちを使うものは`#[ignore]`にしてあり、`cargo test -p peer_sim --test loopback -- --ignored`で走らせます。
 
 ## 2つで接続してみる
 
@@ -50,7 +50,7 @@ peer_sim --bind 127.0.0.1:47002 --peer 127.0.0.1:47001 --name B --seed 6 --frame
 - `--drop`・`--delay`・`--delay-max`・`--dup`: パケットごとに、落とす・遅らせる・重ねる割合（%）。4msごとの送り直しの一番早いコピーで打ち消されるので、遅れを模すなら上の2つを使います。
 - `--fps N`: 1フレームの枠をN fpsにします。
 
-`--one-way-ms`か`--fps`を既定から変えた走行は、要約に「検査用」の行が出ます。
+`--one-way-ms`か`--fps`を既定から変えた走行は、要約に「検査用」の行が出ます（ふつうの条件の記録と見分けるためです）。
 
 ## 遅延とロスを揺らす中継（`--shape`）
 
@@ -64,16 +64,16 @@ peer_sim --shape --a 127.0.0.1:47001 --b 127.0.0.1:47002 --via-a 127.0.0.1:47011
 
 - `--a`・`--b`は2台の受信ソケット、`--via-a`・`--via-b`は中継のポートです（Aの`peer`に`--via-a`、Bの`peer`に`--via-b`を書きます）。4つともloopbackのアドレスです。
 - 回線を模す引数は、そのまま書くと両方向に、先頭に`--a2b-`・`--b2a-`を付けるとその向きだけに掛かります（例: `--a2b-one-way-ms 60 --b2a-drop 5`）。
-- 10秒ごとと終わりに、向きごとの数（受けた・落とした・遅らせた・重ねた・出した・送り元違いで捨てた）を1行出します。
+- 10秒ごとと終わりに、向きごとの数（受けた・落とした・遅らせた・重ねた・出した・送り元違いで捨てた など）を1行出します。
 
 ## rollback方式（`--mode rollback`）
 
 どちらかがrollbackを望めば、rollback方式で試合をします。delay方式で試合をするのは2人とも`--mode delay`のときだけです。
 決まりは`higanr_core`の`handshake.rs`・`link.rs`・`rollback.rs`にあり、ここは呼ぶだけです。
 
-- `--rb-delay N`（0〜9）: 入力の遅れD。ホストの値を使います。`peer_sim`は試合の途中でDを変えません。途中でDを変える経路は、DLLどうしの対戦か、`src/core/tests/rollback_sim.rs`の模型で確かめます。
+- `--rb-delay N`（0〜9）: 入力の遅れD。ホストの値を使います。`peer_sim`は試合の途中でDを変えません。途中でDを変える経路は、DLLどうしの対戦か、`src/core/tests/rollback_sim.rs`のモデルで検証します。
 - `--rb-ahead N`（1〜16）: 予測の上限。`--rb-sync on|off`: 先に進んでいる側が待って揃える時刻合わせ。
-- ゲームが無いので、`peer_sim`は状態を持たず、記録・観戦・同期の確かめには確定した行だけを使います。
+- ゲームがないので、`peer_sim`は状態を持たず、記録・観戦・同期チェックには確定した行だけを使います。
 
 ```
 peer_sim --shape --a 127.0.0.1:47101 --b 127.0.0.1:47102 --via-a 127.0.0.1:47111 --via-b 127.0.0.1:47112 --one-way-ms 20 --jitter-ms 30 --drop 2
@@ -93,7 +93,7 @@ peer_sim --bind 127.0.0.1:47302 --peer 127.0.0.1:47301 --nonce 100 --frames 200
 peer_sim --compare-spectate logs/<観戦者の…_watch_frames.csv> logs/<ホストの記録> logs/<観戦者の…_watch_events.csv>
 ```
 
-- ホストは起動のときに観戦用の接続コードを1行出します（ホストになったときだけ流します）。
+- ホストは起動のときに観戦用の接続コードを1行出します（ホストになったときだけ配信します）。
 - 観戦用のコードと対戦用のコードは取り違えられません（逆に渡すと断ります）。
 - `--rewrite-spectate-code IN OUT --candidate ADDR`は、観戦用のコードの候補のアドレスを書き換えます。本物の観戦者（DLL）を`--shape`の中継越しに接続するときに使います。
 
@@ -101,8 +101,8 @@ peer_sim --compare-spectate logs/<観戦者の…_watch_frames.csv> logs/<ホス
 
 - `--wait-sec N`: 接続の手順が時間切れになっても、起動からN秒までは作り直して待ちます（相手の花映塚の起動が遅いとき）。
 - `--max-sec N`: 打ち切ります。接続していれば、相手へ終了の合図を1通出してから終えます。
-- `--proto-ver N`: 別のバージョンのHiganRToolを名乗ります。バージョンの違う相手を接続の前に断る経路を、loopbackで確かめられます。
-- `--stun-fake ADDR`: 検査用の偽のSTUNを立てて待ちます。外のSTUNサーバーへは何も送りません。
+- `--proto-ver N`: 別のバージョンのHiganRToolを名乗ります。バージョンの違う相手を接続の前に断る経路を、loopbackで検証できます。
+- `--stun-fake ADDR`: テスト用の偽のSTUNサーバーになって待ちます。外のSTUNサーバーへは何も送りません。
 
 ## 選択の台本（`--menu <ファイル>`）
 

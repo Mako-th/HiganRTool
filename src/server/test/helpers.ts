@@ -122,13 +122,13 @@ export async function connect(room: string, ip?: string, cid?: string, ticket?: 
 }
 
 let buildSeq = 0;
-/** 呼ぶたびに別のビルド番号を返す。待ち列はビルド番号ごとに別なのでほかの検査の人とペアにならない。 */
+/** 呼ぶたびに別のビルドの識別を返す。待ち列はビルドの識別ごとに別なのでほかの検査の人とペアにならない。 */
 export function freshBuild(): number {
   buildSeq += 1;
   return 1_000_000 + parseInt(fileTag, 16) * 1000 + buildSeq;
 }
 
-/** ランダム対戦の待ち列へ接続する（パス`/v0/random/<ビルド番号>`）。 */
+/** ランダムマッチの待ち列へ接続する（パス`/v0/random/<ビルドの識別>`）。 */
 export async function connectRandom(build: number, ip?: string, cid?: string): Promise<Client> {
   const query = cid === undefined ? "" : `?cid=${cid}`;
   const res = await rawConnect(`/v0/random/${build}${query}`, { ip });
@@ -138,7 +138,7 @@ export async function connectRandom(build: number, ip?: string, cid?: string): P
   return new Client(res.webSocket);
 }
 
-/** 進行中のランダム対戦の一覧へ接続する。post = 載せる接続、view = 見る接続。 */
+/** 進行中のランダムマッチの一覧へ接続する。post = 載せる接続、view = 見る接続。 */
 export async function connectWatch(build: number, kind: "post" | "view", ip?: string): Promise<Client> {
   const res = await rawConnect(`/v0/watch/${build}/${kind}`, { ip });
   if (res.status !== 101 || res.webSocket === null) {
@@ -147,7 +147,7 @@ export async function connectWatch(build: number, kind: "post" | "view", ip?: st
   return new Client(res.webSocket);
 }
 
-/** ルーム名ごとの一覧へ接続する（パス`/v0/lobby/<ビルド番号>/<ルーム名>`。ルーム名は符号化して載せる）。 */
+/** ルーム名ごとの一覧へ接続する（パス`/v0/lobby/<ビルドの識別>/<ルーム名>`。ルーム名は符号化して載せる）。 */
 export async function connectLobby(build: number, name: string, ip?: string): Promise<Client> {
   const res = await rawConnect(`/v0/lobby/${build}/${encodeURIComponent(name)}`, { ip });
   if (res.status !== 101 || res.webSocket === null) {
@@ -156,7 +156,7 @@ export async function connectLobby(build: number, name: string, ip?: string): Pr
   return new Client(res.webSocket);
 }
 
-/** ルーム名ごとの一覧のDurable Object。名前は入口（index.ts）と同じ`b<ビルド番号>:<正規化したルーム名>`。 */
+/** ルーム名ごとの一覧のDurable Object。名前は入口（index.ts）と同じ`b<ビルドの識別>:<正規化したルーム名>`。 */
 export function lobbyStub(build: number, name: string): DurableObjectStub {
   const key = normalizeRoomName(name);
   if (key === null) throw new Error(`部屋名の決まりの外: ${JSON.stringify(name)}`);

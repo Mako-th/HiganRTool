@@ -197,7 +197,7 @@ pub(crate) struct GameWatcher {
     last_requeue: Option<Instant>,
     /// 今の相手とランダムマッチで会ったかどうか。ホストなら進行中のランダムマッチの一覧に載せる（`start_casting`）。
     random_met: bool,
-    /// 待ち列と一覧の接続に使うビルド番号。製品では`update::wire_build()`。検査だけが替える。
+    /// 待ち列と一覧の接続に使うビルドの識別。製品では`update::wire_build()`。検査だけが替える。
     build: u32,
     /// LANで相手のコードを読み始めた時刻。`LAN_LINK_LIMIT`をここから数える。
     lan_started: Option<Instant>,
@@ -5572,7 +5572,7 @@ mod tests {
         assert_eq!(
             paths.iter().filter(|p| *p == "/v0/random/7").count(),
             2,
-            "待ち列のパスにビルド番号: {paths:?}"
+            "待ち列のパスにビルドの識別: {paths:?}"
         );
     }
 
@@ -5591,14 +5591,14 @@ mod tests {
         pump(&mut [&mut a, &mut b], 1, |_| true);
         assert!(
             lock_assigned(&srv).is_empty(),
-            "ビルド番号が違うのに組にした"
+            "ビルドの識別が違うのに組にした"
         );
         assert_eq!(state_of(&a), CodeState::RoomWaiting);
         assert_eq!(state_of(&b), CodeState::RoomWaiting);
         let paths = srv.seen.paths.lock().unwrap().clone();
         assert!(paths.contains(&"/v0/random/7".to_owned()), "{paths:?}");
         assert!(paths.contains(&"/v0/random/8".to_owned()), "{paths:?}");
-        // 同じビルド番号の人が来ればその人とペアになる。
+        // 同じビルドの識別の人が来ればその人とペアになる。
         let mut c = random_side("carol", 41_155, 0x00F0, &base, 7);
         pick_random(&mut c);
         pump(&mut [&mut a, &mut b, &mut c], 5, |x| {

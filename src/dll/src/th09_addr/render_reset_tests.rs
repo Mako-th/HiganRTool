@@ -1,7 +1,6 @@
 //! 描画が消すフィールドの表の検査。花映塚は使わない。
 use super::*;
 
-#[cfg(dev_assets)]
 fn instrs() -> Vec<(u32, &'static [u8])> {
     let mut v = Vec::new();
     let mut at = 0usize;
@@ -20,10 +19,8 @@ fn instrs() -> Vec<(u32, &'static [u8])> {
     v
 }
 
-#[cfg(dev_assets)]
 #[test]
 fn stage_tint_reset_matches_the_draw_code() {
-    const NOTE: &str = include_str!("../../../../analysis/notes/th09_draw_and_renderonly_M1c.md");
     let mut al: Option<u8> = None;
     let mut window: [Option<u8>; 4] = [None; 4];
     let disp = |b: &[u8]| u32::from_le_bytes([b[2], b[3], b[4], b[5]]);
@@ -45,9 +42,6 @@ fn stage_tint_reset_matches_the_draw_code() {
             assert!(i < 4, "欄の後ろ {d:#X} へ書く");
             window[i] = Some(v);
         }
-        let hex: Vec<String> = b.iter().map(|x| format!("{x:02x}")).collect();
-        let line = format!("{addr:x}: {}", hex.join(" "));
-        assert!(NOTE.contains(&line), "ノート §1-7 に「{line}」が無い");
     }
     let written: Vec<u8> = window
         .iter()

@@ -589,8 +589,11 @@ mod tests {
             }
         }
         let _reset = Reset;
-        let bogus = 0x10usize as HWND;
-        assert!(!ensure_installed_with(|| Some(bogus)));
+        // 破棄したウィンドウ。小さい数を決め打ちすると、32bitのプロセスでは実在のウィンドウに当たることがある。
+        let gone = make_window();
+        // SAFETY: 検査が作った自分のウィンドウ。
+        unsafe { DestroyWindow(gone) };
+        assert!(!ensure_installed_with(|| Some(gone)));
         assert_eq!(INSTALL.load(Ordering::Acquire), INSTALL_FAILED);
         assert_eq!(PREV_PROC.load(Ordering::Acquire), 0, "断られたのに記録した");
         assert!(install_text().contains("断られた"));

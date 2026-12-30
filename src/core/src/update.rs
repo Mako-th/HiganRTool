@@ -31,7 +31,7 @@ pub const FILES_PATH: &str = "/update/files/";
 pub const UPDATE_PUBLIC_KEY_HEX: &str =
     "5e817e7227e26e6514b4a3a1e0e9d8ff85af5a357a617083a015fee4609623b2";
 /// 検査用の公開鍵。秘密の鍵の種（`test_key::SEED`）が公開されているのでこれを載せたexeには誰でも更新を署名できる。
-/// `UPDATE_PUBLIC_KEY_HEX`がこれと同じなら`tools/make_dist.py`は配布用のビルドを止める。
+/// `UPDATE_PUBLIC_KEY_HEX`がこれと同じなら配布用のビルドを止める。
 pub const TEST_PUBLIC_KEY_HEX: &str =
     "02937f57dd46ff2563d4ecedad0546da0ec561ad38c3d316ab016de447d74fb4";
 
@@ -72,7 +72,7 @@ pub const SELF_EXE: &str = "HiganRTool.exe";
 /// 名前の長さの上限（文字）。名前の規則はサーバーの`isUpdatableFileName`（`src/server/src/update.ts`）とそろえる。
 pub const MAX_NAME_LEN: usize = 64;
 /// 更新で置き換えない名前。利用者のファイル・ツールが自分で作るもの・ゲームのexe。大文字と小文字は区別しない。
-/// `manifest.txt`と`manifest.unsigned.txt`は配布する側が使う目録の名前（`tools/make_dist.py`の`MANIFEST_ASSET`と`UNSIGNED_MANIFEST`）。
+/// `manifest.txt`と`manifest.unsigned.txt`は配布する側が使う目録の名前（署名した後と前）。
 const RESERVED_NAMES: [&str; 8] = [
     "HiganRTool.ini",
     "game_path.txt",
@@ -137,7 +137,7 @@ pub fn new_name(name: &str) -> String {
 // ---- ビルド番号 ----
 
 /// このビルドの番号。目録の`version`と同じ数で新しいビルドほど大きい。
-/// 配布用: 2026-01-01 00:00 UTCからの経過分。`tools/make_dist.py`が環境変数`HIGANR_BUILD_NUMBER`で渡す
+/// 配布用: 2026-01-01 00:00 UTCからの経過分。環境変数`HIGANR_BUILD_NUMBER`で渡す
 /// 開発用: 0（環境変数がないか読めない）。更新を確認しない
 pub const BUILD_NUMBER: u32 = parse_build_number(option_env!("HIGANR_BUILD_NUMBER"));
 
@@ -946,7 +946,7 @@ mod tests {
         );
     }
 
-    /// サーバー（`src/server/test/update.test.ts`の`ACCEPT` / `REJECT`）と同じ表。`tools/make_dist.py`が2つの一致を見る。
+    /// サーバー（`src/server/test/update.test.ts`の`ACCEPT` / `REJECT`）と同じ表。配布用のzipを作るときに2つを比べ、違えば止める。
     const NAME_RULE_ACCEPT: [&str; 18] = [
         "HiganRTool.exe",
         "HiganRTool.dll",
@@ -1182,10 +1182,10 @@ mod tests {
     }
 
     #[test]
-    fn the_body_made_by_make_dist_is_read() {
+    fn the_body_made_for_distribution_is_read() {
         let text =
             include_str!("../../../tests/fixtures/update/manifest_body.txt").replace("\r\n", "\n");
-        let m = parse_body(&text).expect("make_dist の本文が読める");
+        let m = parse_body(&text).expect("配布用の目録の本文が読める");
         assert_eq!(m.version, 399_360);
         assert_eq!(m.display, "20261008-abcdef0");
         assert_eq!(m.files.len(), 3);

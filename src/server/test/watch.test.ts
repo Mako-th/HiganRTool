@@ -1,4 +1,4 @@
-// 進行中のランダム対戦の一覧の検査。入口（index.tsの /v0/watch/<ビルド番号>/postとview）から一覧（watch_list.ts）までを、ローカルのworkerdの上で本物のWebSocketを使って通す。
+// 進行中のランダムマッチの一覧の検査。入口（index.tsの /v0/watch/<ビルドの識別>/postとview）から一覧（watch_list.ts）までを、ローカルのworkerdの上で本物のWebSocketを使って通す。
 import { env } from "cloudflare:workers";
 import { runDurableObjectAlarm, runInDurableObject } from "cloudflare:test";
 import { describe, expect, it } from "vitest";
@@ -328,7 +328,7 @@ describe("数の上限", () => {
     await listed(build, {}, ip);
   });
 
-  it("全体は 100 件まで: 101 件目は list_full。ビルド番号が違う一覧とは数えない", async () => {
+  it("全体は 100 件まで: 101 件目は list_full。ビルドの識別が違う一覧とは数えない", async () => {
     const build = freshBuild();
     const open: Client[] = [];
     for (let i = 0; i < WATCH_MAX_TOTAL; i++) open.push((await listed(build, {}, freshIp())).c);
@@ -409,7 +409,7 @@ describe("見る口", () => {
     expect(await v.next()).toEqual({ t: "list", items: [] });
   });
 
-  it("ビルド番号が違う一覧は混ざらない", async () => {
+  it("ビルドの識別が違う一覧は混ざらない", async () => {
     const x = freshBuild();
     const y = freshBuild();
     const a = await listed(x, { p1: "OnX" });
@@ -502,7 +502,7 @@ describe("期限（載せた人が生きているか）", () => {
 });
 
 describe("入口で断るもの", () => {
-  it("GET 以外は 405・WebSocket でなければ 426・知らない道は 404・ビルド番号が悪ければ 400", async () => {
+  it("GET 以外は 405・WebSocket でなければ 426・知らないパスは 404・ビルドの識別が悪ければ 400", async () => {
     for (const method of ["POST", "PUT", "DELETE"]) {
       const r = await rawConnect("/v0/watch/1/view", { method, upgrade: false });
       expect(r.status, method).toBe(405);
@@ -540,7 +540,7 @@ describe("入口で断るもの", () => {
     for (const c of opened) c.close();
   });
 
-  it("一覧の Durable Object はビルド番号ごと", () => {
+  it("一覧の Durable Object はビルドの識別ごと", () => {
     const build = freshBuild();
     expect(listStub(build).id.equals(listStub(build).id)).toBe(true);
     expect(listStub(build).id.equals(listStub(build + 1).id)).toBe(false);

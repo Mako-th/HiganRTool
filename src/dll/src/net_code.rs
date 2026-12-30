@@ -1608,7 +1608,7 @@ mod tests {
             assert_eq!(say.show, want);
             assert_eq!(say.log, "接続しました");
             for_people(&say.show);
-            // `scripts/runs/m8_4_*.run`の合格条件がこの文字列を読む。変えたら両方を直す。
+            // 実機の検証の合格条件（開発用）がこの文字列を読む。変えたら両方を直す。
             assert_eq!(
                 decided_shape_log(Some((Mode::Rollback, 0))),
                 "対戦の形が決まった: rollback（D 0）"

@@ -61,7 +61,7 @@ pub enum Why {
     WatchOff,
     /// 通信のバージョンが違う。`theirs`は断る側（ホスト）のバージョン。受け取った側から見て相手の値になる。
     OtherVersion { theirs: u8 },
-    /// ビルドが違う。`theirs`は断る側のビルド番号。
+    /// ビルドが違う。`theirs`は断る側のビルドの識別。
     OtherBuild { theirs: u32 },
 }
 
@@ -90,7 +90,7 @@ impl Why {
     }
 }
 
-/// 1通の中身。`id`は申し込みの番号、`proto`と`build`は申し込む側の通信のバージョンとビルド番号。
+/// 1通の中身。`id`は申し込みの番号、`proto`と`build`は申し込む側の通信のバージョンとビルドの識別。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Msg<'a> {
     Join { id: u32, proto: u8, build: u32 },
@@ -240,7 +240,7 @@ pub fn decode(bytes: &[u8]) -> Result<Msg<'_>, DecodeError> {
     }
 }
 
-/// 自分の通信のバージョンとビルド番号。
+/// 自分の通信のバージョンとビルドの識別。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Ver {
     pub proto: u8,

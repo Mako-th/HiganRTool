@@ -188,7 +188,7 @@ pub enum FailReason {
     /// 相手のプロトコルのバージョン（`theirs`）が違う。作り直しても同じ結果なので作り直さない。
     /// `link.rs`がタグの合ったパケットの`wire::DecodeError::BadVersion`を見て`Handshake::refuse_version`で設定する。
     OtherVersion { theirs: u8 },
-    /// 相手のビルド番号（`theirs`）が自分と違う。作り直さない。
+    /// 相手のビルドの識別（`theirs`）が自分と違う。作り直さない。
     /// プロトコルのバージョンが同じでも配布したzipが違う相手とは接続しない。0は開発用のビルドの番号。0どうしは接続できる。
     OtherBuild { theirs: u32 },
 }
@@ -325,7 +325,7 @@ struct Settings {
     /// 自分の使い捨ての鍵の公開鍵。接続のセッションが`Link::new`で設定する。
     /// 0のままだと相手が鍵を作れず、暗号化したパケットを交わせない。0のままなのはセッションを通さない検査だけ。
     public: [u8; PUBLIC_LEN],
-    /// 自分のビルド番号（既定は`update::wire_build()`）。
+    /// 自分のビルドの識別（既定は`update::wire_build()`）。
     build: u32,
     /// ホストの決め方の設定。NoneならPROBEを交わさず、取りまとめ役がそのままホストになる。
     host_pick: Option<host_pick::Setup>,
@@ -486,7 +486,7 @@ impl Handshake {
         self.settings.public = public;
     }
 
-    /// 自分のビルド番号を設定する（検査用）。HELLOを送る前だけ効く。
+    /// 自分のビルドの識別を設定する（検査用）。HELLOを送る前だけ効く。
     pub fn set_build(&mut self, build: u32) {
         if self.role.is_some() || self.hello_sent.is_some() {
             return;
@@ -807,7 +807,7 @@ impl Handshake {
     fn on_hello(&mut self, h: &Hello, now: u32) -> Option<Message> {
         let mine = self.cfg.role_nonce;
         if h.build != self.settings.build {
-            // ビルド番号が違う。HELLOのタグは合っているので秘密の乱数を知る相手が別のビルドで動いている。バージョン違いと同じく接続前なら手順をやめる。
+            // ビルドの識別が違う。HELLOのタグは合っているので、相手は秘密の乱数を知っていてビルドだけが違う。バージョン違いと同じく接続前なら手順をやめる。
             // 返答はしない。相手も自分のHELLOを受けて同じ理由でやめる。HELLOをまだ1通も送っていなければ`poll_send`が1通だけ送る。
             if self.state == State::Connecting {
                 self.state = State::Failed(FailReason::OtherBuild { theirs: h.build });

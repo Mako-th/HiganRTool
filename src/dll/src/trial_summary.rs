@@ -157,7 +157,7 @@ pub enum Refusal {
     OtherVersion {
         theirs: u8,
     },
-    /// 相手のコードのビルド番号が自分（`update::wire_build()`）と違う。`theirs`は相手の値。
+    /// 相手の接続コードに入っているビルドの識別が自分（`update::wire_build()`）と違う。`theirs`は相手の値。
     OtherBuild {
         theirs: u32,
     },

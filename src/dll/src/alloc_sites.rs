@@ -121,13 +121,8 @@ pub fn wait_game_thread_id(wait_ms: u64) -> Option<u32> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    #[cfg(dev_assets)]
-    use crate::sites::hex_bytes;
     use crate::sites::{SiteDef, check_table};
     use crate::th09_addr::{ALLOC_SITES, FORBIDDEN, SITES};
-
-    #[cfg(dev_assets)]
-    const NOTE: &str = include_str!("../../../analysis/notes/th09_rollback_E1.md");
 
     #[test]
     fn alloc_sites_pass_the_table_checks_and_do_not_touch_sites() {
@@ -140,43 +135,6 @@ mod tests {
             assert!(
                 matches!(d.kind, crate::sites::Use::Detour { .. }),
                 "{} が detour の行でない",
-                d.name
-            );
-        }
-    }
-
-    #[cfg(dev_assets)]
-    #[test]
-    fn alloc_sites_appear_in_the_note() {
-        let start = NOTE.find("## 9. ").expect("ノートに §9 が無い");
-        let sec = &NOTE[start..];
-        for d in ALLOC_SITES {
-            let crate::sites::Use::Detour { instr_lens } = d.kind else {
-                panic!("{} が detour の行でない", d.name);
-            };
-            let line = sec
-                .lines()
-                .find(|l| l.starts_with(&format!("| `{}` ", d.name)))
-                .unwrap_or_else(|| panic!("ノート §9 の表に {} の行が無い", d.name));
-            let addr = format!("`0x{:08X}`", d.addr);
-            let hex = format!("`{}`", hex_bytes(d.expected));
-            let lens = format!(
-                "[{}]",
-                instr_lens
-                    .iter()
-                    .map(|l| l.to_string())
-                    .collect::<Vec<_>>()
-                    .join(",")
-            );
-            assert!(
-                line.contains(&addr),
-                "{}: 行に {addr} が無い: {line}",
-                d.name
-            );
-            assert!(line.contains(&hex), "{}: 行に {hex} が無い: {line}", d.name);
-            assert!(
-                line.contains(&lens),
-                "{}: 行に {lens} が無い: {line}",
                 d.name
             );
         }

@@ -1,6 +1,6 @@
 {
-  // 編集器の型の手がかり用。検査と wrangler は esbuild で型を剥がして走らせるので、ここは建て方に効かない。
-  // 型の定義は `npm run types`（wrangler types）が worker-configuration.d.ts に書く（生成物。git に入れない）。
+  // エディターの型チェック用。テストとwranglerはesbuildで型を取り除いて実行するので、ここの設定はビルドに影響しない。
+  // 型の定義は`npm run types`（wrangler types）がworker-configuration.d.tsに書く（gitには入れない）。
   "compilerOptions": {
     "target": "es2024",
     "module": "es2022",
@@ -10,9 +10,9 @@
     "noEmit": true,
     "skipLibCheck": true,
     "isolatedModules": true,
-    // 検査が共通の見本（tests/fixtures/room/*.json）を import で読むため。
+    // テストが共通の見本（tests/fixtures/room/*.json）をimportで読むため。
     "resolveJsonModule": true,
-    "types": ["@cloudflare/vitest-pool-workers/types"]
+    "types": ["@cloudflare/vitest-plugin/types"]
   },
   "include": ["worker-configuration.d.ts", "src/**/*.ts", "test/**/*.ts"]
 }

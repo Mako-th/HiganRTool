@@ -2,24 +2,11 @@
 
 use super::*;
 
-const NOTE: &str = include_str!("../../../../analysis/notes/th09_replay_save_M5b.md");
-
 #[test]
-fn menu_save_rows_match_the_note_and_the_exe_shape() {
+fn menu_save_rows_match_the_exe_shape() {
     assert_eq!(MENU_SAVE_SITES.len(), 4);
     let mut calls = 0;
     for d in MENU_SAVE_SITES {
-        let hex = d
-            .expected
-            .iter()
-            .map(|b| format!("{b:02X}"))
-            .collect::<Vec<_>>()
-            .join(" ");
-        let want = format!("| {} | `0x{:08X}` | `{hex}` |", d.name, d.addr);
-        assert!(
-            NOTE.lines().any(|l| l.starts_with(&want)),
-            "ノート §12 に {want} の行が無い"
-        );
         if let Use::CallRel32 { original_target } = d.kind {
             calls += 1;
             let bytes: [u8; 5] = d.expected.try_into().expect("E8 rel32 の 5 バイト");
@@ -50,13 +37,4 @@ fn menu_save_rows_match_the_note_and_the_exe_shape() {
         lp.expected[6],
     ]);
     assert_eq!(disp.wrapping_neg(), SAVE_EST_FLAGS_EBP);
-    // パスの書式の文字列のアドレスと、読み取る側が受け付ける2つの形。
-    for w in [
-        "0x0048FA84",
-        "0x0048FA68",
-        "replay/th9_%.2d.rpy",
-        "./replay/th9_udn%.3d.rpy",
-    ] {
-        assert!(NOTE.contains(w), "ノートに {w} が無い");
-    }
 }

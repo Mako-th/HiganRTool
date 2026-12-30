@@ -1,10 +1,8 @@
-//! 起動の計測の守りの表の検査（花映塚は使わない）。転記ミスは解析のノートの本文（`include_str!`）と突き合わせて見つける。
+//! 起動時の計測で落ちるのを防ぐ差し替えの表（`CALIB_GUARD_SITES`）の検査（花映塚は使わない）。
 use super::*;
 
-const NOTE: &str = include_str!("../../../../analysis/notes/th09_calib_guard.md");
-
 #[test]
-fn calib_guard_row_appears_in_the_note() {
+fn calib_guard_row_has_the_expected_instructions() {
     let s = &CALIB_GUARD_SITES[0];
     assert_eq!(s.expected.len(), 14);
     let lens = match s.kind {
@@ -17,24 +15,8 @@ fn calib_guard_row_appears_in_the_note() {
         lens.iter().map(|&n| usize::from(n)).sum::<usize>(),
         s.expected.len()
     );
-    let mut at = 0usize;
-    for &n in lens {
-        let b = &s.expected[at..at + usize::from(n)];
-        let hex: Vec<String> = b.iter().map(|x| format!("{x:02x}")).collect();
-        let line = format!("{:x}: {}", s.addr + at as u32, hex.join(" "));
-        assert!(NOTE.contains(&line), "ノート §2 に「{line}」が無い");
-        at += usize::from(n);
-    }
     // 次の命令は0x42F1E7（nopの次）。
     assert_eq!(s.addr + CALIB_GUARD_LEN as u32, 0x0042_F1E7);
-    for needle in ["0x42F2A8", "0x42F1E7", "0x4B3108", "call *0x88(%ecx)"] {
-        assert!(NOTE.contains(needle), "ノートに {needle} が無い");
-    }
-    assert!(
-        NOTE.contains(&format!("`+0x{:02X}`", D3D8_BEGINSCENE_SLOT))
-            && NOTE.contains(&format!("`+0x{:02X}`", D3D8_TESTCOOP_SLOT)),
-        "ノートに vtable のスロットが無い"
-    );
     assert_eq!(s.name, CALIB_GUARD_SITE);
     // 先頭の5バイトは`mov 0x4b3108,%eax`（デバイスのポインタが入っているアドレス。別の表の定数と同じ値）。
     assert_eq!(&s.expected[..1], &[0xA1]);

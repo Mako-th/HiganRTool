@@ -1,6 +1,6 @@
 [package]
 name = "higanrtool_loader"
-description = "起動用の exe。build.bat が build/bin/HiganRTool.exe へ写す"
+description = "起動用のexe。build.batがbuild/bin/HiganRTool.exeへコピーする"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -15,37 +15,36 @@ name = "higanrtool_loader"
 path = "src/main.rs"
 
 [features]
-# 配布のビルドだけが開ける（tools/make_dist.py の配布用ビルド）。起動の前に更新を確かめる（src/update.rs）。開発用のビルド
-# （build.bat）・実機の回・自己検査は開けないので、ネットには出ない。
+# 配布用のビルドだけが有効にする。起動の前に更新をチェックする（src/update.rs）。
+# 開発用のビルド（build.bat）と自己検査では有効にしないのでネットに接続しない。
 dist = []
 
 [dependencies]
 higanr_core = { path = "../core" }
-# WinHTTP で GET を 1 本する（更新の目録とファイル。dll も同じものを使う。自作）。
+# WinHTTPのGETを1回行う（更新の目録とファイルの取得。dllも使う。自作）。
 higanr_http_win = { path = "../http_win" }
-# アドレスを含むモジュールの名前を引く（例外の記録。dll も同じものを使う。自作）。
+# アドレスを含むモジュールの名前を調べる（例外の記録。dllも使う。自作）。
 higanr_module_at = { path = "../module_at" }
-# std の ProcessPrng（bcryptprimitives.dll）の遅延読み込みが失敗したときの代わり（古い Wine 向け。自作）。build.rs が /DELAYLOAD を渡す。
+# stdのProcessPrng（bcryptprimitives.dll）の遅延読み込みが失敗したときの代わり（古いWine向け。自作）。build.rsが/DELAYLOADを渡す。
 higanr_prng_shim = { path = "../prng_shim" }
 
-# Win32 の宣言だけのパッケージ（MIT / Apache-2.0）。
-# features は使う関数の置き場所だけに絞る（ビルドの時間を増やさないため）:
+# Win32の宣言だけ（MIT OR Apache-2.0）。ビルドの時間を増やさないように使う関数の分だけ有効にする。
 #   Foundation            CloseHandle / GetLastError / HANDLE / WAIT_*
 #   Security              CreateProcessW・CreateRemoteThread の引数の型（SECURITY_ATTRIBUTES）
 #   System_Threading      CreateProcessW / CreateRemoteThread / WaitForSingleObject /
 #                         GetExitCodeThread / ResumeThread / TerminateProcess
 #   System_Memory         VirtualAllocEx / VirtualFreeEx
 #   System_Diagnostics_Debug  WriteProcessMemory / SetErrorMode（自己検査だけ）
-#   System_Diagnostics_ToolHelp  CreateToolhelp32Snapshot / Process32FirstW / Process32NextW（同じ th09.exe が動いていないかの確認。`single`）
-#   System_LibraryLoaderGetModuleHandleW / GetProcAddress（LoadLibraryW のアドレス）
-#   System_DataExchange   OpenClipboard / EmptyClipboard / SetClipboardData / CloseClipboard（接続コードの窓が
-#                         自分のコードをクリップボードへ写す。`code_relay`。GlobalAlloc などは System_Memory）
-#   System_Console        GetConsoleProcessList（断ったときに、ショートカットから開いた窓だけを Enter まで残す。`hold`）
-#   System_Com            CoInitializeEx / CoCreateInstance / CoTaskMemFree（花映塚のフォルダを選ぶ標準の窓。`folder_dialog`）
+#   System_Diagnostics_ToolHelp  CreateToolhelp32Snapshot / Process32FirstW / Process32NextW（同じth09.exeが動いていないかのチェック。`single`）
+#   System_LibraryLoader  GetModuleHandleW / GetProcAddress（LoadLibraryWのアドレス）
+#   System_DataExchange   OpenClipboard / EmptyClipboard / SetClipboardData / CloseClipboard（接続コードのウィンドウが
+#                         自分のコードをクリップボードへコピーする。`code_relay`。GlobalAllocなどはSystem_Memory）
+#   System_Console        GetConsoleProcessList（起動を断ったときにショートカットから開いたウィンドウだけをEnterまで残す。`hold`）
+#   System_Com            CoInitializeEx / CoCreateInstance / CoTaskMemFree（花映塚のフォルダを選ぶ標準のウィンドウ。`folder_dialog`）
 #   UI_Shell              SHCreateItemFromParsingName / FOS_PICKFOLDERS / SIGDN_FILESYSPATH（同上）
-#   UI_WindowsAndMessaging  MessageBoxW（選び直しの理由の窓。同上。更新を尋ねる「はい / いいえ」の窓も）
+#   UI_WindowsAndMessaging  MessageBoxW（フォルダを選び直す理由と、更新の「はい / いいえ」のウィンドウ）
 #   Globalization         GetUserDefaultUILanguage（画面の言語の既定。`real::user_ui_langid`）
-#   System_SystemInformation  GetLocalTime（段階ログの時刻と日ごとのファイル名。`real::local_stamp`）
+#   System_SystemInformation  GetLocalTime（ローダーのログの時刻と日ごとのファイル名。`real::local_stamp`）
 #   System_Kernel         EXCEPTION_POINTERS / EXCEPTION_RECORD / CONTEXT（未処理例外のフィルターが例外の場所を読む。`real`）
 [dependencies.windows-sys]
 version = "0.61"
@@ -68,11 +67,11 @@ features = [
 ]
 
 [build-dependencies]
-# 配る exe のバージョン情報（.res）を作る。build.rs だけが使い、成果物には入らない（自作）。
+# 配布するexeのバージョン情報（.res）を作る。build.rsだけが使い、成果物には入らない（自作）。
 higanr_build_res = { path = "../build_res" }
-# build.rs が /DELAYLOAD: に渡す DLL の名前（`PRNG_DLL`）を読む。成果物には入らない。
+# build.rsが/DELAYLOAD:に渡すDLLの名前（`PRNG_DLL`）を読む。成果物には入らない。
 higanr_prng_shim = { path = "../prng_shim" }
 
 [dev-dependencies]
-# 検査だけ: 更新の目録に検査用の鍵で署名する（配る exe には入らない）。
+# テストだけ: 更新の目録にテスト用の鍵で署名する（配布するexeには入らない）。
 higanr_core = { path = "../core", features = ["test_key"] }
