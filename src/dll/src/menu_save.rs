@@ -1,59 +1,50 @@
-//! ゲームのメニューから保存したリプレイへ印を足す判断（pure。unsafe無し）。
+//! プレイヤーがゲームのメニューから保存したリプレイに、HiganRToolの印を足す。
+//! 1. ゲームのスレッド: 保存関数が戻った後にパス・保存を始めた時刻・`game_mode`を`SaveSignal::record`で書く。ファイルには触らない
+//! 2. 印を足すスレッド: `SaveSignal::take`で受け取り、`handle`がファイルの末尾に印を1つ足す
 //!
-//! ゲームのスレッドは保存関数が戻った後に`SaveSignal::record`でパス・始めの時刻・`game_mode`を書くだけ。ファイルには触らない。
-//! 別のスレッドが`SaveSignal::take`で拾う。
-//! `handle`がパスの形・作業フォルダ・更新時刻・既存の印をチェックしてから、そのファイルの末尾に1つだけ足す（`MarkIo`の向こうが本物のファイル。`menu_save_win.rs`）。
+//! 関係のないファイルに書かないよう`handle`はパスの形・作業フォルダ・更新時刻・既にある印を調べてから足す。
+//! 本物のファイルを開くのは`MarkIo`の先（`menu_save_win.rs`）。
 #![forbid(unsafe_code)]
-
-use core::sync::atomic::{AtomicU8, AtomicU32, AtomicU64, Ordering, fence};
 
 use higanr_core::replay::{self, AppendError, MarkRead, MenuMark};
 use higanr_core::replay_menu_path::{parse_save_path, written_since};
 
 use crate::replay_save::STAGES;
+use crate::seq_box::{Read, SeqBox, load_words, pack_bytes, unpack_bytes};
 
-/// 保存の通知に載せるパスの長さの上限（ゲームが`CreateFileA`に渡す相対パスは`MAX_PATH`未満）。
+/// 通知に入れるパスの長さの上限。ゲームが`CreateFileA`に渡す相対パスは`MAX_PATH`未満。
 pub const PATH_MAX: usize = 259;
-/// 印を足すスレッドが保存の通知を見に行く間隔（ミリ秒）。
+/// 印を足すスレッドが通知を見に行く間隔（ms）。
 pub const STEP_MS: u64 = 200;
 /// 本ログの各行の頭。
 pub const LOG_LABEL: &str = "メニュー保存";
 
-/// 保存の通知の中で「チャンクが読めなかった」を表す値（チャンクの合計は 10面 × `CHAIN_LIMIT` までなのでこれには届かない）。
+/// 通知の中で「チャンクが読めなかった」を表す値。チャンクの合計は10面 × `CHAIN_LIMIT`までなのでこの値にはならない。
 const CHUNKS_UNREAD: u32 = u32::MAX;
 
-/// ゲームのスレッド（書き手1人）から印を足すスレッド（読み手1人）への通知。
-/// `seq`が偶数のときだけ中身が確定していて、書いている間は奇数になる。
-/// 読み手は前後で`seq`が同じことをチェックし、書き換えの途中を読んだら捨てる。
-/// ロックも確保も無い。
-pub struct SaveSignal {
-    seq: AtomicU32,
-    len: AtomicU32,
-    started_ms: AtomicU64,
-    game_mode: AtomicU32,
-    leftover_stages: AtomicU32,
-    real_stages: AtomicU32,
-    placed: AtomicU32,
-    chunks: AtomicU32,
-    est: AtomicU32,
-    need: AtomicU32,
-    path: [AtomicU8; PATH_MAX],
-}
+/// 通知の先頭に並ぶ数値のワード数（並びは`SaveSignal::record`）。その後ろにパスが入る。
+const SIGNAL_HEAD: usize = 10;
+const SIGNAL_WORDS: usize = SIGNAL_HEAD + PATH_MAX.div_ceil(4);
 
-/// 保存の直し（見積もりの直し）が効いたかを示す値。ゲームのスレッドで数え（確保しない）、本ログの行に添える。
+/// ゲームのスレッド（書き手1本）から印を足すスレッド（読み手1本）への通知。ロックも確保もしない。
+#[derive(Default)]
+pub struct SaveSignal(SeqBox<SIGNAL_WORDS>);
+
+/// 保存関数の見積もりの直しが効いたかどうかを見るための値。ゲームの見積もりの誤りは`replay_save::game_estimate`に書いてある。
+/// ゲームのスレッドで数え（確保しない）、本ログの行に添える。
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct SaveDiag {
-    /// トランポリンが本当の印を書く前にその場所に残っていた10ワードのうち0でない数。素の花映塚はこの場所の0でない面で見積もる。
+    /// 直す前にその場所に残っていた10ワードのうち0でない数。素の花映塚はこの値が0でない面を使った面として見積もる。
     pub leftover_stages: u32,
-    /// 本当の印（ヘッダの10ワード）のうち0でない数。
+    /// 本当に使った面の数（ヘッダの10ワードのうち0でない数）。
     pub real_stages: u32,
-    /// 書いた後に読み戻した10ワードが本当の印と同じかどうか。
+    /// 書いた後に読み戻した10ワードがヘッダの10ワードと同じかどうか。
     pub placed: bool,
-    /// 本当の印が0でない面のチャンクの数の合計（見積もりに入るチャンク）。連鎖が読めない・長すぎるときは`None`（チャンク0個として見積もる）。
+    /// 本当に使った面のチャンクの数の合計。読めないか長すぎるときは`None`で、チャンク0個として見積もる。
     pub chunks: Option<u32>,
-    /// トランポリンが計算した見積もり。
+    /// 正しい印を使ってトランポリンが計算した見積もり（バイト）。
     pub est: u32,
-    /// `replay_save::need_bound`の要る量の上限。
+    /// 必要なバイト数の上限（`replay_save::need_bound`）。
     pub need: u32,
 }
 
@@ -61,13 +52,13 @@ impl SaveDiag {
     /// 本ログの行に添える文。
     pub fn text(&self) -> String {
         format!(
-            "保存の直し: 書く前の 10 語の 0 でない面 {}/{STAGES}・本当の印の 0 でない面 {}/{STAGES}・置いた 10 語は本当の印と{}・{}・見積もり 0x{:X}・要る量の上限 0x{:X}",
+            "保存の直し: 書く前の 10 ワードの 0 でない面 {}/{STAGES}・本当の印の 0 でない面 {}/{STAGES}・置いた 10 ワードは本当の印と{}・{}・見積もり 0x{:X}・要る量の上限 0x{:X}",
             self.leftover_stages,
             self.real_stages,
             if self.placed { "一致" } else { "不一致" },
             match self.chunks {
-                Some(n) => format!("見積もりに入る塊 {n} 個"),
-                None => "塊は読めなかった（塊 0 個として見積もった）".to_string(),
+                Some(n) => format!("見積もりに入るチャンク {n} 個"),
+                None => "チャンクは読めなかった（チャンク 0 個として見積もった）".to_string(),
             },
             self.est,
             self.need,
@@ -75,10 +66,10 @@ impl SaveDiag {
     }
 }
 
-/// 拾った通知の中身。
+/// 受け取った通知の中身。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Taken {
-    /// 保存関数に渡されたパス（ANSI、NULなし）。長すぎたときは空で`too_long`。
+    /// 保存関数に渡されたパス（ANSI。NULなし）。`PATH_MAX`を超えていたら空で、`too_long`が真になる。
     pub path: Vec<u8>,
     pub too_long: bool,
     /// 保存関数を呼ぶ前の時刻（UNIX時刻のミリ秒）。
@@ -89,106 +80,88 @@ pub struct Taken {
 
 impl SaveSignal {
     pub const fn new() -> Self {
-        SaveSignal {
-            seq: AtomicU32::new(0),
-            len: AtomicU32::new(0),
-            started_ms: AtomicU64::new(0),
-            game_mode: AtomicU32::new(0),
-            leftover_stages: AtomicU32::new(0),
-            real_stages: AtomicU32::new(0),
-            placed: AtomicU32::new(0),
-            chunks: AtomicU32::new(0),
-            est: AtomicU32::new(0),
-            need: AtomicU32::new(0),
-            path: [const { AtomicU8::new(0) }; PATH_MAX],
-        }
+        SaveSignal(SeqBox::new())
     }
 
-    /// 通知を書く（書き手はゲームのスレッド1人だけ。確保しない・待たない）。`path`が`PATH_MAX`を超えるときは長さの印だけを書く。
+    /// 通知を書く。書き手はゲームのスレッド1本だけ。確保しない・待たない。`path`が`PATH_MAX`を超えるときは長すぎたことだけを書く。
     pub fn record(&self, path: &[u8], started_ms: u64, game_mode: u32, diag: SaveDiag) {
-        let s = self.seq.load(Ordering::Relaxed);
-        self.seq.store(s.wrapping_add(1) | 1, Ordering::Relaxed);
-        fence(Ordering::Release);
-        let too_long = path.len() > PATH_MAX;
-        let n = if too_long { 0 } else { path.len() };
-        for (slot, b) in self.path.iter().zip(&path[..n]) {
-            slot.store(*b, Ordering::Relaxed);
+        let mut w = [0u32; SIGNAL_WORDS];
+        let (head, body) = w.split_at_mut(SIGNAL_HEAD);
+        let values: [u32; SIGNAL_HEAD] = [
+            // 0 〜 `PATH_MAX`は長さそのもの。`PATH_MAX + 1`は長すぎたことを表す。
+            path.len().min(PATH_MAX + 1) as u32,
+            started_ms as u32,
+            (started_ms >> 32) as u32,
+            game_mode,
+            diag.leftover_stages,
+            diag.real_stages,
+            u32::from(diag.placed),
+            diag.chunks.unwrap_or(CHUNKS_UNREAD),
+            diag.est,
+            diag.need,
+        ];
+        head.copy_from_slice(&values);
+        if path.len() <= PATH_MAX {
+            pack_bytes(body, path);
         }
-        // 長すぎは`PATH_MAX + 1`で表す（0 〜 `PATH_MAX`は長さそのもの）。
-        let len = if too_long { PATH_MAX + 1 } else { n };
-        self.len.store(len as u32, Ordering::Relaxed);
-        self.started_ms.store(started_ms, Ordering::Relaxed);
-        self.game_mode.store(game_mode, Ordering::Relaxed);
-        self.leftover_stages
-            .store(diag.leftover_stages, Ordering::Relaxed);
-        self.real_stages.store(diag.real_stages, Ordering::Relaxed);
-        self.placed.store(u32::from(diag.placed), Ordering::Relaxed);
-        self.chunks
-            .store(diag.chunks.unwrap_or(CHUNKS_UNREAD), Ordering::Relaxed);
-        self.est.store(diag.est, Ordering::Relaxed);
-        self.need.store(diag.need, Ordering::Relaxed);
-        self.seq
-            .store(s.wrapping_add(1).wrapping_add(1) & !1, Ordering::Release);
+        self.0.store(w);
     }
 
-    /// 新しい通知があれば拾う。`last`は前に拾った`seq`（最初は0）。書き換えの途中・読んでいる間の書き換えは`None`（次の周期に拾い直す）。
+    /// 新しい通知があれば受け取る。`last`は前に受け取った通知の番号（最初は0）。
+    /// 書いている途中か、読んでいる間に書き換えられたら`None`を返す。次の周期に受け取り直す。
     pub fn take(&self, last: &mut u32) -> Option<Taken> {
-        let s1 = self.seq.load(Ordering::Acquire);
-        if s1 == *last || s1 & 1 == 1 {
+        let Read::New(version, w) = self.0.read_with(*last, load_words) else {
             return None;
-        }
-        let len = self.len.load(Ordering::Relaxed) as usize;
-        let too_long = len > PATH_MAX;
-        let n = if too_long { 0 } else { len };
-        let path: Vec<u8> = self.path[..n]
-            .iter()
-            .map(|b| b.load(Ordering::Relaxed))
-            .collect();
-        let started_ms = self.started_ms.load(Ordering::Relaxed);
-        let game_mode = self.game_mode.load(Ordering::Relaxed);
-        let diag = SaveDiag {
-            leftover_stages: self.leftover_stages.load(Ordering::Relaxed),
-            real_stages: self.real_stages.load(Ordering::Relaxed),
-            placed: self.placed.load(Ordering::Relaxed) != 0,
-            chunks: Some(self.chunks.load(Ordering::Relaxed)).filter(|&n| n != CHUNKS_UNREAD),
-            est: self.est.load(Ordering::Relaxed),
-            need: self.need.load(Ordering::Relaxed),
         };
-        fence(Ordering::Acquire);
-        if self.seq.load(Ordering::Relaxed) != s1 {
-            return None;
-        }
-        *last = s1;
+        *last = version;
+        let [
+            len,
+            started_lo,
+            started_hi,
+            game_mode,
+            leftover_stages,
+            real_stages,
+            placed,
+            chunks,
+            est,
+            need,
+            body @ ..,
+        ] = w;
+        let len = len as usize;
+        let too_long = len > PATH_MAX;
+        let mut path = vec![0u8; if too_long { 0 } else { len }];
+        unpack_bytes(&mut path, &body);
         Some(Taken {
             path,
             too_long,
-            started_ms,
+            started_ms: u64::from(started_lo) | u64::from(started_hi) << 32,
             game_mode,
-            diag,
+            diag: SaveDiag {
+                leftover_stages,
+                real_stages,
+                placed: placed != 0,
+                chunks: Some(chunks).filter(|&n| n != CHUNKS_UNREAD),
+                est,
+                need,
+            },
         })
     }
 }
 
-impl Default for SaveSignal {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-/// 足す相手のファイル1つ（開いたままチェックと読み書きに使う）。
+/// 印を足すファイル1つ。調べてから足し終わるまで開いたままにする。
 pub trait MarkFile {
-    /// このファイルがexeのフォルダの下の同じ相対パスのファイルと同じものかどうか（作業フォルダがexeのフォルダであることのチェック）。
+    /// exeのフォルダの下にある同じ相対パスのファイルと同じものかどうか。作業フォルダがexeのフォルダかどうかを調べるために使う。
     fn same_as_exe_dir(&mut self) -> Result<bool, String>;
     /// 更新時刻（UNIX時刻のミリ秒）。
     fn modified_ms(&mut self) -> Result<u64, String>;
     /// 先頭から最後まで。
     fn read_all(&mut self) -> Result<Vec<u8>, String>;
-    /// 末尾へ足す（前の部分は書き換えない）。
+    /// 末尾に足す。前の部分は書き換えない。
     fn append(&mut self, bytes: &[u8]) -> Result<(), String>;
 }
 
 pub trait MarkIo {
-    /// exeのフォルダからの相対パス`rel`（`/`区切り）を、ゲームが開いたのと同じ作業フォルダ基準で読みと追記の権利で開く。
+    /// exeのフォルダからの相対パス`rel`（`/`区切り）を読みと追記の権利で開く。ゲームの保存と同じく作業フォルダ基準で開く。
     fn open(&mut self, rel: &str) -> Result<Box<dyn MarkFile>, String>;
 }
 
@@ -200,7 +173,7 @@ pub enum Outcome {
         added: usize,
         game_mode: u32,
     },
-    /// 足さなかった。`problem`は意図しない理由（既に印があるだけなら偽）。
+    /// 印を足さなかった。`problem`: 意図しない理由かどうか。既に印があっただけなら偽。
     Skipped {
         rel: Option<String>,
         why: String,
@@ -209,7 +182,7 @@ pub enum Outcome {
 }
 
 impl Outcome {
-    /// 簡潔なログにも書く行かどうか（足した・意図しない理由で足さなかった）。既に印があるだけなら詳細だけ。
+    /// 簡潔なログにも書く行かどうか。既に印があって足さなかったときだけ詳細なログにしか書かない。
     pub fn in_brief_log(&self) -> bool {
         !matches!(self, Outcome::Skipped { problem: false, .. })
     }
@@ -241,15 +214,19 @@ fn skipped(rel: &str, why: impl Into<String>, problem: bool) -> Outcome {
     }
 }
 
-/// パスの先頭60バイトまでを読める形にする（形の違うパスをログに出すとき用）。
+/// 形の違うパスをログに出すための文字列。先頭の60バイトまで。
 fn shown(path: &[u8]) -> String {
     let cut = &path[..path.len().min(60)];
     format!("{:?}", String::from_utf8_lossy(cut))
 }
 
-/// 拾った通知1つについて印を足してよいかをチェックして足す。
-/// 足す条件（全部満たしたときだけ）: パスが2つの形のどちらか／作業フォルダがexeのフォルダ／更新時刻が今回の保存の始め以降／平文が読めて既に印が無い。
-/// 足したら読み戻して、前の部分のバイト一致・末尾の一致・印が`Menu`で読めることをチェックする。
+/// 通知1つについてファイルを調べて印を足す。次を全部満たしたときだけ足す。
+/// - パスがゲームの使う2つの形のどちらか
+/// - 作業フォルダがexeのフォルダ
+/// - 更新時刻が今回の保存の始め以降（`written_since`）。保存に失敗して残った古いファイルには足さない
+/// - 平文が読めて、印がまだない
+///
+/// 足した後に読み戻し、前の部分と足した分がそのままで、同じ印が読めるかどうかを調べる。
 pub fn handle(t: &Taken, build: u32, ver: &str, io: &mut dyn MarkIo) -> Outcome {
     if t.too_long {
         return Outcome::Skipped {
@@ -317,11 +294,7 @@ pub fn handle(t: &Taken, build: u32, ver: &str, io: &mut dyn MarkIo) -> Outcome 
         Ok(b) => b,
         Err(e) => return skipped(&rel, format!("読み戻し不能: {e}"), true),
     };
-    let intact = back.len() == before.len() + chunk.len()
-        && back[..before.len()] == before[..]
-        && back[before.len()..] == chunk[..]
-        && matches!(replay::read_mark(&back), Ok(MarkRead::Menu(m)) if m == mark);
-    if !intact {
+    if replay::read_back(&before, &chunk, &back) != Some(MarkRead::Menu(mark)) {
         return skipped(&rel, "読み戻した内容が追記の前後と不一致", true);
     }
     Outcome::Marked {
@@ -332,7 +305,7 @@ pub fn handle(t: &Taken, build: u32, ver: &str, io: &mut dyn MarkIo) -> Outcome 
     }
 }
 
-/// 印を足すスレッドの1周期ぶん: 通知があれば`handle`で処理し、簡潔なログにも書くかどうかと本ログの行（保存の直しの値を添える）を返す。
+/// 印を足すスレッドの1周期。通知があれば処理し、（簡潔なログにも書くかどうか, 本ログの行）を返す。行には`SaveDiag`の値も添える。
 pub fn step(
     signal: &SaveSignal,
     last: &mut u32,
@@ -655,7 +628,7 @@ mod tests {
         let t2 = s.take(&mut last).unwrap();
         assert_eq!(t2.path, b"./replay/th9_udn001.rpy");
         assert_eq!(t2.started_ms, START + 1);
-        // 前より短いパスでは前の残りを拾わない。
+        // 前より短いパスを書いても前のパスの残りは混ざらない。
         s.record(b"a", START, 0, SaveDiag::default());
         assert_eq!(s.take(&mut last).unwrap().path, b"a");
         // 長すぎるパス。
@@ -671,11 +644,11 @@ mod tests {
     fn a_signal_being_written_is_not_taken() {
         let s = SaveSignal::new();
         let mut last = 0;
-        // 書いている間（seqが奇数）を作る。
-        s.seq.store(1, Ordering::Relaxed);
+        // 書いている間（番号が奇数）を作る。
+        s.0.set_seq(1);
         assert_eq!(s.take(&mut last), None);
         assert_eq!(last, 0, "拾えなかったので前の番号は進めない");
-        s.seq.store(2, Ordering::Relaxed);
+        s.0.set_seq(2);
         assert!(s.take(&mut last).is_some());
     }
 
@@ -725,10 +698,10 @@ mod tests {
             let (_, line) = step(&s, &mut last, 1, "1.1.1", &mut io).unwrap();
             let want_placed = if placed { "と一致" } else { "と不一致" };
             for w in [
-                "書く前の 10 語の 0 でない面 3/10",
+                "書く前の 10 ワードの 0 でない面 3/10",
                 "本当の印の 0 でない面 7/10",
                 want_placed,
-                "見積もりに入る塊 9 個",
+                "見積もりに入るチャンク 9 個",
                 "見積もり 0x4002D",
                 "要る量の上限 0x3002D",
             ] {
@@ -747,8 +720,8 @@ mod tests {
         );
         let d = disk(test_replay());
         let (_, line) = step(&s, &mut last, 1, "1.1.1", &mut FakeIo(d)).unwrap();
-        assert!(line.contains("塊は読めなかった"), "{line}");
-        assert!(!line.contains("見積もりに入る塊"), "{line}");
+        assert!(line.contains("チャンクは読めなかった"), "{line}");
+        assert!(!line.contains("見積もりに入るチャンク"), "{line}");
         // 足さなかった行にも添える。
         let d = disk(test_replay());
         d.borrow_mut().same_dir = Some(false);

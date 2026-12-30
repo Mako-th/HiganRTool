@@ -1,29 +1,36 @@
-//! リプレイ（`.rpy`）1本から枠（Matchは枠9）ごと・フレームごとの1P / 2Pの入力ワードをCSVで出し、dllの`_net_frames.csv`と突き合わせるツール。
+//! リプレイ（`.rpy`）1本の1P / 2Pの入力ワードを取り出すツール。CSVに書くか、DLLの`_net_frames.csv`（ネット対戦で使った入力の記録）と突き合わせる。
+//! リプレイは読むだけ。プレイヤー名と日付は出さない。
 //!
-//! 使い方: `replay_inputs <リプレイ.rpy> [--out <入力.csv>]` / `replay_inputs <リプレイ.rpy> --compare <_net_frames.csv.gz か .csv> [--seg N] [--slot S] [--offset K] [--mask HEX]`
-//! - `--out`はCSV（`slot,frame,p1,p2,p3`。入力ワードは16進4桁）をファイルへ（既存の名前は断る）。`--compare`も`--out`も無ければ標準出力へ。
-//! - `--compare`: csvのsegのN行のうちリプレイの同じフレームと1P・2Pとも一致した行を数え、最初の不一致を出す。`--seg`はcsvにsegが2つ以上あるとき必須。`--slot`は枠が2つ以上あるとき必須。
-//!   `--offset K`: リプレイのフレーム = csvのframe + K（既定`DEFAULT_OFFSET`。合わなければ近いKの一致数を出す）。`--mask HEX`: 両側にこのマスクを掛けてから比べる（既定FFFF）。
-//! - 一時停止の間のフレームはリプレイに入らない。押下（0x0008）もリプレイでは0になる。
-//!   csvは止まっている間も1 tick 1行で進む。そのため止まった行と再開の行の間は「食い違いでない行」に数える。
-//!   csvの終わりのうちリプレイの終わりより後の行（600行まで）も数えない。
-//! - 終了コード: 0 = 全行一致（0行は比べられていないので一致にしない）、1 = 不一致、2 = 使い方・読めない。リプレイは読むだけ。プレイヤー名・日付は出さない。
+//! 使い方:
+//! - `replay_inputs <リプレイ.rpy> [--out <入力.csv>]`: CSV（`slot,frame,p1,p2,p3`。入力ワードは16進4桁）を書く。`--out`がなければ標準出力へ書く。同じ名前のファイルがあれば断る
+//! - `replay_inputs <リプレイ.rpy> --compare <_net_frames.csv.gz か .csv> [--seg N] [--slot S] [--offset K] [--mask HEX]`: 1P・2Pとも一致した行を数え、最初の不一致を出す
+//!
+//! 突き合わせの指定:
+//! - `--seg N`: csvのマッチの番号。csvに2つ以上あるときは必須
+//! - `--slot S`: リプレイの枠（Matchは枠9）。リプレイに2つ以上あるときは必須
+//! - `--offset K`: リプレイのフレーム = csvのframe + K（既定`DEFAULT_OFFSET`）。合わなければ近いKの一致数を出す
+//! - `--mask HEX`: 両側にこのマスクを掛けてから比べる（既定FFFF）
+//!
+//! 次の行は食い違いに数えない:
+//! - 一時停止の行。リプレイには止まっている間のフレームが入らず、一時停止の押下（0x0008）も0になる。csvは止まっている間も1 tickに1行進む
+//! - csvの終わりのうちリプレイの終わりより後の行（600行まで）
+//!
+//! 終了コード: 0 = 全行一致、1 = 不一致か比べる行が0、2 = 使い方の誤りか読めないファイル。
 #![forbid(unsafe_code)]
 
 use std::io::Write;
 use std::process::ExitCode;
 
 use higanr_core::gzlog;
+use higanr_core::replay::MAX_REPLAY_FILE;
 use higanr_core::replay_compare::{self as cmp, NetRow};
 use higanr_core::replay_decode::{self as dec, ReplayInputs, StageInputs};
 
 const USAGE: &str = "使い方:\n  replay_inputs <リプレイ.rpy> [--out <入力.csv>]\n  replay_inputs <リプレイ.rpy> --compare <_net_frames.csv.gz か .csv> [--seg N] [--slot S] [--offset K] [--mask HEX]";
 
-/// これより大きいファイルは読まない（壊れた指定でメモリを食わない）。
-const MAX_FILE: u64 = 64 << 20;
-/// 合わなかったときに一致数を出すoffsetの幅。開始の数秒分（300 tick）まで探すので記録の開始が16 tickより前でも見つかる。
+/// 合わなかったときに一致数を数えるoffsetの範囲（±300 tick = 約5秒）。
 const SCAN_RANGE: i64 = 300;
-/// リプレイの記録はネットワークのframe 0の1 tick前から始まる（実測: 実機の複数マッチでoffset 1が全行一致、0は大量に食い違い）。
+/// リプレイの記録はネットワークのframe 0の1 tick前から始まる（実機の複数のマッチで、1なら全行一致し0なら大量に食い違った）。
 const DEFAULT_OFFSET: i64 = 1;
 
 #[derive(Debug, Default)]
@@ -33,7 +40,7 @@ struct Args {
     compare: Option<String>,
     seg: Option<u16>,
     slot: Option<u8>,
-    /// 指定が無ければ`DEFAULT_OFFSET`。指定の有無は「--compareの無い --offset」を断るのに使う。
+    /// 指定がなければ`DEFAULT_OFFSET`。`--compare`なしで`--offset`だけ書かれたら断るので指定の有無も残す。
     offset: Option<i64>,
     mask: u16,
 }
@@ -96,7 +103,7 @@ fn parse_args(args: &[String]) -> Result<Args, String> {
 
 fn read_limited(path: &str) -> Result<Vec<u8>, String> {
     let meta = std::fs::metadata(path).map_err(|e| format!("{path} を読めない: {e}"))?;
-    if meta.len() > MAX_FILE {
+    if meta.len() > MAX_REPLAY_FILE {
         return Err(format!("{path} が大きすぎる（{} B）", meta.len()));
     }
     std::fs::read(path).map_err(|e| format!("{path} を読めない: {e}"))
@@ -207,8 +214,8 @@ fn report(rows: &[NetRow], st: &StageInputs, a: &Args, seg: u16, out: &mut Strin
             top.join(" / ")
         ));
     }
-    // 全行一致のとき残ったリプレイのフレームはcsvが先に終わった分。
-    // リプレイはマッチの終わりで切れ、ネットワークの列はその後の数秒も続くのが普通。そのため残りがあればcsvの方が切れている。
+    // 全行一致したのにリプレイのフレームが余ればcsvの方が先に切れている。
+    // リプレイはマッチの終わりで終わり、ネットワークの記録はその後も数秒続くのが普通なため。
     if c.csv_rows > 0 && c.first_diff.is_none() {
         let mapped = (c.csv_rows - c.paused_rows - c.after_end) as i64;
         let left = c.replay_frames as i64 - (offset.max(0) + mapped);

@@ -1,21 +1,25 @@
-//! プロトコルのシリアライズ（encode / decode）。ヘッダは12 B。本文の配置は`Message`と各本文の型のdoc。
+//! 対戦と観戦で使うUDPのパケットの作成（`encode`・`seal`）と読み取り（`decode`）。
+//! `Message`は値を持つだけ。再送・ack・ディレイの切替の意味は`link.rs`・`lockstep.rs`・`rollback.rs`・`spectate.rs`が決める。
 //!
-//! ここはencode / decodeだけを持つ。
-//! ack・ウィンドウ・再送・latencyの切替の意味はステートマシンの仕事。`Message`はただの値。
-//! 受信専用スレッドとゲームスレッドの両方から呼ぶのでヒープを使わない（ワードの列は`[u16; MAX_WORDS]` ＋ 個数。nameは`[u8; NAME_MAX]` ＋ 長さ）。
-//! 検査の方針: HELLO本文の`proto_ver`は`PROTO_VER`以外を捨てる。
-//! ヘッダのバージョン（offset 4）が違うものは`BadVersion(相手のバージョン)`で捨てる。
-//! ヘッダのバージョンはタグを比べた**後**に見る。そのため`BadVersion`は秘密を知る相手が別のバージョンで送ったものと言える。
-//! 接続のセッション`link.rs`はそれを見て接続する前に「相手のバージョンが違う」で手順をやめる。
-//! INPUT / MENUの入力ワード（`0x0100`も送るのでu16の全域を許す）とSELECTのゲームの値は検査しない。
-//! STEP / STEP_REQの`value`と`screen`も検査しない（受け手が自分の画面と比べる）。
-//! 認証: 鍵を交換する便（HELLO・HELLO_ACK・SPECTATE_JOIN）とPROBE（[`is_signed_type`]が決める1か所）は末尾に16 BのHMACのタグ（`auth.rs`）を付ける。
-//! ほかの全部は使い捨ての鍵から生成した向きごとの鍵で封じる（`seal`。ChaCha20-Poly1305。`seal.rs`）: ヘッダ12 B ‖ nonceのフィールド8 B ‖ 暗号化した本文 ‖ タグ16 B。
-//! ヘッダは暗号化せず追加の認証データにする。
-//! 1データグラムの上限`MAX_DATAGRAM`（1200 B）はタグ込み。
-//! `decode`の順: 長さ → magic → ヘッダのバージョンが違えばtypeに依らずHMACのタグで検証して`BadVersion`（合わなければ`BadTag`）→ typeがHMACの4つならタグ、ほかは`Opener`で開く（`Opener`が無ければ`NotKeyed`、開かなければ`BadTag`）→ ヘッダのflags・予約・type → 本文。
-//! ヘッダのsession_idもタグの中なので別の接続の遅れたパケットは鍵が違って落ちる。
-//! 受信ソケットにはSTUNの応答も来る。どちらかは`classify`が先頭で分ける（HGRTはmagic、STUNはoffset 4のmagic cookie）。
+//! パケットの形（数値はリトルエンディアン。全体で`MAX_DATAGRAM`まで）:
+//! - ヘッダ12 B: magic 4 B・バージョンu8（offset 4）・type u8・flags u8（0）・予約u8（0）・session_id u32
+//! - 暗号化しないtype（HELLO・HELLO_ACK・SPECTATE_JOIN・PROBE。[`is_signed_type`]）: ヘッダ ‖ 本文 ‖ HMACのタグ16 B（`auth.rs`）
+//! - ほかの全部: ヘッダ ‖ nonceのフィールド8 B ‖ 暗号化した本文 ‖ タグ16 B（ChaCha20-Poly1305。`seal.rs`）。鍵は使い捨ての鍵から向きごとに作る。ヘッダは暗号化せず追加の認証データにする
+//!
+//! `decode`が調べる順:
+//! 1. 長さとmagic
+//! 2. ヘッダのバージョンが違えばtypeによらずHMACのタグを検証する。合えば`BadVersion`、合わなければ`BadTag`
+//! 3. 認証。暗号化しないtypeはHMACのタグを検証し、ほかは`Opener`で開く。`Opener`がなければ`NotKeyed`、合わなければ`BadTag`
+//! 4. ヘッダのflags・予約・type
+//! 5. 本文の長さと値
+//!
+//! `BadVersion`はタグが合った後にだけ返すので秘密を知る相手が別のバージョンで送ったと言える。`link.rs`はこれを見て接続の手順をやめる。
+//! session_idもタグの計算に入る。別の接続の遅れたパケットは鍵が違うので捨てられる。
+//! 使わないフィールドと詰め物は0でなければ捨てる。同じ値を2通りのバイト列で表せないようにするため。
+//! 入力ワード（`0x0100`も送るのでu16の全部の値）・SELECTのゲームの値・STEPの`screen`は範囲を見ない。使う側が見る。
+//!
+//! 受信ソケットにはSTUNの応答も届くので先に`classify`で分ける。
+//! 受信スレッドとゲームのスレッドの両方から呼ぶのでヒープを使わない。長さの変わる列は固定長の配列と個数で持つ。
 
 use crate::auth::AuthKey;
 pub use crate::auth::TAG_LEN;
@@ -28,20 +32,20 @@ use crate::seal::{NONCE_FIELD_LEN, Opener, PUBLIC_LEN, SEAL_OVERHEAD, SEAL_TAG_L
 use crate::spectate::{MEASURE_PAIRS, PAIR_LEN};
 use crate::spectate_pace::{FF_UPDATES_MAX, FF_UPDATES_MIN};
 
-/// パケットの先頭4B。
+/// パケットの先頭の4 B。
 pub const MAGIC: [u8; 4] = *b"HGRT";
-/// プロトコルのバージョン（ヘッダoffset 4とHELLO本文のoffset 0。接続コードのoffset 0も同じ数）。違うバージョンの相手とは接続する前に断る。
+/// プロトコルのバージョン。ヘッダのoffset 4・HELLOの本文のoffset 0・接続コードのoffset 0に入る。違うバージョンの相手とは接続しない。
 pub const PROTO_VER: u8 = 10;
 
 /// HELLOの本文の長さ（B）。
 pub const HELLO_LEN: usize = 84;
-/// HELLO_ACKの本文の長さ（B。16 B ＋ 公開鍵 ＋ 答えたHELLOの公開鍵）。
+/// HELLO_ACKの本文の長さ（B。16 B ＋ 公開鍵 ＋ 返答したHELLOの公開鍵）。
 pub const HELLO_ACK_LEN: usize = 16 + 2 * PUBLIC_LEN;
-/// HELLOの +3のbit1（rollbackができる。bit0が望むモード）。
+/// HELLOの +3のbit1。rollbackができるかどうか（bit0は望む同期方式）。
 const HELLO_CAN_ROLLBACK_BIT: u8 = 2;
-/// HELLOの +3のbit2（観戦を許可する。`[spectate] enable = 1`）。
+/// HELLOの +3のbit2。観戦を許可するかどうか（iniの`[spectate] enable`）。
 const HELLO_LISTABLE_BIT: u8 = 4;
-/// HELLOの +3のbit3（PROBEを交わしてホストを決める。`host_pick.rs`）。
+/// HELLOの +3のbit3。PROBEを送り合ってホストを決めるかどうか（`host_pick.rs`）。
 const HELLO_PICK_BIT: u8 = 8;
 /// AGREEの本文の長さ（B）。
 const AGREE_LEN: usize = 14;
@@ -50,13 +54,12 @@ const PROBE_BODY_LEN: usize = PROBE_LEN - HEADER_LEN - TAG_LEN;
 pub const HEADER_LEN: usize = 12;
 /// INPUT / MENUの入力ワードの最大個数。
 pub const MAX_WORDS: usize = 32;
-/// 1データグラムの上限（経路MTUを割らない）。
+/// 1データグラムの上限（B。タグを含む）。経路MTUを越えない長さにする。
 pub const MAX_DATAGRAM: usize = 1200;
 /// HELLOのnameの最大バイト数。
 pub const NAME_MAX: usize = 32;
 
-// type（ヘッダoffset 5）の値。0・5〜7・12・29以上は欠番・未実装。知らないtypeとして捨てる。
-// 公開APIは`Message`のvariantで表すので、ここは非公開。
+// type（ヘッダのoffset 5）の値。0・5〜7・12・29以上は使っていない。知らないtypeとして捨てる。
 const TYPE_HELLO: u8 = 1;
 const TYPE_HELLO_ACK: u8 = 2;
 const TYPE_INPUT: u8 = 3;
@@ -72,30 +75,30 @@ const TYPE_MENU: u8 = 16;
 const TYPE_STEP_REQ: u8 = 17;
 const TYPE_STEP: u8 = 18;
 const TYPE_SPECTATE_ACK: u8 = 19;
-/// 両者が「妖怪 対 妖怪」を選んだら成立。
+/// 「妖怪 対 妖怪」を選んだ。両者が送ったら対戦が成立する。
 const TYPE_READY: u8 = 20;
-/// ホストの表示用の状態（ホスト → ゲストだけ）。
+/// ホストのディレイなどをゲストの画面に出すための値（ホスト → ゲスト）。
 const TYPE_HOST_STATE: u8 = 21;
-/// 上りの太さを測る列の1通（接続の手順の中。両方向）。
+/// 上りの速さを測るために続けて送る列の1通（接続前。両方向）。
 const TYPE_PROBE: u8 = 22;
-/// ゲストが測った取りまとめ役の上り（ゲスト → 取りまとめ役）。
+/// PROBEから見積もった取りまとめ役の上りの速さ（ゲスト → 取りまとめ役）。
 const TYPE_PROBE_RESULT: u8 = 23;
 /// 中継役の紹介（ホスト → 観戦者）。
 const TYPE_SPECTATE_INTRO: u8 = 24;
 /// 子（中継役の下につく観戦者）の受け入れの依頼（ホスト → 中継役）。
 const TYPE_SPECTATE_ADMIT: u8 = 25;
-/// 付け替え（中継役 → 子。元のホストへ戻れ）。
+/// 元のホストへ戻るように頼む（中継役 → 子）。
 const TYPE_SPECTATE_REHOME: u8 = 26;
-/// 上りの太さを測る番（ホスト → 観戦者）。
+/// 上りの速さを測る順番が来たことを知らせる（ホスト → 観戦者）。
 const TYPE_SPECTATE_MEASURE: u8 = 27;
-/// 測定のペアの1通（観戦者 → ホスト）。
+/// 上りの速さを測る2通のペアのうちの1通（観戦者 → ホスト）。
 const TYPE_SPECTATE_PAIR: u8 = 28;
-/// SPECTATE_MEASUREの本文の長さ（番の番号u16）。
+/// SPECTATE_MEASUREの本文の長さ（B。順番の番号u16）。
 const MEASURE_LEN: usize = 2;
-/// SPECTATE_PAIRの本文の長さ（封じた全体で`PAIR_LEN`）。
+/// SPECTATE_PAIRの本文の長さ（B）。暗号化した全体が`PAIR_LEN`になる。
 const PAIR_BODY_LEN: usize = PAIR_LEN - HEADER_LEN - SEAL_OVERHEAD;
 
-/// AGREEのhost_seat。0/1以外は捨てる値なので型で範囲を保証する。
+/// サイド。0 = 1P、1 = 2P。パケットの値がほかなら`decode`が捨てる。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Seat {
     P1 = 0,
@@ -103,6 +106,13 @@ pub enum Seat {
 }
 
 impl Seat {
+    pub const fn other(self) -> Seat {
+        match self {
+            Seat::P1 => Seat::P2,
+            Seat::P2 => Seat::P1,
+        }
+    }
+
     fn from_u8(v: u8) -> Option<Self> {
         match v {
             0 => Some(Seat::P1),
@@ -116,17 +126,23 @@ impl Seat {
     }
 }
 
-/// 遅延の方式（HELLOの +3「望むモード」とAGREEの +2「決まったモード」）。
-/// 0 / 1以外は捨てる値なので型で範囲を保証する。
+/// 同期方式。HELLOの +3（望む方式）とAGREEの +2（決まった方式）に入る。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Mode {
-    /// 今の方式。相手の入力ワードが揃うまで待つ。
+    /// 相手の入力ワードが届くまで待つ。
     Delay = 0,
-    /// 相手の入力ワードが届いていないフレームを予測で進め、届いた入力ワードで進め直す（`rollback.rs`）。
+    /// 相手の入力ワードが届いていないフレームを予測で進め、届いたら本物の入力ワードで進め直す（`rollback.rs`）。
     Rollback = 1,
 }
 
 impl Mode {
+    pub const fn other(self) -> Mode {
+        match self {
+            Mode::Delay => Mode::Rollback,
+            Mode::Rollback => Mode::Delay,
+        }
+    }
+
     fn from_u8(v: u8) -> Option<Self> {
         match v {
             0 => Some(Mode::Delay),
@@ -140,10 +156,10 @@ impl Mode {
     }
 }
 
-/// サイドの希望（HELLOの +44）。0〜2以外は捨てる値なので型で範囲を保証する。
+/// サイドの希望（HELLOの +44）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SeatWish {
-    /// おまかせ（相手の希望に合わせる。両方おまかせなら乱数）。
+    /// おまかせ。相手の希望に合わせる。両方おまかせなら乱数で決める。
     Any = 0,
     P1 = 1,
     P2 = 2,
@@ -164,14 +180,14 @@ impl SeatWish {
     }
 }
 
-/// ルームに先にいたかの名乗り（HELLOの +45）。0〜2以外は捨てる値。
+/// 自分がルームに先にいたかどうか（HELLOの +45）。サイドを決めるのに使う（`seat_pick.rs`）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Arrival {
-    /// 名乗らない（iniの`peer`・ローダーのウィンドウ・peer_sim。ホストを先と見る）。
+    /// 伝えない（iniの`peer`・ローダーのウィンドウ・peer_sim）。ホストを先にいた人とみなす。
     Unknown = 0,
-    /// 先にいた（始める側。ルームに先に入った・「接続コードを作る」を選んだ）。
+    /// 先にいた。先にルームに入ったか「接続コードを作る」を選んだ。
     First = 1,
-    /// 後から来た（返す側）。
+    /// 後から来た。
     Second = 2,
 }
 
@@ -214,31 +230,28 @@ impl ByeReason {
         self as u8
     }
 
-    /// `self as u32`の逆（dllがアトミック変数・リングのワードに詰めた値から戻す）。1〜4以外は`None`。
+    /// `self as u32`の逆。DLLがアトミック変数やリングのワードに入れた値から戻す。1〜4以外は`None`。
     pub fn from_u32(v: u32) -> Option<Self> {
         u8::try_from(v).ok().and_then(Self::from_u8)
     }
 }
 
-/// STEP_REQ / STEPのkind。0と5以上は捨てる値。
+/// STEP（決まった操作）とSTEP_REQ（ゲストの要求）の種類。ほかの値は捨てる。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum StepKind {
     Decide = 1,
     Cancel = 2,
-    /// 合わせ（ホストだけがSTEPに載せる。STEP_REQに載っていたらdecodeが捨てる）。
-    /// 選択の画面へ入ったときにゲストのカーソルをホストの値へ寄せる。
-    /// 画面は移らない。STEPなのでstepは1進む。
+    /// カーソルの合わせ。選択の画面に入ったときにゲストのカーソルをホストの値へ動かす。画面は移らないがstepは1進む。
+    /// 送るのはホストだけ。STEP_REQに載っていたら`decode`が捨てる。
     Align = 3,
-    /// 対戦の形式の切替（キャラセレクト（画面8）の間のTab）。
-    /// STEPのvalueは[`FormatValue`]。STEP_REQのvalueは要求（形式だけ。Dと旗はホストが決める）。
-    /// 画面は移らず、ゲームへは何も入力しない。STEPなのでstepは1進む。
-    /// 両者が同じtickにネットワークの側の形式を替える。
-    /// **観戦の流れには載せない**（`decode`は観戦の記録の中のFormatを捨てる）。
+    /// 同期方式の切替。キャラセレクト（画面8）でCtrl+Tabを押したとき。
+    /// STEPのvalueは[`FormatValue`]。STEP_REQのvalueは望む同期方式だけ。ディレイとautoかどうかはホストが決める。
+    /// 両者が同じtickに切り替える。画面は移らずゲームへは何も入力しない。stepは1進む。
+    /// 観戦者には送らない。観戦の記録に載っていたら`decode`が捨てる。
     Format = 4,
 }
 
 impl StepKind {
-    /// ワイヤの1 Bから。STEPの種類の表はここ1か所。
     pub fn from_u8(v: u8) -> Option<Self> {
         match v {
             1 => Some(StepKind::Decide),
@@ -254,15 +267,15 @@ impl StepKind {
     }
 }
 
-/// `StepKind::Format`のvalue（1 B）: bit0 = 形式（1 = rollback・0 = delay方式）、bit1 = auto の旗、bit2〜5 = 新しいD（0〜`mode_pick::MAX_PICK_DELAY`）、bit6〜7 = 0。
-/// ホストがSTEPに載せる完全な形（`pack`）と、ゲストのSTEP_REQに載る要求（形式だけ。`request`）がある。
-/// ゲストの要求にDと旗が無いのはそれらの正がホストだけにあるため。
+/// `StepKind::Format`のvalue（1 B）。
+/// bit0 = 同期方式（0 = delay方式、1 = rollback）、bit1 = autoかどうか、bit2〜5 = 新しいディレイ（0〜`mode_pick::MAX_PICK_DELAY`）、bit6〜7 = 0
+/// ホストはSTEPに全部を載せる（`pack`）。ゲストはSTEP_REQに望む同期方式だけを載せる（`request`）。ディレイとautoを決めるのはホストだけ。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct FormatValue {
     pub mode: Mode,
-    /// 新しいD（delay方式の遅れも同じフィールド。範囲は両形式とも`delay_pick::bounds`）。
+    /// 新しいディレイ。範囲はどちらの同期方式でも`delay_pick::bounds`。
     pub delay: u8,
-    /// 切替の後もautoの旗を立てておくか（ホストの旗。ゲストは使わない）。
+    /// 切替の後もautoでディレイを決めるかどうか。ホストの設定なのでゲストは使わない。
     pub auto: bool,
 }
 
@@ -272,13 +285,13 @@ impl FormatValue {
     const DELAY_SHIFT: u8 = 2;
     const DELAY_MASK: u8 = 0x0F;
 
-    /// 1 Bに詰める。Dは範囲の上限に詰める（呼び手の取り違えでワイヤの検査に落ちる値を作らない）。
+    /// 1 Bに詰める。範囲を越えたディレイは上限にする。越えたまま送ると受け手がSTEPごと捨てる。
     pub fn pack(self) -> u8 {
         let d = self.delay.min(crate::mode_pick::MAX_PICK_DELAY);
         self.mode.to_u8() | (u8::from(self.auto) * Self::AUTO_BIT) | (d << Self::DELAY_SHIFT)
     }
 
-    /// 1 Bから。予約のビット（6〜7）が立っている・Dが範囲の外は`None`（`decode`がSTEPごと捨てる）。
+    /// 1 Bから戻す。bit6〜7が0でないかディレイが範囲の外なら`None`（`decode`がSTEPごと捨てる）。
     pub fn unpack(v: u8) -> Option<Self> {
         if v & 0xC0 != 0 {
             return None;
@@ -294,7 +307,7 @@ impl FormatValue {
         })
     }
 
-    /// ゲストの要求のvalue（形式だけ。D = 0・旗なし）。
+    /// ゲストの要求のvalue。同期方式だけを入れてほかのビットは0にする。
     pub fn request(mode: Mode) -> u8 {
         mode.to_u8()
     }
@@ -302,95 +315,92 @@ impl FormatValue {
     pub fn is_request(v: u8) -> bool {
         v & !Self::MODE_BIT == 0
     }
-
-    pub fn requested_mode(v: u8) -> Option<Mode> {
-        Self::is_request(v).then(|| Mode::from_u8(v & Self::MODE_BIT))?
-    }
 }
 
-/// INPUTに載るlatencyの切替。`None`はワイヤ上`lat_frame = 0xFFFFFFFF`・`lat_delay = 0`（「切替なし」の詰め方）。
+/// INPUTに載せるディレイの切替。ホストは切替の予定を載せ、ゲストは要求を載せる。
+/// 切替がなければパケットでは`lat_frame = 0xFFFFFFFF`・`lat_delay = 0`にする。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct LatChange {
-    /// 切替を結び付けたapply_frame。
+    /// ホスト: 切替を結び付けたフレーム。delay方式ではapply_frame、rollbackでは取得のフレーム。
+    /// ゲスト: 要求の番号。
     pub frame: u32,
     pub delay: u8,
 }
 
-/// HOST_STATEの本文（type 21。ホスト → ゲスト。5 B）。
-/// ゲストの画面の (A)（autoの旗）とINPUTが流れない間（キャラセレクトなど）にホストが押したDを出すための表示用の値。
-/// 同期の芯には入らない。
-/// 旗を持つのはホストだけなのでゲストに知らせる経路はこれだけ。
+/// HOST_STATEの本文（ホスト → ゲスト）。ホストのディレイとautoかどうかをゲストの画面に出すための値。同期には使わない。
+/// autoかどうかはホストだけが持つのでゲストはこのメッセージでしか知ることができない。
+/// INPUTを送らない間（キャラセレクトなど）にホストが変えたディレイもこれで伝わる。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct HostState {
-    /// 便の番号（古い便を捨てる。ホストが値を送るたびに1進む。u16を回る。受け手は差の符号つきで比べる）。
+    /// 送るたびに1進む番号。最大値の次は0に戻る。受け手は差を符号つきで比べて古いものを捨てる。
     pub seq: u16,
-    /// ホストの今の対戦の形式。
+    /// ホストの今の同期方式。
     pub mode: Mode,
-    /// 画面に出す目標のD（ホストの`shown_delay`）。0〜`delay_pick::bounds`の上限。
+    /// ホストの画面に出しているディレイ（`shown_delay`）。0〜`delay_pick::bounds`の上限。
     pub delay: u8,
     pub auto: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Hello {
-    /// 本文中のproto_ver（ヘッダのフィールドとは別）。
+    /// 本文に入れるバージョン。ヘッダのバージョンとは別のフィールド。
     pub proto_ver: u8,
+    /// 望むディレイ（0〜9）。delay方式では両者の大きい方を使う。
     pub latency: u8,
     /// nameの有効バイト数（0〜32）。
     pub name_len: u8,
-    /// 望むモード（+3のbit0）。
+    /// 望む同期方式（+3のbit0）。
     pub mode: Mode,
-    /// rollbackが**できる**かどうか（+3のbit1）。望み（`mode`）とは別。
-    /// 望まなくてもできればキャラセレクトのTabで両者がrollbackへ替えられる（両者ができるときだけ）。
-    /// この印を立てない相手はfalse。
+    /// rollbackができるかどうか（+3のbit1）。両者ができればどちらも望んでいなくてもキャラセレクトで切り替えられる。
     pub can_rollback: bool,
-    /// 観戦を許可するかどうか（+3のbit2。`[spectate] enable = 1`）。
-    /// 両者が立てたときだけホストが観戦の受付を作る（`watch_list::may_list`）。
+    /// 観戦を許可するかどうか（+3のbit2。iniの`[spectate] enable`）。
+    /// 両者が許可したときだけホストが観戦者を受け付ける（`watch_list::may_list`）。
     pub listable: bool,
-    /// 役割決めの乱数。
+    /// 役割を決める乱数。大きい方がAGREEを送る取りまとめ役になる。
     pub role_nonce: u64,
-    /// UTF-8。`name_len`より後ろは全部0（詰め物）。
+    /// UTF-8。`name_len`より後ろは全部0。
     pub name: [u8; NAME_MAX],
     /// サイドの希望（+44）。
     pub seat_wish: SeatWish,
-    /// ルームに先にいたかの名乗り（+45）。
+    /// ルームに先にいたかどうか（+45）。
     pub arrival: Arrival,
-    /// ビルド番号（+46。`update::wire_build()`）。違えば接続する前に断る（0と0は同じ）。
+    /// ビルドの識別（+46。`update::wire_build()`）。相手と違えば接続しない。0どうしは同じとみなす。
     pub build: u32,
     /// 使い捨ての鍵の公開鍵（+50。`seal.rs`）。
     pub public: [u8; PUBLIC_LEN],
-    /// PROBEを交わしてホストを決める（+3のbit3。両者が立てたときだけ決める —— `host_pick.rs`）。
+    /// PROBEを送り合ってホストを決めるかどうか（+3のbit3）。両者がtrueのときだけ使う（`host_pick.rs`）。
     pub host_pick: bool,
     /// ネットワーク種別のフラグ（+82。`NatMark::to_byte`）。
     pub nat: NatMark,
-    /// rollbackに決まったときのD（+83。0〜9）。この人がホストに決まったらAGREEのdelayのフィールドになる。
+    /// rollbackで使いたいディレイ（+83。0〜9）。この人がホストに決まったらAGREEの`delay`になる。
     pub rollback_delay: u8,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Input {
+    /// マッチの番号。接続してから何マッチ目か（0から）。
     pub seg: u16,
-    /// 相手から次に要るapply_frame。
+    /// 相手から次に要るapply_frame。これより前は全部受け取った。
     pub ack: u32,
     /// 入力ワードの列の最初のapply_frame。
     pub base: u32,
-    /// latencyの切替（ホストだけが載せる）。
+    /// ディレイの切替。ホストは切替の予定を載せ、ゲストは要求を載せる。
     pub lat: Option<LatChange>,
-    /// 時刻の返答（受けた相手の時刻を相手へ返す。送るときにセッションが設定する。`rtt_probe::EchoClock`）。
+    /// 往復の時間を測るための時刻。送るときにセッションが入れる（`rtt_probe::EchoClock`）。
     pub stamp: Stamp,
     /// 入力ワードの個数（0〜32）。
     pub count: u8,
-    /// 入力ワード（花映塚の16 bit）。有効なのは`[..count]`だけ（`count`を超える分はdecodeでは0で埋める）。
+    /// 花映塚の入力ワード。`[..count]`だけが有効。後ろは`decode`が0にする。
     pub words: [u16; MAX_WORDS],
 }
 
-/// INPUTの時刻のフィールド（本文 +16の5 B: sent u16・echo u16・held u8）。対戦の往復をINPUTごとに測る。
+/// INPUTに載せる時刻（本文 +16の5 B: sent u16・echo u16・held u8）。対戦中の往復の時間をINPUTごとに測る。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct Stamp {
     /// 送信元の時計（msの下位16ビット）。
     pub sent: u16,
-    /// 送信元が最後に受けた相手のINPUTの`sent`と、受けてからこのINPUTを送るまでのms（`STAMP_HELD_MAX`まで）。
-    /// まだ受けていない・それより長く持ったならNone（本文はecho 0・held 0xFF）。
+    /// （最後に受けた相手のINPUTの`sent`, 受けてからこのINPUTを送るまでのms）。
+    /// まだ受けていないときと時間が`STAMP_HELD_MAX`を越えたときは`None`。パケットではecho = 0・held = 0xFFにする。
     pub echo: Option<(u16, u8)>,
 }
 
@@ -401,12 +411,14 @@ impl Stamp {
     };
 }
 
-/// `Stamp::echo`の持ったmsの上限（255は「返答なし」の印）。
+/// `Stamp::echo`に入れられる時間の上限（ms）。255は「返答なし」に使う。
 pub const STAMP_HELD_MAX: u8 = 254;
 const STAMP_NO_ECHO: u8 = 0xFF;
-/// INPUTの本文の、入力ワードの前の部分の長さ（B）。
+/// INPUTの本文のうち入力ワードより前の長さ（B）。
 const INPUT_HEAD_LEN: usize = 21;
 
+/// 2台の状態が食い違っていないかを比べる値（`check.rs`）。
+/// 中身はゲームの乱数と両者のライフ。ゲームを持たないpeer_simと比べるときは入力の列のダイジェストを入れる（`check::check_from_input_digest`）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Check {
     pub seg: u16,
@@ -417,7 +429,12 @@ pub struct Check {
     pub life_2p: u8,
 }
 
-/// SELECTの本文。ゲームの値（キャラ・色など）の範囲はここでは見ない（書く前にdllが見る）。
+/// SELECTの本文。選択の画面で決まった値を両者が送り合う。値の範囲はゲームに書く前にDLLが見る。
+/// - `match_no`: 接続してから何マッチ目か（0から）
+/// - 送信元のサイドの値: `chara`（0〜15）・`color`（0か1）・`life`（初期ライフ。1〜10）・`charge`（0 = 通常、1 = チャージ型）
+/// - 両者が送って違えばホストの値を使う: `map`（i8として読む。-1と-2はランダム）・`difficulty`（0 = Easy 〜 3 = Lunatic）
+/// - ホストの値だけを使う: `cpu_1p`・`cpu_2p`・`background`・`rng_seed`。今のDLLは`rng_seed`のほかは0を送る
+/// - `option_digest`: 意味の分からないオプションのダイジェスト。違ってもログに残すだけ
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Select {
     pub match_no: u16,
@@ -436,95 +453,91 @@ pub struct Select {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Menu {
+    /// 決まった操作の通し番号（`Step::step`）。
     pub step: u16,
-    /// 相手から次に要る語の番号。
+    /// 相手から次に要る入力ワードの番号。
     pub ack: u32,
     /// 最初の入力ワードの番号（stepごとに0から）。
     pub base: u32,
     pub count: u8,
-    /// `count`を超える分はdecodeでは0で埋める。
+    /// `[..count]`だけが有効。後ろは`decode`が0にする。
     pub words: [u16; MAX_WORDS],
-    /// 送信元の画面（`[[0x4AC8C0]+0x1B228]`。読めなければ0）。受け手は自分の画面と比べる。
+    /// 送信元の画面の番号（`[[0x4AC8C0]+0x1B228]`）。読めなければ0。受け手は自分の画面と比べる。
     pub screen: u8,
-    /// 送信元のサイドのキャラのカーソル（0〜15）。キャラ選択の画面の外なら`CURSOR_NONE`。
+    /// 送信元のサイドのキャラのカーソル（0〜15）。キャラ選択の画面でなければ`CURSOR_NONE`。
     pub cursor: u8,
-    /// 難易度・マップの画面の共有カーソル用。今は`[CURSOR_NONE, 0]`を送り、受け手は読まない。
+    /// 難易度とマップの画面のカーソル用。今は`[CURSOR_NONE, 0]`を送る。受け手は読まない。
     pub shared: [u8; 2],
 }
 
-/// MENUの`cursor`（と`shared[0]`）の「位置なし」。
+/// カーソルの位置がないときの値（`Menu::cursor`と`Menu::shared[0]`）。
 pub const CURSOR_NONE: u8 = 0xFF;
 
-/// STEP_REQ / STEP共通の本文。
+/// STEPとSTEP_REQの本文。STEPは決まった操作（ホスト → ゲスト）、STEP_REQはゲストの操作の要求（ゲスト → ホスト）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Step {
+    /// 決まった操作の通し番号。1つ決まるたびに1進む。
     pub step: u16,
     pub kind: StepKind,
+    /// 難易度とマップの画面ではカーソルの値、キャラ選択では`menu_model::chara_value`、`Format`では[`FormatValue`]。
     pub value: u8,
-    /// 押した画面のID（花映塚の`[[0x4AC8C0]+0x1B228]`）。受け手は自分の画面がこれになってから反映する。
-    /// 0は「画面を持たない」（peer_simの選択）。
+    /// 押した画面の番号（`[[0x4AC8C0]+0x1B228]`）。受け手は自分の画面がこの番号になってから反映する。
+    /// 0 = 画面を持たない送信元（peer_sim）。
     pub screen: u8,
 }
 
-/// SPECTATE_STREAM 1通に載せる記録の最大個数。
-/// いちばん長い記録（名前の35 B）が16個で 12 + 6 + 560 + 24 = 602 B（クッキーが載れば610 B。1200 Bの枠に収まる）。
-/// `Message`は`Copy`で値渡しされるので増やすと全メッセージの大きさが膨らむ。
+/// SPECTATE_STREAM 1通に載せる記録の最大の数。
+/// 全部がいちばん長い記録（`Name`の35 B）でも610 Bで`MAX_DATAGRAM`に収まる。
+/// `Message`は`Copy`で値渡しするので増やすと全部のメッセージが大きくなる。
 pub const MAX_STREAM_RECORDS: usize = 16;
 
-/// 観戦の流れの1記録。記録は種類つきで1本の通し番号（`spectate.rs`）に並ぶ。
+/// 観戦者へ送る記録の1つ。種類によらず1本の通し番号で並べる（`spectate.rs`）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Record {
-    /// 「この後の記録はマッチkのもの」の宣言（観戦者はそれまでのマッチの状態を捨てて新しいマッチに入る）。
-    /// 接続したとき（マッチ0）と前のマッチを出るとき（次のマッチ）に積まれる。
-    /// そのマッチの選択の押下・SELECTはこの記録の後ろに来る。
-    /// 遅れてJOINした観戦者はいまのマッチのこの記録から流れる。
+    /// マッチ`seg`の始まり。次の`Seg`までの記録はこのマッチのもの。観戦者は前のマッチの状態を捨てる。
+    /// ホストは接続したとき（マッチ0）と前のマッチを出るとき（次のマッチ）に積む。選択の画面の記録はこの後ろに来る。
+    /// 途中から入った観戦者へは選択の画面の記録がある最後のマッチのこの記録から送る。そこまで遡れなければ今のマッチから送る（`spectate.rs`）。
     Seg { seg: u16 },
-    /// ① 止める地点のSELECTの結果。サイドごとに1つ（P1 → P2の順に2つ続ける）。
-    /// マップ・難易度・CPUレベル・シードなど両サイドで共通のフィールドはホストの値を両方に書き込む。
+    /// 選択の結果。1P → 2Pの順に2つ続ける。
+    /// マップ・難易度・CPUレベル・シードなど両サイドで共通の値は両方ともホストの値にする。
     Select { seat: Seat, sel: Select },
-    /// ② 選択の画面で決まった押下（ホストのSTEPと同じ値）。
+    /// 選択の画面で決まった操作（ホストのSTEPと同じ値）。
     Step(Step),
-    /// ② 選択の画面の1フレームぶんのMENUの入力ワード（両サイド。画面を移るビットを落とした後の入力ワード）。
+    /// 選択の画面の1フレームの入力ワード（両サイド）。画面を移るビットは除いてある。
     Menu { p1: u16, p2: u16 },
-    /// ③ マッチの1フレームの入力ワード（1P・2P）。所属するマッチは直前の`Seg`の記録が示す。
+    /// マッチの1フレームの入力ワード。どのマッチかは直前の`Seg`で決まる。
     Frame { frame: u32, p1: u16, p2: u16 },
-    /// ④ 終わり（BYEのreason）。
+    /// 終わり。理由はBYEと同じ。
     End(ByeReason),
-    /// ⑤ サイドごとの名前（UTF-8。HELLOのnameと同じガード —— 32 Bまで・`len`より後ろは0）。
-    /// ホストが各マッチの`Seg`の直後に1P → 2Pの順に2つ積む。
-    /// `Record::name`で作る。
+    /// サイドごとの名前（UTF-8。`len`より後ろは0）。`Record::name`で作る。
+    /// ホストがマッチごとに`Seg`の直後へ1P → 2Pの順に積む。
     Name {
         seat: Seat,
         len: u8,
         bytes: [u8; NAME_MAX],
     },
-    /// ⑥ 対戦の状態（観戦者の左下の行の前半）。
-    /// ホストがマッチの最中に約1秒（60フレーム）に1回、対戦する2人の左下の行と同じ値を積む。
-    /// 時間を使わない記録（観戦者は最新の値だけを持つ）。
-    /// 値が無いときは`STATS_PING_UNKNOWN` / `STATS_ROLLBACK_NONE`。
-    /// `Record::stats`で作る。
+    /// 観戦者の画面の左下に出す対戦の状態。対戦する2人の画面と同じ値。`Record::stats`で作る。
+    /// ホストがマッチの最中に約1秒（60フレーム）ごとに積む。観戦者は最新の値だけを持つ。
     Stats {
         /// 対戦する2人の間の往復（ms。ホストが測った値）。測れていなければ`STATS_PING_UNKNOWN`。
         ping_ms: u16,
-        /// 今のマッチの入力の遅れ（rollbackならD、delay方式なら今の遅れ）。
+        /// 今のマッチのディレイ。
         latency: u8,
-        /// rollbackの「戻し」（直近60フレームで1フレームに進め直した更新の数の最大）。delay方式なら`STATS_ROLLBACK_NONE`。
+        /// rollbackの進め直しの量。直近60フレームのうち1フレームに進め直した更新の数の最大。delay方式なら`STATS_ROLLBACK_NONE`。
         rollback: u8,
     },
-    /// ⑦ 照合（ホストが確定した状態の値。観戦者は同じframeの自分の値と比べる）。
-    /// フィールドは対戦のCHECKからsegを除いたもの。値の作り方も対戦のCHECKと同じ。
-    /// ホストがマッチの最中に約1秒ごと（`check::is_watch_check_frame`）に積む。
-    /// 時間を使わない記録。`Record::check`で作る。
+    /// 観戦者の状態がホストと同じかを調べるための値。観戦者は同じ`frame`の自分の値と比べる。`Record::check`で作る。
+    /// ホストがマッチの最中に約1秒ごと（`check::is_watch_check_frame`）に確定した状態から作って積む。
     Check { kind: CheckKind, check: WatchCheck },
 }
 
-/// `Record::Check`の値の作り方（対戦のCHECKの2通りと同じ）。
+/// `Record::Check`の値の種類。対戦のCHECKと同じ2種類。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CheckKind {
-    /// ゲームの値（乱数の状態の下16 bit・抽選回数・両者のライフ）。
+    /// ゲームの値（乱数の状態の下位16 bit・抽選回数・両者のライフ）。
     Game = 0,
-    /// そのマッチのframe 0からの入力の列のダイジェスト（`check::check_from_input_digest`の詰め方）。
-    /// 途中から入った観戦者も作れるように、対戦のCHECK（接続からの通し）と違ってマッチごとに作り直す。
+    /// マッチのframe 0からの入力の列のダイジェスト（`check::check_from_input_digest`）。
+    /// 対戦のCHECKは接続したときからの全部の入力で計算する。こちらは途中から入った観戦者も計算できるようにマッチごとに計算し直す。
     InputDigest = 1,
 }
 
@@ -560,12 +573,12 @@ impl From<&Check> for WatchCheck {
     }
 }
 
-/// `Record::Stats`のpingが測れていない印（`u16::MAX`。測れた値は65,534 msで頭打ち）。
+/// `Record::Stats`の`ping_ms`が測れていないときの値。測れた値は65,534までにする。
 pub const STATS_PING_UNKNOWN: u16 = u16::MAX;
-/// `Record::Stats`のrollbackが無い（delay方式のマッチ）印（`u8::MAX`。ある値は254で頭打ち）。
+/// `Record::Stats`の`rollback`がないとき（delay方式）の値。ある値は254までにする。
 pub const STATS_ROLLBACK_NONE: u8 = u8::MAX;
 
-// 記録の種類の1 B。
+// 記録の種類（記録の最初の1 B）。
 const REC_SEG: u8 = 1;
 const REC_SELECT: u8 = 2;
 const REC_STEP: u8 = 3;
@@ -575,6 +588,22 @@ const REC_END: u8 = 6;
 const REC_NAME: u8 = 7;
 const REC_STATS: u8 = 8;
 const REC_CHECK: u8 = 9;
+
+/// 記録の本文の長さ（B。種類の1 Bを除く）。知らない種類はNone。
+const fn record_body_len(kind: u8) -> Option<usize> {
+    Some(match kind {
+        REC_SEG => 2,
+        REC_SELECT => 1 + SELECT_LEN,
+        REC_STEP => STEP_LEN,
+        REC_MENU => 4,
+        REC_FRAME => 8,
+        REC_END => 1,
+        REC_NAME => NAME_REC_LEN,
+        REC_STATS => STATS_REC_LEN,
+        REC_CHECK => CHECK_REC_LEN,
+        _ => return None,
+    })
+}
 
 /// SELECTの本文の長さ（B）。
 const SELECT_LEN: usize = 18;
@@ -586,51 +615,51 @@ const NAME_REC_LEN: usize = 2 + NAME_MAX;
 const STATS_REC_LEN: usize = 4;
 /// 記録`Check`の本文の長さ（B。frame u32 / rng_state u16 / rng_count u32 / life_1p u8 / life_2p u8 / kind u8）。
 const CHECK_REC_LEN: usize = 13;
-/// SPECTATE_STREAMの本文の、記録の前の部分（first u32・flags u8・count u8）。
+/// SPECTATE_STREAMの本文のうち記録とクッキーより前の長さ（B。first u32・flags u8・count u8）。
 const STREAM_HEAD_LEN: usize = 6;
-/// SPECTATE_STREAMのflagsのbit0（`SpectateStream::reset`）。ほかのビットは0でなければ捨てる。
+/// SPECTATE_STREAMのflagsのbit0（`SpectateStream::reset`）。
 const STREAM_FLAG_RESET: u8 = 1;
-/// SPECTATE_STREAMのflagsのbit1: 頭の後ろ（+6）にクッキーu64が載る（`SpectateStream::cookie`）。
+/// SPECTATE_STREAMのflagsのbit1。1なら本文の +6にクッキーu64が入る。記録はその後ろになる（`SpectateStream::cookie`）。
 const STREAM_FLAG_COOKIE: u8 = 2;
 /// クッキーの長さ（B。STREAMとACKで同じ）。
 const COOKIE_LEN: usize = 8;
-/// SPECTATE_JOINの名前の欄の終わり（バージョン4までの本文の長さ）。
+/// SPECTATE_JOINの名前のフィールドの終わり。
 const JOIN_NAME_END: usize = 10 + NAME_MAX;
-/// SPECTATE_JOINの公開鍵の欄の終わり（中継の木の欄の始まり）。
+/// SPECTATE_JOINの公開鍵のフィールドの終わり。ここから`JoinTree`のフィールドが始まる。
 const JOIN_PUBLIC_END: usize = JOIN_NAME_END + 4 + PUBLIC_LEN;
-/// SPECTATE_JOINの本文の、候補の並びの前までの長さ（B）。
+/// SPECTATE_JOINの本文のうち候補の並びより前の長さ（B）。
 const JOIN_FIXED_LEN: usize = JOIN_PUBLIC_END + 8 + PUBLIC_LEN;
-/// JOINの印（+78）のbit0: 中継できる（中継用の公開鍵が載る）。
+/// JOINのフラグ（+78）のbit0。中継できるかどうか（1なら中継用の公開鍵が入る）。
 const JOIN_RELAY_BIT: u8 = 1;
-/// JOINの印のbit1: 紹介された中継役に接続できず、ホストへ直接戻った。
+/// JOINのフラグのbit1（`JoinTree::direct_only`）。
 const JOIN_DIRECT_ONLY_BIT: u8 = 2;
-/// JOINの印のbit2: `resume_from`が載る。
+/// JOINのフラグのbit2。`resume_from`が入るかどうか。
 const JOIN_RESUME_BIT: u8 = 4;
-/// JOINの印のbit3: いま中継役として子を持っている。
+/// JOINのフラグのbit3（`JoinTree::has_children`）。
 const JOIN_CHILDREN_BIT: u8 = 8;
 const JOIN_FLAGS_MASK: u8 =
     JOIN_RELAY_BIT | JOIN_DIRECT_ONLY_BIT | JOIN_RESUME_BIT | JOIN_CHILDREN_BIT;
-/// SPECTATE_ACKの本文の、クッキーと`sack`の前の部分の長さ（B）。内訳はnonce u64・next u32・中継の状態u8・受け入れの依頼の受け取りu16・flags u8。
-/// flagsのbit0が立っていればクッキーu64が続き、その後ろに`sack`のバイト列が0〜`bits512::BYTES`個続く。
+/// SPECTATE_ACKの本文のうちクッキーと`sack`より前の長さ（B）。
+/// 配置: nonce u64・next u32（+8）・`RelayState` u8（+12）・admit_ack u16（+13）・flags u8（+15）・クッキーu64（+16。flagsのbit0が1のときだけ）・`sack`のバイト列（0〜`bits512::BYTES`個）
 const ACK_HEAD_LEN: usize = 16;
-/// ACKのflagsのbit0（`SpectateAck`の`cookie`）。ほかのビットは0でなければ捨てる。
+/// ACKのflagsのbit0。クッキーが入るかどうか。
 const ACK_FLAG_COOKIE: u8 = 1;
-/// ACKの中継の状態の下位3 bit（子孫の数）。
+/// `RelayState`の下位3 bit（子孫の数）。
 const RELAY_DESCENDANTS_MASK: u8 = 0x07;
-/// ACKの中継の状態のbit7（紹介しないで）。
+/// `RelayState`のbit7（`no_intro`）。
 const RELAY_NO_INTRO_BIT: u8 = 0x80;
-/// SPECTATE_INTROの本文の、候補の並びの前までの長さ（nonce u64・epoch u16・中継用の公開鍵）。
+/// SPECTATE_INTROの本文のうち候補の並びより前の長さ（B。nonce u64・epoch u16・中継用の公開鍵）。
 const INTRO_FIXED_LEN: usize = 10 + PUBLIC_LEN;
-/// SPECTATE_ADMITの本文の、候補の並びの前までの長さ（番号u16・始める番号u32・子のnonce u64・子のepoch u16・子の公開鍵）。
+/// SPECTATE_ADMITの本文のうち候補の並びより前の長さ（B。番号u16・始める番号u32・子のnonce u64・子のepoch u16・子の公開鍵）。
 const ADMIT_FIXED_LEN: usize = 16 + PUBLIC_LEN;
-/// SPECTATE_ACKの`sack`（受け取れた範囲）が指せる記録の数。ビットi（下位が0）が番号`next + 1 + i`の記録を表す。
-/// 最上位の1ビットは予約（0でなければ捨てる）。
-/// ホストのウィンドウ`spectate::SEND_WINDOW`（512）はackの番号そのものを含むので`next`より先に受け取っていてよいのは511個まで。
+/// SPECTATE_ACKの`sack`で表せる記録の数。ビットi（下位が0）が番号`next + 1 + i`の記録を表す。
+/// ホストが一度に送る範囲は`next`を含めて`spectate::SEND_WINDOW`（512）個なので`next`より後ろは511個で足りる。
+/// 最上位の1ビットは予約。0でなければ捨てる。
 pub const SACK_BITS: u32 = 511;
 /// `sack`で使ってよいビット（下位`SACK_BITS`ビット）。
 pub const SACK_MASK: Bits512 = Bits512::low(SACK_BITS);
 
-/// `Frame`の記録`n`個を載せた、封じたSPECTATE_STREAMの長さ（B。IP・UDPのヘッダは含まない）。
+/// `Frame`の記録を`n`個載せたSPECTATE_STREAMを暗号化した後の長さ（B。IPとUDPのヘッダは含まない）。
 pub const fn sealed_frame_stream_len(n: usize) -> usize {
     let frame = Record::Frame {
         frame: 0,
@@ -641,25 +670,20 @@ pub const fn sealed_frame_stream_len(n: usize) -> usize {
 }
 
 impl Record {
-    /// `decode`が`count`を超える枠を埋める値（意味は無い）。
+    /// `decode`が`count`より後ろの要素に入れる値。意味はない。
     pub const FILLER: Record = Record::Seg { seg: 0 };
 
-    /// 記録1つのワイヤ上の長さ（種類の1 Bを含む）。
+    /// パケットの中の長さ（B。種類の1 Bを含む）。
     pub const fn wire_len(&self) -> usize {
-        1 + match self {
-            Record::Seg { .. } => 2,
-            Record::Select { .. } => 1 + SELECT_LEN,
-            Record::Step(_) => STEP_LEN,
-            Record::Menu { .. } => 4,
-            Record::Frame { .. } => 8,
-            Record::End(_) => 1,
-            Record::Name { .. } => NAME_REC_LEN,
-            Record::Stats { .. } => STATS_REC_LEN,
-            Record::Check { .. } => CHECK_REC_LEN,
+        // `kind_byte`が返す種類は全部`record_body_len`にあるので`None`にはならない。
+        match record_body_len(self.kind_byte()) {
+            Some(n) => 1 + n,
+            None => 0,
         }
     }
 
-    /// 観戦者が1 tickを使う記録かどうか。名前・対戦の状態・照合は時間を使わない（観戦者は値を持つだけ。溜まりや早送りの数には入れない）。
+    /// 観戦者が再生に1 tickを使う記録かどうか。
+    /// 名前・対戦の状態・照合の値は受けた値を持つだけなので溜まった記録や早送りの数に入れない。
     pub const fn takes_time(&self) -> bool {
         !matches!(
             self,
@@ -675,7 +699,7 @@ impl Record {
         }
     }
 
-    /// 名前の記録を作る。`name`の32 Bを超える分は切る。
+    /// 名前の記録を作る。`NAME_MAX`を越えた分は切り捨てる。
     pub fn name(seat: Seat, name: &[u8]) -> Record {
         let len = name.len().min(NAME_MAX);
         let mut bytes = [0u8; NAME_MAX];
@@ -689,8 +713,8 @@ impl Record {
         }
     }
 
-    /// 対戦の状態の記録を作る。`ping_ms` / `rollback`が`None`（測れていない・delay方式）なら印の値を書き込む。
-    /// 値があれば頭打ちして書き込む（印と同じ値にならないよう`STATS_*`の1つ手前まで）。
+    /// 対戦の状態の記録を作る。`ping_ms`は測れていなければ`None`、`rollback`はdelay方式なら`None`。
+    /// 値が大きすぎるときは`None`を表す`STATS_PING_UNKNOWN`・`STATS_ROLLBACK_NONE`と重ならないように1つ小さい値にする。
     pub fn stats(ping_ms: Option<u32>, latency: u8, rollback: Option<u32>) -> Record {
         Record::Stats {
             ping_ms: ping_ms.map_or(STATS_PING_UNKNOWN, |p| {
@@ -703,7 +727,7 @@ impl Record {
         }
     }
 
-    fn kind_byte(&self) -> u8 {
+    const fn kind_byte(&self) -> u8 {
         match self {
             Record::Seg { .. } => REC_SEG,
             Record::Select { .. } => REC_SELECT,
@@ -717,7 +741,7 @@ impl Record {
         }
     }
 
-    /// `out`（`wire_len()` B以上）へ詰める。戻り値は書いた長さ。
+    /// `out`に書く。`out`は`wire_len()` B以上にする。戻り値は書いた長さ。
     fn write(&self, out: &mut [u8]) -> usize {
         out[0] = self.kind_byte();
         let body = &mut out[1..];
@@ -728,7 +752,7 @@ impl Record {
                 put_select(&mut body[1..], sel);
             }
             Record::Step(s) => {
-                // 形式の切替は観戦の流れに載せない（受ける側の`decode`も捨てる）。
+                // 同期方式の切替は観戦者へ送らない。送っても受け手の`decode`が捨てる。
                 debug_assert!(
                     s.kind != StepKind::Format,
                     "形式の切替は観戦の流れに積まない"
@@ -773,47 +797,22 @@ impl Record {
     }
 
     /// `buf`の先頭から記録を1つ読む。戻り値は（記録, 読んだ長さ）。
-    /// 足りない・種類が外・値が範囲の外は誤りを返す（パニックしない）。
+    /// 長さが足りないか値が範囲の外ならエラーを返す。パニックはしない。
     fn read(buf: &[u8]) -> Result<(Record, usize), DecodeError> {
         const T: u8 = TYPE_SPECTATE_STREAM;
         let Some(&kind) = buf.first() else {
-            return Err(DecodeError::LengthMismatch {
-                msg_type: T,
-                expected: 1,
-                actual: 0,
-            });
+            return Err(wrong_len(T, 1, 0));
         };
-        let payload_len = match kind {
-            REC_SEG => 2,
-            REC_SELECT => 1 + SELECT_LEN,
-            REC_STEP => STEP_LEN,
-            REC_MENU => 4,
-            REC_FRAME => 8,
-            REC_END => 1,
-            REC_NAME => NAME_REC_LEN,
-            REC_STATS => STATS_REC_LEN,
-            REC_CHECK => CHECK_REC_LEN,
-            _ => {
-                return Err(DecodeError::FieldOutOfRange {
-                    msg_type: T,
-                    field: "record_kind",
-                });
-            }
+        let Some(payload_len) = record_body_len(kind) else {
+            return Err(bad(T, "record_kind"));
         };
         let Some(p) = buf.get(1..1 + payload_len) else {
-            return Err(DecodeError::LengthMismatch {
-                msg_type: T,
-                expected: 1 + payload_len,
-                actual: buf.len(),
-            });
+            return Err(wrong_len(T, 1 + payload_len, buf.len()));
         };
         let rec = match kind {
             REC_SEG => Record::Seg { seg: get_u16(p, 0) },
             REC_SELECT => {
-                let seat = Seat::from_u8(p[0]).ok_or(DecodeError::FieldOutOfRange {
-                    msg_type: T,
-                    field: "seat",
-                })?;
+                let seat = Seat::from_u8(p[0]).ok_or(bad(T, "seat"))?;
                 Record::Select {
                     seat,
                     sel: parse_select(T, &p[1..])?,
@@ -830,42 +829,23 @@ impl Record {
                 p2: get_u16(p, 6),
             },
             REC_NAME => {
-                let seat = Seat::from_u8(p[0]).ok_or(DecodeError::FieldOutOfRange {
-                    msg_type: T,
-                    field: "seat",
-                })?;
+                let seat = Seat::from_u8(p[0]).ok_or(bad(T, "seat"))?;
                 let len = p[1];
                 if len as usize > NAME_MAX {
-                    return Err(DecodeError::FieldOutOfRange {
-                        msg_type: T,
-                        field: "name_len",
-                    });
+                    return Err(bad(T, "name_len"));
                 }
-                let mut bytes = [0u8; NAME_MAX];
-                bytes.copy_from_slice(&p[2..2 + NAME_MAX]);
-                // HELLO・JOINと同じガード（後ろが0・UTF-8）。観戦者がこの名前を保管庫のフォルダ名にするので読める文字だけを通す。
-                if bytes[len as usize..].iter().any(|&b| b != 0) {
-                    return Err(DecodeError::FieldOutOfRange {
-                        msg_type: T,
-                        field: "name_tail",
-                    });
-                }
-                if std::str::from_utf8(&bytes).is_err() {
-                    return Err(DecodeError::InvalidUtf8);
-                }
+                // 観戦者はこの名前を保管庫のフォルダ名に使うのでHELLO・JOINと同じくUTF-8として読めるものだけを通す。
+                let bytes = read_name(T, p, 2, len)?;
                 Record::Name { seat, len, bytes }
             }
-            // どの値も通す（範囲で断る欄が無い）。
+            // どの値も意味があるので範囲を見ない。
             REC_STATS => Record::Stats {
                 ping_ms: get_u16(p, 0),
                 latency: p[2],
                 rollback: p[3],
             },
             REC_CHECK => Record::Check {
-                kind: CheckKind::from_u8(p[12]).ok_or(DecodeError::FieldOutOfRange {
-                    msg_type: T,
-                    field: "check_kind",
-                })?,
+                kind: CheckKind::from_u8(p[12]).ok_or(bad(T, "check_kind"))?,
                 check: WatchCheck {
                     frame: get_u32(p, 0),
                     rng_state: get_u16(p, 4),
@@ -874,55 +854,52 @@ impl Record {
                     life_2p: p[11],
                 },
             },
-            _ => Record::End(
-                ByeReason::from_u8(p[0]).ok_or(DecodeError::FieldOutOfRange {
-                    msg_type: T,
-                    field: "reason",
-                })?,
-            ),
+            REC_END => Record::End(ByeReason::from_u8(p[0]).ok_or(bad(T, "reason"))?),
+            // `record_body_len`にある種類は上で全部読んでいる。
+            _ => return Err(bad(T, "record_kind")),
         };
         Ok((rec, 1 + payload_len))
     }
 }
 
 /// SPECTATE_JOINの本文（観戦者 → ホスト・中継役）。
-/// 配置: name_len u8・ff_max u8・nonce u64・name 32 B・build u32（+42）・公開鍵32 B（+46）・印u8（+78）・ネットワーク種別のフラグu8（+79）・epoch u16（+80）・resume_from u32（+82）・中継用の公開鍵32 B（+86）・候補の並び（+118。`candidate::write_list`）。
-/// 印・+79〜は[`JoinTree`]。
+/// 配置: name_len u8・ff_max u8（+1）・nonce u64（+2）・name 32 B（+10）・build u32（+42）・公開鍵32 B（+46）・[`JoinTree`]（+78）
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SpectateJoin {
     /// nameの有効バイト数（0〜32）。
     pub name_len: u8,
-    /// 観戦者の早送りの速さ（+1。1表示あたりの更新の数`spectate_pace::FF_UPDATES_MIN`〜`FF_UPDATES_MAX`。範囲の外のJOINは捨てる）。
-    /// ホストはこれでその観戦者への追いつきの送信の上限を決める（`spectate_rate::watcher_cap_bps`）。
+    /// 観戦者の早送りの速さ。1回の表示で進める更新の数（`spectate_pace::FF_UPDATES_MIN`〜`FF_UPDATES_MAX`）。範囲の外なら捨てる。
+    /// ホストはこの値から遅れている観戦者へ送る速さの上限を決める（`spectate_rate::watcher_cap_bps`）。
     pub ff_max: u8,
-    /// 観戦者が起動ごとに生成する乱数。同じ送信元から違う値のJOINが来たら観戦者が起動し直したと見る。
+    /// 観戦者が起動ごとに生成する乱数。同じ送信元から違う値のJOINが来たら観戦者が起動し直したとみなす。
     pub nonce: u64,
     /// UTF-8。`name_len`より後ろは全部0。
     pub name: [u8; NAME_MAX],
-    /// ビルド番号（+42）。違えばホストはJOINを捨てて数える（`spectate::DropReason::OtherBuild`）。
+    /// ビルドの識別（`Hello::build`と同じ）。違えばホストはJOINを捨てて数える（`spectate::DropReason::OtherBuild`）。
     pub build: u32,
-    /// 観戦者の使い捨ての鍵の公開鍵（+46）。ホストはこれと観戦用の秘密鍵から観戦者ごとの鍵を作る。
+    /// 観戦者の使い捨ての鍵の公開鍵。ホストはこれと観戦用の秘密鍵から観戦者ごとの鍵を作る。
     pub public: [u8; PUBLIC_LEN],
-    /// 中継の木のフィールド（+78〜）。
+    /// 中継のためのフィールド。
     pub tree: JoinTree,
 }
 
-/// JOINの中継の木のフィールド。印（+78）の bit0 = `relay_public`あり・bit1 = `direct_only`・bit2 = `resume_from`あり・bit3 = `has_children`。
-/// 次のJOINは捨てる。ほかのbitが立ったもの・bit0が無いのに中継用の公開鍵が0でないもの・bit2が無いのに`resume_from`が0でないもの。
-/// 同じ値に2通りのバイト列を作らないため。
+/// JOINのうち観戦の中継に使うフィールド。
+/// 配置: フラグu8（+78）・ネットワーク種別のフラグu8（+79）・epoch u16（+80）・resume_from u32（+82）・中継用の公開鍵32 B（+86）・候補の並び（+118。`candidate::write_list`）
+/// フラグ: bit0 = `relay_public`があるかどうか、bit1 = `direct_only`、bit2 = `resume_from`があるかどうか、bit3 = `has_children`。ほかのbitが1なら捨てる
+/// `relay_public`と`resume_from`はフラグが0なのに値が0でなければ捨てる。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct JoinTree {
-    /// 中継できるなら中継用の公開鍵（子との鍵を作る）。Noneならフィールドは0。
+    /// 中継できるなら中継用の公開鍵。子との鍵を作るのに使う。
     pub relay_public: Option<[u8; PUBLIC_LEN]>,
-    /// 紹介された中継役に接続できず、ホストへ直接戻った（ホストは紹介せず直接受ける）。
+    /// ホストから直接受けたいかどうか。紹介された中継役に接続できなかったときなどにtrue。ホストは中継役を紹介しない。
     pub direct_only: bool,
-    /// いま中継役として子を持っている（ホストは紹介に回さず直接受ける）。
+    /// 中継役として子を持っているかどうか。trueならホストは中継役を紹介せず直接受け入れる。
     pub has_children: bool,
-    /// 続きから受けたいときの番号（連続で受け取れた終わり）。ホストはリングにあればそこから送信する。Noneならフィールドは0。
+    /// 続きから受けたいときの次に要る記録の番号。これより前は全部受け取った。ホストはリングに残っていればこの番号から送る。
     pub resume_from: Option<u32>,
     /// ネットワーク種別のフラグ（+79。`NatMark::to_byte`）。
     pub nat: NatMark,
-    /// 親を替えた回数（+80。0から）。古い紹介を見分ける。
+    /// 受ける相手（ホストか中継役）を替えたときと紹介を断ったときに1進む番号（0から）。古い紹介を見分ける。
     pub epoch: u16,
     /// 自分の候補（0〜`MAX_CANDIDATES`個）。
     pub candidates: Candidates,
@@ -941,12 +918,12 @@ impl JoinTree {
     };
 }
 
-/// ACKの中継の状態（1 B）: 下位3 bit = 子孫の数・bit7 = 紹介しないで。ほかのbitが立ったACKは捨てる。
+/// ACKに載せる中継の状態（1 B）。bit0〜2 = 子孫の数、bit7 = `no_intro`。ほかのbitが1なら捨てる。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RelayState {
     /// 子孫の数（0〜7。受け入れてJOINを待っている子も数える）。
     pub descendants: u8,
-    /// 紹介しないで（中継できない・中継をやめた）。
+    /// 新しい観戦者を紹介しないでほしいかどうか。中継できないときと中継をやめたときにtrue。
     pub no_intro: bool,
 }
 
@@ -980,11 +957,11 @@ impl RelayState {
     }
 }
 
-/// SPECTATE_INTROの本文（ホスト → 観戦者。その観戦者との鍵で封じる）。
-/// 配置: nonce u64・epoch u16（+8）・中継用の公開鍵32 B（+10）・候補の並び（+42）。
+/// SPECTATE_INTROの本文（ホスト → 観戦者）。観戦者に中継役を紹介する。
+/// 配置: nonce u64・epoch u16（+8）・中継用の公開鍵32 B（+10）・候補の並び（+42）
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SpectateIntro {
-    /// 観戦者のJOINのnonceと`epoch`（両方が観戦者の今の値と合う紹介だけを受ける）。
+    /// 観戦者のJOINの`nonce`と`epoch`。両方が観戦者の今の値と同じ紹介だけを受ける。
     pub nonce: u64,
     pub epoch: u16,
     /// 中継役の中継用の公開鍵。
@@ -993,15 +970,15 @@ pub struct SpectateIntro {
     pub relay: Candidates,
 }
 
-/// SPECTATE_ADMITの本文（ホスト → 中継役。中継役との鍵で封じる）。
-/// 配置: 番号u16・始める番号u32（+2）・子のnonce u64（+6）・子のepoch u16（+14）・子の公開鍵32 B（+16）・子の候補の並び（+48）。
-/// 番号0は捨てる。
+/// SPECTATE_ADMITの本文（ホスト → 中継役）。新しい子を受け入れるように中継役へ頼む。
+/// 配置: 番号u16・始める番号u32（+2）・子のnonce u64（+6）・子のepoch u16（+14）・子の公開鍵32 B（+16）・子の候補の並び（+48）
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SpectateAdmit {
-    /// 依頼の番号（1から）。
+    /// 依頼の番号（1から。0は捨てる）。中継役は受けた番号をACKの`admit_ack`で返す。
     pub no: u16,
-    /// 子が流れ始める記録の番号。
+    /// 子へ送り始める記録の番号。
     pub start: u32,
+    /// 子のJOINに入る`nonce`・`epoch`・公開鍵。中継役は届いたJOINが頼まれた子のものかをこの3つで見分ける。
     pub nonce: u64,
     pub epoch: u16,
     pub public: [u8; PUBLIC_LEN],
@@ -1009,51 +986,49 @@ pub struct SpectateAdmit {
     pub candidates: Candidates,
 }
 
-/// SPECTATE_PAIRの本文（観戦者 → ホスト。ホストとの鍵で封じる）。
-/// 配置: 番の番号u16・ペアの番号u8（+2。0〜`MEASURE_PAIRS` − 1）・ペアの中の順u8（+3。0か1）・+4から0の詰め物。
-/// 封じた全体がちょうど`PAIR_LEN`になる（ペアの2通の到着の差を太さに比べて大きくするため）。
+/// SPECTATE_PAIRの本文（観戦者 → ホスト）。ホストは続けて届く2通の到着の差から観戦者の上りの速さを見積もる（`spectate/uplink.rs`）。
+/// 配置: 順番の番号u16・ペアの番号u8（+2。0〜`MEASURE_PAIRS` − 1）・ペアの中の順u8（+3。0か1）・0の詰め物（+4から）
+/// 暗号化した全体がちょうど`PAIR_LEN`になるように詰める。長いほど到着の差が大きくなって測りやすい。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SpectatePair {
-    /// MEASUREの番の番号（1から）。
+    /// MEASUREで受けた順番の番号（1から）。
     pub turn: u16,
     pub pair: u8,
-    /// ペアの2通目。
+    /// ペアの2通目かどうか。
     pub second: bool,
 }
 
-/// SPECTATE_STREAMの本文（ホスト → 観戦者）。
+/// SPECTATE_STREAMの本文（ホスト・中継役 → 観戦者）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SpectateStream {
     /// 最初の記録の通し番号。
     pub first: u32,
-    /// 「ここから始めてよい」の印。受け手が持つ連続の終わりより`first`が先でもそこへ飛ぶ。
-    /// 遅れて入った観戦者や古い記録がリングバッファから落ちた観戦者へ、いまのマッチの始まりから送信するときに付ける。
-    /// 付けないときは飛ばない（順の入れ替わりで先の番号が先に着いただけかもしれないので）。
+    /// 受け手が`first`まで飛んでよいかどうか。
+    /// 途中から入った観戦者か、要る記録がホストのリングから消えた観戦者へマッチの始まりから送るときにtrueにする。
+    /// falseなら先の番号が届いても飛ばない。順番が入れ替わって先に着いただけかもしれないため。
     pub reset: bool,
-    /// 配信する側が枠ごとに生成した値。ACKを1回も受けていない枠へのSTREAMにだけ載る。
-    /// 受け手は次のACKでそのまま返す（JOINの送信元を偽った人はSTREAMを受け取れないので最初のACKを作れない）。
+    /// 配信する側が観戦者の枠ごとに生成した乱数。ACKをまだ1回も受けていない枠へのSTREAMにだけ載せ、受け手は次のACKで返す。
+    /// JOINの送信元を偽った人はSTREAMを受け取れないので最初のACKを作れない。
     pub cookie: Option<u64>,
-    /// 記録の個数（0〜`MAX_STREAM_RECORDS`）。0は生存確認（ping）。受け手はackを返す。
+    /// 記録の数（0〜`MAX_STREAM_RECORDS`）。0は生存確認（ping）。受け手はACKを返す。
     pub count: u8,
-    /// 有効なのは`[..count]`だけ（超える分はdecodeでは`Record::FILLER`）。
+    /// `[..count]`だけが有効。後ろは`decode`が`Record::FILLER`にする。
     pub records: [Record; MAX_STREAM_RECORDS],
 }
 
-/// メッセージ（本文だけ。ヘッダのsession_idは`Packet`側）。
-// SpectateStreamが最も大きく（16記録）、候補の並びを持つJOIN・INTRO・ADMITが次ぐ（i686で584 Bと336〜424 B。ほかは90 B以下）。
-// Boxにすると確保が要るので受信・ゲームのスレッドで確保しない規則に反する。
+/// メッセージの本文。ヘッダのsession_idは`Packet`が持つ。
+// SpectateStreamがほかよりずっと大きい。Boxにするとヒープの確保が要る。受信とゲームのスレッドでは確保しないので値のまま持つ。
 #[allow(clippy::large_enum_variant)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Message {
     Hello(Hello),
-    /// HELLOへの返答（HELLOと同じくHMACのタグの便）。本文はecho_nonce u64・role_nonce u64・public（+16）・echo_public（+48）。
+    /// HELLOへの返答。本文: echo_nonce u64（受けたHELLOの`role_nonce`）・role_nonce u64（自分の値）・公開鍵32 B（+16）・echo_public 32 B（+48）
     HelloAck {
         echo_nonce: u64,
         role_nonce: u64,
         public: [u8; PUBLIC_LEN],
-        /// 答えたHELLOの公開鍵。使い捨ての鍵は接続のセッションごとに生成する。
-        /// 受け手は自分の今の公開鍵と比べて前のセッションへの返答を見分ける。
-        /// role_nonceはメニューを開いている間は変わらないので`echo_nonce`だけでは見分けられない。
+        /// 返答したHELLOの公開鍵。受け手は自分の今の公開鍵と比べて前のセッションへの返答を見分ける。
+        /// 公開鍵はセッションごとに変わる。role_nonceはメニューを開いている間は変わらないので`echo_nonce`だけでは見分けられない。
         echo_public: [u8; PUBLIC_LEN],
     },
     Input(Input),
@@ -1064,14 +1039,14 @@ pub enum Message {
     Pong {
         send_time: u32,
     },
-    /// 取りまとめ役（role_nonceの大きい方）が決めた値（本文14 B）: host_seat u8・delay u8・mode u8・ホストu8（0 = 送信元、1 = 受け手）・送信元の上りu32・受け手の上りu32・送信元のネットワーク種別のフラグu8・受け手のネットワーク種別のフラグu8。
-    /// サイド・delayは決まったホストの側の値。
+    /// 取りまとめ役（role_nonceの大きい方）が決めた値。
+    /// 本文: host_seat u8・delay u8・mode u8・ホストu8（0 = 送信元、1 = 受け手）・送信元の上りu32・受け手の上りu32・送信元のネットワーク種別のフラグu8・受け手のネットワーク種別のフラグu8
     Agree {
         host_seat: Seat,
-        /// delay方式ではマッチを始めるdelay、rollbackのモードではD（`apply_frame = capture_frame + D`）。0〜9。
+        /// マッチを始めるときのディレイ（0〜9。`apply_frame = capture_frame + D`）。delay方式では両者の希望の大きい方、rollbackではホストの`rollback_delay`。
         delay: u8,
         mode: Mode,
-        /// どちらがホストかと決めるのに使った値（`host_pick::Pick`）。
+        /// どちらがホストかと、決めるのに使った値。
         pick: Pick,
     },
     Select(Select),
@@ -1079,50 +1054,48 @@ pub enum Message {
     Menu(Menu),
     StepReq(Step),
     Step(Step),
-    /// 観戦者 → ホスト。観戦用の接続コードのsession・鍵のパケット。
+    /// 観戦者 → ホスト・中継役。観戦用の接続コードのsession_idと鍵で作る。
     SpectateJoin(SpectateJoin),
-    /// ホスト → 観戦者。
+    /// ホスト・中継役 → 観戦者。
     SpectateStream(SpectateStream),
-    /// 観戦者 → ホスト。
-    /// `nonce`は自分のJOINの値（起動し直す前の遅れたACKを見分ける）。
-    /// `next`は次に要る記録の番号（それより前は連続で受け取った）。
-    /// `sack`は`next`の**後ろ**で受け取れた記録（ビット i = 番号`next + 1 + i`。`next`自身は受け取れていない）。
-    /// ホストは届いていない記録だけを送り直す。
-    /// 本文はnonce 8 B・next 4 B・中継の状態1 B（+12）・`admit_ack` u16（+13）・flags u8（+15）・クッキーu64（+16。flagsのbit0のときだけ）の後に`sack`のバイト列（バイト j = ビット8j〜8j+7）。
-    /// 後ろの0のバイトは載せない（最後のバイトが0の本文は捨てる。同じ値に2通りのバイト列を作らない）。
+    /// 観戦者 → ホスト・中継役。送信元は届いていない記録だけを再送する。本文の配置は`ACK_HEAD_LEN`。
+    /// `sack`はバイトjにビット8j〜8j+7を入れる。後ろの0のバイトは載せない。最後のバイトが0の本文は捨てる。
     SpectateAck {
+        /// 自分のJOINの`nonce`。起動し直す前の遅れたACKを見分ける。
         nonce: u64,
+        /// 次に要る記録の番号。これより前は全部受け取った。
         next: u32,
         relay: RelayState,
-        /// 最後に受けた受け入れの依頼（ADMIT）の番号（累積。0は「まだ無い」）。
+        /// 最後に受けたADMITの番号。その番号までは全部受けた。0 = まだない。
         admit_ack: u16,
-        /// 最後に受けたSTREAMのクッキー（[`SpectateStream::cookie`]。載っていなければNone）。
+        /// 最後に受けたSTREAMのクッキー（[`SpectateStream::cookie`]）。載っていなければ`None`。
         cookie: Option<u64>,
+        /// `next`より後ろで受け取れた記録。ビットiが番号`next + 1 + i`。`next`自身はまだ届いていない。
         sack: Bits512,
     },
     /// ホスト → 観戦者。中継役の紹介。
     SpectateIntro(SpectateIntro),
     /// ホスト → 中継役。子の受け入れの依頼。
     SpectateAdmit(SpectateAdmit),
-    /// 中継役 → 子（本文0 B）。この親はもう配信しないので元のホストへ戻れ。
+    /// 中継役 → 子。この中継役はもう配信しないので元のホストへ戻る。本文はない。
     SpectateRehome,
-    /// ホスト → 観戦者（本文2 B）。上りの太さを測る番を渡す。`turn`は番の番号（1から。0は捨てる）。
+    /// ホスト → 観戦者。上りの速さを測る順番が来た。`turn`は順番の番号（1から。0は捨てる）。
     SpectateMeasure {
         turn: u16,
     },
-    /// 観戦者 → ホスト。測定のペアの1通。
+    /// 観戦者 → ホスト。上りの速さを測る2通のペアのうちの1通。
     SpectatePair(SpectatePair),
-    /// 「自分は対戦を始めてよい（『妖怪 対 妖怪』を選んだ）」（両方向。本文0 B）。
-    /// `code_side = game`の実行だけが送る（`match_gate.rs`）。
+    /// 「妖怪 対 妖怪」を選んだので対戦を始めてよい（両方向）。本文はない。
+    /// iniの`code_side = game`のときだけ送る（`match_gate.rs`）。
     Ready,
-    /// ホスト → ゲスト（本文5 B）。ackは要らない（最新の値だけ持つ。値が変わったtickと約1秒ごとに送り直す）。
-    /// ホストでない側が受けたら捨てる（`UnknownType`）。
+    /// ホスト → ゲスト。値が変わったときと約1秒ごとに送る。受け手は最新の値だけを使うのでackはない。
+    /// ホストが受けたら捨てる。
     HostState(HostState),
-    /// 上りの太さを測る列の1通（HMACのタグの便。全体で`host_pick::PROBE_LEN`）。本文は通し番号u8（0〜`PROBE_COUNT` − 1）の後を0で埋める。
+    /// 上りの速さを測る列の1通。`seq`は列の中の番号（0〜`PROBE_COUNT` − 1）。全体を`host_pick::PROBE_LEN`にするため残りは0で埋める。
     Probe {
         seq: u8,
     },
-    /// ゲストが測った取りまとめ役の上り（B/s。0 = 測れない。本文4 B）。AGREEが届くまで送り直す。
+    /// ゲスト → 取りまとめ役。PROBEから見積もった取りまとめ役の上りの速さ（B/s。0 = 測れない）。AGREEが届くまで再送する。
     ProbeResult {
         up: u32,
     },
@@ -1137,16 +1110,15 @@ pub struct Packet {
 /// decodeが捨てた理由。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DecodeError {
-    /// ヘッダ12 Bとタグ16 B（計28 B）に満たない。
+    /// 長さが足りない（HMACのタグのものは28 B、暗号化したものは36 Bが下限）。暗号化したものが`MAX_DATAGRAM`を越えたときもこれを返す。
     TooShort { got: usize },
     /// magicが`"HGRT"`でない。
     BadMagic,
-    /// 認証タグが合わない（改ざん・別の鍵・別のsession_id・切り詰め）。本文は読んでいない。
-    /// 封じた便が開かない（別の向き・別の接続の鍵・nonceのフィールドやヘッダの改ざん）ときも同じ。
+    /// 認証できない。改ざん・別の鍵・別のsession_id・別の向きの鍵・途中で切れたパケットなど。本文は読んでいない。
     BadTag,
-    /// 封じた便だが`Opener`が無い（鍵の交換がまだ —— 相手のHELLOより先に届いた）。中は読んでいない。
+    /// 暗号化したパケットが届いたが`Opener`がない。鍵の交換が済む前に届いたとき。
     NotKeyed,
-    /// ヘッダのproto_verが`PROTO_VER`でない（中は相手のバージョン）。タグを比べた後に見る。
+    /// ヘッダのバージョンが`PROTO_VER`と違う。中は相手のバージョン。タグは合っている。
     BadVersion(u8),
     /// ヘッダのflagsまたは予約バイト（offset 6・7）が0でない。
     HeaderReserved,
@@ -1160,8 +1132,53 @@ pub enum DecodeError {
     },
     /// 値が範囲の外または予約フィールドが0でない。
     FieldOutOfRange { msg_type: u8, field: &'static str },
-    /// HELLOのnameがUTF-8として読めない。
+    /// プレイヤー名（HELLO・SPECTATE_JOIN・観戦の記録`Name`）がUTF-8として読めない。
     InvalidUtf8,
+}
+
+fn bad(msg_type: u8, field: &'static str) -> DecodeError {
+    DecodeError::FieldOutOfRange { msg_type, field }
+}
+
+fn wrong_len(msg_type: u8, expected: usize, actual: usize) -> DecodeError {
+    DecodeError::LengthMismatch {
+        msg_type,
+        expected,
+        actual,
+    }
+}
+
+fn need_len(msg_type: u8, body: &[u8], expected: usize) -> Result<(), DecodeError> {
+    if body.len() != expected {
+        return Err(wrong_len(msg_type, expected, body.len()));
+    }
+    Ok(())
+}
+
+fn need_min(msg_type: u8, body: &[u8], min: usize) -> Result<(), DecodeError> {
+    if body.len() < min {
+        return Err(wrong_len(msg_type, min, body.len()));
+    }
+    Ok(())
+}
+
+/// 名前のフィールド（32 B）を読む。`len`より後ろが0でUTF-8として読めるものだけを通す。
+/// `len`が`NAME_MAX`以下かは呼び手が先に見る。越えているとパニックする。
+fn read_name(
+    msg_type: u8,
+    body: &[u8],
+    off: usize,
+    len: u8,
+) -> Result<[u8; NAME_MAX], DecodeError> {
+    let mut name = [0u8; NAME_MAX];
+    name.copy_from_slice(&body[off..off + NAME_MAX]);
+    if name[usize::from(len)..].iter().any(|&b| b != 0) {
+        return Err(bad(msg_type, "name_tail"));
+    }
+    if std::str::from_utf8(&name).is_err() {
+        return Err(DecodeError::InvalidUtf8);
+    }
+    Ok(name)
 }
 
 fn put_u16(buf: &mut [u8], off: usize, v: u16) {
@@ -1188,6 +1205,12 @@ fn get_u64(buf: &[u8], off: usize) -> u64 {
     let mut a = [0u8; 8];
     a.copy_from_slice(&buf[off..off + 8]);
     u64::from_le_bytes(a)
+}
+
+fn get_key(buf: &[u8], off: usize) -> [u8; PUBLIC_LEN] {
+    let mut a = [0u8; PUBLIC_LEN];
+    a.copy_from_slice(&buf[off..off + PUBLIC_LEN]);
+    a
 }
 
 fn message_type_id(msg: &Message) -> u8 {
@@ -1219,7 +1242,7 @@ fn message_type_id(msg: &Message) -> u8 {
     }
 }
 
-/// SELECTの本文（18 B）を`out`へ詰める。SELECT本体と観戦の記録が同じ配置を使う。
+/// SELECTの本文（18 B）を書く。観戦の記録も同じ配置を使う。
 fn put_select(out: &mut [u8], s: &Select) {
     put_u16(out, 0, s.match_no);
     out[2] = s.chara;
@@ -1236,7 +1259,7 @@ fn put_select(out: &mut [u8], s: &Select) {
     put_u32(out, 14, s.option_digest);
 }
 
-/// STEP_REQ / STEPの本文（5 B）を`out`へ詰める。観戦の記録も同じ配置。
+/// STEPとSTEP_REQの本文（5 B）を書く。観戦の記録も同じ配置を使う。
 fn put_step(out: &mut [u8], s: &Step) {
     put_u16(out, 0, s.step);
     out[2] = s.kind.to_u8();
@@ -1244,7 +1267,7 @@ fn put_step(out: &mut [u8], s: &Step) {
     out[4] = s.screen;
 }
 
-/// 候補の並び（接続コードと同じ形。`candidate::write_list`）を`out`の先頭へ詰め、書いたバイト数を返す。
+/// 候補の並びを`out`の先頭に書く（接続コードと同じ形。`candidate::write_list`）。戻り値は書いたバイト数。
 fn put_list(c: &Candidates, out: &mut [u8]) -> usize {
     let mut tmp = [0u8; LIST_WIRE_MAX];
     let n = candidate::write_list(c, &mut tmp);
@@ -1252,50 +1275,27 @@ fn put_list(c: &Candidates, out: &mut [u8]) -> usize {
     n
 }
 
-/// 本文`body`の`at`から候補の並びを読む。並びが本文の終わりまでちょうどでなければ捨てる。
+/// `body`の`at`から最後までを候補の並びとして読む。後ろに余りがあれば捨てる。
 fn get_list(msg_type: u8, body: &[u8], at: usize) -> Result<Candidates, DecodeError> {
     let rest = body.get(at..).unwrap_or(&[]);
     let (list, used) = candidate::read_list(rest).map_err(|e| match e {
-        ListError::Short { need } => DecodeError::LengthMismatch {
-            msg_type,
-            expected: at + need,
-            actual: body.len(),
-        },
-        ListError::TooMany(_) => DecodeError::FieldOutOfRange {
-            msg_type,
-            field: "candidate_count",
-        },
-        ListError::Bad { .. } => DecodeError::FieldOutOfRange {
-            msg_type,
-            field: "candidates",
-        },
+        ListError::Short { need } => wrong_len(msg_type, at + need, body.len()),
+        ListError::TooMany(_) => bad(msg_type, "candidate_count"),
+        ListError::Bad { .. } => bad(msg_type, "candidates"),
     })?;
-    if at + used != body.len() {
-        return Err(DecodeError::LengthMismatch {
-            msg_type,
-            expected: at + used,
-            actual: body.len(),
-        });
-    }
+    need_len(msg_type, body, at + used)?;
     Ok(list)
 }
 
-/// 本文が候補の並びの前まで（`fixed` B）と並びの個数の1 Bに足りなければ捨てる。
+/// `fixed` B（候補の並びより前）と候補の個数の1 Bに足りなければ捨てる。
 fn need_fixed(msg_type: u8, body: &[u8], fixed: usize) -> Result<(), DecodeError> {
-    if body.len() <= fixed {
-        return Err(DecodeError::LengthMismatch {
-            msg_type,
-            expected: fixed + 1,
-            actual: body.len(),
-        });
-    }
-    Ok(())
+    need_min(msg_type, body, fixed + 1)
 }
 
-/// 本文を`out`（ヘッダの後ろ）へ詰め、書いたバイト数を返す。
+/// 本文を`out`（ヘッダの後ろ）に書く。戻り値は書いたバイト数。
 ///
-/// `count`や`latency`などが範囲の外の値は呼び出し側のバグなので`debug_assert!`で早期に落とす。
-/// releaseでは素通りする。ネットワークから来た値はここを通らない。
+/// 範囲の外の値は呼び手の誤りなのでデバッグビルドでは`debug_assert!`で止める。リリースビルドでは止めない。
+/// ネットワークから来た値はこの関数を通らない。
 fn encode_body(msg: &Message, out: &mut [u8]) -> usize {
     match msg {
         Message::Hello(h) => {
@@ -1347,13 +1347,11 @@ fn encode_body(msg: &Message, out: &mut [u8]) -> usize {
                     out[14] = 0;
                 }
             }
-            // countが32を超えていても配列の外を読まない。
-            // debug_assertはreleaseで消えるので個数を詰めてその個数を書く。
-            // そうすれば受け手は正しく読める。
+            // `count`が32を越えていても配列の外を読まないように切り詰める。切り詰めた数を書くので受け手は正しく読める。
             let n = (i.count as usize).min(MAX_WORDS);
             out[15] = n as u8;
             put_u16(out, 16, i.stamp.sent);
-            // 保持したmsが上限を越えた返答は載せない（受け手の往復のサンプルにならない）。
+            // 上限を越えた時間は「返答なし」の0xFFと重なるので載せない。
             match i.stamp.echo {
                 Some((echo, held)) if held <= STAMP_HELD_MAX => {
                     put_u16(out, 18, echo);
@@ -1411,7 +1409,7 @@ fn encode_body(msg: &Message, out: &mut [u8]) -> usize {
             put_u16(out, 0, m.step);
             put_u32(out, 2, m.ack);
             put_u32(out, 6, m.base);
-            // INPUTと同じ理由で個数は32で詰めてその個数を書く。
+            // INPUTと同じく個数を切り詰める。
             let n = (m.count as usize).min(MAX_WORDS);
             out[10] = n as u8;
             for k in 0..n {
@@ -1451,7 +1449,7 @@ fn encode_body(msg: &Message, out: &mut [u8]) -> usize {
         Message::SpectateStream(s) => {
             put_u32(out, 0, s.first);
             out[4] = u8::from(s.reset) | (u8::from(s.cookie.is_some()) * STREAM_FLAG_COOKIE);
-            // INPUTと同じ理由で個数は上限で詰めてその個数を書く（配列の外を読まない）。
+            // INPUTと同じく個数を切り詰める。
             let n = (s.count as usize).min(MAX_STREAM_RECORDS);
             out[5] = n as u8;
             let mut at = STREAM_HEAD_LEN;
@@ -1546,9 +1544,9 @@ fn encode_body(msg: &Message, out: &mut [u8]) -> usize {
     }
 }
 
-/// typeがHMACのタグの便（鍵を交換する便: HELLO・HELLO_ACK・SPECTATE_JOINとPROBE）かどうか。
-/// 決まりはここ1か所（`encode` / `seal`と`decode`が同じ関数を見る）。
-/// PROBEは中身が通し番号だけ。封じる通し番号を10個使う理由が無いので封じない。
+/// 暗号化せずにHMACのタグを付けるtypeかどうか。
+/// - HELLO・HELLO_ACK・SPECTATE_JOIN: 鍵を交換するためのメッセージなのでまだ暗号化できない
+/// - PROBE: 中身が番号だけなので暗号化しない。暗号化すると`Seq`の通し番号を10個使う
 pub fn is_signed_type(type_id: u8) -> bool {
     matches!(
         type_id,
@@ -1556,7 +1554,7 @@ pub fn is_signed_type(type_id: u8) -> bool {
     )
 }
 
-/// `msg`がHMACのタグの便かどうか（[`is_signed_type`]の`Message`を受ける形）。
+/// `msg`が[`is_signed_type`]のメッセージかどうか。
 pub fn is_signed(msg: &Message) -> bool {
     is_signed_type(message_type_id(msg))
 }
@@ -1570,14 +1568,10 @@ fn put_header(out: &mut [u8; MAX_DATAGRAM], session_id: u32, type_id: u8) {
     out[8..12].copy_from_slice(&session_id.to_le_bytes());
 }
 
-/// 鍵を交換する便（[`is_signed_type`]）を組み立てて末尾に`key`のタグを付ける。
-/// `out`は`MAX_DATAGRAM` Bの固定バッファ（呼び出し側がスタックに持つ）。
-/// 戻り値はタグ込みの長さ（`out[..戻り値]`を送る）。
+/// HMACのタグを付けるパケット（[`is_signed_type`]）を作る。戻り値はタグを含む長さ。呼び手は`out[..戻り値]`を送る。
 ///
-/// 封じる便（AGREE・INPUT・PINGなど）は`seal`で作る。
-/// ここへ渡したら何も作らず0を返す。
-/// 相手はHMACのタグのINPUTを開けずに捨てる。そのため間違えて送ると黙って届かない。
-/// 0 Bなら呼び手の検査がすぐ落ちる。
+/// ほかのメッセージは`seal`で作る。この関数に渡すと何も作らずに0を返す。
+/// HMACのタグを付けて送っても相手は開けずに捨てるだけなので誤りに気づけない。0を返せば呼び手の検査で分かる。
 pub fn encode(
     key: &AuthKey,
     session_id: u32,
@@ -1592,20 +1586,17 @@ pub fn encode(
     put_header(out, session_id, type_id);
     let body_len = encode_body(msg, &mut out[HEADER_LEN..]);
     let n = HEADER_LEN + body_len;
-    // 最長のHMACの便（PROBE）がちょうど1200 Bの枠。
+    // いちばん長いPROBEでちょうど`MAX_DATAGRAM`になる。
     let tag = key.tag(&out[..n]);
     out[n..n + TAG_LEN].copy_from_slice(&tag);
     n + TAG_LEN
 }
 
-/// 封じる便（[`is_signed_type`]でないもの）を組み立てて封じる: ヘッダ12 B ‖ nonceのフィールド8 B ‖ 暗号化した本文 ‖ タグ16 B。
-/// ヘッダが追加の認証データ。通し番号は`seq`から1つ取る（送り手ごとに1つの`Seq`）。戻り値は全体の長さ。
-/// HMACの便を渡した・通し番号を使い切ったらNone（何も送らない）。確保しない。
+/// 暗号化するパケット（[`is_signed_type`]でないもの）を作る。戻り値は全体の長さ。ヒープは使わない。
+/// 通し番号は`seq`から1つ取る。`Seq`は送信元（`seal::Sender`）ごとに1つにする。
+/// HMACのタグを付けるメッセージを渡したときと通し番号を使い切ったときは`None`。
 ///
-/// 最長は測りのPAIR（1200 Bちょうど）。
-/// 次が観戦のSTREAM（16記録 × 名前の記録35 B ＝ 560 B ＋ 6 B）で602 B。
-/// 対戦はINPUTの121 B。
-/// どれも1200 Bの枠に収まる（`seal_fits_the_datagram_for_the_longest_bodies`が検証する）。
+/// どのメッセージも`MAX_DATAGRAM`に収まる。いちばん長いPAIRでちょうど1200 B、対戦で使うINPUTは121 Bまで。
 pub fn seal(
     sealer: &Sealer,
     seq: &Seq,
@@ -1630,11 +1621,11 @@ pub fn seal(
     Some(end + SEAL_TAG_LEN)
 }
 
-/// 受信ソケットに来た1データグラムの種類（受信ソケットでmagicとSTUNのcookieを見て分ける）。
+/// 受信ソケットに届いたデータグラムの種類。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Datagram {
     Hgrt,
-    /// STUN（20 B以上・先頭2 bitが0・offset 4の4 Bがmagic cookie `0x2112A442`（BE）。RFC 5389 §6）。
+    /// STUN。20 B以上・先頭の2 bitが0・offset 4の4 Bがmagic cookie `0x2112A442`（ビッグエンディアン）。RFC 5389 §6。
     Stun,
     Other,
 }
@@ -1654,8 +1645,8 @@ pub fn classify(bytes: &[u8]) -> Datagram {
     }
 }
 
-/// タグを比べる前にヘッダのsession_idだけを覗く（別の接続の遅れたパケットを「別のセッション」として数え分けるため）。
-/// 長さかmagicが合わなければNone。
+/// タグを検証する前にヘッダのsession_idだけを読む。前の接続の遅れたパケットを「別のセッション」として数えるため。
+/// 長さかmagicが合わなければ`None`。
 pub fn peek_session(bytes: &[u8]) -> Option<u32> {
     if bytes.len() < HEADER_LEN + TAG_LEN || !bytes.starts_with(&MAGIC) {
         return None;
@@ -1663,9 +1654,8 @@ pub fn peek_session(bytes: &[u8]) -> Option<u32> {
     Some(get_u32(bytes, 8))
 }
 
-/// タグを比べる前にヘッダのtypeを覗く（下の`peek_*`の元）。
-/// 長さかmagicが合わなければNone。
-/// 本物かどうかはタグを比べるまで分からない（`decode`の仕事）。
+/// タグを検証する前にヘッダのtypeだけを読む。長さかmagicが合わなければ`None`。
+/// 偽物かもしれない。本物かどうかは`decode`で決まる。
 fn peek_type_id(bytes: &[u8]) -> Option<u8> {
     if bytes.len() < HEADER_LEN + TAG_LEN || !bytes.starts_with(&MAGIC) {
         return None;
@@ -1673,20 +1663,18 @@ fn peek_type_id(bytes: &[u8]) -> Option<u8> {
     bytes.get(5).copied()
 }
 
-/// タグを比べる前にヘッダのtypeがPINGかどうかだけを覗く（受信スレッドのPONGの応答役`pong.rs`の最初のガード）。
-/// PINGでない1通にタグの計算を足さないため。
+/// タグを検証する前にPINGかどうかを見る。受信スレッドで返事をする`pong.rs`がPING以外のパケットのタグを計算しないで済むようにする。
 pub fn peek_is_ping(bytes: &[u8]) -> bool {
     peek_type_id(bytes) == Some(TYPE_PING)
 }
 
-/// タグを比べる前にヘッダのtypeがPROBEかどうかだけを覗く（接続した後のPROBEに1,200 BのHMACを計算しないため。`Link::on_datagram_rx_us`）。
+/// タグを検証する前にPROBEかどうかを見る。接続した後に届いたPROBEを1,200 BのHMACを計算せずに捨てるため（`Link::on_datagram_rx_us`）。
 pub fn peek_is_probe(bytes: &[u8]) -> bool {
     peek_type_id(bytes) == Some(TYPE_PROBE)
 }
 
-/// タグを比べる前にヘッダのtypeが接続の手順の3つ（HELLO・HELLO_ACK・AGREE）のどれかだけを覗く。
-/// 候補に無い送信元から来た1通を「学ぶ候補」にしてよいかどうかの最初のガード（`Link::on_datagram_at`）。
-/// 手順の外の型はタグの計算まで進めない。
+/// タグを検証する前に接続の手順のメッセージ（HELLO・HELLO_ACK・AGREE）かどうかを見る。
+/// 候補にない送信元から届いたパケットはこれがtrueのときだけタグを検証して候補に加えるかを決める（`Link::on_datagram_at`）。
 pub fn peek_is_handshake(bytes: &[u8]) -> bool {
     matches!(
         peek_type_id(bytes),
@@ -1694,13 +1682,13 @@ pub fn peek_is_handshake(bytes: &[u8]) -> bool {
     )
 }
 
-/// [`peek_type`]が返す種類: 観戦の9種とそれ以外。
+/// [`peek_type`]の結果。観戦で使うtypeとそれ以外。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PeekedType {
     SpectateJoin,
     SpectateStream,
     SpectateAck,
-    /// BYE（対戦と観戦で同じtype。どちらのものかは送信元で分ける）。
+    /// 対戦と観戦で同じtypeを使う。どちらのものかは送信元で分ける。
     Bye,
     SpectateIntro,
     SpectateAdmit,
@@ -1711,10 +1699,11 @@ pub enum PeekedType {
     Other,
 }
 
-/// タグを比べる前にヘッダのtypeが観戦のどの便かを覗く（受信の振り分け）。
-/// JOIN・ACKは配信する側、STREAM・INTRO・ADMIT・REHOME・MEASUREは観戦者の側へ渡す。
-/// BYEは送信元で分ける。
-/// PAIRは元のホストがµsの時刻で`SpectateHost::on_pair`へ渡す。
+/// タグを検証する前に観戦のパケットの種類を見る。受信したパケットの渡し先を決めるため。
+/// - JOIN・ACK: 配信する側
+/// - STREAM・INTRO・ADMIT・REHOME・MEASURE: 観戦者の側
+/// - PAIR: 元のホスト。到着の時刻がµsで要るので`SpectateHost::on_pair`へ渡す
+/// - BYE: 送信元で分ける
 pub fn peek_type(bytes: &[u8]) -> PeekedType {
     match peek_type_id(bytes) {
         Some(TYPE_SPECTATE_JOIN) => PeekedType::SpectateJoin,
@@ -1731,85 +1720,39 @@ pub fn peek_type(bytes: &[u8]) -> PeekedType {
 }
 
 fn decode_hello(body: &[u8]) -> Result<Message, DecodeError> {
-    const LEN: usize = HELLO_LEN;
-    if body.len() != LEN {
-        return Err(DecodeError::LengthMismatch {
-            msg_type: TYPE_HELLO,
-            expected: LEN,
-            actual: body.len(),
-        });
-    }
+    need_len(TYPE_HELLO, body, HELLO_LEN)?;
     let proto_ver = body[0];
-    // `PROTO_VER`以外を捨てる。
-    // ヘッダのバージョンはもう合っているので、ここで落ちるのはヘッダと本文で違うバージョンを名乗る壊れた相手だけ。
+    // ヘッダのバージョンは合っているのでここで捨てるのはヘッダと本文のバージョンが違う壊れたHELLOだけ。
     if proto_ver != PROTO_VER {
-        return Err(DecodeError::FieldOutOfRange {
-            msg_type: TYPE_HELLO,
-            field: "proto_ver",
-        });
+        return Err(bad(TYPE_HELLO, "proto_ver"));
     }
     let latency = body[1];
     if latency > MAX_DELAY {
-        return Err(DecodeError::FieldOutOfRange {
-            msg_type: TYPE_HELLO,
-            field: "latency",
-        });
+        return Err(bad(TYPE_HELLO, "latency"));
     }
     let name_len = body[2];
     if name_len as usize > NAME_MAX {
-        return Err(DecodeError::FieldOutOfRange {
-            msg_type: TYPE_HELLO,
-            field: "name_len",
-        });
+        return Err(bad(TYPE_HELLO, "name_len"));
     }
-    // +3: bit0 = 望むモード（0 = delay方式）、bit1 = rollbackができる、bit2 = 観戦を許可する、bit3 = ホストを決める。ほかのビットが立っていたら捨てる。
+    // 使うのはbit0〜3だけ（`Hello`の`mode`・`can_rollback`・`listable`・`host_pick`）。ほかのビットが1なら捨てる。
     if body[3] & !(1 | HELLO_CAN_ROLLBACK_BIT | HELLO_LISTABLE_BIT | HELLO_PICK_BIT) != 0 {
-        return Err(DecodeError::FieldOutOfRange {
-            msg_type: TYPE_HELLO,
-            field: "mode",
-        });
+        return Err(bad(TYPE_HELLO, "mode"));
     }
-    let mode = Mode::from_u8(body[3] & 1).ok_or(DecodeError::FieldOutOfRange {
-        msg_type: TYPE_HELLO,
-        field: "mode",
-    })?;
+    let mode = Mode::from_u8(body[3] & 1).ok_or(bad(TYPE_HELLO, "mode"))?;
     let can_rollback = body[3] & HELLO_CAN_ROLLBACK_BIT != 0;
     let listable = body[3] & HELLO_LISTABLE_BIT != 0;
     let host_pick = body[3] & HELLO_PICK_BIT != 0;
     let role_nonce = get_u64(body, 4);
-    let mut name = [0u8; NAME_MAX];
-    name.copy_from_slice(&body[12..44]);
-    if name[name_len as usize..].iter().any(|&b| b != 0) {
-        return Err(DecodeError::FieldOutOfRange {
-            msg_type: TYPE_HELLO,
-            field: "name_tail",
-        });
-    }
-    if std::str::from_utf8(&name).is_err() {
-        return Err(DecodeError::InvalidUtf8);
-    }
-    let seat_wish = SeatWish::from_u8(body[44]).ok_or(DecodeError::FieldOutOfRange {
-        msg_type: TYPE_HELLO,
-        field: "seat_wish",
-    })?;
-    let arrival = Arrival::from_u8(body[45]).ok_or(DecodeError::FieldOutOfRange {
-        msg_type: TYPE_HELLO,
-        field: "arrival",
-    })?;
-    // +46・+50: ビルド番号と公開鍵。どちらも値の範囲を見ない（ビルドの比較と公開鍵の弱い点は手順と`seal.rs`の仕事）。
+    let name = read_name(TYPE_HELLO, body, 12, name_len)?;
+    let seat_wish = SeatWish::from_u8(body[44]).ok_or(bad(TYPE_HELLO, "seat_wish"))?;
+    let arrival = Arrival::from_u8(body[45]).ok_or(bad(TYPE_HELLO, "arrival"))?;
+    // ビルドの識別と公開鍵は値の範囲を見ない。ビルドの違いは接続の手順が断る。弱い公開鍵は`seal.rs`が断る。
     let build = get_u32(body, 46);
-    let mut public = [0u8; PUBLIC_LEN];
-    public.copy_from_slice(&body[50..50 + PUBLIC_LEN]);
-    let nat = NatMark::from_byte(body[82]).ok_or(DecodeError::FieldOutOfRange {
-        msg_type: TYPE_HELLO,
-        field: "nat",
-    })?;
+    let public = get_key(body, 50);
+    let nat = NatMark::from_byte(body[82]).ok_or(bad(TYPE_HELLO, "nat"))?;
     let rollback_delay = body[83];
     if rollback_delay > MAX_DELAY {
-        return Err(DecodeError::FieldOutOfRange {
-            msg_type: TYPE_HELLO,
-            field: "rollback_delay",
-        });
+        return Err(bad(TYPE_HELLO, "rollback_delay"));
     }
     Ok(Message::Hello(Hello {
         proto_ver,
@@ -1831,18 +1774,9 @@ fn decode_hello(body: &[u8]) -> Result<Message, DecodeError> {
 }
 
 fn decode_hello_ack(body: &[u8]) -> Result<Message, DecodeError> {
-    const LEN: usize = HELLO_ACK_LEN;
-    if body.len() != LEN {
-        return Err(DecodeError::LengthMismatch {
-            msg_type: TYPE_HELLO_ACK,
-            expected: LEN,
-            actual: body.len(),
-        });
-    }
-    let mut public = [0u8; PUBLIC_LEN];
-    public.copy_from_slice(&body[16..16 + PUBLIC_LEN]);
-    let mut echo_public = [0u8; PUBLIC_LEN];
-    echo_public.copy_from_slice(&body[16 + PUBLIC_LEN..LEN]);
+    need_len(TYPE_HELLO_ACK, body, HELLO_ACK_LEN)?;
+    let public = get_key(body, 16);
+    let echo_public = get_key(body, 16 + PUBLIC_LEN);
     Ok(Message::HelloAck {
         echo_nonce: get_u64(body, 0),
         role_nonce: get_u64(body, 8),
@@ -1852,14 +1786,7 @@ fn decode_hello_ack(body: &[u8]) -> Result<Message, DecodeError> {
 }
 
 fn decode_input(body: &[u8]) -> Result<Message, DecodeError> {
-    const MIN: usize = INPUT_HEAD_LEN;
-    if body.len() < MIN {
-        return Err(DecodeError::LengthMismatch {
-            msg_type: TYPE_INPUT,
-            expected: MIN,
-            actual: body.len(),
-        });
-    }
+    need_min(TYPE_INPUT, body, INPUT_HEAD_LEN)?;
     let seg = get_u16(body, 0);
     let ack = get_u32(body, 2);
     let base = get_u32(body, 6);
@@ -1867,33 +1794,17 @@ fn decode_input(body: &[u8]) -> Result<Message, DecodeError> {
     let lat_delay = body[14];
     let count = body[15];
     if count as usize > MAX_WORDS {
-        return Err(DecodeError::FieldOutOfRange {
-            msg_type: TYPE_INPUT,
-            field: "count",
-        });
+        return Err(bad(TYPE_INPUT, "count"));
     }
-    let expected = MIN + 2 * count as usize;
-    if body.len() != expected {
-        return Err(DecodeError::LengthMismatch {
-            msg_type: TYPE_INPUT,
-            expected,
-            actual: body.len(),
-        });
-    }
+    need_len(TYPE_INPUT, body, INPUT_HEAD_LEN + 2 * count as usize)?;
     let lat = if lat_frame == u32::MAX {
         if lat_delay != 0 {
-            return Err(DecodeError::FieldOutOfRange {
-                msg_type: TYPE_INPUT,
-                field: "lat_delay",
-            });
+            return Err(bad(TYPE_INPUT, "lat_delay"));
         }
         None
     } else {
         if lat_delay > MAX_DELAY {
-            return Err(DecodeError::FieldOutOfRange {
-                msg_type: TYPE_INPUT,
-                field: "lat_delay",
-            });
+            return Err(bad(TYPE_INPUT, "lat_delay"));
         }
         Some(LatChange {
             frame: lat_frame,
@@ -1902,13 +1813,10 @@ fn decode_input(body: &[u8]) -> Result<Message, DecodeError> {
     };
     let echo = get_u16(body, 18);
     let held = body[20];
-    // 返答なしはecho 0だけ（同じ値に2通りのバイト列を作らない）。
+    // 「返答なし」ならechoは0だけを通す。
     let echo = if held == STAMP_NO_ECHO {
         if echo != 0 {
-            return Err(DecodeError::FieldOutOfRange {
-                msg_type: TYPE_INPUT,
-                field: "echo",
-            });
+            return Err(bad(TYPE_INPUT, "echo"));
         }
         None
     } else {
@@ -1934,14 +1842,7 @@ fn decode_input(body: &[u8]) -> Result<Message, DecodeError> {
 }
 
 fn decode_check(body: &[u8]) -> Result<Message, DecodeError> {
-    const LEN: usize = 14;
-    if body.len() != LEN {
-        return Err(DecodeError::LengthMismatch {
-            msg_type: TYPE_CHECK,
-            expected: LEN,
-            actual: body.len(),
-        });
-    }
+    need_len(TYPE_CHECK, body, 14)?;
     Ok(Message::Check(Check {
         seg: get_u16(body, 0),
         frame: get_u32(body, 2),
@@ -1953,28 +1854,14 @@ fn decode_check(body: &[u8]) -> Result<Message, DecodeError> {
 }
 
 fn decode_ping(body: &[u8]) -> Result<Message, DecodeError> {
-    const LEN: usize = 4;
-    if body.len() != LEN {
-        return Err(DecodeError::LengthMismatch {
-            msg_type: TYPE_PING,
-            expected: LEN,
-            actual: body.len(),
-        });
-    }
+    need_len(TYPE_PING, body, 4)?;
     Ok(Message::Ping {
         send_time: get_u32(body, 0),
     })
 }
 
 fn decode_pong(body: &[u8]) -> Result<Message, DecodeError> {
-    const LEN: usize = 4;
-    if body.len() != LEN {
-        return Err(DecodeError::LengthMismatch {
-            msg_type: TYPE_PONG,
-            expected: LEN,
-            actual: body.len(),
-        });
-    }
+    need_len(TYPE_PONG, body, 4)?;
     Ok(Message::Pong {
         send_time: get_u32(body, 0),
     })
@@ -1982,24 +1869,17 @@ fn decode_pong(body: &[u8]) -> Result<Message, DecodeError> {
 
 fn decode_agree(body: &[u8]) -> Result<Message, DecodeError> {
     const T: u8 = TYPE_AGREE;
-    if body.len() != AGREE_LEN {
-        return Err(DecodeError::LengthMismatch {
-            msg_type: T,
-            expected: AGREE_LEN,
-            actual: body.len(),
-        });
-    }
-    let bad = |field| DecodeError::FieldOutOfRange { msg_type: T, field };
-    let host_seat = Seat::from_u8(body[0]).ok_or(bad("host_seat"))?;
+    need_len(T, body, AGREE_LEN)?;
+    let host_seat = Seat::from_u8(body[0]).ok_or(bad(T, "host_seat"))?;
     let delay = body[1];
     if delay > MAX_DELAY {
-        return Err(bad("delay"));
+        return Err(bad(T, "delay"));
     }
-    let mode = Mode::from_u8(body[2]).ok_or(bad("mode"))?;
+    let mode = Mode::from_u8(body[2]).ok_or(bad(T, "mode"))?;
     let host_is_sender = match body[3] {
         0 => true,
         1 => false,
-        _ => return Err(bad("host")),
+        _ => return Err(bad(T, "host")),
     };
     Ok(Message::Agree {
         host_seat,
@@ -2009,67 +1889,38 @@ fn decode_agree(body: &[u8]) -> Result<Message, DecodeError> {
             host_is_sender,
             sender_up: get_u32(body, 4),
             receiver_up: get_u32(body, 8),
-            sender_nat: NatMark::from_byte(body[12]).ok_or(bad("sender_nat"))?,
-            receiver_nat: NatMark::from_byte(body[13]).ok_or(bad("receiver_nat"))?,
+            sender_nat: NatMark::from_byte(body[12]).ok_or(bad(T, "sender_nat"))?,
+            receiver_nat: NatMark::from_byte(body[13]).ok_or(bad(T, "receiver_nat"))?,
         },
     })
 }
 
 fn decode_probe(body: &[u8]) -> Result<Message, DecodeError> {
     const T: u8 = TYPE_PROBE;
-    if body.len() != PROBE_BODY_LEN {
-        return Err(DecodeError::LengthMismatch {
-            msg_type: T,
-            expected: PROBE_BODY_LEN,
-            actual: body.len(),
-        });
-    }
+    need_len(T, body, PROBE_BODY_LEN)?;
     let seq = body[0];
     if seq >= PROBE_COUNT {
-        return Err(DecodeError::FieldOutOfRange {
-            msg_type: T,
-            field: "seq",
-        });
+        return Err(bad(T, "seq"));
     }
-    // 詰め物は0だけ（同じ値に2通りのバイト列を作らない）。
+    // 詰め物は0だけを通す。
     if body[1..].iter().any(|&b| b != 0) {
-        return Err(DecodeError::FieldOutOfRange {
-            msg_type: T,
-            field: "padding",
-        });
+        return Err(bad(T, "padding"));
     }
     Ok(Message::Probe { seq })
 }
 
 fn decode_probe_result(body: &[u8]) -> Result<Message, DecodeError> {
-    const LEN: usize = 4;
-    if body.len() != LEN {
-        return Err(DecodeError::LengthMismatch {
-            msg_type: TYPE_PROBE_RESULT,
-            expected: LEN,
-            actual: body.len(),
-        });
-    }
+    need_len(TYPE_PROBE_RESULT, body, 4)?;
     Ok(Message::ProbeResult {
         up: get_u32(body, 0),
     })
 }
 
-/// SELECTの本文（18 Bちょうど）を読む。SELECT本体（`msg_type` = 11）と観戦の記録が同じ配置・同じガードを使う。
-/// エラーの`msg_type`は呼び手のtype。
+/// SELECTの本文（18 B）を読む。観戦の記録も同じ配置を使う。`msg_type`はエラーに入れるtype。
 fn parse_select(msg_type: u8, body: &[u8]) -> Result<Select, DecodeError> {
-    if body.len() != SELECT_LEN {
-        return Err(DecodeError::LengthMismatch {
-            msg_type,
-            expected: SELECT_LEN,
-            actual: body.len(),
-        });
-    }
+    need_len(msg_type, body, SELECT_LEN)?;
     if body[11] != 0 {
-        return Err(DecodeError::FieldOutOfRange {
-            msg_type,
-            field: "reserved",
-        });
+        return Err(bad(msg_type, "reserved"));
     }
     Ok(Select {
         match_no: get_u16(body, 0),
@@ -2096,55 +1947,36 @@ fn decode_spectate_join(body: &[u8]) -> Result<Message, DecodeError> {
     need_fixed(T, body, JOIN_FIXED_LEN)?;
     let name_len = body[0];
     if name_len as usize > NAME_MAX {
-        return Err(DecodeError::FieldOutOfRange {
-            msg_type: T,
-            field: "name_len",
-        });
+        return Err(bad(T, "name_len"));
     }
     let ff_max = body[1];
     if !(FF_UPDATES_MIN..=FF_UPDATES_MAX).contains(&u32::from(ff_max)) {
-        return Err(DecodeError::FieldOutOfRange {
-            msg_type: T,
-            field: "ff_max",
-        });
+        return Err(bad(T, "ff_max"));
     }
     let nonce = get_u64(body, 2);
-    let mut name = [0u8; NAME_MAX];
-    name.copy_from_slice(&body[10..JOIN_NAME_END]);
-    if name[name_len as usize..].iter().any(|&b| b != 0) {
-        return Err(DecodeError::FieldOutOfRange {
-            msg_type: T,
-            field: "name_tail",
-        });
-    }
-    if std::str::from_utf8(&name).is_err() {
-        return Err(DecodeError::InvalidUtf8);
-    }
+    let name = read_name(T, body, 10, name_len)?;
     let build = get_u32(body, JOIN_NAME_END);
-    let mut public = [0u8; PUBLIC_LEN];
-    public.copy_from_slice(&body[JOIN_NAME_END + 4..JOIN_PUBLIC_END]);
+    let public = get_key(body, JOIN_NAME_END + 4);
     let at = JOIN_PUBLIC_END;
-    let bad = |field| DecodeError::FieldOutOfRange { msg_type: T, field };
     let flags = body[at];
     if flags & !JOIN_FLAGS_MASK != 0 {
-        return Err(bad("tree_flags"));
+        return Err(bad(T, "tree_flags"));
     }
-    let nat = NatMark::from_byte(body[at + 1]).ok_or(bad("nat"))?;
+    let nat = NatMark::from_byte(body[at + 1]).ok_or(bad(T, "nat"))?;
     let epoch = get_u16(body, at + 2);
     let resume = get_u32(body, at + 4);
     let resume_from = if flags & JOIN_RESUME_BIT != 0 {
         Some(resume)
     } else if resume != 0 {
-        return Err(bad("resume_from"));
+        return Err(bad(T, "resume_from"));
     } else {
         None
     };
-    let mut key = [0u8; PUBLIC_LEN];
-    key.copy_from_slice(&body[at + 8..JOIN_FIXED_LEN]);
+    let key = get_key(body, at + 8);
     let relay_public = if flags & JOIN_RELAY_BIT != 0 {
         Some(key)
     } else if key != [0; PUBLIC_LEN] {
-        return Err(bad("relay_public"));
+        return Err(bad(T, "relay_public"));
     } else {
         None
     };
@@ -2171,8 +2003,7 @@ fn decode_spectate_join(body: &[u8]) -> Result<Message, DecodeError> {
 fn decode_spectate_intro(body: &[u8]) -> Result<Message, DecodeError> {
     const T: u8 = TYPE_SPECTATE_INTRO;
     need_fixed(T, body, INTRO_FIXED_LEN)?;
-    let mut relay_public = [0u8; PUBLIC_LEN];
-    relay_public.copy_from_slice(&body[10..INTRO_FIXED_LEN]);
+    let relay_public = get_key(body, 10);
     Ok(Message::SpectateIntro(SpectateIntro {
         nonce: get_u64(body, 0),
         epoch: get_u16(body, 8),
@@ -2186,13 +2017,9 @@ fn decode_spectate_admit(body: &[u8]) -> Result<Message, DecodeError> {
     need_fixed(T, body, ADMIT_FIXED_LEN)?;
     let no = get_u16(body, 0);
     if no == 0 {
-        return Err(DecodeError::FieldOutOfRange {
-            msg_type: T,
-            field: "no",
-        });
+        return Err(bad(T, "no"));
     }
-    let mut public = [0u8; PUBLIC_LEN];
-    public.copy_from_slice(&body[16..ADMIT_FIXED_LEN]);
+    let public = get_key(body, 16);
     Ok(Message::SpectateAdmit(SpectateAdmit {
         no,
         start: get_u32(body, 2),
@@ -2204,98 +2031,58 @@ fn decode_spectate_admit(body: &[u8]) -> Result<Message, DecodeError> {
 }
 
 fn decode_spectate_rehome(body: &[u8]) -> Result<Message, DecodeError> {
-    if !body.is_empty() {
-        return Err(DecodeError::LengthMismatch {
-            msg_type: TYPE_SPECTATE_REHOME,
-            expected: 0,
-            actual: body.len(),
-        });
-    }
+    need_len(TYPE_SPECTATE_REHOME, body, 0)?;
     Ok(Message::SpectateRehome)
 }
 
 fn decode_spectate_measure(body: &[u8]) -> Result<Message, DecodeError> {
     const T: u8 = TYPE_SPECTATE_MEASURE;
-    if body.len() != MEASURE_LEN {
-        return Err(DecodeError::LengthMismatch {
-            msg_type: T,
-            expected: MEASURE_LEN,
-            actual: body.len(),
-        });
-    }
+    need_len(T, body, MEASURE_LEN)?;
     let turn = get_u16(body, 0);
     if turn == 0 {
-        return Err(DecodeError::FieldOutOfRange {
-            msg_type: T,
-            field: "turn",
-        });
+        return Err(bad(T, "turn"));
     }
     Ok(Message::SpectateMeasure { turn })
 }
 
 fn decode_spectate_pair(body: &[u8]) -> Result<Message, DecodeError> {
     const T: u8 = TYPE_SPECTATE_PAIR;
-    if body.len() != PAIR_BODY_LEN {
-        return Err(DecodeError::LengthMismatch {
-            msg_type: T,
-            expected: PAIR_BODY_LEN,
-            actual: body.len(),
-        });
-    }
-    let bad = |field| DecodeError::FieldOutOfRange { msg_type: T, field };
+    need_len(T, body, PAIR_BODY_LEN)?;
     let turn = get_u16(body, 0);
     if turn == 0 {
-        return Err(bad("turn"));
+        return Err(bad(T, "turn"));
     }
     let pair = body[2];
     if pair >= MEASURE_PAIRS {
-        return Err(bad("pair"));
+        return Err(bad(T, "pair"));
     }
     let second = match body[3] {
         0 => false,
         1 => true,
-        _ => return Err(bad("order")),
+        _ => return Err(bad(T, "order")),
     };
-    // 詰め物は0だけ（同じ値に2通りのバイト列を作らない）。
+    // 詰め物は0だけを通す。
     if body[4..].iter().any(|&b| b != 0) {
-        return Err(bad("padding"));
+        return Err(bad(T, "padding"));
     }
     Ok(Message::SpectatePair(SpectatePair { turn, pair, second }))
 }
 
 fn decode_spectate_stream(body: &[u8]) -> Result<Message, DecodeError> {
     const T: u8 = TYPE_SPECTATE_STREAM;
-    if body.len() < STREAM_HEAD_LEN {
-        return Err(DecodeError::LengthMismatch {
-            msg_type: T,
-            expected: STREAM_HEAD_LEN,
-            actual: body.len(),
-        });
-    }
+    need_min(T, body, STREAM_HEAD_LEN)?;
     let first = get_u32(body, 0);
     let flags = body[4];
     let count = body[5];
     if flags & !(STREAM_FLAG_RESET | STREAM_FLAG_COOKIE) != 0 {
-        return Err(DecodeError::FieldOutOfRange {
-            msg_type: T,
-            field: "flags",
-        });
+        return Err(bad(T, "flags"));
     }
     if count as usize > MAX_STREAM_RECORDS {
-        return Err(DecodeError::FieldOutOfRange {
-            msg_type: T,
-            field: "count",
-        });
+        return Err(bad(T, "count"));
     }
     let mut at = STREAM_HEAD_LEN;
     let cookie = if flags & STREAM_FLAG_COOKIE != 0 {
-        if body.len() < STREAM_HEAD_LEN + COOKIE_LEN {
-            return Err(DecodeError::LengthMismatch {
-                msg_type: T,
-                expected: STREAM_HEAD_LEN + COOKIE_LEN,
-                actual: body.len(),
-            });
-        }
+        need_min(T, body, STREAM_HEAD_LEN + COOKIE_LEN)?;
         at += COOKIE_LEN;
         Some(get_u64(body, STREAM_HEAD_LEN))
     } else {
@@ -2307,13 +2094,7 @@ fn decode_spectate_stream(body: &[u8]) -> Result<Message, DecodeError> {
         *slot = rec;
         at += n;
     }
-    if at != body.len() {
-        return Err(DecodeError::LengthMismatch {
-            msg_type: T,
-            expected: at,
-            actual: body.len(),
-        });
-    }
+    need_len(T, body, at)?;
     Ok(Message::SpectateStream(SpectateStream {
         first,
         reset: flags & STREAM_FLAG_RESET != 0,
@@ -2328,37 +2109,25 @@ fn decode_spectate_ack(body: &[u8]) -> Result<Message, DecodeError> {
     let head = ACK_HEAD_LEN + if has_cookie { COOKIE_LEN } else { 0 };
     let max_len = head + bits512::BYTES;
     if !(head..=max_len).contains(&body.len()) {
-        return Err(DecodeError::LengthMismatch {
-            msg_type: TYPE_SPECTATE_ACK,
-            expected: if body.len() < head { head } else { max_len },
-            actual: body.len(),
-        });
+        let expected = if body.len() < head { head } else { max_len };
+        return Err(wrong_len(TYPE_SPECTATE_ACK, expected, body.len()));
     }
     if body[15] & !ACK_FLAG_COOKIE != 0 {
-        return Err(DecodeError::FieldOutOfRange {
-            msg_type: TYPE_SPECTATE_ACK,
-            field: "flags",
-        });
+        return Err(bad(TYPE_SPECTATE_ACK, "flags"));
     }
     let cookie = has_cookie.then(|| get_u64(body, ACK_HEAD_LEN));
     let raw = body.get(head..).unwrap_or(&[]);
-    let bad = DecodeError::FieldOutOfRange {
-        msg_type: TYPE_SPECTATE_ACK,
-        field: "sack",
-    };
-    // 後ろの0のバイトは載せない（載っていたら正規の形でない）。
+    let bad_sack = bad(TYPE_SPECTATE_ACK, "sack");
+    // 後ろの0のバイトは載せない決まり。載っていたら捨てる。
     if raw.last() == Some(&0) {
-        return Err(bad);
+        return Err(bad_sack);
     }
-    let sack = Bits512::from_wire(raw).ok_or(bad)?;
-    // 最上位のビットは予約（番号`next + 512`はウィンドウ（`next`を含めて512）の外）。
+    let sack = Bits512::from_wire(raw).ok_or(bad_sack)?;
+    // 最上位のビットは予約。番号`next + 512`はホストが一度に送る範囲の外なので使わない。
     if !sack.andn(&SACK_MASK).is_empty() {
-        return Err(bad);
+        return Err(bad_sack);
     }
-    let relay = RelayState::from_byte(body[12]).ok_or(DecodeError::FieldOutOfRange {
-        msg_type: TYPE_SPECTATE_ACK,
-        field: "relay",
-    })?;
+    let relay = RelayState::from_byte(body[12]).ok_or(bad(TYPE_SPECTATE_ACK, "relay"))?;
     Ok(Message::SpectateAck {
         nonce: get_u64(body, 0),
         next: get_u32(body, 8),
@@ -2373,33 +2142,18 @@ fn decode_spectate_ack(body: &[u8]) -> Result<Message, DecodeError> {
 const HOST_STATE_LEN: usize = 5;
 
 fn decode_host_state(body: &[u8]) -> Result<Message, DecodeError> {
-    if body.len() != HOST_STATE_LEN {
-        return Err(DecodeError::LengthMismatch {
-            msg_type: TYPE_HOST_STATE,
-            expected: HOST_STATE_LEN,
-            actual: body.len(),
-        });
-    }
-    let mode = Mode::from_u8(body[2]).ok_or(DecodeError::FieldOutOfRange {
-        msg_type: TYPE_HOST_STATE,
-        field: "mode",
-    })?;
-    // 上限は選べる範囲（`delay_pick::bounds`）。autoの値9はここに載らない（autoは別のフィールド）。
+    need_len(TYPE_HOST_STATE, body, HOST_STATE_LEN)?;
+    let mode = Mode::from_u8(body[2]).ok_or(bad(TYPE_HOST_STATE, "mode"))?;
+    // autoを表す9は来ない。autoかどうかは別のフィールドで送る。
     let delay = body[3];
     if delay > crate::delay_pick::bounds(mode).1 {
-        return Err(DecodeError::FieldOutOfRange {
-            msg_type: TYPE_HOST_STATE,
-            field: "delay",
-        });
+        return Err(bad(TYPE_HOST_STATE, "delay"));
     }
     let auto = match body[4] {
         0 => false,
         1 => true,
         _ => {
-            return Err(DecodeError::FieldOutOfRange {
-                msg_type: TYPE_HOST_STATE,
-                field: "auto",
-            });
+            return Err(bad(TYPE_HOST_STATE, "auto"));
         }
     };
     Ok(Message::HostState(HostState {
@@ -2411,63 +2165,31 @@ fn decode_host_state(body: &[u8]) -> Result<Message, DecodeError> {
 }
 
 fn decode_ready(body: &[u8]) -> Result<Message, DecodeError> {
-    // 本文は持たない（0 B）。中身を足すときは長さで分ける。
-    if !body.is_empty() {
-        return Err(DecodeError::LengthMismatch {
-            msg_type: TYPE_READY,
-            expected: 0,
-            actual: body.len(),
-        });
-    }
+    // 本文を足すときは長さで見分ける。
+    need_len(TYPE_READY, body, 0)?;
     Ok(Message::Ready)
 }
 
 fn decode_bye(body: &[u8]) -> Result<Message, DecodeError> {
-    const LEN: usize = 1;
-    if body.len() != LEN {
-        return Err(DecodeError::LengthMismatch {
-            msg_type: TYPE_BYE,
-            expected: LEN,
-            actual: body.len(),
-        });
-    }
-    let reason = ByeReason::from_u8(body[0]).ok_or(DecodeError::FieldOutOfRange {
-        msg_type: TYPE_BYE,
-        field: "reason",
-    })?;
+    need_len(TYPE_BYE, body, 1)?;
+    let reason = ByeReason::from_u8(body[0]).ok_or(bad(TYPE_BYE, "reason"))?;
     Ok(Message::Bye(reason))
 }
 
-/// MENUの本文の末尾の固定のフィールド（画面・カーソル・共有カーソル2 B）の長さ。
+/// MENUの本文のうち入力ワードより後ろの長さ（B。画面・カーソル・共有カーソル2 B）。
 const MENU_TAIL_LEN: usize = 4;
 
 fn decode_menu(body: &[u8]) -> Result<Message, DecodeError> {
     const MIN: usize = 11 + MENU_TAIL_LEN;
-    if body.len() < MIN {
-        return Err(DecodeError::LengthMismatch {
-            msg_type: TYPE_MENU,
-            expected: MIN,
-            actual: body.len(),
-        });
-    }
+    need_min(TYPE_MENU, body, MIN)?;
     let step = get_u16(body, 0);
     let ack = get_u32(body, 2);
     let base = get_u32(body, 6);
     let count = body[10];
     if count as usize > MAX_WORDS {
-        return Err(DecodeError::FieldOutOfRange {
-            msg_type: TYPE_MENU,
-            field: "count",
-        });
+        return Err(bad(TYPE_MENU, "count"));
     }
-    let expected = MIN + 2 * count as usize;
-    if body.len() != expected {
-        return Err(DecodeError::LengthMismatch {
-            msg_type: TYPE_MENU,
-            expected,
-            actual: body.len(),
-        });
-    }
+    need_len(TYPE_MENU, body, MIN + 2 * count as usize)?;
     let mut words = [0u16; MAX_WORDS];
     for (k, w) in words.iter_mut().enumerate().take(count as usize) {
         *w = get_u16(body, 11 + 2 * k);
@@ -2475,10 +2197,7 @@ fn decode_menu(body: &[u8]) -> Result<Message, DecodeError> {
     let tail = 11 + 2 * count as usize;
     let cursor = body[tail + 1];
     if cursor > 15 && cursor != CURSOR_NONE {
-        return Err(DecodeError::FieldOutOfRange {
-            msg_type: TYPE_MENU,
-            field: "cursor",
-        });
+        return Err(bad(TYPE_MENU, "cursor"));
     }
     Ok(Message::Menu(Menu {
         step,
@@ -2493,45 +2212,29 @@ fn decode_menu(body: &[u8]) -> Result<Message, DecodeError> {
 }
 
 fn decode_step_body(msg_type: u8, body: &[u8]) -> Result<Step, DecodeError> {
-    const LEN: usize = 5;
-    if body.len() != LEN {
-        return Err(DecodeError::LengthMismatch {
-            msg_type,
-            expected: LEN,
-            actual: body.len(),
-        });
-    }
+    need_len(msg_type, body, STEP_LEN)?;
     let step = get_u16(body, 0);
-    let kind = StepKind::from_u8(body[2]).ok_or(DecodeError::FieldOutOfRange {
-        msg_type,
-        field: "kind",
-    })?;
-    // 合わせを出すのはホストだけ（ゲストのSTEP_REQに載っていたら手順の外）。
+    let kind = StepKind::from_u8(body[2]).ok_or(bad(msg_type, "kind"))?;
+    // カーソルの合わせを送るのはホストだけ。
     if msg_type == TYPE_STEP_REQ && kind == StepKind::Align {
-        return Err(DecodeError::FieldOutOfRange {
-            msg_type,
-            field: "kind",
-        });
+        return Err(bad(msg_type, "kind"));
     }
     let value = body[3];
     let screen = body[4];
     if kind == StepKind::Format {
-        // 形式の切替: STEPは完全な形（`FormatValue::unpack`）、STEP_REQは要求（形式だけ）。観戦の流れには載らない。
-        // valueの中身が範囲の外ならSTEPごと捨てる。
+        // valueが範囲の外ならSTEPごと捨てる。STEP_REQに載るのは同期方式だけ。観戦の記録には載らない。
         let ok = match msg_type {
             TYPE_STEP => FormatValue::unpack(value).is_some(),
             TYPE_STEP_REQ => FormatValue::is_request(value),
             _ => false,
         };
         if !ok {
-            return Err(DecodeError::FieldOutOfRange {
-                msg_type,
-                field: if msg_type == TYPE_SPECTATE_STREAM {
-                    "kind"
-                } else {
-                    "value"
-                },
-            });
+            let field = if msg_type == TYPE_SPECTATE_STREAM {
+                "kind"
+            } else {
+                "value"
+            };
+            return Err(bad(msg_type, field));
         }
     }
     Ok(Step {
@@ -2542,13 +2245,10 @@ fn decode_step_body(msg_type: u8, body: &[u8]) -> Result<Step, DecodeError> {
     })
 }
 
-/// パケットを解く。
-/// `bytes`は受信したUDPデータグラムそのもの（ヘッダ・タグ込み）。
-/// `open`は相手から自分への向きの`Opener`（鍵の交換の後。まだならNone）。
+/// 受信したUDPデータグラム（ヘッダとタグを含む）を読む。調べる順はファイルの先頭の説明のとおり。
+/// `open`は相手から自分への向きの`Opener`。鍵の交換が済んでいなければ`None`。
 ///
-/// 長さとmagicを見た後、本文を読む前に認証する（順はモジュールdoc）。
-/// 捨てる理由は`DecodeError`に分けて返す（ログに残すのは呼び出し側の仕事）。
-/// 確保しない。
+/// 捨てた理由は`DecodeError`で返す。ログに残すのは呼び手。ヒープは使わない。
 pub fn decode(key: &AuthKey, open: Option<&Opener>, bytes: &[u8]) -> Result<Packet, DecodeError> {
     if bytes.len() < HEADER_LEN + TAG_LEN {
         return Err(DecodeError::TooShort { got: bytes.len() });
@@ -2558,9 +2258,8 @@ pub fn decode(key: &AuthKey, open: Option<&Opener>, bytes: &[u8]) -> Result<Pack
     }
     let ver = bytes[4];
     let type_id = bytes[5];
-    // バージョンの違う相手は封じる鍵を持たない。
-    // typeに依らずHMACのタグで検証して合えばバージョンで断る。
-    // 合わないもの（秘密の乱数を知らない第三者がバージョンを変えた）は`BadTag`にして手順を止めさせない。
+    // バージョンの違う相手とは鍵を交換していないのでどのtypeでもHMACのタグで検証する。合えば`decode_signed`が`BadVersion`を返す。
+    // 合わなければ秘密を知らない第三者がバージョンを書き換えたものとみて`BadTag`にする。`BadVersion`にすると第三者が接続の手順を止められる。
     if ver != PROTO_VER || is_signed_type(type_id) {
         let (signed, tag) = bytes.split_at(bytes.len() - TAG_LEN);
         if !key.verify(signed, tag) {
@@ -2584,7 +2283,7 @@ pub fn decode(key: &AuthKey, open: Option<&Opener>, bytes: &[u8]) -> Result<Pack
         <&[u8; SEAL_TAG_LEN]>::try_from(tag),
         plain.get_mut(HEADER_LEN..HEADER_LEN + body_len),
     ) else {
-        // 1200 Bを越える便と形の合わないもの。
+        // `MAX_DATAGRAM`を越えるもの。
         return Err(DecodeError::TooShort { got: bytes.len() });
     };
     work.copy_from_slice(cipher);
@@ -2595,7 +2294,7 @@ pub fn decode(key: &AuthKey, open: Option<&Opener>, bytes: &[u8]) -> Result<Pack
     decode_signed(&plain[..HEADER_LEN + body_len])
 }
 
-/// タグを外した後（ヘッダ ‖ 本文）を解く。長さ（12 B以上）とmagicは`decode`が見ている。
+/// タグを外した後のヘッダと本文を読む。長さ（12 B以上）とmagicは`decode`が先に見ている。
 fn decode_signed(bytes: &[u8]) -> Result<Packet, DecodeError> {
     if bytes.len() < HEADER_LEN {
         return Err(DecodeError::TooShort { got: bytes.len() });
@@ -2647,11 +2346,12 @@ fn decode_signed(bytes: &[u8]) -> Result<Packet, DecodeError> {
 
 #[cfg(test)]
 mod tests {
-    //! golden packet（手で書いたバイト列との一致）→ 不正入力サンプル（1か所だけ壊してそのガードだけが落とすことを示す）→ 往復とでたらめの大量件数。
-    //! 封じる便のgoldenは平文の形（ヘッダ ‖ 本文）で書く。
-    //! `encode_to_vec`は封じた便を開いて平文に戻し、`dec`は封じ直してから`decode`へ渡す。
-    //! 不正入力サンプルは壊した後に認証を付け直して渡す。
-    //! そうしないとどのサンプルも認証のガードで落ち、後ろのガードが素通りでも気づけない。
+    //! 1. golden packet: 手で書いたバイト列と一致するか
+    //! 2. 不正な入力: goldenの1か所だけを壊し、狙ったガードが捨てるか
+    //! 3. 乱数: 往復で値が変わらないかと、でたらめな入力でパニックしないか
+    //!
+    //! 暗号化するパケットのgoldenは暗号化する前の形（ヘッダ ‖ 本文）で書く。`encode_to_vec`は暗号化したパケットを開いて返し、`dec`は暗号化し直してから`decode`へ渡す。
+    //! 不正な入力は壊した後に認証を付け直す。付け直さないと全部が認証で捨てられるので後ろのガードが効いていなくても気づけない。
     use super::*;
     use crate::auth::AuthKey;
     use crate::seal::{DirKeys, Opener, Sealer, Sender, Seq};
@@ -2688,7 +2388,7 @@ mod tests {
         }
     }
 
-    /// 便を作り、平文の形（ヘッダ ‖ 本文）を返す。
+    /// パケットを作り、暗号化する前の形（ヘッダ ‖ 本文）で返す。
     fn encode_to_vec(session_id: u32, msg: &Message) -> Vec<u8> {
         let mut buf = [0u8; MAX_DATAGRAM];
         let len = enc(session_id, msg, &mut buf);
@@ -2825,22 +2525,6 @@ mod tests {
         let p = dec(&HELLO_GOLDEN).unwrap();
         assert_eq!(p.session_id, SID);
         assert_eq!(p.msg, hello_golden_msg());
-    }
-
-    #[test]
-    fn golden_hello_wishing_rollback() {
-        let mut want = HELLO_GOLDEN;
-        want[HEADER_LEN + 3] = 0x01;
-        let Message::Hello(mut h) = hello_golden_msg() else {
-            unreachable!("golden は HELLO");
-        };
-        h.mode = Mode::Rollback;
-        assert_eq!(encode_to_vec(SID, &Message::Hello(h)), want);
-        assert_eq!(dec(&want).unwrap().msg, Message::Hello(h));
-        let diff: Vec<usize> = (0..want.len())
-            .filter(|&i| want[i] != HELLO_GOLDEN[i])
-            .collect();
-        assert_eq!(diff, vec![HEADER_LEN + 3]);
     }
 
     #[test]
@@ -3359,20 +3043,6 @@ mod tests {
         assert_eq!(dec(&READY_GOLDEN).unwrap().msg, Message::Ready);
     }
 
-    #[test]
-    fn poison_ready_with_a_body() {
-        let mut bytes = READY_GOLDEN.to_vec();
-        bytes.push(0);
-        assert_eq!(
-            dec(&bytes),
-            Err(DecodeError::LengthMismatch {
-                msg_type: TYPE_READY,
-                expected: 0,
-                actual: 1,
-            })
-        );
-    }
-
     /// HOST_STATE（type 21。本文5 B）。seq = 0x0102・mode = rollback（1）・delay = 8・auto = 1。
     #[rustfmt::skip]
     const HOST_STATE_GOLDEN: [u8; HEADER_LEN + 5] = [
@@ -3605,6 +3275,148 @@ mod tests {
     // ---------- 不正入力サンプル（goldenを1か所だけ壊す）----------
     // 期待するDecodeErrorの種類までassert_eq! で見る（Errというだけでは違うガードが先に落としても気づけない）。
 
+    /// goldenの`at`バイト目を`v`にしたもの。
+    fn patched(golden: &[u8], at: usize, v: u8) -> Vec<u8> {
+        let mut b = golden.to_vec();
+        b[at] = v;
+        b
+    }
+
+    fn assert_refused(rows: &[(String, Vec<u8>, DecodeError)]) {
+        for (name, bytes, want) in rows {
+            assert_eq!(dec(bytes), Err(*want), "{name}");
+        }
+    }
+
+    #[test]
+    fn poison_header_bytes_are_refused() {
+        let golden = |at, v| patched(&HELLO_GOLDEN, at, v);
+        let mut rows = vec![
+            ("magic".into(), golden(0, b'X'), DecodeError::BadMagic),
+            ("flags".into(), golden(6, 1), DecodeError::HeaderReserved),
+            ("予約".into(), golden(7, 1), DecodeError::HeaderReserved),
+        ];
+        for v in (0..PROTO_VER).chain([0xFF]) {
+            rows.push((
+                format!("バージョン {v}"),
+                golden(4, v),
+                DecodeError::BadVersion(v),
+            ));
+        }
+        // 0・5〜7・12・29以上は欠番・未実装（13・14・19・24〜28は観戦に使う。20はREADY、21はHOST_STATE、22・23はPROBEとPROBE_RESULT）。
+        for t in [0u8, 5, 6, 7, 12, 29, 255] {
+            rows.push((
+                format!("type {t}"),
+                golden(5, t),
+                DecodeError::UnknownType(t),
+            ));
+        }
+        assert_refused(&rows);
+        assert_eq!(HELLO_GOLDEN[4], PROTO_VER);
+        assert!(dec(&HELLO_GOLDEN).is_ok());
+    }
+
+    #[test]
+    fn poison_body_lengths_are_refused() {
+        let len = |msg_type, expected, actual| DecodeError::LengthMismatch {
+            msg_type,
+            expected,
+            actual,
+        };
+        let longer = |golden: &[u8]| [golden, &[0]].concat();
+        let mut rows = vec![
+            (
+                "HELLO が 1 B 足りない".into(),
+                HELLO_GOLDEN[..HELLO_GOLDEN.len() - 1].to_vec(),
+                len(TYPE_HELLO, 84, 83),
+            ),
+            (
+                "CHECK の後ろに 1 B".into(),
+                longer(&CHECK_GOLDEN),
+                len(TYPE_CHECK, 14, 15),
+            ),
+            (
+                "READY に本文".into(),
+                longer(&READY_GOLDEN),
+                len(TYPE_READY, 0, 1),
+            ),
+            (
+                "INPUT のワードが count より 1 個少ない".into(),
+                INPUT_COUNT3_GOLDEN[..INPUT_COUNT3_GOLDEN.len() - 2].to_vec(),
+                len(TYPE_INPUT, 27, 25),
+            ),
+        ];
+        // 時刻のフィールドのない前の形（16 B）とフィールドの途中で切れた長さ。
+        for n in 16..INPUT_HEAD_LEN {
+            rows.push((
+                format!("INPUT の本文 {n} B"),
+                INPUT_COUNT0_GOLDEN[..HEADER_LEN + n].to_vec(),
+                len(TYPE_INPUT, INPUT_HEAD_LEN, n),
+            ));
+        }
+        assert_refused(&rows);
+    }
+
+    #[test]
+    fn poison_field_values_are_refused() {
+        let row = |golden: &[u8], msg_type, field: &'static str, at: usize, v: u8| {
+            (
+                format!("type {msg_type} の {field}: 本文 +{at} = {v:#x}"),
+                patched(golden, HEADER_LEN + at, v),
+                DecodeError::FieldOutOfRange { msg_type, field },
+            )
+        };
+        let hello = |field, at, v| row(&HELLO_GOLDEN, TYPE_HELLO, field, at, v);
+        let input = |golden: &[u8], field, at, v| row(golden, TYPE_INPUT, field, at, v);
+        let mut rows = vec![
+            hello("latency", 1, MAX_DELAY + 1),
+            hello("name_len", 2, 33),
+            // 本文+43はnameの最後の1 B（name_lenより後ろ）。
+            hello("name_tail", 43, 0x7A),
+            input(&INPUT_COUNT0_GOLDEN, "count", 15, 33),
+            input(&INPUT_COUNT2_LAT_GOLDEN, "lat_delay", 14, MAX_DELAY + 1),
+            // 切替なし（lat_frameが全部0xFF）なのにlat_delayが0でない。
+            input(&INPUT_COUNT0_GOLDEN, "lat_delay", 14, 1),
+            // heldが0xFF（返答なし）のままechoだけ0でない。
+            input(&INPUT_COUNT0_GOLDEN, "echo", 18, 1),
+            row(&AGREE_GOLDEN, TYPE_AGREE, "host_seat", 0, 2),
+            row(&AGREE_GOLDEN, TYPE_AGREE, "delay", 1, MAX_DELAY + 1),
+            row(&SELECT_GOLDEN, TYPE_SELECT, "reserved", 11, 1),
+            row(&BYE_GOLDEN, TYPE_BYE, "reason", 0, 0),
+            row(&BYE_GOLDEN, TYPE_BYE, "reason", 0, 5),
+            row(&MENU_GOLDEN, TYPE_MENU, "count", 10, 33),
+            // STEP_REQのkindは1・2・4だけ（3はSTEPだけが使うカーソルの合わせ）。
+            row(&STEP_REQ_GOLDEN, TYPE_STEP_REQ, "kind", 2, 3),
+            row(&STEP_GOLDEN, TYPE_STEP, "kind", 2, 5),
+            row(&STEP_GOLDEN, TYPE_STEP, "kind", 2, 0),
+        ];
+        for v in [3u8, 0xFF] {
+            rows.push(hello("seat_wish", 44, v));
+            rows.push(hello("arrival", 45, v));
+        }
+        for v in (0..PROTO_VER).chain([0xFF]) {
+            rows.push(hello("proto_ver", 0, v));
+        }
+        for v in [0x10u8, 0x1F, 0x80, 0xFF] {
+            rows.push(hello("mode", 3, v));
+        }
+        let mut name = patched(&HELLO_GOLDEN, HEADER_LEN + 12, 0xFF);
+        name[HEADER_LEN + 13] = 0xFF;
+        rows.push((
+            "HELLO の名前が UTF-8 でない".into(),
+            name,
+            DecodeError::InvalidUtf8,
+        ));
+        assert_refused(&rows);
+        for v in 0u8..=2 {
+            for at in [44, 45] {
+                let ok = patched(&HELLO_GOLDEN, HEADER_LEN + at, v);
+                assert!(dec(&ok).is_ok(), "HELLO の +{at} = {v}");
+            }
+        }
+        assert_eq!(HELLO_GOLDEN[HEADER_LEN], PROTO_VER);
+    }
+
     #[test]
     fn poison_too_short_for_header() {
         let full = signed(&HELLO_GOLDEN);
@@ -3629,7 +3441,7 @@ mod tests {
         );
     }
 
-    // ---------- 認証タグと封じた便 ----------
+    // ---------- 認証タグと暗号化したパケット ----------
 
     #[test]
     fn golden_hmac_tag_is_the_value_computed_outside() {
@@ -3648,11 +3460,10 @@ mod tests {
             .collect()
     }
 
-    /// 封じたPINGとPONGのgolden（Python 3の`cryptography`でcrateの外で計算した値）。
-    /// 鍵は`seal.rs`の`OKM_GOLDEN`。
-    /// PINGはAlice → Bob（前32 B）・送り手0・通し番号0・send_time 60000。
-    /// PONGはBob → Alice（後ろ32 B）・送り手1・通し番号0x0102030405・send_time 7。
-    /// 式は`ChaCha20Poly1305(key).encrypt(0 の 4 B ‖ 送り手 ‖ 番号 7 B LE, 本文, ヘッダ)`。
+    /// 暗号化したPINGとPONGの正しいバイト列。Python 3の`cryptography`で別に計算した。鍵は`seal.rs`の`OKM_GOLDEN`。
+    /// 計算: `ChaCha20Poly1305(key).encrypt(0の4 B ‖ 送信元 ‖ 通し番号7 B LE, 本文, ヘッダ)`
+    /// PING: Alice → Bob（鍵は前の32 B）・送信元0・通し番号0・send_time 60000
+    /// PONG: Bob → Alice（鍵は後ろの32 B）・送信元1・通し番号0x0102030405・send_time 7
     const PING_SEALED: &str =
         "484752540a080000443322110000000000000000eab779303a8c994a9544f3175dc22b4578eb591c";
     const PONG_SEALED: &str =
@@ -3906,196 +3717,6 @@ mod tests {
     }
 
     #[test]
-    fn peek_is_handshake_passes_exactly_the_three_handshake_types() {
-        let mut buf = [0u8; MAX_DATAGRAM];
-        let mut name = [0u8; NAME_MAX];
-        name[0] = b'x';
-        let yes = [
-            Message::Hello(Hello {
-                proto_ver: PROTO_VER,
-                latency: 2,
-                name_len: 1,
-                mode: Mode::Delay,
-                can_rollback: false,
-                listable: true,
-                role_nonce: 7,
-                name,
-                seat_wish: SeatWish::Any,
-                arrival: Arrival::Second,
-                build: 0,
-                public: public_sample(3),
-                host_pick: false,
-                nat: crate::nat::NatMark::UNKNOWN,
-                rollback_delay: 0,
-            }),
-            Message::HelloAck {
-                echo_nonce: 1,
-                role_nonce: 2,
-                public: public_sample(4),
-                echo_public: public_sample(0x44),
-            },
-            Message::Agree {
-                host_seat: Seat::P1,
-                delay: 2,
-                mode: Mode::Delay,
-                pick: crate::host_pick::Pick::NONE,
-            },
-        ];
-        let no = [
-            Message::Ping { send_time: 1 },
-            Message::Pong { send_time: 1 },
-            Message::Bye(ByeReason::Finished),
-            Message::Ready,
-            // 候補の外から来たPROBE・PROBE_RESULTからは学ばない。
-            Message::Probe { seq: 0 },
-            Message::ProbeResult { up: 1 },
-        ];
-        for m in &yes {
-            let n = enc(SID, m, &mut buf);
-            assert!(peek_is_handshake(&buf[..n]), "{m:?}");
-            assert!(
-                !peek_is_handshake(&buf[..HEADER_LEN + TAG_LEN - 1]),
-                "{m:?} 短い"
-            );
-            let mut bad = buf[..n].to_vec();
-            bad[0] = b'X';
-            assert!(!peek_is_handshake(&bad), "{m:?} magic");
-        }
-        for m in &no {
-            let n = enc(SID, m, &mut buf);
-            assert!(!peek_is_handshake(&buf[..n]), "{m:?}");
-        }
-        let n = enc(SID, &yes[0], &mut buf);
-        for t in [0u8, 12] {
-            let mut v = buf[..n].to_vec();
-            v[5] = t;
-            assert!(!peek_is_handshake(&v), "type {t}");
-        }
-    }
-
-    #[test]
-    fn poison_body_too_short() {
-        let bytes = &HELLO_GOLDEN[..HELLO_GOLDEN.len() - 1];
-        assert_eq!(
-            dec(bytes),
-            Err(DecodeError::LengthMismatch {
-                msg_type: TYPE_HELLO,
-                expected: 84,
-                actual: 83,
-            })
-        );
-    }
-
-    #[test]
-    fn poison_trailing_extra_byte() {
-        let mut bytes = CHECK_GOLDEN.to_vec();
-        bytes.push(0x00);
-        assert_eq!(
-            dec(&bytes),
-            Err(DecodeError::LengthMismatch {
-                msg_type: TYPE_CHECK,
-                expected: 14,
-                actual: 15,
-            })
-        );
-    }
-
-    #[test]
-    fn poison_input_count_mismatches_word_list() {
-        let mut bytes = INPUT_COUNT3_GOLDEN.to_vec();
-        bytes.truncate(bytes.len() - 2); // ワード1個分（2B）を削る
-        assert_eq!(
-            dec(&bytes),
-            Err(DecodeError::LengthMismatch {
-                msg_type: TYPE_INPUT,
-                expected: 27,
-                actual: 25,
-            })
-        );
-    }
-
-    #[test]
-    fn poison_bad_magic() {
-        let mut bytes = HELLO_GOLDEN;
-        bytes[0] = b'X';
-        assert_eq!(dec(&bytes), Err(DecodeError::BadMagic));
-    }
-
-    #[test]
-    fn poison_bad_version() {
-        for v in [0u8, 1, 2, 3, 4, 5, 6, 7, 8, 0xFF] {
-            let mut bytes = HELLO_GOLDEN;
-            bytes[4] = v;
-            assert_eq!(
-                dec(&bytes),
-                Err(DecodeError::BadVersion(v)),
-                "バージョン {v}"
-            );
-        }
-        assert_eq!(HELLO_GOLDEN[4], PROTO_VER);
-        assert!(dec(&HELLO_GOLDEN).is_ok());
-    }
-
-    /// バージョン0のHELLO（バージョンを上げる前のgolden）。
-    #[rustfmt::skip]
-    const HELLO_V0_GOLDEN: [u8; HEADER_LEN + 44] = [
-        0x48, 0x47, 0x52, 0x54, // magic "HGRT"
-        0x00,                   // proto_ver = 0（バージョン0）
-        0x01,                   // type = 1 (HELLO)
-        0x00, 0x00,
-        0x44, 0x33, 0x22, 0x11, // session_id = 0x11223344
-        0x00,                   // 本文の proto_ver = 0
-        0x03, 0x09, 0x00,
-        0x08, 0x07, 0x06, 0x05, 0x04, 0x03, 0x02, 0x01,
-        0xE3, 0x83, 0x86, 0xE3, 0x82, 0xB9, 0xE3, 0x83, 0x88,
-        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
-        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
-    ];
-
-    /// バージョン3のHELLO（本文44 B。今の`HELLO_GOLDEN`からバージョンの2 Bと末尾のサイドの希望・名乗りを除いた列）。
-    /// バージョン違いの断りが長さの検査より先に効くことを検証するために残す。
-    #[rustfmt::skip]
-    const HELLO_V3_GOLDEN: [u8; HEADER_LEN + 44] = [
-        0x48, 0x47, 0x52, 0x54, // magic "HGRT"
-        0x03,                   // proto_ver = 3（バージョン3）
-        0x01,                   // type = 1 (HELLO)
-        0x00, 0x00,
-        0x44, 0x33, 0x22, 0x11, // session_id = 0x11223344
-        0x03,                   // 本文の proto_ver = 3
-        0x03, 0x09, 0x00,
-        0x08, 0x07, 0x06, 0x05, 0x04, 0x03, 0x02, 0x01,
-        0xE3, 0x83, 0x86, 0xE3, 0x82, 0xB9, 0xE3, 0x83, 0x88,
-        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
-        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
-    ];
-
-    #[test]
-    fn a_version_0_hello_is_refused_with_its_version() {
-        assert_eq!(dec(&HELLO_V0_GOLDEN), Err(DecodeError::BadVersion(0)));
-        let common = HELLO_V0_GOLDEN.len();
-        let diff: Vec<usize> = (0..common)
-            .filter(|&i| HELLO_GOLDEN[i] != HELLO_V0_GOLDEN[i])
-            .collect();
-        assert_eq!(diff, [4, HEADER_LEN]);
-        assert_eq!(
-            HELLO_GOLDEN.len() - common,
-            40,
-            "足した +44・+45 の 2 B とバージョン 5 の build・公開鍵の 36 B とバージョン 9 の回線の型・D の 2 B"
-        );
-    }
-
-    #[test]
-    fn a_version_3_hello_is_refused_with_its_version() {
-        assert_eq!(dec(&HELLO_V3_GOLDEN), Err(DecodeError::BadVersion(3)));
-        let common = HELLO_V3_GOLDEN.len();
-        let diff: Vec<usize> = (0..common)
-            .filter(|&i| HELLO_GOLDEN[i] != HELLO_V3_GOLDEN[i])
-            .collect();
-        assert_eq!(diff, [4, HEADER_LEN]);
-        assert_eq!(HELLO_GOLDEN.len() - common, 40);
-    }
-
-    #[test]
     fn a_version_4_peer_is_refused_with_its_version_for_every_type() {
         let mut v4_hello = HELLO_GOLDEN[..HEADER_LEN + 46].to_vec();
         v4_hello[4] = 4;
@@ -4123,90 +3744,6 @@ mod tests {
             forged[last] ^= 1;
             assert_eq!(dec_raw(&forged), Err(DecodeError::BadTag), "{what}（偽）");
         }
-    }
-
-    #[test]
-    fn poison_hello_seat_wish_out_of_range() {
-        for v in [3u8, 0xFF] {
-            let mut bytes = HELLO_GOLDEN;
-            bytes[HEADER_LEN + 44] = v;
-            assert_eq!(
-                dec(&bytes),
-                Err(DecodeError::FieldOutOfRange {
-                    msg_type: TYPE_HELLO,
-                    field: "seat_wish",
-                }),
-                "seat_wish = {v}"
-            );
-        }
-        for v in 0u8..=2 {
-            let mut bytes = HELLO_GOLDEN;
-            bytes[HEADER_LEN + 44] = v;
-            assert!(dec(&bytes).is_ok(), "seat_wish = {v}");
-        }
-    }
-
-    #[test]
-    fn poison_hello_arrival_out_of_range() {
-        for v in [3u8, 0xFF] {
-            let mut bytes = HELLO_GOLDEN;
-            bytes[HEADER_LEN + 45] = v;
-            assert_eq!(
-                dec(&bytes),
-                Err(DecodeError::FieldOutOfRange {
-                    msg_type: TYPE_HELLO,
-                    field: "arrival",
-                }),
-                "arrival = {v}"
-            );
-        }
-        for v in 0u8..=2 {
-            let mut bytes = HELLO_GOLDEN;
-            bytes[HEADER_LEN + 45] = v;
-            assert!(dec(&bytes).is_ok(), "arrival = {v}");
-        }
-    }
-
-    #[test]
-    fn poison_header_flags_nonzero() {
-        let mut bytes = HELLO_GOLDEN;
-        bytes[6] = 1;
-        assert_eq!(dec(&bytes), Err(DecodeError::HeaderReserved));
-    }
-
-    #[test]
-    fn poison_header_reserved_nonzero() {
-        let mut bytes = HELLO_GOLDEN;
-        bytes[7] = 1;
-        assert_eq!(dec(&bytes), Err(DecodeError::HeaderReserved));
-    }
-
-    #[test]
-    fn poison_unknown_type_each_gap() {
-        // 0・5〜7・12・29以上は欠番・未実装（13・14・19・24〜28は観戦に使う。20はREADY、21はHOST_STATE、22・23はPROBEとPROBE_RESULT）。
-        for &t in &[0u8, 5, 6, 7, 12, 29, 255] {
-            let mut bytes = HELLO_GOLDEN.to_vec();
-            bytes[5] = t;
-            assert_eq!(dec(&bytes), Err(DecodeError::UnknownType(t)), "type={t}");
-        }
-    }
-
-    #[test]
-    fn poison_hello_body_proto_ver_nonzero() {
-        for v in [0u8, 1, 2, 3, 4, 5, 6, 7, 8, 0xFF] {
-            let mut bytes = HELLO_GOLDEN;
-            bytes[12] = v;
-            assert_eq!(
-                dec(&bytes),
-                Err(DecodeError::FieldOutOfRange {
-                    msg_type: TYPE_HELLO,
-                    field: "proto_ver",
-                }),
-                "本文の proto_ver = {v}"
-            );
-        }
-        assert_eq!(HELLO_GOLDEN[12], PROTO_VER);
-        assert!(dec(&HELLO_GOLDEN).is_ok());
     }
 
     #[test]
@@ -4258,113 +3795,6 @@ mod tests {
     }
 
     #[test]
-    fn poison_hello_latency_out_of_range() {
-        let mut bytes = HELLO_GOLDEN;
-        bytes[12 + 1] = 10; // latency = 10 (> 9)
-        assert_eq!(
-            dec(&bytes),
-            Err(DecodeError::FieldOutOfRange {
-                msg_type: TYPE_HELLO,
-                field: "latency",
-            })
-        );
-    }
-
-    #[test]
-    fn poison_hello_name_len_out_of_range() {
-        let mut bytes = HELLO_GOLDEN;
-        bytes[12 + 2] = 33; // name_len = 33 (> 32)
-        assert_eq!(
-            dec(&bytes),
-            Err(DecodeError::FieldOutOfRange {
-                msg_type: TYPE_HELLO,
-                field: "name_len",
-            })
-        );
-    }
-
-    #[test]
-    fn poison_hello_mode_unknown() {
-        for v in [0x10u8, 0x1F, 0x80, 0xFF] {
-            let mut bytes = HELLO_GOLDEN;
-            bytes[12 + 3] = v;
-            assert_eq!(
-                dec(&bytes),
-                Err(DecodeError::FieldOutOfRange {
-                    msg_type: TYPE_HELLO,
-                    field: "mode",
-                }),
-                "{v}"
-            );
-        }
-    }
-
-    #[test]
-    fn poison_hello_name_tail_nonzero() {
-        let mut bytes = HELLO_GOLDEN;
-        let last = HEADER_LEN + 43; // 本文 +43 = name の最後（バージョン4で末尾に +44・+45が付いたのでlen - 1ではない）
-        bytes[last] = 0x7A; // name領域の最後の1B（name_lenより後ろ）
-        assert_eq!(
-            dec(&bytes),
-            Err(DecodeError::FieldOutOfRange {
-                msg_type: TYPE_HELLO,
-                field: "name_tail",
-            })
-        );
-    }
-
-    #[test]
-    fn poison_hello_name_invalid_utf8() {
-        let mut bytes = HELLO_GOLDEN;
-        bytes[12 + 12] = 0xFF; // name[0]を不正な先頭バイトに
-        bytes[12 + 13] = 0xFF; // 後続もcontinuation byteにならない値に
-        assert_eq!(dec(&bytes), Err(DecodeError::InvalidUtf8));
-    }
-
-    #[test]
-    fn poison_input_count_over_max() {
-        let mut bytes = INPUT_COUNT0_GOLDEN;
-        bytes[12 + 15] = 33; // count = 33 (> 32)
-        assert_eq!(
-            dec(&bytes),
-            Err(DecodeError::FieldOutOfRange {
-                msg_type: TYPE_INPUT,
-                field: "count",
-            })
-        );
-    }
-
-    #[test]
-    fn poison_input_lat_delay_over_max_with_change() {
-        let mut bytes = INPUT_COUNT2_LAT_GOLDEN;
-        bytes[12 + 14] = 10; // lat_delay = 10 (> 9)。lat_frameは切替ありのまま
-        assert_eq!(
-            dec(&bytes),
-            Err(DecodeError::FieldOutOfRange {
-                msg_type: TYPE_INPUT,
-                field: "lat_delay",
-            })
-        );
-    }
-
-    #[test]
-    fn poison_input_body_of_the_old_length_without_the_stamp() {
-        // 時刻のフィールドの無い前の形（16 B）とフィールドの途中で切れた長さは捨てる。
-        for len in 16..INPUT_HEAD_LEN {
-            let bytes = &INPUT_COUNT0_GOLDEN[..HEADER_LEN + len];
-            assert_eq!(
-                dec(bytes),
-                Err(DecodeError::LengthMismatch {
-                    msg_type: TYPE_INPUT,
-                    expected: INPUT_HEAD_LEN,
-                    actual: len,
-                }),
-                "本文 {len} B"
-            );
-        }
-    }
-
-    #[test]
     fn a_join_with_ff_max_out_of_range_is_written_within_range() {
         for (given, written) in [(0u8, 1u8), (1, 1), (16, 16), (17, 16), (0xFF, 16)] {
             let Message::SpectateJoin(mut j) = spectate_join_msg() else {
@@ -4375,19 +3805,6 @@ mod tests {
             assert_eq!(bytes[HEADER_LEN + 1], written, "ff_max {given}");
             assert!(dec(&bytes).is_ok(), "ff_max {given}: 書いたものが読めない");
         }
-    }
-
-    #[test]
-    fn poison_input_echo_without_a_held_time() {
-        let mut bytes = INPUT_COUNT0_GOLDEN;
-        bytes[12 + 18] = 1; // heldは0xFF（返しなし）のままechoだけ0でない
-        assert_eq!(
-            dec(&bytes),
-            Err(DecodeError::FieldOutOfRange {
-                msg_type: TYPE_INPUT,
-                field: "echo",
-            })
-        );
     }
 
     #[test]
@@ -4403,45 +3820,6 @@ mod tests {
         };
         assert_eq!(back.stamp.echo, None);
         assert_eq!(back.stamp.sent, 0xBEEF);
-    }
-
-    #[test]
-    fn poison_input_lat_delay_nonzero_without_change() {
-        let mut bytes = INPUT_COUNT0_GOLDEN;
-        bytes[12 + 14] = 1;
-        assert_eq!(
-            dec(&bytes),
-            Err(DecodeError::FieldOutOfRange {
-                msg_type: TYPE_INPUT,
-                field: "lat_delay",
-            })
-        );
-    }
-
-    #[test]
-    fn poison_agree_host_seat_out_of_range() {
-        let mut bytes = AGREE_GOLDEN;
-        bytes[12] = 2; // host_seat = 2 (0/1のみ)
-        assert_eq!(
-            dec(&bytes),
-            Err(DecodeError::FieldOutOfRange {
-                msg_type: TYPE_AGREE,
-                field: "host_seat",
-            })
-        );
-    }
-
-    #[test]
-    fn poison_agree_delay_out_of_range() {
-        let mut bytes = AGREE_GOLDEN;
-        bytes[13] = 10; // delay = 10 (> 9)
-        assert_eq!(
-            dec(&bytes),
-            Err(DecodeError::FieldOutOfRange {
-                msg_type: TYPE_AGREE,
-                field: "delay",
-            })
-        );
     }
 
     #[test]
@@ -4499,58 +3877,6 @@ mod tests {
     }
 
     #[test]
-    fn poison_select_reserved_nonzero() {
-        let mut bytes = SELECT_GOLDEN;
-        bytes[12 + 11] = 1;
-        assert_eq!(
-            dec(&bytes),
-            Err(DecodeError::FieldOutOfRange {
-                msg_type: TYPE_SELECT,
-                field: "reserved",
-            })
-        );
-    }
-
-    #[test]
-    fn poison_bye_reason_out_of_range_low() {
-        let mut bytes = BYE_GOLDEN;
-        bytes[12] = 0;
-        assert_eq!(
-            dec(&bytes),
-            Err(DecodeError::FieldOutOfRange {
-                msg_type: TYPE_BYE,
-                field: "reason",
-            })
-        );
-    }
-
-    #[test]
-    fn poison_bye_reason_out_of_range_high() {
-        let mut bytes = BYE_GOLDEN;
-        bytes[12] = 5;
-        assert_eq!(
-            dec(&bytes),
-            Err(DecodeError::FieldOutOfRange {
-                msg_type: TYPE_BYE,
-                field: "reason",
-            })
-        );
-    }
-
-    #[test]
-    fn poison_menu_count_over_max() {
-        let mut bytes = MENU_GOLDEN;
-        bytes[12 + 10] = 33; // count = 33 (> 32)
-        assert_eq!(
-            dec(&bytes),
-            Err(DecodeError::FieldOutOfRange {
-                msg_type: TYPE_MENU,
-                field: "count",
-            })
-        );
-    }
-
-    #[test]
     fn poison_menu_cursor_out_of_range_and_missing_tail() {
         let at = HEADER_LEN + 11 + 4 + 1;
         for v in [16u8, 0x80, 0xFE] {
@@ -4570,7 +3896,7 @@ mod tests {
             bytes[at] = v;
             assert!(dec(&bytes).is_ok(), "cursor = {v}");
         }
-        // 末尾の4 Bが無い（前のバージョンの形）・1 B足りない・1 B多い。
+        // 末尾の4 Bがない（前のバージョンの形）・1 B足りない・1 B多い。
         for cut in [4usize, 1] {
             assert_eq!(
                 dec(&MENU_GOLDEN[..MENU_GOLDEN.len() - cut]),
@@ -4600,19 +3926,6 @@ mod tests {
                 actual: 14,
             }),
             "count を読む前の短さ"
-        );
-    }
-
-    #[test]
-    fn poison_step_req_kind_out_of_range() {
-        let mut bytes = STEP_REQ_GOLDEN;
-        bytes[12 + 2] = 3; // kind = 3（STEP_REQは1/2のみ。3はSTEPの合わせ）
-        assert_eq!(
-            dec(&bytes),
-            Err(DecodeError::FieldOutOfRange {
-                msg_type: TYPE_STEP_REQ,
-                field: "kind",
-            })
         );
     }
 
@@ -4654,32 +3967,6 @@ mod tests {
         );
     }
 
-    #[test]
-    fn poison_step_kind_five() {
-        let mut bytes = STEP_GOLDEN;
-        bytes[12 + 2] = 5;
-        assert_eq!(
-            dec(&bytes),
-            Err(DecodeError::FieldOutOfRange {
-                msg_type: TYPE_STEP,
-                field: "kind",
-            })
-        );
-    }
-
-    #[test]
-    fn poison_step_kind_zero() {
-        let mut bytes = STEP_GOLDEN;
-        bytes[12 + 2] = 0;
-        assert_eq!(
-            dec(&bytes),
-            Err(DecodeError::FieldOutOfRange {
-                msg_type: TYPE_STEP,
-                field: "kind",
-            })
-        );
-    }
-
     #[rustfmt::skip]
     const STEP_FORMAT_GOLDEN: [u8; HEADER_LEN + 5] = [
         0x48, 0x47, 0x52, 0x54,
@@ -4710,13 +3997,7 @@ mod tests {
         assert_eq!(dec(&STEP_FORMAT_GOLDEN).unwrap().msg, msg);
         assert_eq!(FormatValue::request(Mode::Delay), 0);
         assert_eq!(FormatValue::request(Mode::Rollback), 1);
-        assert_eq!(FormatValue::requested_mode(1), Some(Mode::Rollback));
-        assert_eq!(FormatValue::requested_mode(0), Some(Mode::Delay));
-        assert_eq!(
-            FormatValue::requested_mode(0x0F),
-            None,
-            "D と旗が載った要求"
-        );
+        assert!(!FormatValue::is_request(0x0F), "D とフラグが載った要求");
         let req = Message::StepReq(Step {
             step: 9,
             kind: StepKind::Format,
@@ -4798,33 +4079,6 @@ mod tests {
                 field: "kind",
             })
         );
-    }
-
-    #[test]
-    fn golden_hello_can_rollback_is_bit1_and_independent_of_the_wish() {
-        let Message::Hello(base) = hello_golden_msg() else {
-            unreachable!("golden は HELLO");
-        };
-        for (mode, can, byte) in [
-            (Mode::Delay, false, 0u8),
-            (Mode::Rollback, false, 1),
-            (Mode::Delay, true, 2),
-            (Mode::Rollback, true, 3),
-        ] {
-            let h = Hello {
-                mode,
-                can_rollback: can,
-                ..base
-            };
-            let mut want = HELLO_GOLDEN;
-            want[HEADER_LEN + 3] = byte;
-            assert_eq!(
-                encode_to_vec(SID, &Message::Hello(h)),
-                want,
-                "{mode:?} {can}"
-            );
-            assert_eq!(dec(&want).unwrap().msg, Message::Hello(h), "{mode:?} {can}");
-        }
     }
 
     /// 観戦の許可のフラグは +3のbit2だけに出る。
@@ -5636,7 +4890,7 @@ mod tests {
                 "{m:?}"
             );
         }
-        // HMACのタグの便はこの4つのtypeだけ。
+        // HMACのタグを付けるのはこの4つのtypeだけ。
         let signed: Vec<u8> = (0..=u8::MAX).filter(|&t| is_signed_type(t)).collect();
         assert_eq!(signed, [1, 2, 13, 22]);
     }
@@ -5833,12 +5087,13 @@ mod tests {
             assert_eq!(peek_is_handshake(&b), matches!(t, 1 | 2 | 10), "type {t}");
             // 短い・magicが違うものは覗かない。
             assert_eq!(peek_type(&b[..HEADER_LEN + TAG_LEN - 1]), PeekedType::Other);
+            assert!(!peek_is_handshake(&b[..HEADER_LEN + TAG_LEN - 1]));
             b[0] = b'X';
             assert_eq!(peek_type(&b), PeekedType::Other);
             assert!(!peek_is_ping(&b) && !peek_is_probe(&b) && !peek_is_handshake(&b));
         }
         assert_eq!(named, 9);
-        // 作った便でも同じ（封じた便・HMACの便の両方）。
+        // `encode`と`seal`で作ったパケットでも同じ。
         let mut buf = [0u8; MAX_DATAGRAM];
         for (m, w) in [
             (spectate_join_full_msg(), PeekedType::SpectateJoin),
@@ -5951,7 +5206,7 @@ mod tests {
         let want = spectate_pkt(TYPE_SPECTATE_STREAM, &body);
         assert_eq!(encode_to_vec(SID, &m), want);
         assert_eq!(dec(&want).unwrap().msg, m);
-        // フラグがあるのにクッキーの8 Bが無い本文と知らないflagsのbitは捨てる。
+        // フラグがあるのにクッキーの8 Bがない本文と知らないflagsのbitは捨てる。
         let mut cut = SPECTATE_STREAM_BODY[..6].to_vec();
         cut[4] = 0x02;
         cut[5] = 0;
@@ -5966,40 +5221,6 @@ mod tests {
             dec(&spectate_pkt(TYPE_SPECTATE_STREAM, &odd)),
             Err(DecodeError::FieldOutOfRange { field: "flags", .. })
         ));
-    }
-
-    #[test]
-    fn spectate_stream_full_packet_fits_the_datagram() {
-        let mut records = [Record::FILLER; MAX_STREAM_RECORDS];
-        records.fill(Record::Select {
-            seat: Seat::P1,
-            sel: Select {
-                match_no: 0,
-                chara: 0,
-                color: 0,
-                life: 0,
-                charge: 0,
-                map: 0,
-                difficulty: 0,
-                cpu_1p: 0,
-                cpu_2p: 0,
-                background: 0,
-                rng_seed: 0,
-                option_digest: 0,
-            },
-        });
-        let msg = Message::SpectateStream(SpectateStream {
-            first: 0,
-            reset: false,
-            cookie: None,
-            count: MAX_STREAM_RECORDS as u8,
-            records,
-        });
-        let mut buf = [0u8; MAX_DATAGRAM];
-        let n = enc(SID, &msg, &mut buf);
-        assert_eq!(n, 12 + 6 + 16 * 20 + crate::seal::SEAL_OVERHEAD);
-        assert!(n <= MAX_DATAGRAM);
-        assert_eq!(dec_raw(&buf[..n]).unwrap().msg, msg);
     }
 
     /// 名前の記録2つ（「テスト」とASCII）を並べたSTREAMの本文（6 + 2 × 35 = 76 B）。
@@ -6225,23 +5446,6 @@ mod tests {
     }
 
     #[test]
-    fn spectate_stream_of_sixteen_names_fits_the_datagram() {
-        let msg = Message::SpectateStream(SpectateStream {
-            first: 0,
-            reset: false,
-            cookie: None,
-            count: MAX_STREAM_RECORDS as u8,
-            records: [Record::name(Seat::P2, "あ".as_bytes()); MAX_STREAM_RECORDS],
-        });
-        let mut buf = [0u8; MAX_DATAGRAM];
-        // バージョン5でnonceのフィールドの8 Bが増えた（12 + 8 + 6 + 16×35 + 16 = 602 B）。
-        let n = enc(SID, &msg, &mut buf);
-        assert_eq!(n, 12 + 6 + 16 * 35 + crate::seal::SEAL_OVERHEAD);
-        assert!(n <= MAX_DATAGRAM);
-        assert_eq!(dec_raw(&buf[..n]).unwrap().msg, msg);
-    }
-
-    #[test]
     fn poison_spectate_name_record() {
         let t = TYPE_SPECTATE_STREAM;
         let good = SPECTATE_STREAM_NAMES_BODY;
@@ -6298,7 +5502,7 @@ mod tests {
         let none = join_body(&JOIN_TREE_NONE);
         let min = none.len();
         assert!(dec(&spectate_pkt(t, &none)).is_ok());
-        // 候補の個数の1 Bより前で切れたもの（中継の木のフィールドの無い古い形の78 Bも）。
+        // 候補の個数の1 Bより前で切れたもの（中継の木のフィールドのない古い形の78 Bも）。
         for cut in [min - 1, JOIN_PUBLIC_END, JOIN_NAME_END] {
             assert_eq!(
                 dec(&spectate_pkt(t, &none[..cut])),
@@ -6381,7 +5585,7 @@ mod tests {
             b[at + 1] = nat;
             assert_eq!(dec(&spectate_pkt(t, &b)), field("nat"), "{nat:#x}");
         }
-        // bit0が無いのに中継用の公開鍵が0でない（鍵の最初と最後の1 B）。
+        // bit0がないのに中継用の公開鍵が0でない（鍵の最初と最後の1 B）。
         for k in [at + 8, JOIN_FIXED_LEN - 1] {
             let mut b = none.clone();
             b[k] = 1;
@@ -6389,7 +5593,7 @@ mod tests {
             b[at] = JOIN_RELAY_BIT;
             assert!(dec(&spectate_pkt(t, &b)).is_ok(), "+{k} bit0 あり");
         }
-        // bit2が無いのにresume_fromが0でない（最下位と最上位の1 B）。
+        // bit2がないのにresume_fromが0でない（最下位と最上位の1 B）。
         for k in [at + 4, at + 7] {
             let mut b = none.clone();
             b[k] = 1;
@@ -6473,7 +5677,7 @@ mod tests {
                 "len={len}"
             );
         };
-        // 中継の木のフィールドの無い古い形（12 B）も短い。
+        // 中継の木のフィールドのない古い形（12 B）も短い。
         for len in [0usize, 12, ACK_HEAD_LEN - 1] {
             ack_len(len, ACK_HEAD_LEN);
         }

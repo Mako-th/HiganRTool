@@ -1,10 +1,11 @@
-//! 上りの帯域が限られた1本の出口（列があり溢れたら落ちる）を対戦の便（ホスト → 相手のINPUT。1フレームに1通）と観戦の便が共有する模型。
-//! ホストと相手はINPUTの時刻の返答（`rtt_probe::EchoClock`）で往復を測る。ホストはその要約を観戦者への送信（`SpectateHost::note_delay`）へ渡す。
-//! 遅れて入った観戦者が追いつく間に対戦の便が出口の列で待った長さ（観戦の便のせいで増えた遅れ）を数える。
+//! 観戦者への送信が対戦のパケットを待たせないかを見る模型。帯域の細い上り1本を、対戦のINPUT（ホスト → 相手、1フレームに1通）と観戦者への送信が共有する。
+//! 1. ホストと相手がINPUTを送り合い、時刻の返答（`rtt_probe::EchoClock`）で往復の時間を測る
+//! 2. ホストは往復の要約を`SpectateHost::note_delay`へ渡す。往復が延びると観戦者への送信が減る
+//! 3. 遅れて入った観戦者が追いつくまでの間に対戦のパケットが出口の列で待った時間を数える
 //!
-//! 出口は送った順に並べて1通ずつ帯域の速さで出す（IP・UDPのヘッダ28 Bを足す）。
-//! 列の長さは帯域の`buffer_ms`ぶん。越えた便は落とす。
-//! 相手 → ホストの向きは絞らない（ホストの上りだけの模型）。
+//! 出口（`Uplink`）はパケットを送った順に1通ずつ帯域の速さで出す。長さにはIPとUDPのヘッダ28 Bを足す。
+//! 列に入るのは帯域の`buffer_ms`分まで。入りきらないパケットは捨てる。
+//! 相手 → ホストの向きの帯域は制限しない。
 
 use super::catchup::{Display, FF_FPS_HOST_CAP, Policy};
 use super::*;
@@ -20,19 +21,19 @@ pub(super) const OPP: SocketAddr = SocketAddr::new(
 );
 /// IP（20 B）とUDP（8 B）のヘッダ。
 const IP_UDP: usize = 28;
-/// 対戦のINPUTの封じた長さ（入力ワード4個: ヘッダ12 ＋ nonceのフィールド8 ＋ 本文21 ＋ ワード8 ＋ タグ16）。
+/// 対戦のINPUTを暗号化した長さ。入力ワード4個の場合（ヘッダ12 ＋ nonceのフィールド8 ＋ 本文21 ＋ ワード8 ＋ タグ16）。
 const INPUT_BYTES: usize = 65;
 
 pub(super) struct Uplink {
     bps: u64,
     limit: usize,
-    /// 列にいる便（出口を出終える時刻µs, 長さ）。
+    /// 列にあるパケット。（出口を出終える時刻（µs）, 長さ）
     inq: VecDeque<(u64, usize)>,
     backlog: usize,
     free_at_us: u64,
     pub dropped: u64,
     pub duel_dropped: u64,
-    /// 対戦の便ごとの（列に入ったms, 列で待ったµs）。自分を出す時間は含まない。
+    /// 対戦のパケットごとの（列に入った時刻（ms）, 列で待った時間（µs））。自分が出口を通る時間は含まない。
     pub duel_waits: Vec<(u32, u32)>,
 }
 
@@ -50,7 +51,8 @@ impl Uplink {
         }
     }
 
-    /// 時刻`now`に`len` Bの便を並べて出口を出終えるms（切り上げ）を返す。列が溢れたらNone。
+    /// 時刻`now`（ms）に`len` Bのパケットを列に入れる。
+    /// 戻り値: 出口を出終える時刻（ms。切り上げ）。列に入りきらなければ捨てて`None`
     pub(super) fn enqueue(&mut self, now: u32, to: SocketAddr, len: usize) -> Option<u32> {
         let now_us = u64::from(now) * 1_000;
         while let Some(&(t, n)) = self.inq.front() {
@@ -99,7 +101,7 @@ fn decode(b: &[u8]) -> Stamp {
     }
 }
 
-/// ホストと相手のINPUTの送り合い（60 Hz。相手はフレームの位相をずらす）。
+/// ホストと相手のINPUTの送り合い（60 Hz）。相手の送信は`opp_phase` msずらす。
 pub(super) struct Duel {
     host: EchoClock,
     opp: EchoClock,
@@ -107,7 +109,7 @@ pub(super) struct Duel {
     host_frame: u64,
     opp_frame: u64,
     opp_phase: u32,
-    /// falseなら観戦者への送信へ往復を渡さない（往復の延びで下げない形の比べ）。
+    /// 往復の時間を観戦者への送信へ渡すかどうか。falseは往復が延びても送信を減らさない場合と比べるときに使う。
     feed: bool,
 }
 
@@ -160,30 +162,31 @@ impl Duel {
 
 #[derive(Debug, Clone, Copy)]
 pub(super) struct BwCase {
-    /// 上りの帯域（bit/s）と列の長さ（その帯域のmsぶん）。
+    /// 上りの帯域（bit/s）と列の長さ（帯域の何ms分か）。
     pub bps: u64,
     pub buffer_ms: u64,
     pub rtt: u32,
-    /// 試合の頭からいる（追いついている）観戦者と、`late_s`秒遅れて入る観戦者の数。
+    /// `live`: 試合の始めからいて追いついている観戦者の数 / `late`: `late_s`秒遅れて入る観戦者の数
     pub live: u16,
     pub late: u16,
     pub late_s: u32,
     pub ff_fps: u32,
-    /// 有れば固定の全体の上限（B/s。観戦者ごとの上限と往復の延びによる下げなし）で比べる。
+    /// `Some`なら全体の上限をこの値（B/s）に固定する。観戦者ごとの上限も往復の延びによる引き下げもしない。比較用。
     pub fixed: Option<u32>,
-    /// falseなら往復を観戦者への送信へ渡さない。
+    /// 往復の時間を観戦者への送信へ渡すかどうか。
     pub feed: bool,
     pub seed: u64,
     pub limit_s: u32,
-    /// ホストが測れた自分の上り（B/s。0は測れていない）。Noneなら出口の太さそのもの。
+    /// ホストが測った自分の上り（B/s）。0 = 測れていない、`None` = 出口の帯域と同じ値。
     pub measured: Option<u32>,
 }
 
 #[derive(Debug, Clone, Default)]
 pub(super) struct BwOutcome {
-    /// 遅れて入った観戦者が入ってから追いつく（打ち切る）までの間に対戦の便が列で待ったµs（並べ替え済み）。
+    /// 対戦のパケットが列で待った時間（µs。小さい順）。
+    /// 数えるのは観戦者が遅れて入ってから追いつくまで（追いつかなければ打ち切りまで）。遅れて入る観戦者がいなければ2秒後から終わりまで。
     pub waits: Vec<u32>,
-    /// 入る前の5秒の同じ値の最大（観戦者が追いついている間の基準）。
+    /// 観戦者が遅れて入る前の5秒に対戦のパケットが列で待った時間の最大（µs）。比べる基準。
     pub before_max: u32,
     pub duel_dropped: u64,
     pub dropped: u64,
@@ -191,7 +194,7 @@ pub(super) struct BwOutcome {
     pub cuts: u64,
     pub pauses: u64,
     pub resumes: u64,
-    /// 最初に止めた時刻（ms）とそれまでに半分にした回数。
+    /// 観戦者への送信を最初に止めた時刻（ms）と、それまでに送信量を半分にした回数。
     pub first_pause: Option<(u32, u64)>,
 }
 
@@ -261,7 +264,7 @@ pub(super) fn run_bw(c: BwCase) -> BwOutcome {
             break;
         }
     }
-    // 使った列はホストが積んだ列の頭からの続きと一致する。
+    // 観戦者が使った記録はホストが積んだ記録と先頭から一致する。
     for w in &sim.watchers {
         for (k, (idx, rec)) in w.got.iter().enumerate() {
             assert_eq!(*idx as usize, k, "{c:?}: 番号が連続でない");
@@ -269,7 +272,7 @@ pub(super) fn run_bw(c: BwCase) -> BwOutcome {
         }
     }
     let up = sim.net.uplink.as_ref().expect("出口");
-    // 遅れて入る観戦者がいなければ試合の頭の2秒（往復の基準を覚える間）の後から終わりまで。
+    // 遅れて入る観戦者がいなければ最初の2秒を除く。往復の時間の基準がまだ決まっていないため。
     let (from, stop) = if c.late > 0 {
         (start, done_at.unwrap_or(end))
     } else {
@@ -351,7 +354,7 @@ fn case(bps: u64, live: u16, late: u16, ff_fps: u32) -> BwCase {
     }
 }
 
-/// 比べる相手: 往復を観戦者への送信へ渡さず、上りも太いと測れた形（追いつきの送りは全部の上限のまま）。
+/// 比べる相手。往復の時間を渡さず上りも十分に太いとみなすので追いつきの送信が上限のまま減らない。
 fn blind_of(c: BwCase) -> BwCase {
     BwCase {
         feed: false,
@@ -360,13 +363,15 @@ fn blind_of(c: BwCase) -> BwCase {
     }
 }
 
-/// 遅れて入った観戦者が追いつく間に対戦の便が出口の列で待つ増分の上限（ms）。往復の延びの目安（`spectate_rate::TARGET_MS` 20 ms）と同じ値。
-/// 観戦者への送信はこの延びを越えると下がる。
-/// そのため観戦者への送信が延びを越えて対戦の便を待たせるのは、送信を下げる判断が効くまでの間だけのはず。
+/// 観戦者が追いつくまでの間、対戦のパケットが出口の列で待ってよい時間の上限（ms）。
+/// ホストは往復の延びが`TARGET_MS`を超えると観戦者への送信を減らす。待ちがこれより長くなるのは減らした効果が出るまでの間だけのはず。
 const DUEL_WAIT_MAX_MS: u32 = higanr_core::spectate_rate::TARGET_MS;
 
-/// 上り1 Mbpsと0.5 Mbpsで30秒遅れて観戦者が入る（追いついている観戦者1人がいるところへ1人入るか、全体の上限いっぱいの最大の早送りの観戦者が2人入る）。
-/// 追いつく間に対戦の便が列で待つ増分は最大でも`DUEL_WAIT_MAX_MS`以下。対戦の便は1通も落ちず、観戦者は追いつく。
+/// 上り1 Mbpsと0.5 Mbpsで観戦者が30秒遅れて入る。入り方は2通り:
+/// - 追いついている1人がいる所へ1人入る。早送りは既定と最大
+/// - 最大の早送りの2人が入る。全体の上限いっぱいになる
+///
+/// 追いつくまでの間、対戦のパケットは`DUEL_WAIT_MAX_MS`より長く待たず、1通も捨てられない。
 #[test]
 fn a_late_spectator_catching_up_on_a_thin_uplink_keeps_the_match_flow_wait_under_the_target() {
     let ff_top = FF_FPS_HOST_CAP;
@@ -392,8 +397,9 @@ fn a_late_spectator_catching_up_on_a_thin_uplink_keeps_the_match_flow_wait_under
     }
 }
 
-/// 観戦者への送信だけで上りが詰まる回線（上り0.25 Mbpsに追いついている観戦者10人。1人1秒に60通の流れでヘッダ込み約4.7 KB/s）:
-/// 観戦者への追いつきの送信が無いので送る量を半分にせずすぐ止める。止めない形（観戦者への送信へ往復を渡さない）と比べて対戦の便の待ちと落ちが減る。
+/// 追いついている観戦者10人への送信だけで上り0.25 Mbpsが詰まる場合。1人に1秒60通で、ヘッダ込みで約4.7 KB/s。
+/// 減らせる追いつきの送信がないのでホストは半分に減らす段階を飛ばしてすぐに送信を止める。
+/// 往復の時間を渡さない場合より対戦のパケットの待ちも捨てられる数も減る。
 #[test]
 fn when_live_spectators_alone_fill_the_uplink_the_host_pauses_them_and_the_match_flow_recovers() {
     let c = BwCase {
@@ -415,7 +421,7 @@ fn when_live_spectators_alone_fill_the_uplink_the_host_pauses_them_and_the_match
         cuts_before, 0,
         "追いつきの送りが無いのに半分にしてから止めた"
     );
-    // 窓（2秒）を待たず、直近の数個の延びが`SURGE_MS`を越えたところで止める。
+    // 2秒の集計を待たず、直近の数個の延びが`SURGE_MS`を超えた時点で止める。
     assert!(paused_at <= 1_000, "止めるのが遅い: {paused_at} ms");
     assert!(adaptive.resumes > 0, "止めた送りを戻していない");
     assert!(
@@ -437,12 +443,12 @@ fn when_live_spectators_alone_fill_the_uplink_the_host_pauses_them_and_the_match
     );
 }
 
-/// `when_live_spectators_alone_fill_…`の対戦の便の待ちのp99の上限（ms）。模型で測った189 msに余白（往復を渡さない形は246 ms）。
+/// 上の検査（`when_live_spectators_alone_fill_…`）の待ちのp99の上限（ms）。模型の結果の189 msに余裕を足した。往復の時間を渡さない場合は246 msになる。
 const BW_LIVE_P99_MAX_MS: u32 = 210;
 
-/// 上限の和が上りを越える回線（上り0.2 Mbpsに最大の早送りの観戦者が2人遅れて入る。上限の和27,880 B/s ＞ 上り25,000 B/s）:
-/// 上りの1/4から始め、直近の延びが出たら上げるのをやめる（窓の延びが目安を越えたら半分にする）。
-/// 往復を渡さない形より対戦の便の待ちの最大とp99が小さい。観戦者は追いつく。
+/// 観戦者の上限の合計（27,880 B/s）が上り（0.2 Mbps = 25,000 B/s）を超える場合。最大の早送りの2人が遅れて入る。
+/// ホストは上りの1/4から送り始めて増やしていき、直近の往復が延びたら増やすのをやめる。2秒の集計でも延びが目安を超えたら半分にする。
+/// 往復の時間を渡さない場合より対戦のパケットの待ち（最大とp99）が短く、観戦者も追いつく。
 #[test]
 fn when_the_caps_exceed_the_uplink_the_host_stops_raising_and_the_match_flow_waits_less_than_without_it()
  {
@@ -470,22 +476,23 @@ fn when_the_caps_exceed_the_uplink_the_host_stops_raising_and_the_match_flow_wai
     );
 }
 
-/// `when_the_caps_exceed_the_uplink_…`の対戦の便の待ちの最大の上限（ms）。模型で測った65 msに2割ほどの余白（往復を渡さない形は243 ms）。
+/// 上の検査（`when_the_caps_exceed_the_uplink_…`）の待ちの最大の上限（ms）。模型の結果の65 msに2割ほどの余裕を足した。往復の時間を渡さない場合は243 msになる。
 const BW_THIN_MAX_MS: u32 = 80;
 
 /// 追いついている観戦者への送信は全体の上限に数えない。
-/// 追いついている8人（1人1秒に約3 KB）がいても遅れて入った1人は自分の上限の速さで追いつく（上りは絞らない）。
+/// そのため追いついている8人（1人に約3 KB/s）がいても遅れて入った1人は自分の上限の速さで追いつく。上りは十分に太くしてある。
 #[test]
 fn live_spectators_do_not_use_up_the_total_cap_of_a_late_one() {
     let c = case(100_000_000, 8, 1, FF_FPS_DEFAULT);
     let o = run_bw(c);
     eprintln!("{}", line("新", &c, &o));
     let ms = o.catchup_ms.expect("追いつかない");
-    // ff_fps 480の1人だけのときと同じ速さ（30秒の遅れを8倍で約4.5秒）に余白を足した値。
+    // `ff_fps` 480の1人だけなら約4.5秒で追いつく（30秒の遅れを8倍で詰める）。その値に余裕を足した。
     assert!(ms <= 7_000, "追いつくまで {ms} ms");
 }
 
-/// 対戦の便が列で待つ増分の表（標準エラー）。「旧」の行は固定の全体の上限64,000 B/s（観戦者ごとの上限と往復の延びによる下げなし）で比べる。
+/// 対戦のパケットが列で待つ時間の表を標準エラーに出す。
+/// 「旧」の行は全体の上限を64,000 B/sに固定した送信。観戦者ごとの上限も往復の延びによる引き下げもない。
 #[test]
 #[ignore = "手で回す測り。表を標準エラーに出す"]
 fn measure_the_match_flow_wait_on_thin_uplinks_new_and_old() {

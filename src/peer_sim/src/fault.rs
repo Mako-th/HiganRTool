@@ -1,8 +1,12 @@
-//! わざと壊す: 送るものを固定のseedで落とす・遅らせる・重ねる。割合と遅らせる幅は起動の引数で。受ける側では何もしない（受けた後の扱いは本物と同じにするため）。
-//! 決め打ちの落とし方（`drop_every`と`drop_run`）: 送ったn通目が`drop_every`の倍数ならそこから`drop_run`通を続けて落とす。乱数を使わないので何通目が落ちるかは送った順だけで決まる。
-//! 一定の遅れ（`one_way_ms`）: 全部の送信を同じmsだけ遅らせてRTTを模す。乱数の遅れ（`delay_pct`）はINPUTの再送の一番早いコピーに打ち消される。そのため別に持つ（実測: `--delay 100 --delay-max 60`でdllのstall 0）。運命の遅れにはこの遅れを足す（`sim.rs`の`Tx::send`）。
-//! 揺らぐ遅れ（`jitter_ms`）: コピー1通ごとに0〜N msの乱数の遅れを足す（実回線のジッタを模す）。運命とは別の乱数を使うのでジッタの有無で運命の列は変わらない。
-//! 別のバージョンを名乗る（`claim_ver`。`--proto-ver`）: 送るものと**受けるもの**の両方でバージョンを入れ替えてタグを付け直し、バージョン違いで断る経路をloopbackで検証する（壊し方の中でここだけ受ける側にも掛かる）。
+//! 通信をわざと壊す。送るパケットを落とす・遅らせる・重ねる。seedが同じなら同じ壊れ方になる。
+//! 受ける側では壊さない。受けた後の扱いを本物と同じにするため。例外は`claim_ver`だけ。
+//!
+//! 壊し方（`FaultConfig`）:
+//! - 割合（`drop_pct`・`delay_pct`・`dup_pct`）: 1通ごとに乱数で、落とす・遅らせる・重ねる・そのまま送るのどれかに決める
+//! - 決め打ち（`drop_every`・`drop_run`・`drop_after`）: 何通目を落とすかが送った順だけで決まる。乱数は使わない
+//! - 一定の遅れ（`one_way_ms`）: 全部の送信を同じだけ遅らせて往復の長い回線を真似る。割合の遅れだけでは、INPUTの再送のうち一番早く届いたものが使われて遅れが見えなくなる
+//! - 揺らぐ遅れ（`jitter_ms`）: コピー1通ごとに違う遅れを足して実回線のジッタを真似る
+//! - 別のバージョンを名乗る（`claim_ver`）: 送るものと受けるものの両方でバージョンを入れ替える。バージョン違いで断る処理をloopbackで検証するため
 
 use higanr_core::auth::{AuthKey, Secret};
 use higanr_core::wire::{HEADER_LEN, MAGIC, PROTO_VER, TAG_LEN};
@@ -10,8 +14,9 @@ use higanr_core::wire::{HEADER_LEN, MAGIC, PROTO_VER, TAG_LEN};
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum JitterShape {
     #[default]
+    /// 0〜N msの一様な乱数（Nは`jitter_ms`）。
     Uniform,
-    /// 大半（90%）は0〜N/10の遅れ。ときどき（10%）はN/2〜Nの大きい遅れ（実回線でたまに来る遅延の山を模す）。
+    /// 90%は0〜N/10、10%はN/2〜Nの遅れ。ときどき大きく遅れる実回線を真似る。
     Spiky,
 }
 
@@ -27,38 +32,39 @@ impl JitterShape {
     }
 }
 
-/// 起動の引数から作る壊し方の設定。全部0なら何も壊さない。
+/// 壊し方の設定。既定値のままなら何も壊さない。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct FaultConfig {
     pub seed: u64,
     pub drop_pct: u8,
-    /// 遅らせる割合（%）。遅れは1〜`delay_max_ms` ms（後に送ったものに追い越される）。
+    /// 遅らせる割合（%）。遅れは1〜`delay_max_ms` ms。後に送ったものに追い越されることがある。
     pub delay_pct: u8,
     /// 重ねる割合（%）。1通はすぐに送り、もう1通は1〜`delay_max_ms` ms遅らせて送る。
     pub dup_pct: u8,
     pub delay_max_ms: u32,
-    /// 決め打ち: 送った通番（1から）がこの倍数なら落とし始める（0なら使わない）。
+    /// 送った通番（1から）がこの倍数なら落とし始める。0なら使わない。
     pub drop_every: u32,
-    /// 決め打ち: 落とし始めたら続けて落とす通数（0は1と同じ）。
+    /// 落とし始めてから続けて落とす通数。0は1と同じ。
     pub drop_run: u32,
-    /// 決め打ち: 送った通番がこれを越えたら全部落とす（0なら使わない）。「接続した後に相手が黙る」形を作る。
+    /// 送った通番がこれを超えたら全部落とす。0なら使わない。接続した後に黙る相手を作る。
     pub drop_after: u64,
-    /// 全部の送信に足す一定の遅れ（ms。0なら足さない。上限`MAX_ONE_WAY_MS`）。
+    /// 全部の送信に足す一定の遅れ（ms）。上限は`MAX_ONE_WAY_MS`。
     pub one_way_ms: u32,
-    /// コピー1通ごとに足す揺らぎの上限（ms。0なら足さない。上限`MAX_JITTER_MS`）。
+    /// コピー1通ごとに足す揺らぎの上限（ms）。設定できるのは`MAX_JITTER_MS`まで。
     pub jitter_ms: u32,
     pub jitter_shape: JitterShape,
-    /// ネットワークの上で名乗るプロトコルのバージョン（Noneなら今のバージョン`wire::PROTO_VER`）。
+    /// 通信の上で名乗るプロトコルのバージョン。`None`なら今のバージョン（`wire::PROTO_VER`）。
     pub claim_ver: Option<u8>,
 }
 
-/// 揺らぎの上限（ms）。一定の遅れの上限と同じ理由（それより長いのは沈黙の検査）。
+/// 揺らぎの上限（ms）。理由は`MAX_ONE_WAY_MS`と同じ。
 pub const MAX_JITTER_MS: u32 = 1_000;
 
 /// 一定の遅れの上限（ms）。delayの上限9フレーム（60 fpsで150 ms）を片道で大きく越える値まで。
-/// これより長い片道は遅延の検査ではなく沈黙の検査（接続の手順と生存の10秒）になるので断る（ツールの決め事）。
+/// これより長いと遅延ではなく接続の時間切れ（10秒）の検査になるので断る（ツールの決め事）。
 pub const MAX_ONE_WAY_MS: u32 = 1_000;
 
+/// パケットのバージョンを入れ替えて認証タグを付け直す（`--proto-ver`）。
 #[derive(Debug, Clone)]
 pub struct Relabel {
     key: AuthKey,
@@ -73,11 +79,7 @@ impl Relabel {
         }
     }
 
-    pub fn claim(&self) -> u8 {
-        self.claim
-    }
-
-    /// 今のバージョン ⇔ 名乗るバージョン を入れ替える（どちらでもないバージョンはそのまま）。送る向きと受ける向きで同じ式（入れ替えは2回で戻る）。
+    /// 今のバージョンと名乗るバージョンを入れ替える。ほかのバージョンはそのまま返す。2回で元に戻るので送信にも受信にも使える。
     pub fn swap_ver(&self, v: u8) -> u8 {
         if v == PROTO_VER {
             self.claim
@@ -88,10 +90,9 @@ impl Relabel {
         }
     }
 
-    /// 1データグラムのヘッダのバージョン（とHELLOなら本文のバージョン）を入れ替えてタグを付け直す。
-    /// HGRTでない・短い（タグまで無い）・バージョンが入れ替わらないものはNone（そのまま使う）。
-    /// タグを付け直すのでタグの合わない物（別の鍵）を入れ替えると合う物に化ける。
-    /// ただし受ける向きでは入れ替える前にセッションと同じ鍵でタグを検証し、合わない物は触らない（不正な入力の検査を化けさせない）。
+    /// 1通のヘッダのバージョンを入れ替えて認証タグを付け直す。HELLO（種類1）なら本文のバージョンも入れ替える。
+    /// `None`なら元のパケットをそのまま使う。`HGRT`で始まらない・短すぎる・タグが合わない・バージョンが入れ替えの対象でないとき。
+    /// 先にタグを検証しないと鍵の違うパケットに正しいタグを付けて本物にしてしまう。
     pub fn apply(&self, bytes: &[u8]) -> Option<Vec<u8>> {
         if bytes.len() < HEADER_LEN + TAG_LEN || !bytes.starts_with(&MAGIC) {
             return None;
@@ -179,6 +180,7 @@ impl Rng {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct FaultCounts {
+    /// 壊し方を決めた通数。送ろうとした数と同じ。
     pub decided: u64,
     pub dropped: u64,
     pub delayed: u64,
@@ -190,8 +192,9 @@ pub struct FaultCounts {
 pub struct Faults {
     cfg: FaultConfig,
     rng: Rng,
-    /// 揺らぎ専用の乱数（運命の列を変えないため別に持つ）。
+    /// 揺らぎ専用の乱数。`rng`と分けて、揺らぎの有無で落ちるパケットが変わらないようにする。
     jitter_rng: Rng,
+    /// 決め打ちで続けて落とす残りの通数。
     run_left: u32,
     counts: FaultCounts,
 }
@@ -211,12 +214,7 @@ impl Faults {
         self.counts
     }
 
-    /// 全部の送信に足す一定の遅れ（ms）。運命（`decide`）とは別に送る側が足す。
-    pub fn one_way_ms(&self) -> u32 {
-        self.cfg.one_way_ms
-    }
-
-    /// 送るコピー1通に足す揺らぎ（ms。0〜`jitter_ms`）。0設定なら乱数を生成せず0。
+    /// コピー1通に足す揺らぎ（ms）。揺らぎを使わない設定なら0。
     pub fn jitter(&mut self) -> u32 {
         let n = u64::from(self.cfg.jitter_ms);
         if n == 0 {
@@ -240,6 +238,19 @@ impl Faults {
                 }
             }
         }
+    }
+
+    /// 送る1通をどう壊すかを決め、送るコピーごとの遅れ（ms）を送る順で返す。落とすなら両方`None`、重ねるなら両方に値が入る。
+    /// 一定の遅れは全部のコピーに足す。揺らぎはコピーごとに別の値を足す。
+    pub fn copies(&mut self) -> [Option<u32>; 2] {
+        let lag = self.cfg.one_way_ms;
+        let plan = match self.decide() {
+            Fate::Deliver => [Some(lag), None],
+            Fate::Drop => [None, None],
+            Fate::Delay(ms) => [Some(lag.saturating_add(ms)), None],
+            Fate::Dup(ms) => [Some(lag), Some(lag.saturating_add(ms))],
+        };
+        plan.map(|c| c.map(|after| after.saturating_add(self.jitter())))
     }
 
     pub fn decide(&mut self) -> Fate {
@@ -287,6 +298,15 @@ impl Faults {
             Fate::Deliver
         }
     }
+}
+
+/// 遅らせたものの列（送る時刻ms, 中身）から送る時刻になったものを取り出し、追加した順で返す。
+pub fn take_due<T>(queue: &mut Vec<(u32, T)>, now: u32) -> Vec<T> {
+    // u32のmsは一周するので差で比べる。遅れは長くても数秒なのでi32に収まる。
+    queue
+        .extract_if(.., |(at, _)| (now.wrapping_sub(*at) as i32) >= 0)
+        .map(|(_, item)| item)
+        .collect()
 }
 
 #[cfg(test)]
@@ -475,6 +495,28 @@ mod tests {
         };
         assert!(j(MAX_JITTER_MS).validate().is_ok());
         assert!(j(MAX_JITTER_MS + 1).validate().is_err());
+    }
+
+    #[test]
+    fn copies_of_a_dup_get_their_own_lag_and_jitter() {
+        let mut f = Faults::new(FaultConfig {
+            seed: 1,
+            dup_pct: 100,
+            delay_max_ms: 1,
+            one_way_ms: 30,
+            jitter_ms: 40,
+            ..FaultConfig::default()
+        });
+        let mut differ = 0;
+        for _ in 0..200 {
+            let [Some(a), Some(b)] = f.copies() else {
+                panic!("重ねたのにコピーが2通でない");
+            };
+            // 2通目は重ねの遅れ（幅1なので必ず1 ms）の分だけ後ろ。
+            assert!((30..=70).contains(&a) && (31..=71).contains(&b), "{a} {b}");
+            differ += usize::from(b - 1 != a);
+        }
+        assert!(differ > 150, "揺らぎをコピーごとに引いていない: {differ}");
     }
 
     #[test]

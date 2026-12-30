@@ -1,4 +1,4 @@
-// チケット（src/ticket.ts）の部品の検査: 作ったチケットが同じ名・同じ鍵・期限内でだけvalidになること。
+// チケット（src/ticket.ts）の検査。同じルーム名・同じ鍵・期限内のときだけvalidになること。
 import { describe, expect, it } from "vitest";
 import { SEAT_KEY_MIN_CHARS, TICKET_TTL_SECS, newRandomRoomName, spectateRoomName } from "../src/rules";
 import { judgeTicket, mintTicket, seatKey } from "../src/ticket";

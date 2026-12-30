@@ -1,9 +1,10 @@
-//! 接続コードの受け渡しの入口（ゲームの中のメニュー`code_side = game`）: クリップボードの型と、開発用のファイル実装・検査用の偽物（pure。unsafe無し）。
+//! 接続コードとメニューの入力欄の文字をコピー・貼り付けするためのクリップボード。
+//! - `clipboard_win::SystemClipboard`: 本物（Win32）
+//! - `FileClipboard`: 開発用（iniの`clipboard = file`）。`clip_out.txt`へ書き、`clip_in.txt`から読む
+//! - `FakeClipboard`: 検査用
 //!
-//! 監視のスレッド（`net_code`）がメニューの指示で呼ぶ（ゲームのスレッドは触らない）。
-//! 本物は`clipboard_win::SystemClipboard`（unsafeはそこ）。
-//! 開発用は`FileClipboard`（iniの`clipboard = file`。`clip_out.txt` / `clip_in.txt`）。検査は`FakeClipboard`。
-//! 検査と実機の検証は利用者のクリップボードを書き換えてはいけないので、本物を呼ぶ検査は書かない。
+//! 呼ぶのは監視のスレッド（`net_code`）と入力欄のコピー・貼り付けのたびに作る短命のスレッド（`field_clip`）。ゲームのスレッドでは呼ばない。
+//! 利用者のクリップボードを書き換えないように検査と実機の検証では本物を使わない。
 #![forbid(unsafe_code)]
 
 use std::io::{ErrorKind, Read};
@@ -11,13 +12,13 @@ use std::path::PathBuf;
 
 use higanr_core::code_files::{CLIP_IN_FILE, CLIP_OUT_FILE, MAX_FILE_BYTES};
 
-/// 読む文字の上限（UTF-16の単位の数 = 文字数）。これより後ろは読まない。読んだ分だけで`code`が「長すぎる」と断る。
-/// 大きなクリップボードを丸ごとコピーしないため。
+/// 読む文字数の上限（UTF-16のワード数）。大きなクリップボードを丸ごとコピーしないため。
+/// これより後ろは読まない。接続コードとしては長すぎるので読んだ分だけで`code`が断る。
 pub const MAX_READ_CHARS: usize = MAX_FILE_BYTES as usize;
 
-/// クリップボード（に見えるインターフェース）。監視のスレッドから1回ずつ呼ぶ。
+/// クリップボードの読み書き。待つことがあるのでゲームのスレッドでは呼ばない。
 pub trait Clipboard: Send {
-    /// 文字を読む。文字が無い・空なら`Ok(None)`（クリップボードが空か文字以外の中身）。`MAX_READ_CHARS`文字まで。
+    /// 文字を読む。`MAX_READ_CHARS`文字まで。空か文字以外の中身なら`Ok(None)`。
     fn read(&mut self) -> Result<Option<String>, String>;
     fn write(&mut self, text: &str) -> Result<(), String>;
 }
@@ -58,7 +59,7 @@ impl Clipboard for FileClipboard {
     }
 }
 
-/// 検査用の偽のクリップボード（中身は共有のコンテナ。呼ばれた書き込みを記録する）。
+/// 検査用の偽物。複製しても中身は共有する。書き込まれた文字を全部記録する。
 #[cfg(test)]
 pub mod fake {
     use super::Clipboard;
@@ -68,10 +69,10 @@ pub mod fake {
     pub struct Inner {
         pub text: Option<String>,
         pub writes: Vec<String>,
-        /// 真なら`read` / `write`が失敗する。
+        /// trueなら`read`・`write`が失敗する。
         pub fail_read: bool,
         pub fail_write: bool,
-        /// 呼ばれた`read`の数（クリップボードを読まないはずの経路が読んでいないかを見る）。
+        /// `read`が呼ばれた回数。クリップボードを読まないはずの処理が読んでいないかを見る。
         pub reads: u32,
     }
 
@@ -117,13 +118,7 @@ pub mod fake {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    fn temp_dir(tag: &str) -> PathBuf {
-        let d = std::env::temp_dir().join(format!("higanr_clip_{tag}_{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&d);
-        std::fs::create_dir_all(&d).unwrap();
-        d
-    }
+    use crate::test_dir::temp_dir;
 
     #[test]
     fn the_file_clipboard_writes_clip_out_and_reads_clip_in() {

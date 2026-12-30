@@ -1,8 +1,14 @@
-//! 読み取りのスレッドの1回の実行（pure。unsafe無し）。流れは次のとおり。
-//! 照合（`probe::run`）→ 設置の条件 → ウィンドウのアドレスとコピーの表の検証 → 1地点目のフックの設置（`hook::install_call_hook`）→ 回数とtickごとの記録の計測（`observe::run`）。
+//! 読み取りのスレッドの本体（`run`）。ゲームを照合してフックを書き、台本とネットワークを動かして終わりまで計測する。
+//! 1. ゲームのexeとフック地点のバイト列を照合する（`probe::run`）。1つでも合わなければ何も書かずに終わる
+//! 2. 入口が読むウィンドウとコピーの表を調べ、台本とiniを読む
+//! 3. 入力の地点のcallの飛び先を差し替える（`hook::install_call_hook`）
+//! 4. 描画の地点にinline detourを書く
+//! 5. 文字の描画・フレームの待ち・ネットワークを組み込む
+//! 6. ネットワークと自動保存を動かし、`SCRIPT_ON`を1にする
+//! 7. 計測する（`observe::run_len`）。終わったら試験のまとめを書く
 //!
-//! 同定・image base・表の検査・14地点の照合が**全部**通ったときだけ設置する（1地点でも合わなければ何も書かない）。
-//! 条件の判定はWin32の外に分けてある。偽物を使って「欠けたら設置の呼び出しが0回」になることを見る。
+//! `SCRIPT_ON`を1にすることを「分岐を開く」と呼ぶ。入力の入口（`stub.rs`）は`SCRIPT_ON`が1の間だけ毎tick台本とネットワークの処理を呼ぶ。
+//! ゲームのメモリとWin32は引数のtraitの先にある。検査では偽物を渡し、条件が欠けたら何も書かないことを見る。
 #![forbid(unsafe_code)]
 
 use std::io::Write;
@@ -11,7 +17,6 @@ use higanr_core::lang::LangSetting;
 use higanr_core::patch::AddrRange;
 use higanr_core::script::{Script, parse};
 
-use crate::alloc_count::AllocStep;
 use crate::copies::{check_copy_table, row_text};
 use crate::detour::{self, DetourEnv};
 use crate::hook;
@@ -29,62 +34,67 @@ use crate::th09_addr::{
 use crate::ticks::CopyRow;
 use crate::trial_summary::{self, GameFacts, PaceEnd, PaceKind, Pacing, Setup, Stage, Wrote};
 
-/// 台本のインターフェース（台本のファイルとゲームのスレッドが使う静的変数）。本物は`script_win::RealScriptHost`。
+/// 台本・ネットワーク・自動保存などを準備して動かすインターフェース。本物は`script_win::RealScriptHost`。
 /// 呼ぶ順は`run`が決める。
-/// 読む → 移す → バッファを確保 → 台本の状態と関数のアドレスを登録する → 2つのフックを書く → 撮影を有効に → 分岐を開く。
+/// 台本のある実行: `read_script` → `move_script` → `prepare_shots` → `arm` → フックを書く → `shots_on` → `start`
 pub trait ScriptHost {
+    /// 台本のファイルを読む。ファイルがなければ`Ok(None)`。
     fn read_script(&mut self) -> Result<Option<Vec<u8>>, String>;
-    /// `script.txt`を本ログの隣の`<回の名前>_script.txt`へ上書きせずに移す。
-    /// 返すのは移した先の名前。
+    /// `script.txt`を本ログの隣の`<回の名前>_script.txt`へ移す。同じ名前のファイルがあれば上書きしない。戻り値は移した先の名前。
     fn move_script(&mut self) -> Result<String, String>;
-    /// 撮影のバッファ4枚を確保してデバイスとpresent parametersのアドレスを保存する（撮影はまだ有効にしない）。
+    /// 撮影のバッファ4枚を確保し、デバイスとpresent parametersのアドレスを保存する。撮影は`shots_on`まで始まらない。
     fn prepare_shots(&mut self) -> Result<(), String>;
+    /// 台本と、入口が呼ぶゲームの関数のアドレスを登録する。
+    /// `feed_fn`: 入力ワードをInputManagerへ渡す関数（`0x0042ACE0`） / `local_fn`: 人の入力を読む関数（`0x0042BE40`）
     fn arm(&mut self, script: Script, feed_fn: u32, local_fn: u32) -> Result<(), String>;
-    /// 台本の無いネットワーク実行: アドレスと関数のアドレスだけを登録して台本の状態は空にする（分岐はまだ開かない）。
+    /// 台本のないネットワーク実行で`arm`の代わりに呼ぶ。アドレスだけを登録し、台本の状態は空にする。
     fn arm_io(&mut self, _feed_fn: u32, _local_fn: u32) -> Result<(), String> {
         Err("台本の無い走りの口が無い".to_string())
     }
     fn shots_on(&mut self);
+    /// 分岐を開く（`SCRIPT_ON`を1にする）。
     fn start(&mut self) -> Result<(), String>;
 
     // ---- ネットワーク（既定は「ネットワークなし」。本物は`script_win::RealScriptHost`）----
-    /// DLLのフォルダの`HiganRTool.ini`（ローダーの`--ini`が渡したパスがあればそれ）を読む（移さない）。無ければ`Ok(None)`。
+    /// iniを読む。ローダーの`--ini`が渡したパスがあればそのファイル、なければDLLのフォルダの`HiganRTool.ini`。台本と違って移さない。ファイルがなければ`Ok(None)`。
     fn read_net_ini(&mut self) -> Result<Option<String>, String> {
         Ok(None)
     }
-    /// `read_net_ini`の本文に読めない行を捨てた注と、Shift_JISとして読み直した注を添える。本文は誤りの行を空行にしたもの。
+    /// iniの本文と注を返す。注は読めずに捨てた行とShift_JISとして読み直したことの記録。本文では捨てた行が空行になっている。
     fn read_net_ini_noted(
         &mut self,
     ) -> Result<Option<(String, Vec<higanr_core::ini_lenient::IniNote>)>, String> {
         Ok(self.read_net_ini()?.map(|t| (t, Vec::new())))
     }
-    /// iniの場所の文（本ログの「ini: …」の行）。
+    /// iniの場所の説明。本ログの「ini: …」の行に出す。
     fn ini_origin(&self) -> String {
         format!("DLL のフォルダの {INI_FILE}")
     }
-    /// ローダーの`--script`が渡した台本ならその場所の文（`Some`なら読んだ後に移さない）。
+    /// ローダーの`--script`が渡した台本ならその場所の説明。`Some`なら台本を読んだ後に移さない。
     fn explicit_script(&self) -> Option<String> {
         None
     }
-    /// ネットワークを開いてセッションを組み込む（ソケット・受信スレッド・入力の地点の判断。まだ動かさない）。
-    /// 返すのは開いた受信ソケットの文。
+    /// ソケットと受信スレッドを作り、ゲームのスレッドが使うセッションを組み込む。動き出すのは`start_net`から。
+    /// ゲーム内のメニューを使う設定ではソケットを開かず、メニューだけを組み込む。
+    /// `set_state_fn`: 乱数のシードを設定するゲームの関数のアドレス。戻り値は本ログに出す説明。
     fn arm_net(&mut self, _s: &NetSettings, _set_state_fn: u32) -> Result<String, String> {
         Err("ネットワークの実装が無い".to_string())
     }
+    /// ネットワークを動かす（`NET_ON`を1にする）。
     fn start_net(&mut self) -> Result<(), String> {
         Err("ネットワークの実装が無い".to_string())
     }
-    /// 立ち絵の3本の関数の入口（`th09_addr::PORTRAIT_SITES`の順）を渡す。3本のバイト列を全部照合して合ったときだけ呼ばれる。
-    /// 既定は何もしない（立ち絵は追わないだけで選択は動く）。
+    /// 立ち絵を動かすゲームの関数3つのアドレスを渡す（`th09_addr::PORTRAIT_SITES`の順）。3つとも入口のバイト列が合ったときだけ呼ばれる。
+    /// 既定の実装は何もしない。DLLがカーソルを書き換えたときに立ち絵が付いて動かないだけで選択はできる。
     fn arm_portrait(&mut self, _fns: [u32; 3]) {}
-    /// 素のpoll `0x0042B850`の入口（`th09_addr::POLL_SITES`）を渡す。先頭8バイトを照合して合ったときだけ呼ばれる。
-    /// 既定は何もしない（ローカル入力は今までの`0x0042BE40`で読む）。
+    /// キーボードとパッドを読むゲームの関数poll（`0x0042B850`）のアドレスを渡す。入口のバイト列（`th09_addr::POLL_SITES`）が合ったときだけ呼ばれる。
+    /// 既定の実装は何もしない。自分の入力は`0x0042BE40`で読む。
     fn arm_poll(&mut self, _addr: u32) {}
-    /// rollbackのモードの入口（確保・解放・calloc・走査のcall・Presentの後の入口）を書く。
-    /// iniでrollbackを望む実行だけが対象（望まなければ1バイトも書かない）。
-    /// **ネットワークのセッションを組み込む前に**呼ぶ。HELLOでrollbackを名乗るかどうかは入口を全部書けたかで決まるため。
-    /// 書けなかったのに名乗ると、相手は予測で進めるのにこちらは待つことになる。
-    /// 書けたらtrue。既定は何も書かずにfalseを返す。
+    /// rollbackに要るフックを書く（メモリの確保・解放・calloc・走査のcall・画面の差し替えの後の入口）。戻り値: 全部書けたかどうか。
+    /// どの実行で書くかは`install_wish`が決める。
+    /// **`arm_net`より先に呼ぶ。** 全部書けたときだけ、相手にrollbackができると伝える（HELLO）ため。
+    /// 書けていないのに伝えると相手は予測で進むのにこちらは待つことになる。
+    /// 既定の実装は何も書かずにfalseを返す。
     fn arm_rollback(
         &mut self,
         _s: &NetSettings,
@@ -95,13 +105,8 @@ pub trait ScriptHost {
         false
     }
 
-    // ---- 確保・解放の回数の計測（既定は「数えない」）----
-    /// `Arm`を呼ぶのは入力のフックを書いた後で台本の分岐を開く前（入口がゲームのスレッドのIDをtickの記録から取るため）。
-    /// `Finish`を呼ぶのは計測の後。
-    fn alloc_count(&mut self, _step: AllocStep<'_>, _out: &mut dyn Write) {}
-
     // ---- ペースと時刻のインターフェース（既定は「無し」）----
-    /// ペースと時刻のインターフェース（`pacing::install`から`pacing::finish`まで`run`が持つ）。
+    /// フレームの待ちと時刻の記録のインターフェース（`pacing::install`から`pacing::finish`まで`run`が持つ）。
     fn pacing_host(&mut self) -> Option<Box<dyn crate::pacing::PacingHost>> {
         None
     }
@@ -113,12 +118,12 @@ pub trait ScriptHost {
     }
 
     // ---- リプレイの自動保存（既定は「有効にしない」）----
-    /// iniの`[replay]`を読んで`enable = 1`なら自動保存を有効にする。有効にしたときはその文を返す。設定に無ければ`Ok(None)`。
+    /// iniの`[replay]`が`enable = 1`なら自動保存を有効にする。戻り値は本ログに出す説明。設定がなければ`Ok(None)`。
     fn arm_replay(&mut self, _net: Option<&NetSettings>) -> Result<Option<String>, String> {
         Ok(None)
     }
 
-    /// 以前のバージョンが別ファイルに覚えていた名前・ルーム名をiniへ移す（`load_net`がiniを読む前に1回）。本ログに出す文を返す（値は含めない）。
+    /// 以前のバージョンが別のファイルに保存していた名前とルーム名をiniへ移す。`load_net`がiniを読む前に1回呼ぶ。戻り値は本ログに出す説明（名前とルーム名そのものは含めない）。
     fn migrate_legacy(&mut self) -> Vec<String> {
         Vec::new()
     }
@@ -129,8 +134,7 @@ pub trait ScriptHost {
     }
 }
 
-/// 画面の言語を決めて保存する（iniの`[ui] lang`。`auto`ならOSのUIの言語）。
-/// iniの`[ui]`の誤りは本ログに出して自動で続ける。
+/// 画面の言語を決めて保存する。iniの`[ui] lang`に従い、`auto`か読めないときはOSのUIの言語にする。
 fn decide_lang(host: &mut dyn ScriptHost, text: &str, out: &mut dyn Write) {
     let setting = match higanr_core::ini::parse(text)
         .map_err(|e| e.to_string())
@@ -154,8 +158,8 @@ fn decide_lang(host: &mut dyn ScriptHost, text: &str, out: &mut dyn Write) {
     let _ = writeln!(detail_out(out), "言語: {}（{from}）", lang.word());
 }
 
-/// ネットワークの設定を読む（iniが無い・`[netplay]`が無い・`enable = 0`なら`None`）。
-/// 読めなければログに書いて`None`を返す（ネットワークなしで走る）。
+/// ネットワークの設定を読む。`None`ならネットワークなしで実行する。
+/// `None`になるのは次のどれか: iniがない・`[netplay]`がない・`enable = 0`・読めない。理由は本ログに書く。
 fn load_net(host: &mut dyn ScriptHost, out: &mut dyn Write) -> Option<NetSettings> {
     let _ = writeln!(detail_out(out), "ini: {}", host.ini_origin());
     for line in host.migrate_legacy() {
@@ -193,15 +197,12 @@ fn load_net(host: &mut dyn ScriptHost, out: &mut dyn Write) -> Option<NetSetting
             None
         }
         Ok(Some(mut s)) => {
-            // 前処理で捨てた行と読むときに既定へ戻した行を合わせて、メニューの1か所とログに出す。
+            // 前処理で捨てた行と、読むときに既定の値へ戻した行をまとめてメニューとログの両方に出す。
             let mut notes = host_notes;
             notes.append(&mut s.ini_notes);
             notes.sort_by_key(|n| n.line);
             log_notes(out, &notes);
             s.ini_notes = notes;
-            for note in s.old_key_notes() {
-                let _ = writeln!(out, "ネットワーク: {note}");
-            }
             decide_lang(host, &text, out);
             let _ = writeln!(out, "ネットワーク: 設定を読み込みました（{}）", s.text());
             let _ = writeln!(
@@ -222,9 +223,9 @@ fn load_net(host: &mut dyn ScriptHost, out: &mut dyn Write) -> Option<NetSetting
     }
 }
 
-/// 開始のフックを書き、ネットワークのセッションを組み込む（まだ動かさない）。どちらかができなければErr（ネットワークなしで走る）。
-/// 開始のフックが書けていれば残る。ただし`NET_ON`が0の間は回数を数えて元の飛び先へ飛ぶだけ。
-/// 書けたかどうかは`start_hook`に書く。
+/// 開始のフックを書き、ネットワークのセッションを組み込む（まだ動かさない）。`Err`ならネットワークなしで実行する。
+/// `start_hook`には開始のフックを書けたかどうかを入れる。
+/// `Err`でも開始のフックは残ることがある。`NET_ON`が0の間は回数を数えて元の飛び先へ飛ぶだけ。
 fn install_net(
     hook_env: &mut dyn DetourEnv,
     host: &mut dyn ScriptHost,
@@ -255,11 +256,11 @@ fn install_net(
         return Err("開始のフックが書けませんでした".to_string());
     }
     *start_hook = Wrote::Written;
-    // rollbackのモードの入口。ネットワークのセッション（HELLOで名乗るモード）より先に書く。
+    // `arm_net`より先に書く。相手に伝える同期方式が書けたかどうかで変わる。
     host.arm_rollback(s, hook_env, forbidden, out);
     match host.arm_net(s, sdef.addr) {
         Ok(desc) => {
-            // 観戦の準備の失敗が混ざっているときは簡潔にも残す。
+            // 観戦の準備に失敗したことは簡潔なログにも残す。
             let o: &mut dyn Write = if crate::spectate_host::note_has_problem(&desc) {
                 out
             } else {
@@ -267,7 +268,7 @@ fn install_net(
             };
             let _ = writeln!(
                 o,
-                "ネットワーク: {desc}。set_state 0x{:08X}。動かすのは分かれ道を開く直前です。",
+                "ネットワーク: {desc}。set_state 0x{:08X}。動かすのは分岐を開く直前です。",
                 sdef.addr
             );
             Ok(())
@@ -282,9 +283,24 @@ fn install_net(
     }
 }
 
-/// 立ち絵の3本の関数の入口を照合し、全部合ったときだけ入口へ渡す（ネットワークのセッションを組み込んだ後でネットワークを動かす前）。
-/// 1本でも合わない・読めないときは何も渡さず、理由をログに書く（立ち絵を追わないだけで選択は今までどおり動く）。
-/// 別の表（`PORTRAIT_SITES`）にするのは、`SITES`は1行でも合わなければ何も書かない表だから。ここで止めたいのは立ち絵だけ。
+/// フック地点のバイト列を照合する。合えば`None`、合わないか読めなければその理由。
+fn site_refusal(env: &mut dyn Env, def: &SiteDef) -> Option<String> {
+    let actual = env.read(def.addr, def.expected.len());
+    match judge(def, actual.as_deref()) {
+        SiteOutcome::Match => None,
+        SiteOutcome::Mismatch { actual } => Some(format!(
+            "0x{:08X} が不一致 実際 = {} / 期待 = {}",
+            def.addr,
+            hex_bytes(&actual),
+            hex_bytes(def.expected)
+        )),
+        SiteOutcome::Unreadable => Some(format!("0x{:08X} が読めない", def.addr)),
+    }
+}
+
+/// 立ち絵を動かすゲームの関数3つの入口を照合し、全部合ったときだけ`host`へ渡す。`arm_net`の後`start_net`の前に呼ぶ。
+/// 1つでも合わなければ理由をログに書く。DLLがカーソルを書き換えたときに立ち絵が付いて動かないだけで選択はできる。
+/// `SITES`は1行でも合わないとフックを全部やめる表なので、立ち絵の関数は入れない。ここでやめたいのは立ち絵だけ。
 fn arm_portrait(env: &mut dyn Env, host: &mut dyn ScriptHost, out: &mut dyn Write) {
     let mut fns = [0u32; 3];
     for (slot, name) in fns.iter_mut().zip([
@@ -296,28 +312,14 @@ fn arm_portrait(env: &mut dyn Env, host: &mut dyn ScriptHost, out: &mut dyn Writ
             let _ = writeln!(out, "立ち絵の追随: 入れません（表に {name} の行が無い）。");
             return;
         };
-        let actual = env.read(def.addr, def.expected.len());
-        match judge(def, actual.as_deref()) {
-            SiteOutcome::Match => *slot = def.addr,
-            SiteOutcome::Mismatch { actual } => {
-                let _ = writeln!(
-                    out,
-                    "立ち絵の追随: 入れません（{name} 0x{:08X} が不一致 実際 = {} / 期待 = {}）。選択そのものは今までどおりです。",
-                    def.addr,
-                    hex_bytes(&actual),
-                    hex_bytes(def.expected)
-                );
-                return;
-            }
-            SiteOutcome::Unreadable => {
-                let _ = writeln!(
-                    out,
-                    "立ち絵の追随: 入れません（{name} 0x{:08X} が読めない）。選択そのものは今までどおりです。",
-                    def.addr
-                );
-                return;
-            }
+        if let Some(why) = site_refusal(env, def) {
+            let _ = writeln!(
+                out,
+                "立ち絵の追随: 入れません（{name} {why}）。選択そのものは今までどおりです。"
+            );
+            return;
         }
+        *slot = def.addr;
     }
     host.arm_portrait(fns);
     let _ = writeln!(
@@ -329,10 +331,10 @@ fn arm_portrait(env: &mut dyn Env, host: &mut dyn ScriptHost, out: &mut dyn Writ
     );
 }
 
-/// 素のpollの入口を照合し、合ったときだけ入口へ渡す（ネットワークのセッションを組み込んだ後でネットワークを動かす前）。
-/// 合わない・読めないときは何も渡さず、理由をログに書く。
-/// ローカル入力は今までの`0x0042BE40`で読む。ネットワークは開いたまま。各自が自分の入力ワードを読んで送るので同期には効かない。
-/// 別の表（`POLL_SITES`）にする理由は`th09_addr::POLL_SITES`の注。
+/// ゲームの関数pollの入口を照合し、合ったときだけ`host`へ渡す。`arm_net`の後`start_net`の前に呼ぶ。
+/// 合わなければ理由をログに書き、自分の入力は`0x0042BE40`で読む。ネットワークは開いたままにする。
+/// 両者とも自分で読んだ入力ワードを送るので読み方が違っても同期はずれない。
+/// 別の表（`POLL_SITES`）にする理由は`th09_addr::POLL_SITES`にある。
 fn arm_poll(env: &mut dyn Env, host: &mut dyn ScriptHost, out: &mut dyn Write) {
     let Some(def) = POLL_SITES.iter().find(|d| d.name == POLL_SITE) else {
         let _ = writeln!(
@@ -341,40 +343,25 @@ fn arm_poll(env: &mut dyn Env, host: &mut dyn ScriptHost, out: &mut dyn Write) {
         );
         return;
     };
-    let actual = env.read(def.addr, def.expected.len());
-    match judge(def, actual.as_deref()) {
-        SiteOutcome::Match => {
-            host.arm_poll(def.addr);
-            let _ = writeln!(
-                detail_out(out),
-                "poll: 使用します（0x{:08X} の先頭 {} バイトが一致）。自分の入力は 1P の設定どおりに、席 0 の poll で読みます",
-                def.addr,
-                def.expected.len()
-            );
-        }
-        SiteOutcome::Mismatch { actual } => {
-            let _ = writeln!(
-                out,
-                "poll: 未使用（0x{:08X} が不一致 実際 = {} / 期待 = {}）。ローカル入力は 0x0042BE40 のままです。",
-                def.addr,
-                hex_bytes(&actual),
-                hex_bytes(def.expected)
-            );
-        }
-        SiteOutcome::Unreadable => {
-            let _ = writeln!(
-                out,
-                "poll: 未使用（0x{:08X} が読めない）。ローカル入力は 0x0042BE40 のままです。",
-                def.addr
-            );
-        }
+    if let Some(why) = site_refusal(env, def) {
+        let _ = writeln!(
+            out,
+            "poll: 未使用（{why}）。ローカル入力は 0x0042BE40 のままです。"
+        );
+        return;
     }
+    host.arm_poll(def.addr);
+    let _ = writeln!(
+        detail_out(out),
+        "poll: 使用します（0x{:08X} の先頭 {} バイトが一致）。自分の入力は 1P の設定どおりに、席 0 の poll で読みます",
+        def.addr,
+        def.expected.len()
+    );
 }
 
-/// 台本を読んで移し、読めたら返す。移せなければ使わない。UTF-8でない・誤りなら使わない（台本なしで走る）。
-/// 本文と読んだ結果をログに書く。
-/// 移すのは中身を検証する前。読めた台本は誤りでも1回で後始末し、残った台本が後の実行で押さないようにする。
-/// ローダーの`--script`が渡した台本は移さない。
+/// 台本を読む。使えなければ理由をログに書いて`None`を返す（台本なしで実行する）。本文もログに書く。
+/// `script.txt`は中身を調べる前に移す。残すと次の実行でも読まれてキーを押してしまう。移せなければ使わない。
+/// ローダーの`--script`が渡した台本は移さない。同じPCで動かす2つのゲームがそれぞれ自分の分を持つため。
 pub fn load_script(host: &mut dyn ScriptHost, out: &mut dyn Write) -> Option<Script> {
     let bytes = match host.read_script() {
         Ok(None) => {
@@ -393,7 +380,6 @@ pub fn load_script(host: &mut dyn ScriptHost, out: &mut dyn Write) -> Option<Scr
             return None;
         }
     };
-    // ローダーが渡した台本は移さない（2つのゲームがそれぞれのコピーを持てるように）。
     if let Some(from) = host.explicit_script() {
         let _ = writeln!(
             detail_out(out),
@@ -456,7 +442,7 @@ pub fn load_script(host: &mut dyn ScriptHost, out: &mut dyn Write) -> Option<Scr
     }
 }
 
-/// 台本を設定する（設置の前）。設定できたら台本の段階の数と撮影のバッファを確保できたかを返す。
+/// 台本を読んで登録する。フックを書く前に呼ぶ。戻り値は台本の段階の数と撮影のバッファを確保できたかどうか。
 fn arm_script(
     host: &mut dyn ScriptHost,
     sites: &[SiteDef],
@@ -491,12 +477,12 @@ fn arm_script(
     }
     let _ = writeln!(
         detail_out(out),
-        "台本: 入れ物とアドレスを設定しました（feed 0x{feed:08X} / ローカル入力 0x{local:08X}）。分かれ道は 2 つのフックを書いた後に開きます"
+        "台本: 入れ物とアドレスを設定しました（feed 0x{feed:08X} / ローカル入力 0x{local:08X}）。分岐は 2 つのフックを書いた後に開きます"
     );
     Some((steps, shots))
 }
 
-/// 台本の無いネットワーク実行: 入力の入口が読むアドレスと呼ぶ関数のアドレスだけを登録する。登録できなければErr（ネットワークを開かない）。
+/// 台本のないネットワーク実行で入力の入口が使うアドレスだけを登録する。`Err`ならネットワークを開かない。
 fn arm_io(host: &mut dyn ScriptHost, sites: &[SiteDef], out: &mut dyn Write) -> Result<(), String> {
     let addr_of = |name: &str| sites.iter().find(|d| d.name == name).map(|d| d.addr);
     let (Some(feed), Some(local)) = (addr_of(FEED_SITE), addr_of(LOCAL_INPUT_SITE)) else {
@@ -510,7 +496,7 @@ fn arm_io(host: &mut dyn ScriptHost, sites: &[SiteDef], out: &mut dyn Write) -> 
         Ok(()) => {
             let _ = writeln!(
                 detail_out(out),
-                "ネットワーク: 台本なしで開きます（自分の語はローカル入力 0x{local:08X}、選択の画面は人の押下を送ります）。アドレスを設定しました（feed 0x{feed:08X}）"
+                "ネットワーク: 台本なしで開きます（自分のワードはローカル入力 0x{local:08X}、選択の画面は人の押下を送ります）。アドレスを設定しました（feed 0x{feed:08X}）"
             );
             Ok(())
         }
@@ -524,15 +510,15 @@ fn arm_io(host: &mut dyn ScriptHost, sites: &[SiteDef], out: &mut dyn Write) -> 
     }
 }
 
-/// 分岐を開く直前に行うネットワークと自動保存の起動（台本の有無によらず同じ順）。ネットワークを動かせたらtrue。
-/// ネットワークを動かせなかったことと自動保存の有効化の結果は、試験のまとめの材料`game`へ書く。
+/// ネットワークを動かし、自動保存を有効にする。分岐を開く直前に呼ぶ。戻り値: ネットワークを動かせたかどうか。
+/// どちらの結果も試験のまとめに使う`game`へ書く。
 fn start_net_and_replay(
     host: &mut dyn ScriptHost,
     net: Option<&NetSettings>,
     game: &mut GameFacts,
     out: &mut dyn Write,
 ) -> bool {
-    // ネットワークは分岐を開く直前に動かす（開始のフックは`NET_ON`を、入力の入口は`SCRIPT_ON`を見る）。
+    // `NET_ON`は分岐を開く前に1にする。開始のフックは`NET_ON`を、入力の入口は`SCRIPT_ON`を見る。
     let mut net_on = false;
     if game.net == Setup::On {
         match host.start_net() {
@@ -549,7 +535,7 @@ fn start_net_and_replay(
             }
         }
     }
-    // リプレイの自動保存（iniの`[replay]`に`enable = 1`があるときだけ。分岐を開く前に有効にする）。
+    // リプレイの自動保存。iniの`[replay]`に`enable = 1`があるときだけ有効になる。
     match host.arm_replay(net) {
         Ok(Some(desc)) => {
             let _ = writeln!(detail_out(out), "自動保存: {desc}");
@@ -570,7 +556,7 @@ fn start_net_and_replay(
     net_on
 }
 
-/// 試験のまとめの終わりの節を本ログへ書く（`session::run`の全部の出口で本ログの最後の行の前に1回）。
+/// 試験のまとめを本ログに書く。`run`のどの出口でも本ログの最後の行の前に1回呼ぶ。
 fn write_final_trial(
     out: &mut dyn Write,
     rec: &mut dyn RecordEnv,
@@ -590,8 +576,8 @@ pub enum End {
     Installed,
 }
 
-/// 設置の条件を照合の集計から判定する。
-/// 同定・image base・表の検査が通ったときだけ`checked_sites`がtrueになる。そのうえで表の全行を読み、全部一致したかどうかを見る。
+/// フックを書いてよいかどうかを照合の結果から決める。
+/// `checked_sites`がtrueなのはexeの同定・image base・表の検査が全部通ったとき。さらに表の全行が一致している必要がある。
 pub fn ready_to_install(s: &Summary, sites: &[SiteDef]) -> Result<(), &'static str> {
     if !s.checked_sites {
         return Err("同定・image base・表の検査が全通過でない");
@@ -605,8 +591,8 @@ pub fn ready_to_install(s: &Summary, sites: &[SiteDef]) -> Result<(), &'static s
     Ok(())
 }
 
-/// ウィンドウのアドレスを入口に読ませてよいかを検証する（入口は`+0x2C`と`+0x3C`の8バイトずつを読む）。
-/// 読めなければ0を返す（入口はウィンドウを読まずに0を書く）。その旨をログに書く。読めれば今の値も書く。
+/// 入口に読ませるウィンドウのアドレスを決める。入口は`+0x2C`（現在時刻）と`+0x3C`（期限）から8バイトずつ読む。
+/// 読めなければログに書いて0を返す。0なら入口はウィンドウを読まずに0を記録する。
 fn checked_window(env: &mut dyn Env, window: u32, out: &mut dyn Write) -> u32 {
     if window == 0 {
         let _ = writeln!(
@@ -637,8 +623,8 @@ fn checked_window(env: &mut dyn Env, window: u32, out: &mut dyn Write) -> u32 {
     window
 }
 
-/// コピーの表を入口に使わせてよいかを検証する。合わなければ0行を返す（入口はコピーしない）。ログにも大きく書く。
-/// フックの設置そのものは続ける（tickごとの始まりはコピーが無くても取れる）。
+/// コピーの表を調べ、使える表を返す。1行でも使えなければログに書いて0行を返す。0行なら入口は何もコピーしない。
+/// 0行でもフックは書く。tickの時刻などの記録はコピーがなくても取れる。
 fn checked_copies(env: &mut dyn Env, rows: &[CopyRow], out: &mut dyn Write) -> Vec<CopyRow> {
     match check_copy_table(rows, |a, len| env.read(a, len as usize).is_some()) {
         Ok(()) => {
@@ -662,19 +648,19 @@ fn checked_copies(env: &mut dyn Env, rows: &[CopyRow], out: &mut dyn Write) -> V
     }
 }
 
-/// 実行に渡す地点の名前。
+/// `run`が使うフック地点の名前（`th09_addr::SITES`の行）。
 #[derive(Debug, Clone, Copy)]
 pub struct Sites<'a> {
-    /// call先の差し替えの行（ゲームの`on_tick`が呼ぶ`poll_all`の差し替え。入力と待ち。`th09_addr::HOOK_SITE`）。
+    /// callの飛び先を差し替える行。ゲームの`on_tick`が`poll_all`（入力と待ち）を呼ぶ所（`th09_addr::HOOK_SITE`）。
     pub hook_site: &'a str,
-    /// inline detourで書く描画の行（`draw_before_endscene`）。
+    /// inline detourを書く描画の行（`draw_before_endscene`）。
     pub draw_site: &'a str,
-    /// 描画だけのフレームの出口の行（照合だけ。`render_only_exit`）。一致していればそのアドレスを入口に渡す。
+    /// 描画だけのフレームの出口の行（`render_only_exit`）。書き換えずに照合だけをしてアドレスを入口に渡す。
     pub exit_site: &'a str,
 }
 
-/// 描画だけのフレームの出口のアドレスを決める（`exit_site`行があって照合が全部通っていればそのアドレス。無ければ0）。
-/// ここに来る前に`ready_to_install`が全地点の一致をチェックしているので、行があれば一致している。
+/// 描画だけのフレームの出口のアドレス。表に行がなければ0（入口は戻りアドレスを替えない）。
+/// 全地点の一致は`ready_to_install`が先に調べているのでここでは照合しない。
 fn render_only_exit(sites: &[SiteDef], exit_site: &str, out: &mut dyn Write) -> u32 {
     match sites.iter().find(|d| d.name == exit_site) {
         Some(d) => {
@@ -689,26 +675,25 @@ fn render_only_exit(sites: &[SiteDef], exit_site: &str, out: &mut dyn Write) -> 
         None => {
             let _ = writeln!(
                 out,
-                "描画だけのフレームの出口: 非設置（表に {exit_site} の行が無い。入口は分かれ道を通らない）。"
+                "描画だけのフレームの出口: 非設置（表に {exit_site} の行が無い。入口は戻りアドレスを替えない）。"
             );
             0
         }
     }
 }
 
-/// 1回の実行。ログの行を`out`に書く（書けなくても続ける）。
-/// `sites_used`は使う地点の名前。`window`は入口がtickごとの記録で読むウィンドウのアドレス。`copies`は入口が枠へコピーする表。`seconds`は計測の長さ。
+/// 1回の実行。手順はファイルの先頭にある。ログの行は`out`に書く（書けなくても続ける）。
+/// `window`: 入口がtickごとに読むウィンドウのアドレス / `copies`: 入口が記録へコピーする表 / `seconds`: 台本もネットワークもない実行の計測の秒数
 ///
-/// call先の差し替え（入力と待ち）を書いた後に、描画の地点へinline detourを書く。どちらも書けたら計測（`observe::run`）へ進む。
-/// 描画のdetourが書けなくてもcallのフックは残る。
-/// 設置の条件が通ったら台本（`script`）を読んで設定する。
-/// 2つのフックを書いた**後で**撮影を有効にし、分岐を開く。撮影を有効にするのはdetourが書けてバッファを確保できたときだけ。
-/// call先の差し替えが断られたら分岐は開かない。
-/// 設置の条件が通らない実行（花映塚でない・自己検査）では`script.txt`に触らない。
-/// 台本のある実行は台本が終わるか止まってから10秒で計測を終える（上限`SCRIPT_MAX_SECONDS`）。
-/// iniに`[netplay] enable = 1`があれば台本が無くてもネットワークを開く（`arm_io` → 開始のフック → ネットワークのセッション → ネットワークを動かす → 自動保存 → 分岐）。
-/// 長さは`RunLen::Net`（ネットワークが終わってから10秒）。上限は無い。人が長く遊ぶと本ログが途中で止まるため。
-/// 台本があって`after_script = keep`なら台本の後もネットワークを閉じない。長さも`RunLen::Net`で、こちらは台本の実行と同じ上限のまま。
+/// 途中でできないことがあったとき:
+/// - 設置の条件が通らない（花映塚でない・自己検査など）: 何も書かない。`script.txt`にも触らない
+/// - 入力の地点のcallを書けない: 分岐を開かずに終わる
+/// - 描画のdetourを書けない: callのフックは残し、撮影なしで続ける
+///
+/// 計測の長さ:
+/// - 台本のある実行: 台本が終わるか止まってから10秒。上限は`SCRIPT_MAX_SECONDS`
+/// - 台本のないネットワーク実行: ネットワークが終わってから10秒。上限を付けると人が長く遊んだときに本ログが途中で止まるので付けない
+/// - 台本があり`after_script = keep`: 台本の後もネットワークを閉じない。両方が終わってから10秒。上限は台本のある実行と同じ
 #[allow(clippy::too_many_arguments)] // 実行の入力を1か所で渡す
 pub fn run(
     env: &mut dyn Env,
@@ -725,7 +710,7 @@ pub fn run(
     out: &mut dyn Write,
 ) -> End {
     let summary = probe::run(env, sites, forbidden, expected_image_base, out);
-    // 試験のまとめの材料（設置までに分かったこと）。
+    // 試験のまとめに書く材料。設置までに分かったことから入れる。
     let mut game = GameFacts {
         ident: summary.ident,
         sites_checked: summary.checked_sites,
@@ -749,7 +734,7 @@ pub fn run(
             "フックの設置: 未実行（表に {} の行が無い）。",
             sites_used.hook_site
         );
-        // 書き換える行が表に無い（ビルドの誤り）。書いていないので断ったのと同じく「フックの設置」は ×。
+        // 表に行がないのはビルドの誤り。何も書いていないのでまとめの「フックの設置」は断ったときと同じ×にする。
         game.input_hook = Wrote::Refused;
         write_final_trial(out, rec, &game, None);
         return End::NotInstalled;
@@ -759,7 +744,7 @@ pub fn run(
     let exit = render_only_exit(sites, sites_used.exit_site, out);
     let armed = arm_script(script, sites, out);
     let net_settings = load_net(script, out);
-    // 設置の前の番号から読む（本物では0。設置と計測の始まりの間の件も取りこぼさない）。
+    // 計測で最初に読む記録の番号。フックを書く前に取るので書いてから計測が始まるまでの記録も読める。
     let first_seq = rec.next_seq();
     let report = hook::install_call_hook(hook_env, def, window, &copies, exit);
     hook::write_report(out, def, &report);
@@ -767,7 +752,7 @@ pub fn run(
         if armed.is_some() {
             let _ = writeln!(
                 out,
-                "台本: フックの設置が断られたので動かしません（分かれ道は開かない）。"
+                "台本: フックの設置が断られたので動かしません（分岐は開かない）。"
             );
         }
         game.input_hook = Wrote::Refused;
@@ -789,7 +774,7 @@ pub fn run(
             if !dr.written() {
                 let _ = writeln!(
                     out,
-                    "inline detour: 描画のフック地点が書けませんでした（描画のリングバッファにおいて空・描画だけのフレームの集計は 0 件です。計測は続けます）。"
+                    "inline detour: 描画のフック地点が書けませんでした（描画のリングバッファは空です。計測は続けます）。"
                 );
             }
         }
@@ -801,14 +786,12 @@ pub fn run(
             );
         }
     }
-    // 文字の描画（iniの[overlay]に enable = 1 があり、描画のdetourが書けたときだけ）。
+    // 文字の描画。iniの`[overlay]`が`enable = 1`で描画のdetourを書けたときだけ有効になる。
     let mut overlay = script.overlay_host();
     let overlay_on = overlay
         .as_deref_mut()
         .is_some_and(|o| crate::overlay::install(o, draw_written, out));
-    // ペースと時刻のインターフェース。iniや[pacing]が無ければ既定のautoになる。
-    // autoはウィンドウと垂直同期を取らないフルスクリーンではwaitの方式、垂直同期を取るフルスクリーンではgameになる。
-    // `mode = game`なら先頭のフックは書かない。書けなくても計測は続ける。
+    // フレームの待ちと時刻の記録。どう待つかは`pacing.rs`の先頭にある。フックを書けなくても計測は続ける。
     let mut pacing = script.pacing_host();
     if let Some(p) = pacing.as_deref_mut() {
         let pi = crate::pacing::install(hook_env, p, out);
@@ -822,9 +805,8 @@ pub fn run(
             used: pi.used.map(|m| m.name()),
         };
     }
-    // ネットワーク。開始のフックを書き、セッションを組み込む。
-    // 台本があれば台本の状態の後に、無ければ入力の関数のアドレスだけを登録してから組み込む。
-    // 台本の無い実行では人が選択を押し、マッチの自分の入力ワードはローカル入力になる。
+    // ネットワークの組み込み。入力の関数のアドレスは台本があれば`arm_script`が登録済み。なければここで`arm_io`が登録する。
+    // 台本のない実行では選択の画面もマッチも人の入力を使う。
     game.net = match &net_settings {
         None => Setup::NotConfigured,
         Some(s) => {
@@ -849,23 +831,12 @@ pub fn run(
             }
         }
     };
-    // ネットワークのセッションを組み込めたら、立ち絵の3本の関数の入口と素のpollの入口を照合して渡す（ネットワークを動かす前）。
-    // 合わなければ立ち絵だけ追わない。ローカル入力は今までの読み方のまま。台本だけの実行（ネットワークなし）のローカル入力は変えない。
+    // 立ち絵の関数とpollを渡す。ネットワークを使わない実行の入力の読み方は変えない。
     if game.net == Setup::On {
         arm_portrait(env, script, out);
         arm_poll(env, script, out);
     }
-    // iniで有効なときだけ確保・解放の入口5つにdetourを書いて数え始める。
-    script.alloc_count(
-        AllocStep::Arm {
-            hook_env: &mut *hook_env,
-            forbidden,
-        },
-        out,
-    );
-    // ネットワークの設定がある実行の長さ。ネットワークが終わってから（台本があれば台本も終わってから）`SCRIPT_TAIL_SECONDS`秒で終える。
-    // 描画だけのフレームの実験（`RunLen::Fixed`）は、ネットワークを開けなかったときもしない。人が遊ぶつもりの実行で、更新を飛ばすフレームを作らないため。
-    // 上限（`max`）は台本のあるネットワーク実行（検査・実機の検証）だけ。台本の無いネットワーク実行はネットワークが開いている間は上限で止めない。
+    // ネットワークのある実行の長さ。上限（`max`）を付けるのは台本があるとき（検査と実機の検証）だけ。
     let net_len = |steps: usize, feed_first: u32, max: Option<u32>| RunLen::Net {
         tail: SCRIPT_TAIL_SECONDS,
         max,
@@ -878,25 +849,22 @@ pub fn run(
     let len = match armed {
         None if net_settings.is_none() => RunLen::Fixed(seconds),
         None => {
-            // 台本の無いネットワーク実行: ネットワークを動かせたときだけ分岐を開く。
+            // ネットワークを動かせたときだけ分岐を開く。
             let feed_first = rec.feed_next_seq();
             if start_net_and_replay(script, net_settings.as_ref(), &mut game, out) {
                 match script.start() {
                     Ok(()) => {
                         let _ = writeln!(
                             detail_out(out),
-                            "ネットワーク: 分かれ道を開きました（SCRIPT_ON = 1）。台本はありません。人の入力で選択を押し、マッチをします"
+                            "ネットワーク: 分岐を開きました（SCRIPT_ON = 1）。台本はありません。人の入力で選択を押し、マッチをします"
                         );
                     }
                     Err(why) => {
-                        let _ = writeln!(out, "ネットワーク: 分かれ道を開けません（{why}）。");
+                        let _ = writeln!(out, "ネットワーク: 分岐を開けません（{why}）。");
                     }
                 }
             } else {
-                let _ = writeln!(
-                    out,
-                    "ネットワーク: 開けなかったので分かれ道は開きません（描画だけのフレームの実験もしない）。"
-                );
+                let _ = writeln!(out, "ネットワーク: 開けなかったので分岐は開きません。");
             }
             net_len(0, feed_first, None)
         }
@@ -924,13 +892,13 @@ pub fn run(
                 );
             }
             let net_on = start_net_and_replay(script, net_settings.as_ref(), &mut game, out);
-            // 分岐を開く前のfeedのリングバッファの番号（読み取りのスレッドはそこから読む）。
+            // 計測で最初に読むfeedの記録の番号。分岐を開く前に取る。
             let feed_first = rec.feed_next_seq();
             match script.start() {
                 Ok(()) => {
                     let _ = writeln!(
                         detail_out(out),
-                        "台本: 分かれ道を開きました（SCRIPT_ON = 1）。ここから台本で押し、人の入力はゲームに届きません{}",
+                        "台本: 分岐を開きました（SCRIPT_ON = 1）。ここから台本で押し、人の入力はゲームに届きません{}",
                         if net_on && keep {
                             "（after_script = keep: 台本が最後の段まで押した後はネットワークを閉じず、人の入力で続きます）"
                         } else {
@@ -951,7 +919,7 @@ pub fn run(
                 Err(why) => {
                     let _ = writeln!(
                         out,
-                        "台本: 分かれ道を開けません（{why}）。台本なしで計測します。"
+                        "台本: 分岐を開けません（{why}）。台本なしで計測します。"
                     );
                     if net_settings.is_some() {
                         net_len(steps, feed_first, Some(SCRIPT_MAX_SECONDS))
@@ -963,7 +931,6 @@ pub fn run(
         }
     };
     observe::run_len(hook_env, rec, first_seq, out, len, &game);
-    script.alloc_count(AllocStep::Finish, out);
     let pace_end = pacing
         .as_deref_mut()
         .and_then(|p| crate::pacing::finish(p, out));
@@ -1024,7 +991,7 @@ mod tests {
         pub events: Vec<String>,
         pub armed: Option<(usize, u32, u32)>,
         pub ini: Option<String>,
-        /// 本物の読み手と同じく誤りの行を空行にする前処理（`ini_lenient::clean`）を掛けて返す。
+        /// trueなら本物と同じように誤りの行を空行にする前処理（`ini_lenient::clean`）をしてから返す。
         pub clean_ini: bool,
         pub ini_reads: u32,
         pub net_arm_fail: bool,
@@ -1032,7 +999,7 @@ mod tests {
         pub net_desc: Option<String>,
         /// ネットワークのセッションを組み込んだときの設定とset_stateのアドレス。
         pub net_armed: Option<(NetSettings, u32)>,
-        /// ローダーが渡した台本・iniの場所の文（2台の走らせ方）。Noneなら既定（DLLのフォルダ）。
+        /// ローダーが渡した台本の場所とiniの場所の説明。Noneなら既定（DLLのフォルダ）。
         pub explicit: Option<String>,
         pub ini_from: Option<String>,
         pub io_fail: bool,
@@ -1266,7 +1233,7 @@ mod tests {
             },
         );
         assert!(
-            block.contains("× フックの設置: 14 地点が全部一致し、入力のフックは書いたが、試合の開始のフックを書けなかった"),
+            block.contains("× フックの設置: 14 地点が全部一致し、入力のフックは書いたが、マッチの開始のフックを書けなかった"),
             "{block}"
         );
         assert!(
@@ -1331,7 +1298,7 @@ mod tests {
         let mut env = Fake::all_match();
         with_window(&mut env);
         with_copies(&mut env);
-        env.mem.remove(&COPY_TABLE[4].src); // InputManagerの2本目（4バイト境界に無い元）
+        env.mem.remove(&COPY_TABLE[4].src); // InputManagerの2本目（4バイト境界にない元）
         let mut h = fake_hook_for_real_row();
         let (end, log) = run_both(&mut env, &mut h, SITES);
         assert_eq!(end, End::Installed);
@@ -1541,8 +1508,6 @@ mod tests {
         h
     }
 
-    /// 利用者へ配布するバージョン（配布版）のビルドでは走らせない（配布するバージョンは描画だけのフレームを作らない —— `observe.rs`の`makes_render_only`）。
-    #[cfg(not(feature = "dist"))]
     #[test]
     fn no_script_runs_as_before() {
         let mut env = Fake::all_match();
@@ -1553,10 +1518,6 @@ mod tests {
         assert_eq!(s.events, vec!["read"]);
         assert!(
             log.contains("台本: script.txt がありません（台本なしで実行します）"),
-            "{log}"
-        );
-        assert!(
-            log.contains("描画だけのフレームの予定: 設置の後 20 秒"),
             "{log}"
         );
         assert!(log.contains("計測の集計: 60 回"), "{log}");
@@ -1595,11 +1556,6 @@ mod tests {
                 "{log}"
             );
             assert!(log.contains("     2| scene=1 wait=3 p1=Z note=a"), "{log}");
-            assert!(
-                log.contains("描画だけのフレームの予定: 未作成（台本のある実行）"),
-                "{log}"
-            );
-            assert!(!log.contains("描画だけのフレーム: "), "{log}");
             assert!(log.contains("==== 台本 ===="), "{log}");
             assert!(
                 log.contains("台本: 進まなくなりました（1 秒の時点"),
@@ -1706,37 +1662,6 @@ mod tests {
         assert_eq!(settings.name, "ini-name", "{log}");
     }
 
-    #[test]
-    fn an_old_delay_key_is_one_brief_log_line_and_the_net_still_opens() {
-        for (extra, lines) in [
-            ("latency = 2\n", vec!["latency"]),
-            ("rollback_delay = 1\ndelay = 3\n", vec!["rollback_delay"]),
-            ("delay = 3\n", vec![]),
-        ] {
-            let mut env = Fake::all_match();
-            let mut h = fake_hook_three_writable();
-            let mut s = FakeScript {
-                ini: Some(format!("{NET_INI}{extra}")),
-                ..net_script()
-            };
-            let (_, log) = brief(|| run_with(&mut env, &mut h, SITES, &mut s));
-            assert!(s.net_armed.is_some(), "{extra:?}: 節を断った: {log}");
-            assert_eq!(
-                log.matches("ネットワーク: 古いキー ").count(),
-                lines.len(),
-                "{extra:?}: {log}"
-            );
-            for k in lines {
-                assert!(
-                    log.contains(&format!(
-                        "ネットワーク: 古いキー {k} は読みません。delay を使います。\n"
-                    )),
-                    "{extra:?}: {log}"
-                );
-            }
-        }
-    }
-
     const DIST_INI: &str = include_str!("../../../scripts/dist/HiganRTool.ini");
 
     /// 利用者へ配布するini（`code_side = game`）を`edit`で書き換えてネットワークを開くところまで走らせる。
@@ -1824,7 +1749,7 @@ mod tests {
                 .map(|n| (n.section.as_str(), n.key.as_str()))
                 .collect();
             assert_eq!(got, vec![(section, key)], "{label}: {log}");
-            // 書き換えた行（その節の中で最初にそのキーを書いた行）の番号。
+            // 書き換えた行の番号。そのカテゴリで最初にそのキーを書いた行。
             let at = text.find(&format!("\n[{section}]\n")).unwrap() + 1;
             let before = text[..at].lines().count();
             let in_section = text[at..]
@@ -2202,10 +2127,9 @@ mod tests {
         assert_eq!(set_state, site_addr(SET_STATE_SITE));
         assert_eq!(settings.session_id, Some(0x4847_5254));
         for w in [
-            "ネットワーク: 台本なしで開きます（自分の語は",
+            "ネットワーク: 台本なしで開きます（自分のワードは",
             "ネットワーク: 動かしました（NET_ON = 1）",
-            "ネットワーク: 分かれ道を開きました（SCRIPT_ON = 1）。台本はありません",
-            "描画だけのフレームの予定: 未作成（ネットワークの実行）",
+            "ネットワーク: 分岐を開きました（SCRIPT_ON = 1）。台本はありません",
             "ネットワーク: 終わっていました（1 秒の時点。ネットワークのセッションを置いていない）",
             "計測の集計: 11 回",
             "ネットワークが開いている間は計測の上限で止めません",
@@ -2213,7 +2137,6 @@ mod tests {
         ] {
             assert!(log.contains(w), "{w}: {log}");
         }
-        assert!(!log.contains("描画だけのフレーム: "), "{log}");
         assert!(
             !log.contains("秒。ネットワークは計測の後も続きます"),
             "{log}"
@@ -2262,10 +2185,9 @@ mod tests {
             assert_eq!(s.events, events.to_vec(), "{label}");
             assert!(log.contains(why), "{label}: {log}");
             assert!(
-                log.contains("ネットワーク: 開けなかったので分かれ道は開きません"),
+                log.contains("ネットワーク: 開けなかったので分岐は開きません"),
                 "{label}: {log}"
             );
-            assert!(!log.contains("描画だけのフレーム: "), "{label}: {log}");
             assert!(log.contains("計測の集計: 11 回"), "{label}: {log}");
         }
     }

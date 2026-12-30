@@ -1,12 +1,13 @@
-//! STUNのBindingだけ（RFC 5389 / RFC 8489）: Binding Requestの組み立てとBinding Success Responseの解析。
-//! 候補アドレスの選び方・STUNサーバー・ソケット・乱数はnetの層の仕事（`link.rs`と同じ「セッションは持たない」流儀）。
-//! - 属性は付けない（MESSAGE-INTEGRITY / FINGERPRINTも送らない）。transaction idは呼び手が渡す（coreは乱数を持たない）。
-//! - 解析はXOR-MAPPED-ADDRESS（0x0020）を優先する。無ければMAPPED-ADDRESS（0x0001）。
-//!   知らない属性は4バイト境界のパディングごと読み飛ばす。MESSAGE-INTEGRITY / FINGERPRINTは検証しない。
-//! - 次も持つ: 問い合わせの再送と答え合わせ（`Query`）・検査の偽の応答役が使う応答の組み立て（`encode_binding_success`）・2か所のSTUNの答えの比較（`compare_mappings`・`Mapping`・`SecondProbe`）。
-//!   受信ソケットでHGRTとSTUNを分けるのは`wire::classify`。
+//! STUN（RFC 5389 / RFC 8489）のうち自分の外側のアドレスを聞くBindingだけを扱う。外側のアドレスはルーターの外から見えるIPアドレスとポート。
+//! - `encode_binding_request`・`decode_binding_response`: 要求を作り、応答を読む
+//! - `Query`: 1回の問い合わせ。答えが来るまで送り直す
+//! - `Keep`: 相手を待っている間、一定の間隔で聞き直す
+//! - `SecondProbe`・`compare_mappings`: 2か所目のSTUNサーバーにも聞き、答えを比べる
+//! - `binding_request_txn`・`encode_binding_success`: 検査の偽のSTUNサーバーが使う
 //!
-//! 接続の手順でだけ呼ぶ想定だが、unsafe禁止・パニックしうる添字とunwrapは使わない。
+//! 要求に属性は付けない。応答はXOR-MAPPED-ADDRESSを優先し、なければMAPPED-ADDRESSを使う。MESSAGE-INTEGRITYとFINGERPRINTは検証しない。
+//! ソケット・時計・乱数は持たない。STUNサーバーと候補アドレスを選ぶのは呼び手。受信したデータがSTUNかどうかは`wire::classify`が見分ける。
+//! 応答はネットから来るのでどんなバイト列でもパニックしないように読む。
 
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 
@@ -41,18 +42,18 @@ pub fn encode_binding_request(txn: TransactionId) -> [u8; HEADER_LEN] {
     buf
 }
 
-/// `decode_binding_response`が返すエラー。パニックの代わりに区別できる形で返す。
+/// `decode_binding_response`のエラー。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum StunError {
     Truncated,
-    /// message typeの先頭2 bitが0でない（STUN以外との識別。RFC 5389 §6）。
+    /// 先頭2 bitが0でない。STUNではない（RFC 5389 §6）。
     BadLeadingBits,
     BadCookie,
     LengthNotMultipleOf4,
     LengthMismatch,
     AttrOverrun,
     UnknownFamily,
-    /// アドレス属性のvalueの長さが、family（IPv4なら8 B、IPv6なら20 B）に合わない。
+    /// アドレス属性のvalueの長さがfamilyに合わない（IPv4は8 B、IPv6は20 B）。
     MalformedAddress,
     /// Binding Error Response（`0x0111`）だった。
     ErrorResponse,
@@ -68,14 +69,13 @@ struct Header {
     txn: TransactionId,
 }
 
-/// ヘッダ（20 B）だけを読み、構造的な検査（先頭2 bit・cookie・4の倍数・本体の長さ）を通す。
-/// typeの意味とtransaction idの一致は呼び手が見る。
+/// ヘッダ（20 B）を読み、形を検査する（先頭2 bit・cookie・4の倍数・本体の長さ）。typeとtransaction idは呼び手が見る。
 fn decode_header(bytes: &[u8]) -> Result<Header, StunError> {
     if bytes.len() < HEADER_LEN {
         return Err(StunError::Truncated);
     }
     let msg_type = u16::from_be_bytes([bytes[0], bytes[1]]);
-    // message-typeは14 bitの意味しか持たず、先頭2 bitは常に0（STUNの目印）。
+    // typeは14 bitで、先頭2 bitはいつも0。
     if msg_type & 0xC000 != 0 {
         return Err(StunError::BadLeadingBits);
     }
@@ -87,7 +87,7 @@ fn decode_header(bytes: &[u8]) -> Result<Header, StunError> {
     if !msg_len.is_multiple_of(4) {
         return Err(StunError::LengthNotMultipleOf4);
     }
-    // 本体の長さは渡されたバイト列のうちヘッダの後ろの分とちょうど合っていなければならない（余りが付いた別のプロトコルや途中で切れたものを弾く）。
+    // 長さがちょうど合わなければ断る。余りが付いた別のプロトコルや途中で切れたものを弾くため。
     if bytes.len() != HEADER_LEN + msg_len {
         return Err(StunError::LengthMismatch);
     }
@@ -101,10 +101,10 @@ fn decode_header(bytes: &[u8]) -> Result<Header, StunError> {
     })
 }
 
-/// MAPPED-ADDRESS / XOR-MAPPED-ADDRESSのvalueのうちfamily（1 B）より後ろだけを渡す。
-/// `xor_key`が`Some`ならXOR-MAPPED-ADDRESSとして解く。
-/// portはmagic cookieの上位16 bitとXORし、IPv6のaddressはcookie ＋ transaction idとXORする（RFC 5389 §15.2）。
-/// `None`ならMAPPED-ADDRESSとしてそのまま読む（§15.1）。
+/// アドレス属性のvalueのうちfamilyより後ろ（portとaddress）を読む。
+/// `xor_key`が`None`ならMAPPED-ADDRESSとしてそのまま読む（RFC 5389 §15.1）。
+/// `Some`ならXOR-MAPPED-ADDRESSとして鍵とXORする（§15.2）。鍵はmagic cookieの後ろにtransaction idを並べた16 B。
+/// XORするのは、portが鍵の先頭2 B、IPv4のaddressが先頭4 B、IPv6のaddressが全部。
 fn decode_addr_body(
     family: u8,
     rest: &[u8],
@@ -174,7 +174,7 @@ fn decode_xor_mapped_address(
     decode_addr_body(family, &value[2..], Some(&key))
 }
 
-/// Binding Success Responseを解析し、STUNサーバーから見えた自分のアドレスを返す。`expected_txn`は要求に使った値。
+/// Binding Success Responseを読み、STUNサーバーから見えた自分のアドレスを返す。`expected_txn`は要求に使ったtransaction id。
 pub fn decode_binding_response(
     bytes: &[u8],
     expected_txn: &TransactionId,
@@ -190,9 +190,8 @@ pub fn decode_binding_response(
     }
     let body = &bytes[HEADER_LEN..HEADER_LEN + hdr.msg_len];
 
-    // 属性を順にたどる。知らない属性は読み飛ばす。
-    // 最初のXOR-MAPPED-ADDRESS / MAPPED-ADDRESSのvalueだけ取っておき、読み終えてからXORを優先して解く。
-    // 未知の属性の中身を読まずに次へ跳べるよう枠（type・length・パディング）はどの属性も同じ検査をする。
+    // XOR-MAPPED-ADDRESSを優先するので属性を最後まで見てから解く。同じ属性が2つあれば最初の方を使う。
+    // 知らない属性は中身を読まずに飛ばす。長さが本体からはみ出していないかはどの属性でも調べる。
     let mut xor_val: Option<&[u8]> = None;
     let mut mapped_val: Option<&[u8]> = None;
     let mut i = 0usize;
@@ -215,7 +214,7 @@ pub fn decode_binding_response(
         }
         // 次の属性は4バイト境界から（パディングはlengthに数えない）。
         let padded = alen.div_ceil(4) * 4;
-        // 加算が上限で止まってもループの入口の`i + 4 <= body.len()`が守る。
+        // 足し算が上限で止まってもループの条件（`i + 4 <= body.len()`）で抜ける。
         i = start.saturating_add(padded);
     }
 
@@ -233,13 +232,13 @@ pub fn decode_binding_response(
 /// `encode_binding_success`が書く最長（IPv6のXOR-MAPPED-ADDRESS 1つ）。
 pub const MAX_SUCCESS_LEN: usize = HEADER_LEN + 4 + 20;
 
-/// Binding Requestならtransaction idを返す（検査の偽の応答役が使う。属性は見ない）。
+/// Binding Requestならtransaction idを返す。属性は見ない。検査の偽のSTUNサーバーが使う。
 pub fn binding_request_txn(bytes: &[u8]) -> Option<TransactionId> {
     let hdr = decode_header(bytes).ok()?;
     (hdr.msg_type == TYPE_BINDING_REQUEST).then_some(hdr.txn)
 }
 
-/// Binding Success Response（XOR-MAPPED-ADDRESS 1つだけ。RFC 5389 §15.2）を作る。検査の偽の応答役が使う。戻り値は書いた長さ。
+/// XOR-MAPPED-ADDRESSだけを載せたBinding Success Responseを作る（RFC 5389 §15.2）。検査の偽のSTUNサーバーが使う。戻り値は書いた長さ。
 pub fn encode_binding_success(
     txn: TransactionId,
     mapped: SocketAddr,
@@ -278,9 +277,8 @@ pub fn encode_binding_success(
     HEADER_LEN + 4 + value_len
 }
 
-/// 問い合わせの再送の間隔（ms）。
-/// RFC 5389 §7.2.1の既定はRTO 500 msから倍々で7回（計39.5秒）。
-/// これは接続の手順の時間切れ（10秒。`handshake::TIMEOUT_MS`）より長い。そのため250 msごとに8回（2秒）で打ち切る。
+/// 問い合わせを送り直す間隔（ms）。`QUERY_TRIES`回と合わせて2秒で打ち切る。
+/// RFC 5389 §7.2.1の既定（500 msから倍々で7回、計39.5秒）は接続の手順の時間切れ（10秒。`handshake::TIMEOUT_MS`）より長いので使わない。
 pub const QUERY_INTERVAL_MS: u32 = 250;
 pub const QUERY_TRIES: u32 = 8;
 
@@ -291,15 +289,14 @@ pub enum QueryState {
     TimedOut,
 }
 
-/// 1つのSTUNサーバーへのBindingの問い合わせ（ソケットも時計も乱数も持たない）。
-/// 呼び手は`poll_send`が返したものを送り、受けたSTUNを`on_datagram`へ渡す。
+/// 1つのSTUNサーバーへの問い合わせ。呼び手は`poll_send`が返したものを送り、受けたSTUNを`on_datagram`へ渡す。
 #[derive(Debug, Clone, Copy)]
 pub struct Query {
     txn: TransactionId,
     sent: u32,
     last: Option<u32>,
     state: QueryState,
-    /// 違うtransaction id・壊れた応答（数えて捨てる）。
+    /// 捨てた応答の数（transaction idが違う・壊れている）。
     pub ignored: u32,
 }
 
@@ -318,8 +315,8 @@ impl Query {
         self.state
     }
 
-    /// 送るものがあれば返す（最初はすぐ。以後は`QUERY_INTERVAL_MS`ごと）。
-    /// `QUERY_TRIES`回送った後にもう1間隔待っても答えが無ければ`TimedOut`。
+    /// 送るものがあれば返す。1回目はすぐ、次からは`QUERY_INTERVAL_MS`ごと。
+    /// `QUERY_TRIES`回送った後にもう1間隔待っても答えがなければ`TimedOut`にする。
     pub fn poll_send(&mut self, now: u32) -> Option<[u8; HEADER_LEN]> {
         if self.state != QueryState::Waiting {
             return None;
@@ -338,7 +335,7 @@ impl Query {
         Some(encode_binding_request(self.txn))
     }
 
-    /// 受けた1データグラム（STUNと分けたもの）。答えなら`Done`にしてtrue。
+    /// 受けたSTUNを1つ渡す。戻り値: この問い合わせの答えだったかどうか。答えなら`Done`にする。
     pub fn on_datagram(&mut self, bytes: &[u8]) -> bool {
         if self.state != QueryState::Waiting {
             return false;
@@ -356,18 +353,17 @@ impl Query {
     }
 }
 
-/// 待っている間の聞き直しの間隔（ms）。
-/// 家庭用ルーターのUDPの対応づけの寿命は機種で違い、短いものは30秒前後と言われる（RFC 4787 §4.3は2分以上を求めるが守らない機種がある）。
-/// そのため短い寿命の半分にした（ルーターごとの実際の寿命は測っていない）。
-/// 接続したら止める（観戦を配信している間だけは続ける）。同じSTUNサーバーへ20 Bが15秒に1回。
+/// 相手を待っている間に聞き直す間隔（ms）。ルーターがUDPのポートの対応づけを忘れないようにする。
+/// 対応づけの寿命は機種で違う。RFC 4787 §4.3は2分以上を求めるが守らない機種があり、短いものは30秒前後と言われるのでその半分にした（ルーターごとの実際の寿命は測っていない）。
+/// 接続したら止める。観戦を配信している間だけは続ける。
 pub const KEEP_INTERVAL_MS: u32 = 15_000;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Remap {
     Same,
-    /// アドレスは同じでポートだけ変わった（ルーターが対応づけを忘れて付け直した形）。
+    /// ポートだけ変わった。ルーターが対応づけを忘れて付け直したときの形。
     PortOnly,
-    /// アドレスが変わった（ポートも変わったかは問わない。回線の付け替え・CGNATの別の出口など）。
+    /// アドレスが変わった。ポートも変わったかは問わない。回線の付け替えやCGNAT（通信会社側のNAT）の別の出口に移ったときなど。
     Address,
 }
 
@@ -381,31 +377,30 @@ pub fn remap(before: SocketAddr, after: SocketAddr) -> Remap {
     }
 }
 
-/// 聞き直しの数。アドレス・ポートの値は持たない（本ログに人を特定する値を書かないため）。
+/// 聞き直しの集計。本ログに人を特定する値を書かないようアドレスとポートは持たない。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct KeepCounts {
     pub sent: u32,
     pub answered: u32,
-    /// 答えにならなかったSTUN（違うtransaction id・壊れたもの・答えの二重）。
+    /// 答えとして使わなかったSTUNの数（transaction idが違う・壊れている・同じ答えの2通目）。
     pub ignored: u32,
-    /// 前に見えていた外側のアドレスから変わった回数（ポートだけ / アドレスも）。一度変わってそのままなら1回。
+    /// 外側のアドレスが前の答えから変わった回数。`changed_port`はポートだけ、`changed_addr`はアドレスが変わった回数。変わったままなら1回と数える。
     pub changed_port: u32,
     pub changed_addr: u32,
-    /// 直近の答えが自分のコードに載せたアドレスと違うかどうか（まだ答えが無ければfalse）。
+    /// 直近の答えが自分の接続コードに載せたアドレスと違うかどうか。まだ答えがなければfalse。
     pub differs_from_code: bool,
 }
 
-/// 待っている間、同じSTUNサーバーへ一定の間隔でBindingを聞き直すステートマシン（`Query`と同じ流儀）。
-/// 目的はルーターの対応づけを忘れさせないことと、外側のアドレスが変わったかを測ること。
-/// 呼び手は`due`がtrueのとき`send`の戻りを送り、受けたSTUNを`on_datagram`へ渡す。
-/// 最初の問い合わせは作った時刻から1間隔後。
-/// 問い合わせは1つだけ覚える（次を送ると前の答えは捨てる）。
+/// 相手を待っている間、同じSTUNサーバーへ一定の間隔で聞き直す。
+/// ルーターに対応づけを忘れさせないためと、外側のアドレスが変わったかを知るため。
+/// 呼び手は`due`がtrueのときに`send`の戻り値を送り、受けたSTUNを`on_datagram`へ渡す。1回目は作ってから1間隔後。
+/// 覚えている問い合わせは1つだけ。次を送った後に届いた前の答えは捨てる。
 #[derive(Debug, Clone, Copy)]
 pub struct Keep {
     interval_ms: u32,
-    /// 自分のコードに載せた外側のアドレス（最初の`Query`の答え）。
+    /// 自分の接続コードに載せた外側のアドレス（最初の`Query`の答え）。
     code: SocketAddr,
-    /// 直近に見えた外側のアドレス（前の答えと比べて変わったかを数える）。
+    /// 直近に見えた外側のアドレス。次の答えと比べて変わったかを数える。
     seen: SocketAddr,
     txn: Option<TransactionId>,
     last_send: u32,
@@ -436,7 +431,7 @@ impl Keep {
         encode_binding_request(txn)
     }
 
-    /// 受けたSTUN。答えとして使えたら、前の答えからの変わり方を返す。
+    /// 受けたSTUNを渡す。答えとして使えたら前の答えからどう変わったかを返す。
     pub fn on_datagram(&mut self, bytes: &[u8]) -> Option<Remap> {
         let answer = self
             .txn
@@ -445,7 +440,7 @@ impl Keep {
             self.counts.ignored = self.counts.ignored.saturating_add(1);
             return None;
         };
-        // 答えは1回だけ使う。
+        // 同じ答えが2通届いても1回しか使わない。
         self.txn = None;
         self.counts.answered = self.counts.answered.saturating_add(1);
         let r = remap(self.seen, a);
@@ -467,7 +462,7 @@ impl Keep {
         self.counts
     }
 
-    /// 直近の答えの外側のアドレス（まだ答えが無ければ作ったときの`mapped`）。
+    /// 直近の答えの外側のアドレス（まだ答えがなければ作ったときの`mapped`）。
     pub fn seen(&self) -> SocketAddr {
         self.seen
     }
@@ -475,32 +470,27 @@ impl Keep {
 
 // ---------------- 2か所のSTUNの答えの比較 ----------------
 
-/// 同じ待ち受けソケットから2か所のSTUNへ聞いて見えた外側のアドレスを比べた結果。
-/// ルーターが「宛先ごとに外側のポートを変える型」（RFC 4787のendpoint-dependent mapping。俗に対称型）かどうかを見分ける。
-/// 違えばSTUNで見えたアドレスはSTUNサーバー向けの穴で、相手には使えない。
-/// `peer_sim`の`--stun-probe`も同じ比較を使う。
+/// 同じソケットから2か所のSTUNサーバーに聞き、見えた外側のアドレスを比べた結果。
+/// 違えば宛先ごとに外側のアドレスやポートが変わる回線（RFC 4787のendpoint-dependent mapping。俗に対称型）。
+/// そのときSTUNで見えたアドレスはSTUNサーバー向けの穴なので相手には使えない。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Mapping {
     Same,
-    /// アドレスは同じでポートだけ違う（宛先ごとに外側のポートを変える型）。
+    /// ポートだけ違う。ルーターが宛先ごとに外側のポートを変える。
     PortOnly,
-    /// ポートは同じでアドレスだけ違う（宛先によって出口のアドレスが変わる回線）。
+    /// アドレスだけ違う。宛先によって出口のアドレスが変わる。
     AddrOnly,
     Both,
 }
 
 impl Mapping {
-    /// 宛先によって見えるアドレスが変わるかどうか（STUNで見えたアドレスを相手に使えない見込みか）。
+    /// 宛先によって外側のアドレスが変わるかどうか。変わるならSTUNで見えたアドレスは相手に使えない見込み。
     pub fn depends_on_destination(self) -> bool {
         self != Mapping::Same
     }
-
-    pub fn port_differs(self) -> bool {
-        matches!(self, Mapping::PortOnly | Mapping::Both)
-    }
 }
 
-/// 2つの「見えたアドレス」を比べる。アドレスファミリ（IPv4 / IPv6）が違えばNone。引数の順に依らない。
+/// 2つの答えを比べる。引数の順は問わない。片方がIPv4でもう片方がIPv6なら比べられないので`None`。
 pub fn compare_mappings(a: SocketAddr, b: SocketAddr) -> Option<Mapping> {
     if a.is_ipv4() != b.is_ipv4() {
         return None;
@@ -516,15 +506,14 @@ pub fn compare_mappings(a: SocketAddr, b: SocketAddr) -> Option<Mapping> {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SecondOutcome {
     Compared(Mapping),
-    /// 答えは来たが、アドレスファミリが1か所目と違い比べられなかった。
+    /// 答えは来たが1か所目とIPv4 / IPv6が違うので比べられない。
     Incomparable,
     NoAnswer,
 }
 
-/// 2か所目のSTUNへの問い合わせ1回分（`Query` ＋ 1か所目の答えとの比較）。
-/// 呼び手は`poll_send`が返したものを2か所目のサーバーへ送り、そのサーバーから来たSTUNを`on_datagram`へ渡す。
-/// `outcome`がSomeになったら止める。
-/// 偽の答え・壊れた答えは`Query`が捨てて数える。送信元の確認は呼び手の仕事。
+/// 2か所目のSTUNサーバーへの問い合わせと、1か所目の答え（`first`）との比較。
+/// 呼び手は`poll_send`が返したものを2か所目のサーバーへ送り、受けたSTUNを`on_datagram`へ渡す。`outcome`が`Some`になったら止める。
+/// 送信元が2か所目のサーバーかどうかは呼び手が調べる。偽の答えと壊れた答えは`Query`が捨てて数える。
 #[derive(Debug, Clone, Copy)]
 pub struct SecondProbe {
     query: Query,
@@ -577,8 +566,8 @@ impl SecondProbe {
 
 #[cfg(test)]
 mod tests {
-    //! 期待値は自分で組み立てたgolden（手計算したXORの鍵で答え合わせ）とRFC 5769 §2.2・§2.3のサンプル。
-    //! 実装の往復だけで正しさを主張しない。不正な入力のサンプル（1か所だけ壊す）→ 往復とでたらめの大量件数。
+    //! 期待値は手計算で組み立てた応答とRFC 5769 §2.2・§2.3のサンプルを使う。
+    //! 作った応答を自分で読むだけでは両方が同じ間違いをしていても通ってしまうため。
     use super::*;
 
     // ---------- golden 1: IPv4（自分で組み立てた。RFC 5769の値ではない） ----------
@@ -613,7 +602,7 @@ mod tests {
 
     // ---------- golden 2: IPv6（自分で組み立てた。RFC 5769の値ではない） ----------
     // アドレス[2001:db8:85a3::8a2e:370:7334]:5000をXOR-MAPPED-ADDRESSで載せる。
-    // 鍵はcookie（4B）+ transaction id（12B）の16B。X-PortとX-Addressは本文中のdocの通り
+    // 鍵はcookie（4B）+ transaction id（12B）の16B。X-PortとX-Addressは元の値とこの鍵のXOR。
 
     const TXN2: TransactionId = [
         0x9F, 0x8E, 0x7D, 0x6C, 0x5B, 0x4A, 0x39, 0x28, 0x17, 0x06, 0xF5, 0xE4,
@@ -698,7 +687,7 @@ mod tests {
         assert_eq!(addr, SocketAddr::new(IpAddr::V6(want_ip), 32853));
     }
 
-    /// XOR-MAPPED-ADDRESSが無いときのMAPPED-ADDRESSへのフォールバック（IPv4 goldenの後ろにMAPPED-ADDRESSだけを付ける）。
+    /// XOR-MAPPED-ADDRESSがないときのMAPPED-ADDRESSへのフォールバック（IPv4 goldenの後ろにMAPPED-ADDRESSだけを付ける）。
     #[rustfmt::skip]
     const IPV4_MAPPED_ONLY_RESPONSE: [u8; 32] = [
         0x01, 0x01,
@@ -890,7 +879,8 @@ mod tests {
 
     #[test]
     fn unknown_attribute_before_the_address_is_skipped() {
-        // 数えない）。パディングを跳ばさずに次を読むと、後ろのXOR-MAPPED-ADDRESSのtypeが
+        // 知らない属性のvalueは3Bで、後ろに1Bのパディングがある（lengthには数えない）。
+        // パディングを飛ばさずに次を読むと後ろのXOR-MAPPED-ADDRESSの位置がずれる。
         let mut bytes = Vec::with_capacity(IPV4_XOR_RESPONSE.len() + 8);
         bytes.extend_from_slice(&IPV4_XOR_RESPONSE[..HEADER_LEN]);
         bytes[2..4].copy_from_slice(&20u16.to_be_bytes()); // 8B（知らない属性。ヘッダ4B+value3B+パディング1B）+ 12B（元のlength）
@@ -936,7 +926,7 @@ mod tests {
 
     #[test]
     fn decode_never_panics_on_garbage_that_looks_like_a_valid_header() {
-        // 上の完全ランダムだと、cookieが一致する確率が2^32分の1でほぼ通らず、属性の
+        // 完全にランダムなバイト列ではcookieがほぼ合わず、属性の解析まで届かない。ここではヘッダだけ正しくする。
         let mut rng = SplitMix64::new(0x1234_5678_9ABC_DEF0);
         for _ in 0..50_000u32 {
             let body_len = ((rng.next_u64() % 51) as usize) * 4; // 0, 4, .., 200（4の倍数）
@@ -1120,16 +1110,6 @@ mod tests {
             [Mapping::PortOnly, Mapping::AddrOnly, Mapping::Both]
                 .iter()
                 .all(|m| m.depends_on_destination())
-        );
-        assert_eq!(
-            [
-                Mapping::Same,
-                Mapping::PortOnly,
-                Mapping::AddrOnly,
-                Mapping::Both
-            ]
-            .map(Mapping::port_differs),
-            [false, true, false, true]
         );
     }
 

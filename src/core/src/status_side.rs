@@ -1,7 +1,6 @@
-//! マッチ中の下の枠の通信状態の行を左右どちらに置くか（iniの`[ui] status_side`）。pure。
-//!
-//! 読み方は`lang`と同じ流儀: カテゴリかキーが無ければ既定（`1p` = 左下）。読めない値は断る。
-//! 断った行を捨てて既定で動かすのは`ini_lenient`（`[ui]`の検査は`lang`とこの読みの両方を通す）。
+//! 試合中の通信の状態の行を下の枠の左右どちらに出すか（iniの`[ui] status_side`）。
+//! 読めない値は`from_ini`が断る。断った行を捨てて既定で動かすのは`ini_lenient`。
+//! `[ui]`には言語の設定もあるので`ini_lenient`の検査は`lang`の読みとこの読みの両方を通す。
 #![forbid(unsafe_code)]
 
 use crate::ini::Ini;
@@ -31,7 +30,7 @@ impl StatusSide {
         StatusSide::Opponent,
     ];
 
-    /// iniの語。
+    /// iniに書く値。
     pub const fn word(self) -> &'static str {
         match self {
             StatusSide::P1 => "1p",
@@ -48,7 +47,7 @@ impl StatusSide {
             .find(|w| s.eq_ignore_ascii_case(w.word()))
     }
 
-    /// 自分のサイドが`own`のとき右下に置くかどうか。
+    /// 右下に置くかどうか。`own`は自分のサイド。
     pub const fn on_right(self, own: Seat) -> bool {
         match (self, own) {
             (StatusSide::P1, _) => false,
@@ -59,7 +58,7 @@ impl StatusSide {
     }
 }
 
-/// `[ui] status_side`を読む。カテゴリかキーが無ければ`1p`。知らない値は断る（キーの綴りは`lang::setting_in_ini`が見る）。
+/// `[ui] status_side`を読む。カテゴリかキーがなければ`1p`。知らない値は断る。キーの綴りは`lang::setting_in_ini`が見る。
 pub fn from_ini(ini: &Ini) -> Result<StatusSide, String> {
     match ini.get(SECTION, KEY) {
         None => Ok(StatusSide::default()),

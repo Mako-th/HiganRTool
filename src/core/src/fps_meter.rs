@@ -1,16 +1,16 @@
-//! fps表示の測り（pure）。
-//! 描画のたびに数を足し、フレームを始めた時刻（QPC）の間隔が500 ms以上になったら「数 ÷ 間隔」を出す。
-//! ゲーム自身の測りは描画した時刻をmsで読む。そのため描画までの長さの揺れがそのまま表示に出る。始めた時刻なら格子の刻みのまま測れる。
-//! 状態はゲームのスレッドだけが持つ。呼ぶ側が時刻・描画を飛ばす設定・QPCの周波数を渡す。
+//! 画面に出すfpsの計算。描画のたびに数を足し、500 ms以上たったら「数 ÷ 時間」を出す。
+//! ゲーム自身は描画した時刻をmsで測るのでフレームの始まりから描画までの長さの揺れが表示に出る。
+//! フレームを始めた時刻（QPC）で測ればその揺れは入らない。
+//! 使うのはゲームのスレッドだけ。時刻・描画を飛ばす設定・QPCの周波数は呼び出し側が渡す。
 #![forbid(unsafe_code)]
 
 /// 表示を作る間隔（ms）。ゲームの`0x43171D cmp $0x1f4`と同じ。
 pub const WINDOW_MS: u64 = 500;
 
-/// 基点（前に表示を作ったフレームを始めた時刻）と、その後の描画の数。
+/// 基点（前に表示を作ったフレームを始めた時刻）とその後に描画した数。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct FpsMeter {
-    /// QPC。0は基点が無い（呼ぶ側が時刻0を渡さないので値としては現れない）。
+    /// QPC。0 = 基点がまだない（`on_render`は時刻0を受け付けないので値としては現れない）。
     base: u64,
     count: u32,
 }
@@ -20,7 +20,7 @@ impl FpsMeter {
         FpsMeter { base: 0, count: 0 }
     }
 
-    /// 保存した状態から戻す（`state`の逆）。アトミック変数に保存した状態を読み出すのに使う。
+    /// `state`で取り出した値から戻す。呼び出し側は状態をアトミック変数に保存している。
     pub const fn restore(base: u64, count: u32) -> Self {
         FpsMeter { base, count }
     }
@@ -29,9 +29,9 @@ impl FpsMeter {
         (self.base, self.count)
     }
 
-    /// 描画1回ぶん。`start`はこのフレームを始めた時刻（QPC）、`skip`は描画を飛ばす設定（ゲームは1 + `skip`を足す）、`qpf`はQPCの周波数。
-    /// 表示を作るならfpsを返し、基点を`start`に・数を0にする。
-    /// 時刻0・周波数0は測れないので状態を変えない。基点が無いか`start`が基点より前なら基点を置き直すだけ（数は基点より後の描画から数える）。
+    /// 描画1回ごとに呼ぶ。表示を作るときだけfpsを返し、基点を`start`、数を0にする。
+    /// `start`: このフレームを始めた時刻（QPC） / `skip`: 描画を飛ばす設定（ゲームと同じく1 + `skip`を足す） / `qpf`: QPCの周波数
+    /// `start`か`qpf`が0なら測れないので何も変えない。基点がないか`start`が基点より前なら基点を`start`にするだけで描画は数えない。
     pub fn on_render(&mut self, start: u64, skip: u32, qpf: u64) -> Option<f32> {
         if start == 0 || qpf == 0 {
             return None;
@@ -43,7 +43,7 @@ impl FpsMeter {
         }
         self.count = self.count.saturating_add(1).saturating_add(skip);
         let elapsed = start - self.base;
-        // elapsed / qpf >= WINDOW_MS / 1000を割らずにu128で比べる。
+        // `elapsed / qpf >= WINDOW_MS / 1000`を割り算なしで比べる。掛け算があふれないようにu128にする。
         if u128::from(elapsed) * 1000 < u128::from(WINDOW_MS) * u128::from(qpf) {
             return None;
         }

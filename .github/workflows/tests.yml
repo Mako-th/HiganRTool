@@ -12,13 +12,18 @@ on:
 permissions:
   contents: read
 
+# 同じブランチや PR に続けて push したら、古いほうの実行を止める。
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   rust:
     name: Rust (Windows i686)
     # 公開用のリポジトリでだけ回す
     if: github.repository == 'Mako-th/HiganRTool'
     runs-on: windows-latest
-    timeout-minutes: 45
+    timeout-minutes: 25
 
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -28,12 +33,13 @@ jobs:
           toolchain: stable
           targets: i686-pc-windows-msvc
 
-      # 実時間の検査（#[ignore]）は含めない。
+      # キャッシュは置かない。7 日使われないと消え、push はそれより間が空く。
+      # 実時間の検査（#[ignore]）は含めない。1 つ落ちても残りを全部走らせ、落ちたものを 1 回で見る。
       - name: Test
-        run: cargo test --workspace
+        run: cargo test --workspace --locked --no-fail-fast
 
       - name: Build (release)
-        run: cargo build --release --workspace
+        run: cargo build --release --workspace --locked
 
   server:
     name: Room server (Vitest)

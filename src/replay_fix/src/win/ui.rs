@@ -1,8 +1,12 @@
-//! ウィンドウ。Windows標準の部品（BUTTON・COMBOBOX・STATIC）で作った普通のダイアログに近いウィンドウ。
-//! 見た目はコモンコントロールv6のマニフェスト（build.rs）に任せる。Tab・Enter・Escは`IsDialogMessageW`に任せる。
-//! ウィンドウのクラスは`DefDlgProcW`を既定の処理にした「ダイアログウィンドウ」。既定のボタンの管理・フォーカスの戻し・背景色はOSが受け持つ。
-//! 自分のウィンドウの部品へ送るメッセージ（WM_SETFONT / CB_*）にだけ`SendMessageW`を使う。他のプロセスのウィンドウへは送らない。
-//! 状態（何本目か・直した後の設定・押せるか）は`model`、文言は`text`、読み書きは`work` / `scan`。ここは部品の並べ方と入力の橋渡し。
+//! リプレイ修復ツールのウィンドウ。部品を並べ、入力をほかのモジュールへ渡す。
+//! - 状態（何本目か・直した後の設定・押せるか）: `model`
+//! - 画面の文: `text`
+//! - リプレイの読み書き: `scan`と`work`
+//!
+//! 部品はWindows標準のBUTTON・COMBOBOX・STATIC。見た目は`build.rs`が埋めるマニフェスト（コモンコントロールv6）で決まる。
+//! ウィンドウのクラスは`DefDlgProcW`を既定の処理にしたダイアログウィンドウ。既定のボタン・フォーカスの戻し・背景色はOSが受け持つ。
+//! Tab・Enter・Escは`IsDialogMessageW`が処理する。
+//! `SendMessageW`を使うのは自分のウィンドウとその部品だけ。ほかのプロセスのウィンドウへは送らない。
 
 use core::ffi::c_void;
 use std::cell::{Cell, RefCell};
@@ -46,12 +50,12 @@ use higanrtool_replay_fix::scan::collect;
 use higanrtool_replay_fix::text::{Text, lang_name};
 use higanrtool_replay_fix::work::{MakeResult, Report, analyze, make, make_all};
 
-use super::dialogs;
+use super::{dialogs, wide_nul};
 
 const CLASS_NAME: &str = "HiganRToolReplayFix";
 
-/// 論理ピクセル（96 dpi）での寸法。
-/// ボタンの高さ23・最小幅75・ウィンドウの縁の余白12はWindowsのダイアログの標準（ダイアログ単位の14と50と7を96 dpiに直した値）。
+// 下の寸法は96 dpiでのピクセル。使うときに`App::sc`で今のdpiに直す。
+// ボタンの高さ23・最小幅75・余白12はWindowsのダイアログの標準（ダイアログ単位の14・50・7を96 dpiに直した値）。
 const CLIENT_W: i32 = 560;
 const CLIENT_H: i32 = 323;
 const MARGIN: i32 = 12;
@@ -62,11 +66,12 @@ const BUTTON_GAP: i32 = 6;
 const BUTTON_GAP_EXIT: i32 = 18;
 const SEPARATOR_Y: i32 = 276;
 const BUTTON_Y: i32 = 288;
-/// コンボボックスの閉じた高さ（文字に合わせてOSが決める）の目安と開いたときの一覧の高さ。
+/// 閉じたコンボボックスの高さの目安。実際の高さは文字に合わせてOSが決める。
 const COMBO_H: i32 = 23;
+/// コンボボックスを開いたときの一覧の高さ。
 const COMBO_LIST_H: i32 = 66;
 
-/// 部品の識別番号。`Make`と`Close`はEnterとEscに当たる標準の番号（`IDOK` / `IDCANCEL`）。
+/// 操作できる部品。`ctl`が部品の識別番号を返す。`Make`と`Close`はEnterとEscに当たる標準の番号（`IDOK`と`IDCANCEL`）を使う。
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Id {
     ChooseReplays,
@@ -116,7 +121,9 @@ impl Id {
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Screen {
+    /// 最初の画面。リプレイかフォルダを選ぶ。
     Start,
+    /// リプレイを1本ずつ見て直す画面。
     Detail,
 }
 
@@ -127,7 +134,7 @@ enum Tone {
     Bad,
 }
 
-/// 知らせの行の色。`WM_CTLCOLORSTATIC`は部品の作り直しの最中にも届くので状態の借用とは別に持つ。
+/// 知らせの行の部品と文字の色。`WM_CTLCOLORSTATIC`は`APP`を借りて部品を直している間にも届くので`APP`とは別に持つ。`hwnd`が0ならまだ設定していない。
 #[derive(Clone, Copy)]
 struct MessageStyle {
     hwnd: usize,
@@ -139,7 +146,7 @@ thread_local! {
     static MESSAGE_STYLE: Cell<MessageStyle> = const { Cell::new(MessageStyle { hwnd: 0, color: 0 }) };
 }
 
-/// ウィンドウの中の部品。作る順がTabの順（言語は最後）。
+/// ウィンドウの中の部品。
 struct Controls {
     path: HWND,
     lang_label: HWND,
@@ -169,23 +176,19 @@ struct App {
     dpi: i32,
     font: HFONT,
     screen: Screen,
-    /// 部品を並べた画面。切り替わったときだけ既定のボタンとフォーカスを設定し直す。
+    /// 最後に並べた画面。画面が切り替わったときだけ既定のボタンとフォーカスを設定し直すために覚えておく。
     shown: Option<Screen>,
     session: Option<Session>,
     notice: Option<Notice>,
     c: Controls,
 }
 
-/// 状態を借りて使う。借りられない（ウィンドウのメッセージの途中の再入）ときは`None`を返す。パニックはしない。
+/// 画面の状態を借りて`f`を呼ぶ。別の処理が借りている間（メッセージの処理中の再入）は何もせずに`None`を返す。パニックはしない。
 fn with_app<R>(f: impl FnOnce(&mut App) -> R) -> Option<R> {
     APP.with(|c| {
         let mut b = c.try_borrow_mut().ok()?;
         b.as_mut().map(f)
     })
-}
-
-fn wide_nul(s: &str) -> Vec<u16> {
-    s.encode_utf16().chain(std::iter::once(0)).collect()
 }
 
 const fn rgb(r: u32, g: u32, b: u32) -> u32 {
@@ -214,7 +217,7 @@ fn system_font() -> HFONT {
             &mut ncm as *mut _ as *mut c_void,
             0,
         );
-        ncm.lfMessageFont.lfCharSet = 1; // DEFAULT_CHARSET: フォントの文字集合に無い文字（日本語など）もOSの代替で出す
+        ncm.lfMessageFont.lfCharSet = 1; // DEFAULT_CHARSET: フォントの文字集合にない文字（日本語など）もOSの代替で出す
         CreateFontIndirectW(&ncm.lfMessageFont)
     }
 }
@@ -248,7 +251,7 @@ fn is_enabled(h: HWND) -> bool {
     unsafe { IsWindowEnabled(h) != 0 }
 }
 
-/// 自分のウィンドウの部品へのメッセージ。他のプロセスのウィンドウへは送らない。
+/// 部品へメッセージを送る。相手は自分のウィンドウとその部品だけ。
 fn send(h: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     // SAFETY: `h`は自分のウィンドウかその部品。`lparam`に渡すポインタは呼び出し側が呼びの間生かす。
     unsafe { SendMessageW(h, msg, wparam, lparam) }
@@ -297,7 +300,7 @@ impl Controls {
         let stat = |style: u32| child(parent, "STATIC", style, -1, font, hinst);
         let label = SS_LEFT | SS_NOPREFIX;
         let cell = SS_LEFT | SS_NOPREFIX | SS_ENDELLIPSIS;
-        // 既定のボタンの印は画面ごとにDM_SETDEFIDでOSが付け替える。
+        // どのボタンもBS_PUSHBUTTONで作る。既定のボタンは画面ごとに違うので`settle_focus`がDM_SETDEFIDで決める。
         let button = |id: Id| {
             child(
                 parent,
@@ -331,7 +334,7 @@ impl Controls {
         let message = stat(label);
         let pos = stat(SS_CENTER | SS_NOPREFIX);
         let separator = stat(SS_ETCHEDHORZ);
-        // 以降はTabの順。
+        // ここから下は作った順がTabで移る順になる。言語は最後にする。
         let drops = [combo(Id::Drop(Player::P1)), combo(Id::Drop(Player::P2))];
         let prev = button(Id::Prev);
         let next = button(Id::Next);
@@ -388,6 +391,7 @@ impl Controls {
 }
 
 impl App {
+    /// 96 dpiの寸法を今のdpiに直す。
     fn sc(&self, v: i32) -> i32 {
         v * self.dpi / 96
     }
@@ -418,7 +422,7 @@ impl App {
         self.screen == Screen::Detail && self.session.is_some()
     }
 
-    /// ウィンドウの下の知らせ。直した結果がなければ、直せないリプレイの理由。
+    /// 知らせの行に出す文。操作の結果があればその文、なければ直せないリプレイの理由。
     fn message(&self) -> Option<(String, Tone)> {
         let t = self.text();
         if let Some(n) = &self.notice {
@@ -446,7 +450,7 @@ impl App {
         set_text(self.c.message, &text);
     }
 
-    /// 文言・値・有効／無効をいまの言語と状態に合わせる。並べ方は`relayout`。
+    /// 部品の文・値・押せるかを今の言語と状態に合わせる。位置は`relayout`が決める。
     fn fill(&self) {
         let (t, c) = (self.text(), &self.c);
         set_text(self.hwnd, t.title());
@@ -492,7 +496,7 @@ impl App {
             set_text(cells[0], a);
             set_text(cells[1], b);
         }
-        // 直せないリプレイではコンボボックスを空にして押せなくする（理由は知らせの行に出る）。
+        // 直せないリプレイではコンボボックスを空にして押せなくする。理由は知らせの行に出る。
         let pick = s.pick();
         for (i, h) in c.drops.into_iter().enumerate() {
             let kind = pick.map(|p| if i == 0 { p.0 } else { p.1 });
@@ -510,7 +514,7 @@ impl App {
         enable(c.make_all, fixable.is_some());
     }
 
-    /// 部品をダイアログの決まり（余白・ボタンの大きさと右寄せ・中央の「前へ」「次へ」）で並べる。
+    /// 今の画面で使う部品を並べ、使わない部品を隠す。余白とボタンの大きさはWindowsのダイアログの決まりに合わせる。
     fn relayout(&self) {
         let (t, c) = (self.text(), &self.c);
         let detail = self.is_detail();
@@ -546,7 +550,7 @@ impl App {
         let label_x = combo_x - s(6) - label_w;
         place(c.lang_label, label_x, s(14), label_w, s(18));
 
-        // ウィンドウの下: 区切りの線と右下の「終了」。直す画面のボタン2つは左寄せ。最初の画面のボタン2つは「終了」の左に右寄せ。
+        // 下: 区切りの線と右端の「終了」。直す画面のボタン2つは左に寄せ、最初の画面のボタン2つは「終了」のすぐ左に並べる。
         place(c.separator, m, s(SEPARATOR_Y), w - 2 * m, s(2));
         let exit_w = self.button_width(t.close());
         let mut x = w - m - exit_w;
@@ -615,8 +619,8 @@ impl App {
         place(c.next, x0 + pw + pos_w, ny, nw, bh);
     }
 
-    /// 画面が切り替わったら既定のボタンと最初のフォーカスを設定する。
-    /// 切り替わっていなくてもフォーカスのある部品が押せなくなっていたら既定のボタンへ移す（最後の1本で「次へ」を押したときなど）。
+    /// 画面が切り替わったら既定のボタンを決めてフォーカスを移す。
+    /// 切り替わっていなくてもフォーカスのある部品が押せなくなったら既定のボタンへ移す（最後の1本で「次へ」を押したときなど）。既定のボタンも押せなければ「終了」へ移す。
     fn settle_focus(&mut self) {
         let now = self.screen_now();
         let default = if now == Screen::Detail {
@@ -678,7 +682,7 @@ impl App {
 
     // ---- 状態の変更 ----
 
-    /// 選ばれたもの（ファイル・フォルダ）を読み込んで1本ずつの画面へ。1本も無ければ今の画面のまま知らせる。
+    /// 選ばれたファイルとフォルダを読み込み、1本ずつの画面で1本目を出す。1本も見つからなければ今の画面のまま知らせる。
     fn load(&mut self, inputs: &[PathBuf]) {
         let found = collect(inputs);
         match Session::new(found.files) {
@@ -706,12 +710,12 @@ impl App {
         self.refresh();
     }
 
-    /// 調べたときは直せたのに直す時点で直せないと分かったとき（ファイルが書き換わった）の知らせ。
+    /// 直そうとして初めて直せないと分かったときの知らせ。調べた後にファイルが書き換わるとこうなる。
     fn refused(&self, a: Analysis) -> Notice {
         Notice::Failed(self.text().unavailable(&a).unwrap_or_default())
     }
 
-    /// 作れたときだけ、結果のウィンドウに出す内容を返す。
+    /// 今の1本を直す。戻り値は結果のウィンドウに出す内容。作れなかったときは`None`。
     fn make_current(&mut self) -> Option<Report> {
         let s = self.session.as_ref()?;
         let (path, pair) = match s.make_state() {
@@ -743,7 +747,7 @@ impl App {
         })
     }
 
-    /// 「直した後の設定」のコンボボックスが変わった。コンボボックスそのものは作り直さず知らせの行だけ消す。
+    /// 「直した後の設定」のコンボボックスが変わったときの処理。前の操作の知らせを消す。ほかの部品は変わらないので`refresh`は呼ばない。
     fn pick_changed(&mut self, who: Player) {
         let h = self.control(Id::Drop(who));
         let Some(kind) = combo_selected(h).and_then(|i| Kind::ALL.get(i).copied()) else {
@@ -803,7 +807,7 @@ fn activate(id: Id) {
             with_app(|a| a.step(id == Id::Next));
         }
         Id::Make => {
-            // ウィンドウはwith_appの外で出す（ウィンドウの中でメッセージ処理が回るため）。
+            // 結果のウィンドウは状態を返してから出す。出している間もメッセージの処理が回り、その処理が状態を借りるため。
             if let Some((h, t, r)) = with_app(|a| {
                 let r = a.make_current()?;
                 Some((a.hwnd, a.text(), r))
@@ -874,7 +878,7 @@ fn drop_files(hdrop: HDROP) {
     with_app(|a| a.load(&paths));
 }
 
-/// `WM_COMMAND`。ボタンの押下（Enter・Escを`IsDialogMessageW`が変換したものを含む）とコンボボックスの変更。
+/// `WM_COMMAND`の処理。ボタンが押されたとき（`IsDialogMessageW`が変換したEnter・Escを含む）と、コンボボックスの選択が変わったときに来る。
 fn on_command(wparam: WPARAM) {
     let id = (wparam & 0xFFFF) as i32;
     let code = ((wparam >> 16) & 0xFFFF) as u32;
@@ -886,7 +890,7 @@ fn on_command(wparam: WPARAM) {
             with_app(|a| a.pick_changed(who));
         }
         Some(id) if code == BN_CLICKED => {
-            // 押せない部品の操作は無視（Enterが既定の「直す」へ来たときも同じ条件）。
+            // 押せないボタンの操作は無視する。Enterが既定のボタンの操作として届いたときも同じ。
             let usable = with_app(|a| is_enabled(a.control(id))).unwrap_or(false);
             if usable {
                 activate(id);
@@ -938,12 +942,12 @@ unsafe extern "system" fn wnd_proc(
     unsafe { DefDlgProcW(hwnd, msg, wparam, lparam) }
 }
 
-/// ウィンドウを出して閉じるまで回る。`initial`は最初から選択済みにするもの。
+/// ウィンドウを出し、閉じられるまでメッセージを処理する。`initial`は起動時に読み込むファイルとフォルダ。
 pub fn run(lang: Lang, initial: &[PathBuf]) -> Result<(), String> {
     let class = wide_nul(CLASS_NAME);
     let title = wide_nul(Text(lang).title());
     // SAFETY: ウィンドウクラスの登録・ウィンドウの作成・メッセージループという通常の手順。文字列は終端0つきで呼びの間生きている。
-    // ウィンドウの状態はthread_localに持つ。ウィンドウのメッセージの再入で借りられないときは既定の処理へ渡す。
+    // ウィンドウの状態はthread_localに持ち、`with_app`で借りる。メッセージの再入で借りられなければその処理を飛ばす。
     unsafe {
         SetProcessDPIAware();
         let icc = INITCOMMONCONTROLSEX {
@@ -957,7 +961,7 @@ pub fn run(lang: Lang, initial: &[PathBuf]) -> Result<(), String> {
             style: 0,
             lpfnWndProc: Some(wnd_proc),
             cbClsExtra: 0,
-            // DefDlgProcWが既定のボタンなどを覚えておく場所。
+            // DefDlgProcWが既定のボタンなどを覚えておく領域。
             cbWndExtra: DLGWINDOWEXTRA as i32,
             hInstance: hinst,
             hIcon: ptr::null_mut(),
@@ -1023,7 +1027,7 @@ pub fn run(lang: Lang, initial: &[PathBuf]) -> Result<(), String> {
         });
         ShowWindow(hwnd, SW_SHOW);
         UpdateWindow(hwnd);
-        // ウィンドウが前面になった後で既定のボタンへフォーカスを設定し直す（ウィンドウを出す前のSetFocusは最初の部品に取られうる）。
+        // ウィンドウを出す前のSetFocusは最初の部品に取られることがあるので前面になった後で既定のボタンへ設定し直す。
         with_app(|a| {
             a.shown = None;
             a.settle_focus();

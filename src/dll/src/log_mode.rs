@@ -1,21 +1,21 @@
-//! ログの簡潔 / 詳細の切り替え（pure。unsafe無し）。
+//! 本ログの簡潔と詳細の切り替え（iniの`[log] detail`）。
+//! - 簡潔: 本ログ1本だけ。起動・ネットワーク・試合の節目・異常・終わりのまとめを書く
+//! - 詳細: 全部の行とCSVを書く
 //!
-//! 簡潔は「本ログ1本だけ。起動・ネットワーク・試合の節目・異常・終わりのまとめ」。詳細は今までの全部（CSVも）。
-//! 切り替えはiniの`[log] detail`（`higanr_core::log_cfg`）。
-//! 決めるのは読み取りのスレッドの始まりで、それより前の行は書くときの値で選ぶ。
-//! 詳細だけの行は`writeln!(detail_out(out), ...)`。異常と節目の行は`writeln!(out, ...)`。迷う行は簡潔に残す。
+//! どちらにするかは読み取りのスレッドの始まりで決まる。それより前に頼まれた行は書くときの値で選ぶ（`main_log`）。
+//! 詳細だけの行は`writeln!(detail_out(out), ...)`、異常と節目の行は`writeln!(out, ...)`で書く。迷う行は簡潔に残す。
 
 #![forbid(unsafe_code)]
 
 use std::io::{self, Write};
 use std::sync::atomic::{AtomicBool, Ordering};
 
-/// 配布するバージョンは簡潔で開発用は詳細（実機の検証の解析がCSVに頼っている）。
+/// iniに指定がないときに詳細にするかどうか。配布するバージョンは簡潔、開発用は詳細。開発用は実機の検証の解析にCSVを使うため。
 pub const fn default_detail(dist: bool) -> bool {
     !dist
 }
 
-/// 検査のビルドは常に詳細から始める（既存の検査は詳細の行を見る）。簡潔を見る検査は`with_detail(false, ..)`で包む。
+/// 詳細かどうか。検査のビルドは詳細のまま動く（詳細の行を見る検査が多いため）。簡潔を見る検査は`with_detail(false, ..)`で包む。
 static DETAIL: AtomicBool = AtomicBool::new(true);
 
 #[cfg(test)]
@@ -37,7 +37,7 @@ pub fn set_detail(on: bool) {
     DETAIL.store(on, Ordering::Relaxed);
 }
 
-/// 検査だけで使う。この検査のスレッドの間だけ値を決める（検査は並列に走るので全体の値は触らない）。
+/// 検査用。`f`の間だけこのスレッドから見える値を`on`にする。検査は並列に走るので全体の値は変えない。
 #[cfg(test)]
 pub fn with_detail<R>(on: bool, f: impl FnOnce() -> R) -> R {
     struct Restore(Option<bool>);
@@ -50,7 +50,7 @@ pub fn with_detail<R>(on: bool, f: impl FnOnce() -> R) -> R {
     f()
 }
 
-/// パスの最後の1要素（ログにフォルダの並びを書かないため）。
+/// パスの最後の1要素。ログにフォルダの並びを書かないために使う。
 pub fn leaf(path: &str) -> &str {
     path.trim_end_matches(['\\', '/'])
         .rsplit(['\\', '/'])
@@ -58,7 +58,7 @@ pub fn leaf(path: &str) -> &str {
         .unwrap_or(path)
 }
 
-/// 詳細のときだけ中へ渡す書き込み先。簡潔のときは書いたことにして捨てる。
+/// 詳細のときだけ書く書き込み先。簡潔のときは書いたことにして捨てる。
 pub struct DetailOut<'a> {
     inner: &'a mut dyn Write,
     on: bool,
@@ -93,7 +93,7 @@ mod tests {
     fn dist_defaults_to_brief_and_dev_to_detail() {
         assert!(!default_detail(true));
         assert!(default_detail(false));
-        // このビルドで`[log]`の無いini（古いini）のときに実際に決まる値は、配布バージョンなら簡潔、開発バージョンなら詳細。
+        // このビルドで`[log]`のないini（古いini）のときに実際に決まる値は、配布バージョンなら簡潔、開発バージョンなら詳細。
         let c = higanr_core::log_cfg::choose(
             Some("[netplay]\nenable = 1\n"),
             default_detail(cfg!(feature = "dist")),

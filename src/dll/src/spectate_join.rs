@@ -1,26 +1,21 @@
-//! 観戦者のルームを監視する処理（インターネット越しの観戦）。
-//! ゲーム内のメニューで観戦の「ルームマッチ」を選択した人のゲームが、観戦用のルーム（`RoomName::spectate_of`）に役guestで入る。
-//! 配布側（マッチのホストのdll）が登録した観戦用のコード（種別3）を受け取り、観戦者の返答（種別4）をanswerで返して、ホストへJOINを送り始めさせる。
+//! 観戦者のゲームの側。対戦のホストの接続先を受け取って観戦を始めさせ、終わるまでの状態をメニューに出す。
+//! ホストとの通信（JOINを送りSTREAMを受ける）は受信スレッドがする。ここではその設定を`WatchSlot`に書くだけ。
 //!
-//! - 開くスレッド（`script_win::open_watch_net`）が受信ソケット・STUN・受信スレッド・`WatchPlay`を作り、ここの`Runner`を作る。
-//!   観戦者のルームのスレッド（`higanr-spectate`。ここ）はcoreの`Joiner`を50 msごとに回し、次を受け持つ。
-//!   観戦用のルームへの接続と、観戦用のコードの読み（`spectate_watch_code::Reader`のガード）。
-//!   返答（自分の受信ソケット ＋ STUNのアドレス）のanswer。
-//!   `WatchSlot`への設定の書き込み（`WatchPlay`が次のtickで取り、ホストへJOINを送り始める）。
-//!   ホストの最初のSTREAM（`WatchSlot::is_joined`）と観戦の終わり（`WatchSlot::is_done`）の待ち。
-//! - **ゲームのスレッドは何も呼ばない。** 確保・ブロッキングI/Oは全部このスレッドと`RoomConn`の受信スレッドの側で行う（相手のマッチへの遅延の増分は0）。
-//!   ゲームのスレッドとの受け渡しは、指示のリングバッファ・状態のバッファ（`net_ui::UiLink`）・`WatchSlot`のアトミック変数・`RUN`（動いているかどうか）だけ。
-//! - **状態を`UiLink`へ書く**（左上の行と項目の元）。
-//!   終わった後の状態は、観戦者のセッションを手放すゲームのスレッドが消さない（`NetUi::after_watch_teardown`）。
-//!   指示のリングバッファの読み手はこのスレッド。`Order::SpectateCancel`なら取りやめ、それ以外は読み捨てる。
-//! - **ルーム名は本ログに書かない。** `Debug` はルーム名・秘密の乱数・コード・アドレスを出さない。
-//!   返答を出してから30秒（`LINK_TIMEOUT_MS`）の間にホストの最初のSTREAMが来なければ「接続できなかった」で終える。
-//!   この長さは、穴あけ5回 × 200 msとJOINの送り直し250 msで足りる長さに、NATが厳しい相手を待ち続けない上限を足したもの。実回線では検証していない。
+//! 接続先の受け取り方（`JoinSource`）:
+//! - ルーム: 観戦用のルーム（`RoomName::spectate_of`）に`guest`の役で入り、配信側が登録した観戦用のコード（種別3）を受け取る。返答（種別4）で自分のアドレスを知らせ、配信側に穴あけをしてもらう
+//! - 観戦コード: メニューの「観戦コード入力」とLANの観戦。コードの文字列をもう持っているのでルームへは入らない。返答を出さず穴あけもないので外から届くポート（同じLAN・UPnPで開けたポート）のホストにだけ接続できる
 //!
-//! **観戦コードの経路**（`JoinSource::Code`。メニューの「観戦コード入力」）: ルームへは入らない。
-//! 開くスレッドがクリップボードから読んだ観戦コード（種別3）を同じ`Reader`で読み、`WatchSlot`へ設定を書いてホストへJOINを送らせる。
-//! 返答は出さず、ホストも穴をあけない。そのためホストのポートへ外から届く場合（同じLAN・UPnPで開けたポート）だけ接続できる。
-//! `CODE_LINK_TIMEOUT_MS`で答えが無ければ終える。
+//! その後はどちらも同じ:
+//! 1. `WatchSlot`に設定を書く。受信スレッドがホストへJOINを送り始める
+//! 2. ホストの最初のSTREAMを待つ（`WatchSlot::is_joined`）。上限は`LINK_TIMEOUT_MS`か`CODE_LINK_TIMEOUT_MS`
+//! 3. 観戦の終わりを待ち（`WatchSlot::is_done`）、終わった理由を状態に書く
+//!
+//! 守る前提:
+//! - 専用のスレッド（`higanr-spectate`）で動かす。作るのは`script_win::open_watch_net`
+//! - ゲームのスレッドは何も呼ばず、終わったかどうか（`finished`）を読むだけ。確保とブロッキングI/Oはこのスレッドと`RoomConn`の受信スレッドでする
+//! - 状態は`UiLink`へ書く。観戦の終わりの理由を左上に残すため観戦者のセッションを手放しても消さない（`NetUi::after_watch_teardown`）
+//! - `UiLink`の指示を読むのもこのスレッド。`Order::SpectateCancel`なら取りやめ、ほかは読み捨てる
+//! - ルーム名は本ログに書かない。`Debug`にもルーム名・秘密の乱数・コード・アドレスを出さない
 #![forbid(unsafe_code)]
 
 use std::panic::{AssertUnwindSafe, catch_unwind};
@@ -45,61 +40,62 @@ use crate::spectate_watch::WatchSlot;
 use crate::spectate_watch_code::{Reader, Step};
 use crate::trial_summary::Refusal;
 
-/// 観戦者のルームのスレッドが`Joiner`を回す間隔。状態の更新と取りやめに気づくまでの最大の待ち時間。
-/// 監視の処理（`net_code_game::GAME_POLL`）と同じ50 ms。
+/// `Runner::step`を呼ぶ間隔。取りやめと状態の更新は最大でこの長さだけ遅れる。
 const POLL: Duration = Duration::from_millis(50);
 
-/// 返答を出してからホストの最初のSTREAMが来るまで待ってよい長さ（ms）。越えたら「接続できなかった」で終える。
+/// ルームの経路で返答を出してからホストの最初のSTREAMを待つ長さ（ms）。過ぎたら「接続できなかった」で終える。
+/// 穴あけ（200 msごとに5回）とJOINの送り直し（250 msごと）には十分な長さ。NATが厳しくて接続できない相手を待ち続けないための上限でもある。
+/// 実回線では検証していない。
 pub const LINK_TIMEOUT_MS: u64 = 30_000;
 
 /// 観戦コードの経路でJOINを送り始めてからホストの最初のSTREAMを待つ長さ（ms）。
-/// 穴あけを待たないので、届く形（LAN・開いたポート）ならJOINの送り直し（250 ms）の数回で答えが来る。
-/// 届かない形を長く待たせない。
+/// 穴あけを待たないので届くホスト（LAN・開いたポート）ならJOINを数回送り直す（250 msごと）うちに答えが来る。届かないホストを長く待たないよう短くする。
 pub const CODE_LINK_TIMEOUT_MS: u64 = 10_000;
 
 // ---------------- 数 ----------------
 
+/// 数えるイベント。`JoinCounts`の添字。
 #[derive(Debug, Clone, Copy)]
-enum Stat {
+pub enum Stat {
     Entered,
-    /// 役hostを受けた（配布側がまだいない）ので閉じて、あとで入り直す。
+    /// 役が`host`だった。閉じてあとで入り直す。今のサーバーは配信側のいないルームを`room_full`で断る（`FailFull`）ので起きない。
     WrongRole,
     CodesReceived,
     RepliesSent,
     CodeUnreadable,
-    /// 観戦用のコードは読めたが、候補がネットワークの範囲の外などで返答できなかった（ガード・返答の組み立て・answerを断られた）。
+    /// 観戦用のコードは読めたのに返答を出せなかった。ホストの候補がネットワークの範囲の外・返答を作れない・サーバーへ送れないのどれか。
     ReplyFailed,
-    /// ルームの失敗: 応答しない（観戦者はこれで終わる）・混雑・満員・期限・相手が抜けた（入り直す）・ルーム名（終わる）。
+    // 下の`Fail…`はルームの失敗。応答なし・ルーム名・観戦拒否なら観戦を終える。ほかは間隔を空けて入り直す。
     FailUnresponsive,
     FailRate,
     FailFull,
     FailExpired,
     FailPeerLeft,
     FailBadName,
-    /// 配布側が観戦を断っていた（4403）。観戦者はこれで終わる。
+    /// 対戦する2人のどちらかが観戦を許可していない（4403）。
     FailRefused,
-    /// 30分待っても配布側に会えなかった。
+    /// 30分待っても配信側に会えなかった。
     GaveUp,
-    /// 返答を出した後ホストの最初のSTREAMが来ないまま`LINK_TIMEOUT_MS`経った。
+    /// ホストの最初のSTREAMが来ないまま終えた。上限は`LINK_TIMEOUT_MS`、観戦コードの経路では`CODE_LINK_TIMEOUT_MS`。
     LinkTimeout,
     Cancelled,
     Linked,
-    /// 観戦が終わった（`WatchPlay`が`Ended`。相手のBYE・自分のEsc・ストリームが切れた）。
+    /// 観戦が終わった（`WatchPlay`が`Ended`になった）。相手のBYE・自分のEsc・ストリームの途切れなど。
     Ended,
     ConnectErrors,
-    /// ルームの通信の記録（WinHTTPの失敗・サーバーのバイナリ）。
+    /// ルームの通信の失敗の記録（`TransportNote`）の数。
     Transport,
-    /// 観戦者のセッションがある間に読み捨てた指示（観戦中に選ばれた観戦の「ルームマッチ」など）。
+    /// 読み捨てた指示の数。観戦中に選ばれた観戦の「ルームマッチ」など。
     IgnoredOrders,
-    /// スレッドの中でパニックしてスレッドを捨てた。
+    /// スレッドがパニックで止まった。
     Panicked,
-    /// 観戦コードの経路で始めた（ルームへは入らない）。
+    /// 観戦コードの経路で始めた。ルームへは入らない。
     ByCode,
-    /// 観戦コードの期限は切れていた。時計のずれを見込んで接続しに行った。
+    /// 観戦コードの期限は切れていたが時計のずれを見込んで接続しに行った。
     ExpiredButTried,
-    /// `Linked`のうち最初のSTREAMがIPv6の送信元から来たもの。
+    /// `Linked`のうち最初のSTREAMがIPv6で届いたもの。
     LinkedV6,
-    /// `LinkTimeout`のうちホストから何の返事も無かったもの（ホストに届かず観戦できなかった）。
+    /// `LinkTimeout`のうちホストから何の返事もなかったもの。
     Unreached,
     /// `LinkTimeout`のうちホストに満員で断られ続けたもの。
     FullBeforeJoin,
@@ -107,45 +103,30 @@ enum Stat {
 
 const STAT_COUNT: usize = Stat::FullBeforeJoin as usize + 1;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub struct JoinCounts {
-    pub entered: u32,
-    pub wrong_role: u32,
-    pub codes_received: u32,
-    pub replies_sent: u32,
-    pub code_unreadable: u32,
-    pub reply_failed: u32,
-    pub fail_unresponsive: u32,
-    pub fail_rate: u32,
-    pub fail_full: u32,
-    pub fail_expired: u32,
-    pub fail_peer_left: u32,
-    pub fail_bad_name: u32,
-    pub fail_refused: u32,
-    pub gave_up: u32,
-    pub link_timeout: u32,
-    /// `link_timeout`のうちホストから何の返事も無かった数と満員で断られ続けた数。
-    pub unreached: u32,
-    pub full_before_join: u32,
-    pub cancelled: u32,
-    pub linked: u32,
-    /// `linked`のうちIPv6の経路で接続した数（残りはIPv4）。
-    pub linked_v6: u32,
-    pub ended: u32,
-    pub connect_errors: u32,
-    pub transport: u32,
-    pub ignored_orders: u32,
-    pub panicked: u32,
-    pub by_code: u32,
-    pub expired_but_tried: u32,
+/// ある時点の数のコピー。`Stat`を添字にして読む。
+#[derive(Clone, Copy)]
+pub struct JoinCounts([u32; STAT_COUNT]);
+
+impl std::ops::Index<Stat> for JoinCounts {
+    type Output = u32;
+
+    fn index(&self, s: Stat) -> &u32 {
+        &self.0[s as usize]
+    }
+}
+
+impl std::fmt::Debug for JoinCounts {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.text())
+    }
 }
 
 impl JoinCounts {
     pub fn text(&self) -> String {
-        let head = if self.by_code > 0 {
+        let head = if self[Stat::ByCode] > 0 {
             format!(
                 "観戦者（観戦コードでホストへ直に接続する。ルームへは入らない。期限切れでも接続しに行った {}）",
-                self.expired_but_tried
+                self[Stat::ExpiredButTried]
             )
         } else {
             "観戦者のルーム（観戦用のルームへ入り、相手の観戦コードを受けて返答コードを出す）"
@@ -153,65 +134,65 @@ impl JoinCounts {
         };
         let mut t = format!(
             "{head}: 入った {}（役が逆で閉じて入り直した {}）・観戦コードを受けた {}・返答コードを出した {}（コードを読めず {}・返せず {}）・ルームの失敗（応答なし {}・混雑 {}・満員 {}・期限 {}・相手が抜けた {}・ルーム名 {}・観戦拒否 {}）・30 分待って諦めた {}・接続できずに終えた {}・取りやめた {}・接続した {}（うち IPv6 のアドレスで接続 {}）・観戦が終わった {}・接続できなかった {}・運びの記録 {}・読み捨てた指示 {}{}",
-            self.entered,
-            self.wrong_role,
-            self.codes_received,
-            self.replies_sent,
-            self.code_unreadable,
-            self.reply_failed,
-            self.fail_unresponsive,
-            self.fail_rate,
-            self.fail_full,
-            self.fail_expired,
-            self.fail_peer_left,
-            self.fail_bad_name,
-            self.fail_refused,
-            self.gave_up,
-            self.link_timeout,
-            self.cancelled,
-            self.linked,
-            self.linked_v6,
-            self.ended,
-            self.connect_errors,
-            self.transport,
-            self.ignored_orders,
-            if self.panicked > 0 {
+            self[Stat::Entered],
+            self[Stat::WrongRole],
+            self[Stat::CodesReceived],
+            self[Stat::RepliesSent],
+            self[Stat::CodeUnreadable],
+            self[Stat::ReplyFailed],
+            self[Stat::FailUnresponsive],
+            self[Stat::FailRate],
+            self[Stat::FailFull],
+            self[Stat::FailExpired],
+            self[Stat::FailPeerLeft],
+            self[Stat::FailBadName],
+            self[Stat::FailRefused],
+            self[Stat::GaveUp],
+            self[Stat::LinkTimeout],
+            self[Stat::Cancelled],
+            self[Stat::Linked],
+            self[Stat::LinkedV6],
+            self[Stat::Ended],
+            self[Stat::ConnectErrors],
+            self[Stat::Transport],
+            self[Stat::IgnoredOrders],
+            if self[Stat::Panicked] > 0 {
                 "・パニックでこの処理を停止"
             } else {
                 ""
             },
         );
-        // サーバーの中継を作るかを決める材料（ホストに直接届かない観戦者がどれだけいるか）。
-        if self.unreached > 0 {
+        // ホストに直接届かない観戦者がどれだけいるかを見る行。サーバーで中継する機能を作るかどうかを決める材料にする。
+        if self[Stat::Unreached] > 0 {
             t.push_str(&format!(
                 "\n観戦者: ホストに届かず観戦できなかった {} 回（JOIN にホストの返事なし）",
-                self.unreached
+                self[Stat::Unreached]
             ));
         }
-        if self.full_before_join > 0 {
+        if self[Stat::FullBeforeJoin] > 0 {
             t.push_str(&format!(
                 "\n観戦者: ホストの観戦者が満員で入れなかった {} 回（JOIN に満員の BYE）",
-                self.full_before_join
+                self[Stat::FullBeforeJoin]
             ));
         }
         t
     }
 }
 
-/// 観戦者のルームのスレッド・読み取りのスレッド・観戦者のセッションの後始末が共有するもの。
+/// 観戦者のルームのスレッドと、それを止めたり数を読んだりする側が共有するもの。
 #[derive(Debug, Default)]
 pub struct JoinShared {
     stop: AtomicBool,
-    /// スレッドが最後の状態を書き終えて終わった。
+    /// スレッドが最後の状態を書き終えたかどうか。
     finished: AtomicBool,
     thread: Mutex<Option<JoinHandle<()>>>,
     stats: [AtomicU32; STAT_COUNT],
-    /// ルームの通信の記録の文（`TransportNote`の`Debug`。WinHTTPの段階と番号・バイナリ・送信失敗だけで、ルーム名・アドレスは含まない）。
-    /// 数だけでは「なぜルームへ入れなかったか」が読めないので先頭`NOTES_MAX`件を本ログへ残す。
+    /// ルームの通信の失敗の記録（`TransportNote`の`Debug`）。数だけではルームに入れなかった原因が分からないので先頭の`NOTES_MAX`件を本ログに出す。
+    /// 中身はWinHTTPの段階とエラー番号・バイナリ・送信の失敗だけ。ルーム名とアドレスは含まない。
     notes: Mutex<Vec<String>>,
 }
 
-/// `JoinShared::notes`に残す文の数の上限（入り直しが続いても行を膨らませない）。
+/// `JoinShared::notes`に残す数の上限。入り直しが続いても本ログの行が長くなり続けないようにする。
 const NOTES_MAX: usize = 8;
 
 impl JoinShared {
@@ -219,12 +200,6 @@ impl JoinShared {
         if let Some(a) = self.stats.get(s as usize) {
             a.fetch_add(1, Ordering::Relaxed);
         }
-    }
-
-    fn get(&self, s: Stat) -> u32 {
-        self.stats
-            .get(s as usize)
-            .map_or(0, |a| a.load(Ordering::Relaxed))
     }
 
     fn note_transport(&self, notes: Vec<TransportNote>) {
@@ -247,36 +222,9 @@ impl JoinShared {
     }
 
     pub fn counts(&self) -> JoinCounts {
-        let g = |s| self.get(s);
-        JoinCounts {
-            entered: g(Stat::Entered),
-            wrong_role: g(Stat::WrongRole),
-            codes_received: g(Stat::CodesReceived),
-            replies_sent: g(Stat::RepliesSent),
-            code_unreadable: g(Stat::CodeUnreadable),
-            reply_failed: g(Stat::ReplyFailed),
-            fail_unresponsive: g(Stat::FailUnresponsive),
-            fail_rate: g(Stat::FailRate),
-            fail_full: g(Stat::FailFull),
-            fail_expired: g(Stat::FailExpired),
-            fail_peer_left: g(Stat::FailPeerLeft),
-            fail_bad_name: g(Stat::FailBadName),
-            fail_refused: g(Stat::FailRefused),
-            gave_up: g(Stat::GaveUp),
-            link_timeout: g(Stat::LinkTimeout),
-            unreached: g(Stat::Unreached),
-            full_before_join: g(Stat::FullBeforeJoin),
-            cancelled: g(Stat::Cancelled),
-            linked: g(Stat::Linked),
-            linked_v6: g(Stat::LinkedV6),
-            ended: g(Stat::Ended),
-            connect_errors: g(Stat::ConnectErrors),
-            transport: g(Stat::Transport),
-            ignored_orders: g(Stat::IgnoredOrders),
-            panicked: g(Stat::Panicked),
-            by_code: g(Stat::ByCode),
-            expired_but_tried: g(Stat::ExpiredButTried),
-        }
+        JoinCounts(std::array::from_fn(|i| {
+            self.stats.get(i).map_or(0, |a| a.load(Ordering::Relaxed))
+        }))
     }
 
     #[cfg(test)]
@@ -292,7 +240,7 @@ impl JoinShared {
         self.stop.load(Ordering::Acquire)
     }
 
-    /// 止めてスレッドが終わるのを待つ（最大でポーリング1回分）。
+    /// 止めてスレッドが終わるのを待つ（最長でポーリング1回分）。
     fn stop_and_join(&self) {
         self.stop();
         let h = self.thread.lock().unwrap_or_else(|e| e.into_inner()).take();
@@ -304,23 +252,23 @@ impl JoinShared {
 
 // ---------------- 動いているスレッド（プロセスで1本）----------------
 
-/// 動作の状態: 0 = 作っていない（または後始末した）/ 1 = 動いている / 2 = 最後の状態を書き終えて終わった。
+/// スレッドの状態。0 = ない（作っていないか後始末した）、1 = 動いている、2 = 最後の状態を書き終えて終わった
 static RUN: AtomicU32 = AtomicU32::new(0);
-/// 動いている（か後始末する前の）スレッドの共有。読み取りのスレッドとワーカーのスレッドが見る。ゲームのスレッドは触らない。
+/// 今のスレッドの共有。スレッドが終わっても後始末するまで残る。読み取りのスレッドとワーカーのスレッドが使い、ゲームのスレッドは触らない。
 static ACTIVE: Mutex<Option<Arc<JoinShared>>> = Mutex::new(None);
-/// 観戦者のルームのスレッドが最後の状態を書き終えたかどうか（ゲームのスレッドがアトミック変数を1つ読むだけ）。
+/// 観戦者のルームのスレッドが最後の状態を書き終えたかどうか。ゲームのスレッド用なのでアトミック変数を1つ読むだけにする。
 pub fn finished() -> bool {
     RUN.load(Ordering::Acquire) == 2
 }
 
-/// 検査だけ: 動いているフラグを直接設定する（`tests::TEST_LOCK`の下で）。
+/// 検査だけ: `RUN`を直接設定する。`tests::TEST_LOCK`を取ってから呼ぶ。
 #[cfg(test)]
 pub(crate) fn set_run_for_test(v: u32) {
     RUN.store(v, Ordering::SeqCst);
 }
 
-/// 観戦者のルームのスレッドを止めて待ち、最後の集計の行を返す。作っていなければ`None`。
-/// 返した行は呼び出し元（`script_win::close_watch`）がセクションへ追加する。ここでは保存しない（保存する場所が2つあると同じ行が2回並ぶ）。
+/// 観戦者のルームのスレッドを止めて待ち、最後の集計の行を返す。スレッドがなければ`None`。
+/// 行を本ログに出すのは呼び出し元（`script_win::close_watch`）。ここでも残すと同じ行が2回出る。
 pub fn stop_and_join() -> Option<String> {
     let shared = ACTIVE.lock().unwrap_or_else(|e| e.into_inner()).take();
     let line = shared.map(|sh| {
@@ -339,15 +287,15 @@ pub fn active_line() -> Option<String> {
         .map(|sh| sh.line())
 }
 
-/// 本ログの行。いま動いている（か後始末する前の）分だけ。後始末した分は`stop_and_join`が返す。作ったことが無ければ空。
+/// 今のスレッドの集計の行（先頭に改行が付く）。なければ空。後始末した分は`stop_and_join`が返す。
 pub fn stats_text() -> String {
     active_line().map_or_else(String::new, |l| format!("\n{l}"))
 }
 
 // ---------------- 状態の書き手 ----------------
 
-/// 監視の処理の状態（`Note`）をメニューとの受け渡し`UiLink`へ書く者。
-/// 書き手は1人（開くスレッドが先に書き始め、続きを観戦者のルームのスレッドへ渡す）。変わったときだけ書く。
+/// 観戦の状態（`Note`）を`UiLink`へ書く。前と同じ状態なら書かない。
+/// 同時に書くスレッドは1つだけ。ネットワークを開くスレッドが先に書き始め、続きを観戦者のルームのスレッドへ渡す。
 pub struct Publisher {
     link: Arc<UiLink>,
     note: Note,
@@ -355,8 +303,8 @@ pub struct Publisher {
 }
 
 impl Publisher {
-    /// `room`は画面に出すルーム名（`sanitize_room`を通したもの）。`since`は待ち始めた時刻（UNIX秒の下位32ビット）。
-    /// 状態のタグはメニューとの受け渡しに残っている値の続きから数える。
+    /// `room`: 画面に出すルーム名（`sanitize_room`を通したもの） / `since`: 待ち始めた時刻（UNIX秒の下位32ビット）
+    /// `Note::seq`は`link`に残っている値の続きから数える。
     pub fn new(link: Arc<UiLink>, room: [u16; ROOM_UNITS], since: u32) -> Publisher {
         let note = Note {
             seq: link.note().map_or(0, |n| n.seq),
@@ -385,62 +333,62 @@ impl Publisher {
 
 // ---------------- 回す ----------------
 
-/// 観戦用のコードの受け取り方。
+/// 観戦用のコードの受け取り方。違いはモジュールの先頭の説明にある。
 pub enum JoinSource {
-    /// 観戦用のルームで、配布側が登録した観戦用のコードを受け取る。
-    /// `room`はルームサーバーの設定。製品は`RoomOptions::product`、検査はloopbackの偽サーバーと`Proxy::Direct`。
+    /// 観戦用のルームで配信側が登録したコードを受け取る。
+    /// `room`はルームサーバーの設定。検査ではloopbackの偽サーバーと`Proxy::Direct`にする。
     Room {
         room: RoomOptions,
         watch_room: RoomName,
     },
-    /// 観戦コード: 開くスレッドがクリップボードを読んだ結果（`Clipboard::read`。文字・空・読めない）。
+    /// 観戦コード。クリップボードを読んだ結果か、LANで受け取ったコード。`Ok(None)` = 空、`Err` = 読めない
     Code(Result<Option<String>, String>),
 }
 
 impl JoinSource {
-    /// 中継の配布側（約9.4 MB）を確保する経路かどうか。ルームの経路だけ。
+    /// 中継役になれる経路かどうか。なれるのはルームの経路だけ。なれないなら中継用の約9.4 MBを確保しない。
     pub fn can_relay(&self) -> bool {
         matches!(self, JoinSource::Room { .. })
     }
 }
 
-/// 観戦者のルームのスレッドの材料。`Debug`は書かない（候補・名前を含む）。
+/// 観戦者のルームのスレッドに渡す材料。候補と名前を含むので`Debug`を付けない。
 pub struct JoinKit {
     pub source: JoinSource,
-    /// 観戦用のコードを読んで`WatcherConfig`にするガード（ネットワークの範囲・観戦者の名前とnonce）。
+    /// 観戦用のコードを読んで`WatcherConfig`を作る。ホストの候補がネットワークの範囲の中かどうかも見る。観戦者の名前とnonceはここに入っている。
     pub reader: Reader,
     pub reply_name: Name,
-    /// 観戦者の返答に載せる候補（自分の受信ソケット ＋ STUNで見えたアドレス ＋ 開けたIPv6のソケット）。
+    /// 返答に載せる自分の候補。受信ソケットのアドレス・STUNで見えたアドレス・開いたIPv6のソケット。
     pub own: Candidates,
     pub slot: Arc<WatchSlot>,
-    /// 状態を書く者（開くスレッドが先に書き始めたものの続き）。指示のリングバッファを読む側は`publisher.link`。
+    /// 状態を書く。ネットワークを開くスレッドが書き始めたものの続き。指示は`publisher.link`から読む。
     pub publisher: Publisher,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Phase {
-    /// 観戦コードをまだ読んでいない（最初のポーリングで読む）。
+    /// 観戦コードをまだ読んでいない。最初の`step`で読む。
     Code,
     Room,
-    /// ホストへJOINを送っている（最初のSTREAMを待つ）。
+    /// 受信スレッドがホストへJOINを送っている。最初のSTREAMを待つ。
     Linking,
     Watching,
     Done,
 }
 
-/// 観戦者のルーム1つ分の処理。`step`は時刻を引数で渡す形（検査は時計を進めて直接呼ぶ）。
+/// 観戦者のルーム1つ分の処理。検査が時計を進めて直接呼べるように`step`は時刻を引数で受ける。
 pub(crate) struct Runner {
     kit: JoinKit,
     joiner: Joiner,
     conn: Option<RoomConn>,
     phase: Phase,
-    /// 返答を出した時刻（`LINK_TIMEOUT_MS`の起点。単調な時計のms）。
+    /// ホストの最初のSTREAMを待ち始めた時刻（スレッドを始めてからのms）。ルームの経路では最初の返答を出した時刻。
     replied_at: Option<u64>,
     shared: Arc<JoinShared>,
     t0: Instant,
-    /// このスレッドを作った観戦の「ルームマッチ」の指示をもう1回読み捨てたかどうか（作った指示は数えない）。
+    /// このスレッドを作るきっかけになった`Order::Spectate`を読んだかどうか。それだけは`IgnoredOrders`に数えない。
     start_order_seen: bool,
-    /// JOINを送り始めてから最初のSTREAMを待つ長さ（ms）と来なかったときのイベント（ルームの経路と観戦コードの経路で違う）。
+    /// ホストの最初のSTREAMを待つ長さ（ms）と来なかったときに出すイベント。経路によって違う。
     link_limit_ms: u64,
     link_fail: Event,
 }
@@ -488,12 +436,13 @@ impl Runner {
         self.shared.bump(s);
     }
 
-    /// ポーリング1回分の処理。`now_ms`は単調な時計（このステートマシンの開始から）。`unix`はUNIX秒（コードの期限）。止まらない。
+    /// ポーリング1回分の処理。待たずに戻る。
+    /// `now_ms`: スレッドを始めてからのms / `unix`: 今のUNIX秒（コードの期限と比べる）
     pub(crate) fn step(&mut self, now_ms: u64, unix: u64) {
         if self.is_done() {
             return;
         }
-        // 指示は観戦の取りやめ。観戦が始まった後（`Watching`）の取りやめは受け付けない（メニューに項目を出さない）。
+        // 観戦が始まった後は取りやめを受け付けない。メニューにも項目を出さない。
         while let Some(o) = self.kit.publisher.link.take_order() {
             if o == Order::SpectateCancel && self.phase != Phase::Watching {
                 return self.cancel();
@@ -504,7 +453,7 @@ impl Runner {
             }
             self.bump(Stat::IgnoredOrders);
         }
-        // ホストの最初のSTREAMはルームの手順の途中（1000より前）に来ることもある。来たらルームの手順は要らない。
+        // ホストの最初のSTREAMはサーバーがルームを閉じる（1000）より先に来ることもある。来たらルームはもう要らない。
         if matches!(self.phase, Phase::Room | Phase::Linking) && self.kit.slot.is_joined() {
             return self.start_watching();
         }
@@ -530,7 +479,7 @@ impl Runner {
         self.shared.note_transport(notes);
         for e in evs {
             if self.conn.is_none() {
-                // 手放した接続の残りのイベントは捨てる（`spectate_room`の使い方）。
+                // 手放した接続の残りのイベントは捨てる（`spectate_room`の前提）。
                 break;
             }
             self.on_event(e, now_ms, unix);
@@ -549,7 +498,7 @@ impl Runner {
             return self.time_out();
         }
         if self.kit.slot.is_done() {
-            // 接続できないまま`WatchPlay`が終わった（検査・想定外の終わり）。
+            // 接続できないまま`WatchPlay`が終わった。検査か想定外の終わり方のとき。
             return self.fail_link(Stat::LinkTimeout);
         }
         self.kit
@@ -572,7 +521,7 @@ impl Runner {
         }
     }
 
-    /// JOINを送り始めてからホストの最初のSTREAMが来ないまま待ちの上限が来た。満員の断りを受けていたかどうかで分けて数える。
+    /// ホストの最初のSTREAMが来ないまま上限の時間が過ぎた。満員で断られていたかどうかで数と画面の文を分ける。
     fn time_out(&mut self) {
         let full = self.kit.slot.full_before_join();
         self.bump(if full {
@@ -594,7 +543,7 @@ impl Runner {
             .is_some_and(|t| now_ms.saturating_sub(t) >= self.link_limit_ms)
     }
 
-    /// 返答を出した後ホストの最初のSTREAMが来ないまま終える: `WatchPlay`を終わらせ（`give_up`）、理由を状態に書く。
+    /// 接続できないまま終える。`WatchPlay`を終わらせ、理由を状態に書く。
     fn fail_link(&mut self, why: Stat) {
         self.bump(why);
         self.close();
@@ -603,7 +552,7 @@ impl Runner {
         self.phase = Phase::Done;
     }
 
-    /// 観戦コードを読み、読めたら`WatchSlot`へ設定を書いてJOINを送らせる（返答は出さない）。読めなければ理由を状態に書いて終える。
+    /// 観戦コードを読み、`WatchSlot`に設定を書いてJOINを送らせる。読めなければ理由を状態に書いて終える。
     fn step_code(&mut self, now_ms: u64, unix: u64) {
         self.bump(Stat::ByCode);
         let read = match &self.kit.source {
@@ -618,9 +567,8 @@ impl Runner {
         self.bump(Stat::CodesReceived);
         let trimmed = text.trim().trim_start_matches('\u{FEFF}');
         let bytes = trimmed.as_bytes();
-        // 期限は書いた側の時計で決まり、読む側の時計で比べる。
-        // LANの会場のPCは時計がずれていることがあるので、期限の切れた観戦コードでも接続しに行く。
-        // 同じ観戦のホストが動いている間だけ接続できる（次の接続はsessionと秘密の乱数が違う別の観戦のホストなので断る）。
+        // 期限はコードを作ったホストの時計で決まる。会場のPCなどは時計がずれていることがあるので期限が切れていても接続しに行く。
+        // 本当に古いコードなら接続できない。ホストは接続ごとにsessionと秘密の乱数を作り直すので前のコードのJOINを断る。
         let (step, expired) = match self.kit.reader.clone().on_peer_file(Some(bytes), unix) {
             Step::Refused(_, _, Some(Refusal::Expired)) => {
                 (self.kit.reader.clone().on_peer_file(Some(bytes), 0), true)
@@ -683,7 +631,7 @@ impl Runner {
         self.phase = Phase::Done;
     }
 
-    /// ホストの最初のSTREAMを受けた: ルームの手順を閉じて観戦の段階へ移る。メニューは「観戦中」（`SpectateIdle` ＋ イベントなし）。
+    /// ホストの最初のSTREAMが来た。ルームの接続を閉じて観戦中にする。メニューの「観戦中」は`SpectateIdle`でイベントなし。
     fn start_watching(&mut self) {
         let _ = self.joiner.stop();
         self.close();
@@ -716,7 +664,7 @@ impl Runner {
         match started {
             Some(c) => self.conn = Some(c),
             None => {
-                // スレッドを作れない。`Joiner`に「接続できなかった」の入口が無いので、応答しない扱い（観戦者は失敗で終わる）。
+                // 受信スレッドを作れなかった。`Joiner`にはこの失敗を知らせる関数がないので「応答なし」として渡す。観戦は失敗で終わる。
                 self.bump(Stat::ConnectErrors);
                 self.joiner
                     .on_failed(now_ms, Failure::Unresponsive(Why::NoAnswer));
@@ -729,7 +677,7 @@ impl Runner {
             RoomEvent::Joined { role, .. } => {
                 self.bump(Stat::Entered);
                 if let Some(JoinerAction::Close) = self.joiner.on_joined(now_ms, role) {
-                    // 役host: 配布側がまだいない。閉じて、12秒後に入り直す。
+                    // 配信側がまだいない。閉じて12秒後に入り直す。
                     self.bump(Stat::WrongRole);
                     self.close();
                 }
@@ -740,7 +688,7 @@ impl Runner {
                     self.on_spectate_code(&text, unix);
                 }
             }
-            // Heldは対戦のルームだけ（観戦用のルームは成立でサーバーが閉じる）。来たら終わりと同じに扱う。
+            // `Held`は対戦のルームでしか来ない（観戦用のルームは成立するとサーバーが閉じる）。来たら`Done`と同じに扱う。
             RoomEvent::Done | RoomEvent::Held => {
                 self.joiner.on_done();
                 self.close();
@@ -761,16 +709,16 @@ impl Runner {
         }
     }
 
-    /// 観戦用のコードを受け取った: 読み、返答をanswerで出し、`WatchSlot`へ設定を書く。
-    /// 読めない・返答できないなら`Joiner::abort`（失敗で終わる）。
+    /// 観戦用のコードを受け取った。返答を送り、`WatchSlot`に設定を書く。
+    /// コードを読めないか返答を出せなければ`Joiner::abort`を呼ぶ。観戦は失敗で終わる。
     fn on_spectate_code(&mut self, text: &str, unix: u64) {
         self.bump(Stat::CodesReceived);
         let spec = match code::read_spectate(text, unix) {
             Ok(c) => c,
             Err(e) => return self.abort(JoinerFailure::CodeUnreadable(e), Stat::CodeUnreadable),
         };
-        // ガードと`WatcherConfig`の組み立てはファイルの経路の観戦者と同じ`Reader`。
-        // 同じ文字がもう一度来ても`Same`で断らないよう、読むたびに複製して読む。
+        // 範囲のチェックと`WatcherConfig`の組み立てはコードをファイルで受け取る経路と同じ`Reader`でする。
+        // `Reader`は前と同じ文字列に`Same`を返す。入り直して同じコードが来ても読めるように毎回複製して使う。
         let cfg = match self
             .kit
             .reader
@@ -795,14 +743,14 @@ impl Runner {
         }
         self.joiner.on_answer_sent();
         self.bump(Stat::RepliesSent);
-        // 返答を出したらすぐJOINを始めさせる。
-        // JOINは250 msごとに送り直すので、ホストの穴あけの後のJOINが届く。自分のNATにもホストへの穴ができる。
+        // ホストの穴あけを待たずにJOINを始めさせる。先に送ると自分のNATにもホストへの穴があく。
+        // ホストの穴あけより前のJOINは届かなくても250 msごとの送り直しが後で届く。
         self.kit.slot.offer(cfg.0);
         self.kit.publisher.note.name = sanitize_name(spec.code.name.as_bytes(), glyphs_has);
         self.note_replied(u64::try_from(self.t0.elapsed().as_millis()).unwrap_or(u64::MAX));
     }
 
-    /// 期限（`LINK_TIMEOUT_MS`）は最初の返答から数える。入り直しで観戦コードが届き直すたびに始め直すと、期限が来ないままJOINを送り続ける。
+    /// 期限は最初の返答から数える。入り直して返答を出すたびに数え直すと期限が来ないままJOINを送り続ける。
     fn note_replied(&mut self, now_ms: u64) {
         self.replied_at.get_or_insert(now_ms);
     }
@@ -837,7 +785,8 @@ impl Runner {
         }
     }
 
-    /// 失敗で終える: 理由を状態に書き、`WatchPlay`を終わらせる。数は他で数えてあるのでここで数えるのは30分で諦めた場合だけ。
+    /// `Joiner`が失敗で終わった。`WatchPlay`を終わらせ、理由を状態に書く。
+    /// ほかの失敗は起きた所で数えてある。ここで数えるのは30分で諦めたときだけ。
     fn fail(&mut self, why: JoinerFailure) {
         if why == JoinerFailure::GaveUp {
             self.bump(Stat::GaveUp);
@@ -852,7 +801,8 @@ impl Runner {
     }
 }
 
-/// 文字の表（相手の名前の文字を`?`に直す）。`ui_glyphs`は小さい順の表で、毎回取得すると確保が起きるので1度だけ作る。
+/// 画面に描ける文字かどうか。描けない文字は`sanitize_name`が`?`にする。
+/// `ui_glyphs`は昇順なので二分探索できる。呼ぶたびに確保するので1度だけ作る。
 fn glyphs_has(c: char) -> bool {
     use std::sync::OnceLock;
     static GLYPHS: OnceLock<Vec<char>> = OnceLock::new();
@@ -868,13 +818,13 @@ pub fn spawn(kit: JoinKit) -> Result<Arc<JoinShared>, String> {
     let shared = Arc::new(JoinShared::default());
     let sh = Arc::clone(&shared);
     let mut runner = Runner::new(kit, Arc::clone(&shared));
-    // 先にフラグを立てる（スレッドが速く終わって`finished`を書いた後に作った側が1に戻さない）。
+    // スレッドを作る前に1にする。後にするとすぐ終わったスレッドが書いた2を1で上書きすることがある。
     RUN.store(1, Ordering::Release);
     *ACTIVE.lock().unwrap_or_else(|e| e.into_inner()) = Some(Arc::clone(&shared));
     let spawned = std::thread::Builder::new()
         .name("higanr-spectate".into())
         .spawn(move || {
-            // パニックは捕捉して外へ出さない。捕捉したら観戦者のセッションを手放せる状態にする（`WatchPlay`を終わらせ、状態は「内部の不具合」）。
+            // パニックを外へ出さない。捕捉したら`WatchPlay`を終わらせ、状態を「内部の不具合」にする。こうしないと観戦者のセッションを手放せない。
             let r = catch_unwind(AssertUnwindSafe(|| runner.run()));
             if r.is_err() {
                 sh.bump(Stat::Panicked);

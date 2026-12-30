@@ -1,9 +1,13 @@
-//! CHECK（ズレの検出）の突き合わせ。
+//! CHECK（2台の状態が同じかを比べるメッセージ）の突き合わせ。2台のズレを見つける。
 //!
-//! frame 0と以後30フレームごとに自分の値（乱数・抽選回数・両者のライフ）を直近16回分（480フレーム）持つ。
-//! 相手の値と両方揃ったら比べる（送り直さない）。相手が先に進んでいることがあるので相手の値も16回分持つ。
-//! 1つ先のマッチの相手の値も持ち、そのマッチに入ったら比べる（読み込みの短い側が先にframe 0のCHECKを送るため）。
-//! それ以外のマッチのものは捨てる。ゲームスレッドで呼ぶので固定長の表（16枠）だけを使う。
+//! フレーム0と以後30フレームごとに自分の値（乱数・抽選回数・両者のライフ）を記録し、相手の値とそろったら比べる。CHECKは再送しない。
+//! 持っておく値:
+//! - 自分と相手の直近16回分（480フレーム）。相手が先に進んでいることがあるので相手の値も持つ
+//! - 1つ先のマッチの相手の値。読み込みの短い側が先にフレーム0のCHECKを送るため。そのマッチに入ったら比べる
+//!
+//! ほかのマッチの値は捨てる。
+//! 観戦者が自分のゲームとホストの状態を比べる処理（`WatchChecks`）もここにある。
+//! ゲームスレッドで呼ぶので固定長の表だけを使う。
 
 use crate::wire::{Check, CheckKind, WatchCheck};
 
@@ -14,12 +18,12 @@ pub const CHECK_KEEP: usize = 16;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum CheckRule {
-    /// 4つのフィールドを全部比べる（ダイジェストも抽選回数のフィールドに詰めるのでframe 0でも外さない）。
+    /// 4つのフィールドを全部比べる。入力の列のダイジェストで比べるときに使う。ダイジェストは抽選回数のフィールドにも入っているのでフレーム0でも外せない。
     #[default]
     All,
-    /// frame 0だけ抽選回数を比べない（ゲームの値を書き込むときの形）。
-    /// 抽選回数`0x004ACE10`は優先度7のon_tick `0x00420190`が毎tick 0に戻す。ただし読み込みの間はon_tickが走らないので溜まる。
-    /// frame 0の値は読み込みの前後の場面での抽選を含みうる（未確認）。frame 30からは比べる。
+    /// ゲームの値で比べるときに使う。フレーム0だけ抽選回数を比べない。
+    /// 抽選回数`0x004ACE10`は優先度7のon_tick `0x00420190`が毎tick 0に戻す。読み込みの間はon_tickが走らないので溜まる。
+    /// そのためフレーム0の値には読み込みの前後の場面での抽選が入りうる（未確認）。フレーム30からは比べる。
     SkipCountAtFrame0,
 }
 
@@ -28,14 +32,14 @@ pub enum CheckResult {
     Match {
         frame: u32,
     },
-    /// 合わなかった。両者の値をログへ書く。BYE(ズレ検出)を出す。
+    /// 合わなかった。呼び手は両者の値をログへ書き、BYE（ズレ検出）を送る。
     Mismatch {
         local: Check,
         remote: Check,
     },
 }
 
-/// 1枠。`done`は比べ終えたかどうかのフラグ（重複して届いたCHECKで2回報告しない）。
+/// 1枠。`done`は比べ終えたかどうか。同じCHECKが重複して届いても2回報告しないために持つ。
 #[derive(Debug, Clone, Copy)]
 struct Slot {
     check: Check,
@@ -59,7 +63,7 @@ pub fn is_check_frame(frame: u32) -> bool {
     frame.is_multiple_of(CHECK_INTERVAL)
 }
 
-/// 観戦者へ送る流れにホストの照合の記録（`wire::Record::Check`）を積む間隔（フレーム。約1秒）。対戦のCHECKの2回に1回。値はCHECKと同じ作り方。
+/// 観戦者へ送る流れにホストの照合の値（`wire::Record::Check`）を入れる間隔（フレーム。約1秒）。値の作り方はCHECKと同じ。
 pub const WATCH_CHECK_INTERVAL: u32 = 2 * CHECK_INTERVAL;
 
 pub fn is_watch_check_frame(frame: u32) -> bool {
@@ -67,22 +71,22 @@ pub fn is_watch_check_frame(frame: u32) -> bool {
 }
 
 // ---- 入力の列のダイジェスト（検査用）----
-// ゲームの乱数とライフを持たない相手（peer_sim）とは、CHECKのrngのフィールドにそれまでに使った (1P, 2P)の列のダイジェストを入れて比べる。
+// peer_sim（偽の対戦相手）はゲームの乱数とライフを持たない。代わりにそれまでに使った (1P, 2P)の入力の列のダイジェストをCHECKに入れて比べる。
 
-/// ダイジェストの初期値（FNV-1a 64 bit）。マッチをまたいで続ける。
-pub const INPUT_DIGEST_INIT: u64 = 0xCBF2_9CE4_8422_2325;
+/// ダイジェストの初期値（FNV-1a 64 bit）。対戦のCHECKではマッチをまたいで続ける。観戦者の照合ではマッチごとにここから始める。
+pub const INPUT_DIGEST_INIT: u64 = crate::digest::FNV_BASIS;
 
 /// ダイジェストに1フレーム（1P, 2Pの順）を足す。
 pub fn input_digest_push(h: u64, p1: u16, p2: u16) -> u64 {
     let mut h = h;
     for b in p1.to_le_bytes().into_iter().chain(p2.to_le_bytes()) {
         h ^= u64::from(b);
-        h = h.wrapping_mul(0x0000_0100_0000_01B3);
+        h = h.wrapping_mul(crate::digest::FNV_PRIME);
     }
     h
 }
 
-/// ダイジェストをCHECKのフィールドに詰める（下16 bitをrng_state、次の32 bitをrng_count、ライフは0）。
+/// ダイジェストをCHECKのフィールドに入れる。下16 bit = `rng_state`、次の32 bit = `rng_count`。ライフは0。
 pub fn check_from_input_digest(seg: u16, frame: u32, digest: u64) -> Check {
     Check {
         seg,
@@ -128,8 +132,8 @@ impl CheckLog {
         self.rule
     }
 
-    /// 新しいマッチに入る。前のマッチの値は比べない。
-    /// 1つ先なら届いていた相手の値を引き継ぐ。飛ばしたなら捨てた数に足す。
+    /// 新しいマッチに入る。前のマッチの値は捨てる。
+    /// 1つ先のマッチなら先に届いていた相手の値を引き継ぐ。マッチを飛ばしたなら引き継がず、捨てた数に足す。
     pub fn begin_seg(&mut self, seg: u16) {
         let early = self.next;
         let carried = seg == self.seg.wrapping_add(1);
@@ -155,7 +159,7 @@ impl CheckLog {
         self.dropped
     }
 
-    /// 自分の値を記録する。相手の値が届いていれば比べる。
+    /// 自分の値を記録する。相手の値が先に届いていれば比べる。
     pub fn record_local(&mut self, c: Check) -> Option<CheckResult> {
         if c.seg != self.seg || !is_check_frame(c.frame) {
             return None;
@@ -218,7 +222,7 @@ impl CheckLog {
     }
 }
 
-/// 観戦者が自分のゲームで作った照合の値（同じframeの2通り。ホストの記録がどちらの作り方かは記録が持つ）。
+/// 観戦者が自分のゲームで計算した照合の値。ホストの値の作り方は記録ごとの`CheckKind`で決まるので両方を持つ。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct OwnCheck {
     pub game: WatchCheck,
@@ -238,10 +242,10 @@ pub enum WatchVerdict {
     },
 }
 
-/// 観戦者の照合: ホストの`Record::Check`と同じframeの自分の値をどちらが先に来てもペアにして比べる。
-/// delay方式のホストはそのframeの`Frame`の前に積む。rollbackのホストは確定した後（`Frame`の後）に積む。そのため両方の順を持つ。
-/// 1秒に1回なので枠は1つずつ。
-/// マッチの始まりで`clear`する（frameの番号はマッチごとに0から）。
+/// 観戦者の照合。ホストの値（`Record::Check`）と同じフレームの自分の値がそろったら比べる。どちらが先に来てもよい。
+/// delay方式のホストはそのフレームの入力（`Record::Frame`）より前に値を入れ、rollbackのホストは確定した後なので入力より後に入れる。
+/// 約1秒に1回なので1つずつ持てば足りる。
+/// フレームの番号はマッチごとに0から始まるのでマッチの始まりで`clear`する。
 #[derive(Debug, Clone, Copy, Default)]
 pub struct WatchChecks {
     host: Option<(CheckKind, WatchCheck)>,
@@ -628,7 +632,7 @@ mod tests {
             w.on_own(own(120, 1, 2)),
             Some(WatchVerdict::Match { frame: 120 })
         );
-        // frame 0の抽選回数は読み込み中の抽選で両者が違ってよい（対戦のCHECKと同じ）。ダイジェストは全部比べる。
+        // フレーム0の抽選回数は読み込み中の抽選で両者が違ってよい。ダイジェストは全部比べる。
         assert_eq!(w.on_host(CheckKind::Game, wc(0, 5, 999)), None);
         assert_eq!(
             w.on_own(own(0, 5, 1)),

@@ -1,4 +1,4 @@
-//! 引数の読み方と、ウィンドウを出さない`--batch`（検査と手順の自動化用）。
+//! `HiganRTool_replay_fix.exe`の引数を読む。ウィンドウを出さずに直す`--batch`（検査と自動化用）の処理もここにある。
 
 use std::ffi::OsString;
 use std::path::PathBuf;
@@ -11,7 +11,7 @@ use crate::text::Text;
 use crate::work::make_all;
 
 pub const EXIT_OK: i32 = 0;
-/// 作れなかったリプレイがある（同じ名前が既にある・印が無い・読めない など）。
+/// 作れなかったリプレイがある（同じ名前のファイルがある・印がない・読めないなど）か、本数の上限で一部しか読み込まなかった。
 pub const EXIT_PROBLEM: i32 = 1;
 pub const EXIT_USAGE: i32 = 2;
 /// 対象のリプレイが1本も見つからなかった。
@@ -31,7 +31,7 @@ pub enum Command {
     },
 }
 
-/// 引数の誤りの理由（使い方と一緒に出す）。
+/// 引数の誤り。中身は問題の引数か正しい書き方。使い方の前に出す。`--help`なら空。
 #[derive(Debug, PartialEq, Eq)]
 pub struct UsageError(pub String);
 
@@ -82,7 +82,7 @@ pub fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Command, UsageE
     }
 }
 
-/// `--batch`: ウィンドウを出さずに見つけたリプレイ全部へ同じ値で作る。(終了コード, 結果の文)。
+/// `--batch`の処理。見つけたリプレイを全部同じ値で直す。戻り値は(終了コード, 結果の文)。
 pub fn run_batch(pair: Pair, inputs: &[PathBuf], lang: Lang) -> (i32, String) {
     let text = Text(lang);
     let found = collect(inputs);

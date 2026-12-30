@@ -1,8 +1,9 @@
-//! 台本を1 tick進める判断（pure）。画面の状態（`Obs`）を読み、`Engine::step`を呼ぶ。
-//! feedするtickではInputManager 3本の前後をコピーしてfeedを3回呼ぶ。
+//! 台本を1 tick進めてゲームへ入力を渡す。台本はテスト用に書いた操作の列で、画面の状態を条件に次の段階へ進む。
+//! 1. `advance`: 今の画面の状態を読み（`read_obs`）、台本を1 tick進めて（`Engine::step`）入力ワードを決める
+//! 2. `commit`: 入力ワードをゲームのfeedに渡す。InputManager 3本の中身をfeedの前後でコピーして記録する
 //!
-//! ゲームのメモリの読み・ゲームの関数の呼び出しは`TickIo`の向こうへ分ける（本物は`script_win::RealTickIo`、検査では偽物）。
-//! ここはゲームのスレッドで走るので、確保・ファイル・ロック待ち・`unwrap`を使わない（`FeedRecord`はスタックに作る）。
+//! ゲームのメモリの読み取りとゲームの関数の呼び出しは`TickIo`に任せる（本物は`script_win::RealTickIo`。検査は偽物）。
+//! ゲームのスレッドで走るのでメモリの確保・ファイル・ロック待ち・`unwrap`は使わない。
 #![forbid(unsafe_code)]
 
 use higanr_core::input_model::MATCH_SEND_MASK;
@@ -16,22 +17,22 @@ use crate::th09_addr::{
     SUP_SCENE_CUR, SUPERVISOR,
 };
 
-/// MainMenuのフィールドを使う場面（場面 1 = タイトルとメニュー）。
+/// タイトルとメニューの場面の番号。MainMenuのフィールドはこの場面の間だけ使う。
 pub const SCENE_MENU: u32 = 1;
 
-/// ゲームのスレッドが読むアドレス（花映塚では`th09_addr`の値。検査では検査の静的変数のアドレス）。
+/// ゲームのスレッドが読むアドレス。値の意味は`th09_addr`にある。検査では検査用の静的変数を指す。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct GameAddrs {
     pub supervisor: u32,
     pub pause: u32,
     pub loading: u32,
     pub global_state: u32,
-    /// MainMenuへのポインタが入っているアドレス（例外を出さない読み方でだけたどる）。
+    /// MainMenuへのポインタが入っているアドレス。ポインタの先は例外を出さない読み方（`safe_u32`）でだけ読む。
     pub main_menu_ptr: u32,
     pub input_managers: [u32; 3],
-    /// マッチ終了時のメニューのフラグ（1バイトのフィールド。4バイトで読んで下位1バイトだけ見る）。
+    /// マッチ終了時のメニューが出ているかどうかの1バイト。4バイトで読んで下位の1バイトだけを見る。
     pub match_end_menu: u32,
-    /// Guiへのポインタが入っているアドレス（会話の状態を例外を出さない読み方でたどる）。
+    /// Guiへのポインタが入っているアドレス。会話の状態を読むのに使う。ポインタの先は`safe_u32`でだけ読む。
     pub gui_ptr: u32,
 }
 
@@ -49,6 +50,7 @@ impl GameAddrs {
         }
     }
 
+    /// `data_u32`と`read_im`が直接読む範囲（アドレス、バイト数）。読み取り可能かどうかを設置の前に調べるために使う。
     pub fn direct_ranges(&self) -> [(u32, u32); 10] {
         let im = IM_BYTES as u32;
         [
@@ -66,16 +68,18 @@ impl GameAddrs {
     }
 }
 
-/// Guiの会話の状態の値が「会話が走っている」かどうか。ゲーム自身の判定`0x00404980`と同じで、0以上と −2が会話中、−1が会話なし。
-/// 実測で見えた値は −1（会話なし）と0・200・201（会話中）だけ。−2の意味は未確認だが、ゲームの定義に合わせて「会話中」に数える。
+/// Guiの会話の状態`v`が会話中を表すかどうか。ゲーム自身の判定`0x00404980`と同じ。
+/// - 0以上: 会話中
+/// - −1: 会話なし
+/// - −2: 会話中とみなす。ゲームの判定に合わせた（意味は未確認。実機で見えた値の中にはなかった）
 pub fn talk_state_running(v: u32) -> bool {
     let s = v as i32;
     s >= 0 || s == -2
 }
 
-/// Guiの会話が走っているかどうか（`talk=`条件の値）。
-/// Guiのポインタが0か読み取れないとき、会話のフィールドが読み取れないときは`None`（読めないまま押すより台本が止まって理由が出る方が安全）。
-/// 場面2でないときも`None`（場面1で古いGuiを読んで真にしないため）。
+/// 会話が走っているかどうか（台本の`talk=`の条件）。場面2でないときと読めないときは`None`。
+/// 場面1では前のマッチの古いGuiを読むことがあるので読まない。
+/// 読めないまま押すより条件が満たされずに台本が止まって理由が残る方が安全。
 fn read_talk(io: &mut dyn TickIo, a: &GameAddrs, scene: u32) -> Option<bool> {
     if scene != SCENE_MATCH {
         return None;
@@ -87,39 +91,39 @@ fn read_talk(io: &mut dyn TickIo, a: &GameAddrs, scene: u32) -> Option<bool> {
         .map(talk_state_running)
 }
 
-/// マッチ終了時のメニューが押せるかどうか。フラグ`[0x4A7ECE]`（1バイト）が0でなく、しかも会話が走っていない。
-/// 会話が読めないときは押せない側に倒す（読めない間に押して会話を送らないため）。
+/// マッチ終了時のメニューを操作してよいかどうか。メニューの印`[0x4A7ECE]`が0でなく、会話が走っていないときだけtrue。
+/// 会話の状態が読めないときはfalse。押したキーで会話を送ってしまわないため。
 ///
-/// フラグを1にするのは`0x4170A8`と`0x4178BE`の2か所だけ。
-/// 後者は直前の`0x417854`（`mov 0xe94c(%esi),%eax; test; jge 0x417bf1`）により、会話が走っている（0以上）間は通らない。
-/// 前者の経路（`0x41705B`〜`0x4170A8`）には会話の確認を読み取れなかった（見つからなかっただけで、無いとは検証していない）。
-/// フラグは決定の20フレーム後に`0x435A4A` / `0x43560C`が0に戻す。
-/// 会話の状態を重ねて見るのは、順序を逆アセンブルだけに頼らないため（会話のウィンドウは会話が終わった後も描かれたままかもしれない。推定）。
-/// メニューは出てから4フレーム入力を見ないので、真になってから10 tick以上待って押すこと。
+/// 会話も見るのは会話が終わる前に印が1になることがないと言い切れないため。印を1にする所は2つある:
+/// - `0x4178BE`: 会話の状態が0以上の間は通らない（直前の`0x417854`で調べて`0x417bf1`へ飛ぶ）
+/// - `0x4170A8`: 途中（`0x41705B`から）に会話の状態を見る命令は見つからなかった（ないとは検証していない）
+///
+/// 会話のウィンドウは会話が終わった後も描かれたままかもしれない（推定）。
+/// 印は決定の20フレーム後に0に戻る（`0x435A4A`・`0x43560C`）。
+/// メニューは出てから4フレームは入力を見ない。台本ではtrueになってから10 tick以上待って押すこと。
 fn end_menu_pressable(menu_flag: bool, talk: Option<bool>) -> bool {
     menu_flag && talk == Some(false)
 }
 
-/// ゲームのスレッドが外から得るもの。本物は`script_win::RealTickIo`。どれも確保しない・パニックしない。
+/// ゲームのメモリと関数。本物は`script_win::RealTickIo`。どれもメモリの確保もパニックもしない。
 pub trait TickIo {
-    /// ゲームの .dataの4バイトを直に読む（設置の前に読み取り可能と検証したアドレスだけ）。
+    /// ゲームの.dataの4バイトを直接読む。`addr`は設置の前に読み取り可能と調べたアドレス（`direct_ranges`）だけ。
     fn data_u32(&mut self, addr: u32) -> u32;
-    /// 例外を出さない読み方（自分のプロセスへの`ReadProcessMemory`）で4バイト読む。読めなければ`None`。
+    /// 4バイトを例外を出さない読み方（自分のプロセスへの`ReadProcessMemory`）で読む。読めなければ`None`。
     fn safe_u32(&mut self, addr: u32) -> Option<u32>;
     fn read_im(&mut self, addr: u32, out: &mut [u8; IM_BYTES]);
-    /// ローカル入力を1回読む（戻り値の下位16ビットがワード）。
-    /// 台本だけの実行（ネットワークなし）は`0x0042BE40`を使う（InputManagerに書かない）。
-    /// ネットワークのセッションを組み込めた実行でpollの入口の照合が合っていれば、素のpoll `0x0042B850`をサイド0で呼ぶ（InputManager[0]は呼ぶ前後でコピーして戻す）。
+    /// 自分の入力を1回読む。戻り値の下位16ビットが入力ワード。
+    /// - ネットワークのセッションがあり、poll（`0x0042B850`）の入口のバイト列が期待どおりのとき: pollを1Pの設定で呼ぶ。pollが書き換える1P用のInputManagerは元に戻す
+    /// - それ以外: `0x0042BE40`を呼ぶ。InputManagerには書かない
     fn local_input(&mut self) -> u32;
-    /// feed `0x0042ACE0`（ecx = 番号、edx = ワード）を1回呼ぶ。
+    /// ゲームのfeed `0x0042ACE0`を1回呼ぶ。`index`はInputManagerの番号（ecx）、`word`は入力ワード（edx）。
     fn feed(&mut self, index: u32, word: u32);
 }
 
-/// 今の画面の状態を読む。MainMenuのフィールドは例外を出さない読み方で読み、今の場面が1のときだけ使う。
-/// MainMenuのポインタが0のときと読めないフィールドは`None`。
+/// 今の画面の状態を読む。MainMenuのフィールドは場面1のときだけ読む。MainMenuがないときと読めないときは`None`。
 pub fn read_obs(io: &mut dyn TickIo, a: &GameAddrs) -> Obs {
     let scene = io.data_u32(a.supervisor.wrapping_add(SUP_SCENE_CUR));
-    // 一時停止は1バイトのフィールド（`movb`で1 → 2に書かれる）。4バイトで読んだ隣の3バイトは見ない。
+    // 一時停止は1バイトのフィールド。ほかの3バイトは別の値なので見ない。
     let pause = io.data_u32(a.pause) & 0xFF != 0;
     let loading = io.data_u32(a.loading) != 0;
     let demo = io.data_u32(a.global_state) & GLOBAL_STATE_DEMO != 0;
@@ -156,21 +160,20 @@ pub fn read_obs(io: &mut dyn TickIo, a: &GameAddrs) -> Obs {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct TickOut {
-    /// 入口へ返す値: 0 = 元の飛び先（poll_all）へ、1 = poll_all を呼ばずに戻る。
+    /// 入口の戻り値。0 = 元の飛び先（poll_all）へ進む、1 = poll_allを呼ばずに戻る。
     pub ret: u32,
-    /// 撮影の理由のビット（`higanr_core::script`の`START`〜`WAIT`。0なら撮らない）と段階。
+    /// 撮影する理由のビット（`higanr_core::script`の`START`〜`WAIT`）。0なら撮らない。
     pub shot: u8,
     pub step: u16,
-    /// 台本が終わった / 止まった（以後このtickから元のpoll_allへ戻す。`Out::feed`が`None`）。
+    /// 台本が終わったか止まったかどうか。trueならこのtickからゲーム自身に入力を読ませる。
     pub stop: bool,
-    /// feedしたtickの記録（feedしなかったtickは`None`）。
+    /// ゲームへ渡した入力の記録。渡さなかったtickは`None`。
     pub record: Option<FeedRecord>,
     pub status: Status,
 }
 
-/// 台本を1 tick進める。順: 前の3本をコピーする → ローカル入力 → feed 3回（`0`にp1・`1`にp2・`2`にp1|p2）→ 後の3本をコピーする。
-/// 元のpoll_allは呼ばずに戻る。
-#[cfg(test)] // 本物の経路は`script_win::script_tick`が`advance`と`commit`に割って呼ぶ（検査が「割っても1つの`tick`と同じ」を見る）
+/// 台本を1 tick進めて入力を渡す。元のpoll_allの代わりになる。
+#[cfg(test)] // 検査用。本物は`script_win`が`advance`と`commit`を別々に呼ぶ。分けて呼んでも結果が同じことを検査で見る
 pub fn tick(engine: &mut Engine, io: &mut dyn TickIo, a: &GameAddrs, k: u32) -> TickOut {
     let stepped = advance(engine, io, a);
     commit(io, a, k, &stepped)
@@ -183,15 +186,15 @@ pub struct Stepped {
 }
 
 impl Stepped {
+    /// 台本がこのtickに押す入力ワード。1Pと2Pの両方を合わせる。台本が終わったか止まっていれば`None`。
     pub fn word(&self) -> Option<u16> {
         self.out.feed.map(|(p1, p2)| (p1 | p2) & MATCH_SEND_MASK)
     }
 }
 
-/// 台本を1 tick進めるだけ（画面を読んで`Engine::step`。feedはしない）。
-/// 観戦者の経路が、接続している間の台本のEscを読むために使う。
-/// 観戦中のtickは台本のワードをゲームへ渡さないが、台本は1 tickに1回ずつ進めたい。
-/// `Local`を返すtickは同じ結果を`commit`に渡してfeedする（二重に進めない）。
+/// 画面を読んで台本を1 tick進める。ゲームへは入力を渡さない。
+/// `commit`と分けてあるのは観戦者のため。観戦中は台本の入力をゲームへ渡さずEscだけを読むが、台本は1 tickに1回進めたい。
+/// 進めた後で入力も渡すと決まったら同じ結果を`commit`に渡す。もう一度は進めない。
 pub fn advance(engine: &mut Engine, io: &mut dyn TickIo, a: &GameAddrs) -> Stepped {
     let obs = read_obs(io, a);
     let out = engine.step(&obs);
@@ -201,7 +204,8 @@ pub fn advance(engine: &mut Engine, io: &mut dyn TickIo, a: &GameAddrs) -> Stepp
     }
 }
 
-/// `advance`の結果をfeedする（`tick`の後半。台本を進めない）。feedしない結果（終わった・止まった）は元の飛び先へ戻す。
+/// `advance`の結果をゲームへ渡す。台本は進めない。台本が終わったか止まっていれば何も渡さず、ゲーム自身に入力を読ませる。
+/// InputManagerの0番に1P、1番に2P、2番に両方を合わせたワードをこの順に渡す。
 pub fn commit(io: &mut dyn TickIo, a: &GameAddrs, k: u32, stepped: &Stepped) -> TickOut {
     let (out, status) = (stepped.out, stepped.status);
     let Some((p1, p2)) = out.feed else {
@@ -214,7 +218,7 @@ pub fn commit(io: &mut dyn TickIo, a: &GameAddrs, k: u32, stepped: &Stepped) -> 
             status,
         };
     };
-    // ワードは念のためここでも`MATCH_SEND_MASK`の中へ（台本の読み込みで断ってあるが、feedする直前の守り）。
+    // 使えないビットは台本を読み込むときに断っている。ゲームへ渡す直前でも念のため落とす。
     let (p1, p2) = (p1 & MATCH_SEND_MASK, p2 & MATCH_SEND_MASK);
     let mut rec = FeedRecord {
         k,
@@ -245,7 +249,7 @@ pub fn commit(io: &mut dyn TickIo, a: &GameAddrs, k: u32, stepped: &Stepped) -> 
     }
 }
 
-/// 進み具合の状態（ゲームのスレッドがアトミック変数へ出し、読み取りのスレッドが読む）。
+/// 台本の進み具合。ゲームのスレッドがアトミック変数に`code`の値を書き、読み取りのスレッドが読む。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum RunState {
     #[default]
@@ -289,14 +293,14 @@ impl RunState {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct Progress {
     pub state: RunState,
-    /// 今の段階（0始まり）。止まったときは止まった段階。
+    /// 今の段階の番号（0始まり）。台本が止まったときは止まった段階。
     pub step: u32,
-    /// 止まった段階の行の番号（止まっていなければ0）。
+    /// 止まった段階が台本のファイルの何行目か。止まっていなければ0。
     pub line: u32,
-    /// 台本の入口を通ったtickの数と、そのうちfeedしたtickの数。
+    /// 入力の入口を通ったtickの数とそのうち台本が入力を渡したtickの数。
     pub ticks: u32,
     pub fed: u32,
-    /// 入口の分岐（`SCRIPT_ON`）がいま開いているかどうか。
+    /// `SCRIPT_ON`が1かどうか。0なら入力の入口は台本もネットワークも動かさない。
     pub on: bool,
 }
 
@@ -321,7 +325,7 @@ impl Progress {
             ),
         };
         format!(
-            "{body}。入口を通った tick {} / feed した tick {} / 分かれ道は{}",
+            "{body}。入口を通った tick {} / feed した tick {} / 分岐は{}",
             self.ticks,
             self.fed,
             if self.on {
@@ -354,7 +358,7 @@ pub(crate) mod tests {
     const MENU: u32 = 0x0400_0000;
     const GUI: u32 = 0x0500_0000;
 
-    /// 偽のゲーム。.dataの値・例外を出さない読み（無いアドレスは読めない）・InputManager 3本（feedは模型で動く）と、呼ばれた順の記録を持つ。
+    /// 偽のゲーム。`data`は直接読む値、`safe`は例外を出さない読み方で読む値（ないアドレスは読めない）、`ims`は模型どおりに動くInputManager、`log`は呼ばれた順の記録。
     pub(crate) struct FakeIo {
         pub data: HashMap<u32, u32>,
         pub safe: HashMap<u32, u32>,
@@ -537,9 +541,8 @@ pub(crate) mod tests {
         }
         pressed.retain(|&p| p != 0);
         assert_eq!(pressed, [keys::Z]);
-        // 会話が終わる。次のZの段階は押し始めるtickの再確認で崩れているので押さない。
-        // その次のZの段階は出ない会話を`limit`で飛ばす。
-        // 会話が終わって初めて（`endmenu=1`）下を押す。
+        // 会話が終わる。次のZの段階は押し始めるtickにもう一度条件を見て外れるので押さない。
+        // その次のZの段階は会話が出ないので`limit`で飛ばす。最後の段階が`endmenu=1`で下を押す。
         io.safe.insert(GUI + GUI_TALK, u32::MAX);
         for k in 9..18 {
             pressed.push(run(&mut e, &mut io, k));

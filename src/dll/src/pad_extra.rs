@@ -1,11 +1,12 @@
-//! パッドの十字キー（POVハット）を方向のビットに足す判断と設置の手順（pure。unsafe無し）。
+//! パッドの十字キー（POVハット）を方向の入力に足す。
+//! 花映塚はパッド1台を読む関数`0x0042B410`でX・Yの軸（DirectInputのlX・lY、winmmのX・Y）しか読まない。そのため十字キーをPOVで報告するパッドでは十字キーが効かない。
+//! 1. 設置（`install`）: その関数を呼ぶ4か所のcallを自前の入口（`pad_extra_win::pad_entry`）へ向ける。先に関数の先頭と最後も含む6か所を照合し、1つでも違えば何も書かない
+//! 2. 入口: 元の関数を同じ引数で呼び、戻り値にPOVから作った方向を足す（`finish`）
 //!
-//! 花映塚はパッド1台を読む関数`0x0042B410`でlX・lY（winmmはX・Y）しか読まない。十字キーがPOVで報告されるパッドでは方向が立たない。
-//! そこでその関数への4つの呼び出しのrel32を自前の入口（`pad_extra_win::pad_entry`）へ向ける。入口は元の関数を同じ引数で呼ぶ。その後`finish`がPOVから作った方向を戻り値にORする。
-//! ここは「戻り値にどう足すか」（`finish`）と「6行を照合して4つのrel32を書く」（`install`。書く手順は`hook::install_call_hook_at`）。ゲームのメモリ・Win32・COMの呼び出しは`pad_extra_win.rs`。
+//! 読むのは元の関数が返った直後なので入力は遅れない。増える処理は1回の呼び出しにつきアトミック変数の読み書き数回とデバイスの読み1回。
+//! 1 tickに何回呼ばれても毎回読む。1 tickに1回にまとめるには今のtickを見分ける値が要るが、候補の`SUP_FRAME`は描画だけのフレームでは増えないので古い値を返し続けるおそれがある。
 //!
-//! 遅延: 読む時点は元の関数が返った直後なので入力は遅れない。足すのは入口1回あたりアトミック変数の読み書きが数回と、winmmの経路なら`joyGetPosEx` 1回（DirectInputの経路なら`GetDeviceState` 1回）。
-//! デバイスごとに1 tick 1回へはまとめない: 呼び出しごとに今の状態を読めば止まった値を返す恐れが無い。まとめるにはtickを見分ける目印が要る（候補の`SUP_FRAME`は描画だけのフレームではon_tickの途中から直に戻るので進まない）。
+//! ゲームのメモリ・Win32・COMの呼び出しは`pad_extra_win.rs`にある。
 #![forbid(unsafe_code)]
 
 use core::sync::atomic::{AtomicU32, Ordering};
@@ -18,9 +19,9 @@ use higanr_core::patch;
 use crate::hook::{self, HookEnv};
 use crate::sites::{SiteDef, SiteOutcome, Use, hex_bytes, judge};
 
-/// デバイスの読み（本物は`pad_extra_win::RealPadIo`、検査では偽物）。
+/// デバイスを読む処理。本物は`pad_extra_win::RealPadIo`。
 pub trait PadIo {
-    /// `[0x004B3114]`と`[0x004B3118]`（IDirectInputDevice8へのポインタ。0 = 無い）。
+    /// `[0x004B3114]`と`[0x004B3118]`（IDirectInputDevice8へのポインタ。0 = ない）。
     fn slots(&self) -> [u32; 2];
     /// DirectInputのデバイス`device`（`slots`の値）の`DIJOYSTATE2`の`rgdwPOV[0]`。取れなければ`None`。
     fn dinput_pov0(&self, device: u32) -> Option<u32>;
@@ -28,11 +29,13 @@ pub trait PadIo {
     fn winmm_pov(&self, joy_id: u32) -> Option<u32>;
 }
 
-/// ゲームのスレッドが足す数えと、別のスレッドが立てるフラグ。全部アトミック変数（ロックも確保も無い）。
+/// 設定と集計。ゲームのスレッドとハットの有無を調べるスレッドが使う。アトミック変数だけなのでロックも確保もしない。
 pub struct PadState {
+    /// 十字キーを足すかどうか（0か1）。
     enabled: AtomicU32,
-    /// winmmの経路で`dwPOV`を読んでよいデバイス（添字 = デバイス番号）。ハットの有無を取得し直すスレッドが書く（`higanr_core::pad_dirs::winmm_may_read`）。
+    /// winmmの経路で`dwPOV`を読んでよいかどうか（添字 = デバイス番号）。ハットの有無を調べるスレッドが書く（`higanr_core::pad_dirs::winmm_may_read`）。
     winmm_gate: [AtomicU32; 2],
+    // `di`から`failed`までの意味は`Counts`にある。
     di: AtomicU32,
     mm: AtomicU32,
     added: AtomicU32,
@@ -53,12 +56,12 @@ impl PadState {
         }
     }
 
-    /// 入口がPOVを足し始める（rel32を書く前に呼ぶ）。
+    /// 十字キーを足し始める。callを書いた瞬間から入口が呼ばれうるので書く前に呼ぶ。
     pub fn enable(&self) {
         self.enabled.store(1, Ordering::Release);
     }
 
-    /// 入口が元の戻り値をそのまま返す（設置に失敗した・切ったとき）。
+    /// 十字キーを足すのをやめる。入口は元の戻り値をそのまま返す。
     pub fn disable(&self) {
         self.enabled.store(0, Ordering::Release);
     }
@@ -84,7 +87,7 @@ impl PadState {
         }
     }
 
-    /// ハットが無い（旗が閉じている）ので`joyGetPosEx`を呼ばなかった回数。
+    /// winmmの経路でハットがないので`joyGetPosEx`を呼ばなかった回数。
     pub fn skipped(&self) -> u32 {
         self.skipped.load(Ordering::Relaxed)
     }
@@ -96,8 +99,8 @@ impl Default for PadState {
     }
 }
 
-/// 元の関数の戻り値`ret`に、デバイス`dev`の十字キーの方向を足して返す（ゲームのスレッド。確保しない・待たない）。
-/// 足せないとき（切ってある・デバイス番号が範囲外・ハットのフラグが閉じている・読めない）は`ret`のまま。
+/// 元の関数の戻り値`ret`にデバイス`dev`の十字キーの方向を足して返す。ゲームのスレッドで走る。確保しない。待たない。
+/// 次のときは`ret`をそのまま返す: `disable`の後・デバイス番号が2以上・winmmの経路でハットがない・デバイスを読めない
 pub fn finish(state: &PadState, io: &dyn PadIo, ret: u32, dev: u32) -> u32 {
     if state.enabled.load(Ordering::Acquire) == 0 {
         return ret;
@@ -137,11 +140,11 @@ pub fn finish(state: &PadState, io: &dyn PadIo, ret: u32, dev: u32) -> u32 {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct InstallReport {
-    /// 照合した行の数（表の行の数と同じなら全部一致）。
+    /// 照合で一致した行の数。`rows`と同じなら全部一致。
     pub verified: usize,
     pub rows: usize,
     pub written: usize,
-    /// 書く呼び出しの数（表の`CallRel32`の行）。
+    /// 書く行（`CallRel32`の行）の数。
     pub call_rows: usize,
     pub lines: Vec<String>,
 }
@@ -152,11 +155,10 @@ impl InstallReport {
     }
 }
 
-/// 表の全行を照合し、**全部一致したときだけ** `CallRel32` の行のrel32を`entry`へ向ける。
-/// 1行でも合わない・読めないときは1バイトも書かない。
-/// 書く手順（全スレッドを止めてEIPを見て、止めたまま読み直して書く）は`hook::install_call_hook_at`。
-/// 書く途中で失敗したときは書けた分だけ残る（呼び出しはどれも単独で正しい。書けなかった呼び出しは元の関数を呼ぶだけ）。
-/// `label`は本ログの各行の頭に付ける出どころ。
+/// 表の行を全部照合し、全部一致したときだけ`CallRel32`の行の飛び先を`entry`にする。1行でも違うか読めなければ1バイトも書かない。
+/// 書く手順は`hook::install_call_hook_at`にある。全スレッドを止めてEIPを調べ、止めたまま読み直して書く。
+/// 途中で失敗したら書けた行はそのまま残す。書けなかったcallは元の関数を呼ぶだけなので混ざっていても困らない。
+/// `label`: 本ログの行の先頭に付ける名前
 pub fn install_as(
     env: &mut dyn HookEnv,
     rows: &[SiteDef],
@@ -176,7 +178,7 @@ pub fn install_as(
     };
     let mut refused = false;
     for d in rows {
-        // 表の行はどれも`MAX_PATCH_LEN`（16）以下。ヒープを使わない固定長で読む。
+        // 表の行はどれも`MAX_PATCH_LEN`（16）以下なので固定長で足りる。超える行は読めなかったとみなして断る。
         let mut buf = [0u8; patch::MAX_PATCH_LEN];
         let n = d.expected.len();
         let actual = if n <= buf.len() && env.read_code(d.addr, &mut buf[..n]) {
@@ -212,7 +214,7 @@ pub fn install_as(
         ));
         return r;
     }
-    // 全部書けて読み返した飛び先が全部入口と一致したときは1行にまとめる。1つでも欠けたらどの呼び出しがどうだったかを全部残す。
+    // 全部書けて読み返した飛び先も全部正しければ1行にまとめる。1つでも欠けたらcallごとの結果を全部残す。
     let mut detail = vec![format!(
         "{label}: 照合 {}/{} 行が一致（呼び出し {} 行と呼び先 0x{:08X} を検証する行）。呼び出しの rel32 を入口 0x{entry:08X} へ向けます。",
         r.verified,
@@ -274,13 +276,12 @@ pub fn install_as(
     r
 }
 
-/// パッドの4つの呼び出しの設置（`install_as`の接頭辞が`pad`）。
+/// パッドの4つのcallを入口へ向ける。
 pub fn install(env: &mut dyn HookEnv, rows: &[SiteDef], entry: u32) -> InstallReport {
     install_as(env, rows, entry, "pad")
 }
 
-/// `DllMain`で本ログへ頼む設置の行。全部書けたときは設定の行と設置の1行を1行にまとめる。
-/// 書けなかったときは設定の行の後に理由の行を続ける。
+/// `DllMain`から本ログへ頼む行。全部書けたら設定と設置の結果を1行にまとめる。書けなかったら設定の行の後に理由の行を続ける。
 pub fn attach_lines(settings: &str, report: &InstallReport) -> Vec<String> {
     match report.lines.as_slice() {
         [one] if report.complete() => {
@@ -294,7 +295,7 @@ pub fn attach_lines(settings: &str, report: &InstallReport) -> Vec<String> {
     }
 }
 
-/// 本ログの1行: 数えのコピー。`when`は「初めて」「終わり」。
+/// 集計の行。`when`は「途中」か「終わり」。
 pub fn counts_line(when: &str, c: &Counts, skipped: u32, gate: [bool; 2]) -> String {
     format!(
         "pad: 数え（{when}）: 処理フローは DirectInput {} 回 / winmm {} 回（winmm でハットが無いので読まなかった {} 回。ハットあり: 0 番 {} / 1 番 {}）、十字キーで方向を足した回数 {}、読めなかった回数 {}",
@@ -308,13 +309,12 @@ pub fn counts_line(when: &str, c: &Counts, skipped: u32, gate: [bool; 2]) -> Str
     )
 }
 
-/// ハットの有無の行を本ログに頼む回数の上限（初めて + 変化3回まで）。パッドの抜き差しで本ログが増え続けないように。
+/// ハットの有無の行を本ログに書く回数の上限（最初と変化3回まで）。パッドの抜き差しで本ログが増え続けないようにする。
 pub const MAX_CAPS_LINES: u32 = 4;
 
-/// 別スレッドが1秒ごとに見たものから、本ログへ頼む行を決める。
-/// ハットの有無は変わったときだけ頼む（高々`MAX_CAPS_LINES`回）。
-/// 数えは「経路が初めて使われた・初めて方向を足した・初めて読めなかった」の最初の1回ずつ頼む（`pad_dirs::should_log`を経過時間0で使う）。
-/// マッチ中に毎回は頼まない。
+/// 1秒ごとに見た値から本ログに書く行を決める。行が増え続けないよう次のときだけ書く。
+/// - ハットの有無: 最初と変わったとき（`MAX_CAPS_LINES`回まで）
+/// - 集計: ある経路を初めて使ったとき・初めて方向を足したとき・初めて読めなかったとき（`pad_dirs::should_log`）
 #[derive(Debug, Default)]
 pub struct LogPlan {
     last_caps: Option<[Option<u32>; 2]>,
@@ -338,7 +338,7 @@ impl LogPlan {
                 v.push(caps_line(caps));
             }
         }
-        if higanr_core::pad_dirs::should_log(&self.last_counts, counts, 0) {
+        if higanr_core::pad_dirs::should_log(&self.last_counts, counts) {
             v.push(counts_line("途中", counts, skipped, gate));
             self.last_counts = *counts;
         }
@@ -347,7 +347,7 @@ impl LogPlan {
 }
 
 /// winmmの`joyGetDevCaps`の結果の行（添字 = デバイス番号。`None` = 接続されていない）。
-/// ハット（POV）の有無は効かなかったときにまず見る事実。2台分を1行にして本ログの行を増やさない。
+/// 十字キーが効かないときに最初に見る行。2台分を1行にして本ログの行を増やさない。
 pub fn caps_line(caps: [Option<u32>; 2]) -> String {
     let one = |dev: usize, c: Option<u32>| match c {
         None => format!("{dev} 番 接続していない（joyGetDevCaps が失敗）"),
@@ -384,12 +384,11 @@ pub fn settings_line(mode: PovMode, source: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use core::cell::{Cell, RefCell};
+    use core::cell::Cell;
 
     use super::*;
-    use crate::hook::{ThreadRef, WriteDone};
+    use crate::test_code::MapCode;
     use crate::th09_addr::{PAD_READ_FN, PAD_SITES};
-    use crate::ticks::CopyRow;
     use higanr_core::pad_dirs::{DIR_DOWN, DIR_LEFT, DIR_RIGHT, DIR_UP};
 
     /// 偽のデバイス。呼ばれた回数を数え、`panic_on`が立っていればパニックする。
@@ -444,7 +443,7 @@ mod tests {
         s
     }
 
-    const BUTTONS: u32 = 0x0000_130F; // Z・X・Shift・Esc（0x0F）とEnter（0x1000）、0x100（Ctrl）
+    const BUTTONS: u32 = 0x0000_130F; // Z・X・Shift・Esc（0x000F）、Ctrl（0x0100）、Q（0x0200）、Enter（0x1000）
     const TWO: [u32; 2] = [0x1000, 0x2000];
     const ONE: [u32; 2] = [0x1000, 0];
 
@@ -557,122 +556,23 @@ mod tests {
 
     // ---- 設置 ----
 
-    /// 偽のコードのメモリ（アドレス → バイト列）。書いた回数を数え、止めている間だけ書けることを見る。
-    struct FakeCode {
-        mem: RefCell<Vec<(u32, Vec<u8>)>>,
-        writes: Cell<u32>,
-        stopped: Cell<u32>,
-        threads: usize,
-        write_fail_at: Option<u32>,
-    }
-
-    impl FakeCode {
-        fn exe_like() -> Self {
-            let mem = PAD_SITES
-                .iter()
-                .map(|d| (d.addr, d.expected.to_vec()))
-                .collect();
-            FakeCode {
-                mem: RefCell::new(mem),
-                writes: Cell::new(0),
-                stopped: Cell::new(0),
-                threads: 2,
-                write_fail_at: None,
-            }
-        }
-        fn bytes_at(&self, addr: u32) -> Vec<u8> {
-            self.mem
-                .borrow()
-                .iter()
-                .find(|(a, _)| *a == addr)
-                .map(|(_, b)| b.clone())
-                .expect("置いたアドレス")
-        }
-        fn snapshot(&self) -> Vec<(u32, Vec<u8>)> {
-            self.mem.borrow().clone()
-        }
-    }
-
-    impl HookEnv for FakeCode {
-        fn open_other_threads(&mut self) -> Result<Vec<ThreadRef>, u32> {
-            Ok((1..=self.threads).map(ThreadRef).collect())
-        }
-        fn suspend(&mut self, _t: ThreadRef) -> bool {
-            self.stopped.set(self.stopped.get() + 1);
-            true
-        }
-        fn resume(&mut self, _t: ThreadRef) -> bool {
-            self.stopped.set(self.stopped.get().saturating_sub(1));
-            true
-        }
-        fn close(&mut self, _t: ThreadRef) {}
-        fn eip(&mut self, _t: ThreadRef) -> Option<u32> {
-            Some(0x0070_0000)
-        }
-        fn read_code(&mut self, addr: u32, buf: &mut [u8]) -> bool {
-            for (base, bytes) in self.mem.borrow().iter() {
-                if addr >= *base && (addr - base) as usize + buf.len() <= bytes.len() {
-                    let off = (addr - base) as usize;
-                    buf.copy_from_slice(&bytes[off..off + buf.len()]);
-                    return true;
-                }
-            }
-            false
-        }
-        fn write_code(&mut self, addr: u32, bytes: &[u8]) -> Result<WriteDone, u32> {
-            assert_eq!(
-                self.stopped.get() as usize,
-                self.threads,
-                "止めていない間に書いた"
-            );
-            if self.write_fail_at == Some(addr) {
-                return Err(5);
-            }
-            for (base, mem) in self.mem.borrow_mut().iter_mut() {
-                if addr >= *base && (addr - *base) as usize + bytes.len() <= mem.len() {
-                    let off = (addr - *base) as usize;
-                    mem[off..off + bytes.len()].copy_from_slice(bytes);
-                    self.writes.set(self.writes.get() + 1);
-                    return Ok(WriteDone {
-                        protect_restored: true,
-                        flushed: true,
-                    });
-                }
-            }
-            panic!("偽物: 置き場の外 0x{addr:08X} に書いた");
-        }
-        fn set_original_target(&mut self, _target: u32) {}
-        fn set_window(&mut self, _addr: u32) {}
-        fn set_copy_table(&mut self, _rows: &[CopyRow]) {}
-        fn set_render_only_exit(&mut self, _addr: u32) {}
-        fn entry_address(&self) -> u32 {
-            0
-        }
-        fn match_entry_address(&self) -> u32 {
-            0
-        }
-        fn set_match_original(&mut self, _target: u32) {}
-        fn sleep_ms(&mut self, _ms: u32) {}
-        fn now_ms(&self) -> u64 {
-            0
-        }
-        fn counter(&self) -> u32 {
-            0
-        }
+    /// 表の全行の期待バイト列を置いた偽のコード。
+    fn exe_like() -> MapCode {
+        MapCode::new(PAD_SITES, 2, 0)
     }
 
     const ENTRY: u32 = 0x1000_5000;
 
     #[test]
     fn install_points_the_four_calls_at_the_entry_and_touches_nothing_else() {
-        let mut env = FakeCode::exe_like();
-        let before = env.snapshot();
+        let mut env = exe_like();
+        let before = env.mem.clone();
         let r = install(&mut env, PAD_SITES, ENTRY);
         assert!(r.complete(), "{:?}", r.lines);
         assert_eq!((r.verified, r.rows, r.written, r.call_rows), (6, 6, 4, 4));
-        assert_eq!(env.writes.get(), 4);
+        assert_eq!(env.writes.len(), 4);
         for d in PAD_SITES {
-            let now = env.bytes_at(d.addr);
+            let now = env.bytes(d.addr, d.expected.len());
             match d.kind {
                 Use::CallRel32 { .. } => {
                     assert_eq!(now[0], 0xE8, "{} のオペコードを変えた", d.name);
@@ -683,13 +583,13 @@ mod tests {
                 _ => assert_eq!(now, d.expected, "{} は照合だけの行", d.name),
             }
         }
-        assert_ne!(before, env.snapshot());
+        assert_ne!(before, env.mem.clone());
         assert!(
             r.lines.iter().any(|l| l.contains("設置 4/4 フック地点")),
             "{:?}",
             r.lines
         );
-        assert_eq!(env.stopped.get(), 0, "止めたスレッドを再開していない");
+        assert!(env.all_resumed(), "止めたスレッドを再開していない");
     }
 
     #[test]
@@ -730,7 +630,7 @@ mod tests {
     #[test]
     fn attach_lines_is_one_line_when_all_written_and_keeps_every_reason_otherwise() {
         let settings = settings_line(PovMode::Auto, "X:\\合成\\HiganRTool.ini");
-        let mut env = FakeCode::exe_like();
+        let mut env = exe_like();
         let ok = install(&mut env, PAD_SITES, ENTRY);
         assert_eq!(ok.lines.len(), 1, "{:?}", ok.lines);
         let v = attach_lines(&settings, &ok);
@@ -745,8 +645,8 @@ mod tests {
             assert!(v[0].contains(want), "{want} が {} に無い", v[0]);
         }
         assert!(!v[0].contains("pad: 設置"), "二重の頭: {}", v[0]);
-        let mut env = FakeCode::exe_like();
-        env.mem.borrow_mut()[2].1[0] ^= 0x01;
+        let mut env = exe_like();
+        *env.mem.get_mut(&PAD_SITES[2].addr).unwrap() ^= 0x01;
         let bad = install(&mut env, PAD_SITES, ENTRY);
         let v = attach_lines(&settings, &bad);
         assert!(v.len() >= 3, "{v:?}");
@@ -756,8 +656,8 @@ mod tests {
             v.iter().any(|l| l.contains("1 バイトも書いていません")),
             "{v:?}"
         );
-        let mut env = FakeCode::exe_like();
-        env.write_fail_at = Some(PAD_SITES[1].addr + 1);
+        let mut env = exe_like();
+        env.fail_write_at = Some(PAD_SITES[1].addr + 1);
         let part = install(&mut env, PAD_SITES, ENTRY);
         let v = attach_lines(&settings, &part);
         assert!(v.iter().any(|l| l.contains("ページの保護")), "{v:?}");
@@ -767,16 +667,16 @@ mod tests {
     #[test]
     fn install_writes_nothing_when_any_row_differs_by_one_byte() {
         let mut cases = 0;
-        for (i, d) in PAD_SITES.iter().enumerate() {
+        for d in PAD_SITES {
             for pos in [0, d.expected.len() - 1] {
-                let mut env = FakeCode::exe_like();
-                env.mem.borrow_mut()[i].1[pos] ^= 0x01;
-                let before = env.snapshot();
+                let mut env = exe_like();
+                *env.mem.get_mut(&(d.addr + pos as u32)).unwrap() ^= 0x01;
+                let before = env.mem.clone();
                 let r = install(&mut env, PAD_SITES, ENTRY);
                 assert!(!r.complete(), "{} の {pos} 番目", d.name);
                 assert_eq!(r.written, 0, "{} の {pos} 番目で書いた", d.name);
-                assert_eq!(env.writes.get(), 0);
-                assert_eq!(before, env.snapshot(), "{} の {pos} 番目", d.name);
+                assert_eq!(env.writes.len(), 0);
+                assert_eq!(before, env.mem.clone(), "{} の {pos} 番目", d.name);
                 assert_eq!(r.verified, PAD_SITES.len() - 1);
                 assert!(
                     r.lines
@@ -785,16 +685,16 @@ mod tests {
                     "{:?}",
                     r.lines
                 );
-                assert_eq!(env.stopped.get(), 0);
+                assert!(env.all_resumed());
                 cases += 1;
             }
         }
         assert_eq!(cases, 12);
-        let mut env = FakeCode::exe_like();
-        env.mem.borrow_mut().remove(4);
+        let mut env = exe_like();
+        env.mem.remove(&PAD_SITES[4].addr);
         let r = install(&mut env, PAD_SITES, ENTRY);
         assert!(!r.complete());
-        assert_eq!(env.writes.get(), 0);
+        assert_eq!(env.writes.len(), 0);
         assert!(
             r.lines.iter().any(|l| l.contains("読めない")),
             "{:?}",
@@ -804,14 +704,14 @@ mod tests {
 
     #[test]
     fn install_reports_a_failed_write_and_still_tries_the_rest() {
-        let mut env = FakeCode::exe_like();
-        // 書き込めないアドレスはrel32の位置（オペコードの次）。
-        env.write_fail_at = Some(PAD_SITES[1].addr + 1);
+        let mut env = exe_like();
+        // callの飛び先はオペコードの次のバイトから書く。
+        env.fail_write_at = Some(PAD_SITES[1].addr + 1);
         let r = install(&mut env, PAD_SITES, ENTRY);
         assert!(!r.complete());
         assert_eq!((r.written, r.call_rows), (3, 4));
         assert_eq!(
-            env.bytes_at(PAD_SITES[1].addr),
+            env.bytes(PAD_SITES[1].addr, PAD_SITES[1].expected.len()),
             PAD_SITES[1].expected,
             "書けなかった行は元のまま"
         );

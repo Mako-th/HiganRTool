@@ -1,29 +1,30 @@
-//! `HiganRTool.ini`の1行だけを書き換える（pure。ファイルは触らない）。
+//! `HiganRTool.ini`の指定したキーの行だけを書き換える。メニューで決めた設定をiniに保存するために使う。ファイルの読み書きは`ini_store.rs`。
+//! 利用者が書いたコメント・空行・並び・ほかの行は1バイトも変えない。
 //!
-//! メニューで決めた設定をiniに戻すためのもの。利用者が書いたコメント・空行・並び・ほかの行は1バイトも変えない。
-//!
-//! - 行単位で扱い、書き換える行以外は元のバイト列をそのまま持つ（Shift_JISのiniでも触らない行は再符号化しない）。値の後ろの「空白 + `;`」の注は残す。改行は元のファイルの最初の改行（CRLF / LF）に合わせる。
-//! - キーの行が無ければその節の最後のキーの行の後ろ（キーが無ければヘッダの後ろ）に足す。節が無ければ末尾に節ごと足す。
-//! - 同じ節に同じキーが2回あるときは書き換えず断る（どちらを読み手が採るかを書き手が決めない）。
-//! - 読めない行（`ini::parse_lenient`が捨てる行）には触らない。読めないヘッダの下の行はどの節にも数えない。
-//! - UTF-8でなければShift_JIS（CP932）として扱う。書く値がShift_JISで表せなければ断る。
+//! - 書き換えない行は元のバイト列のまま持つ。Shift_JISのiniでも符号化し直さない
+//! - 書き換える行でも値の後ろのコメント（空白 + `;`）は残す
+//! - キーがなければカテゴリの最後のキーの下（キーが1つもなければ`[名前]`の下）に足す。カテゴリもなければファイルの末尾に足す
+//! - 足す行の改行はファイルの最初の改行（CRLF / LF）に合わせる
+//! - 同じカテゴリに同じキーが2回あれば断る。どちらを使うかは読む側が決めることなので書く側で選ばない
+//! - 読めない行（`ini::parse_lenient`が捨てる行）には触らない。読めない`[`の下の行はどのカテゴリにも数えない
+//! - UTF-8でなければShift_JIS（CP932）として扱う。書く値がShift_JISで表せなければ断る
 #![forbid(unsafe_code)]
 
 use std::fmt;
 
 use encoding_rs::SHIFT_JIS;
 
-use crate::ini::{self, strip_comment};
+use crate::ini::{self, LineKind, classify, name_ok, strip_comment};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Edit<'a> {
-    /// `section`の`key`を`value`にする（無ければ足す）。
+    /// `section`の`key`を`value`にする（なければ足す）。
     Set {
         section: &'a str,
         key: &'a str,
         value: &'a str,
     },
-    /// `section`の`key`の行を消す（無ければ何もしない）。「書かなければ既定」の設定を既定に戻すのに使う。
+    /// `section`の`key`の行を消す（なければ何もしない）。行がないと既定になる設定を既定に戻すのに使う。
     Remove { section: &'a str, key: &'a str },
 }
 
@@ -31,7 +32,7 @@ pub enum Edit<'a> {
 pub enum EditError {
     /// UTF-8でもShift_JISでもない。
     Undecodable,
-    /// 同じ節に同じキーが2回ある（行の番号は1から）。
+    /// 同じカテゴリに同じキーが2回ある（行の番号は1から）。
     Duplicate {
         section: String,
         key: String,
@@ -40,7 +41,7 @@ pub enum EditError {
     },
     /// 値が書けない形（理由つき）。
     BadValue(&'static str),
-    /// 節かキーの名前が書けない形。
+    /// カテゴリかキーの名前が書けない形。
     BadName,
     /// 値がShift_JISで表せない（iniがShift_JISのとき）。
     Unencodable,
@@ -85,7 +86,7 @@ impl Enc {
         }
     }
 
-    /// 書く文字を符号化する。読み直して同じ文字に戻らなければ断る。
+    /// 文字列をこの符号のバイト列にする。読み直して同じ文字列に戻らなければ断る。
     fn encode(self, s: &str) -> Result<Vec<u8>, EditError> {
         match self {
             Enc::Utf8 => Ok(s.as_bytes().to_vec()),
@@ -113,12 +114,6 @@ impl Enc {
 
 const BOM: &[u8] = b"\xEF\xBB\xBF";
 
-fn name_ok(s: &str) -> bool {
-    !s.is_empty()
-        && s.bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
-}
-
 fn check_value(v: &str) -> Result<(), EditError> {
     if v.is_empty() {
         return Err(EditError::BadValue("空"));
@@ -133,38 +128,6 @@ fn check_value(v: &str) -> Result<(), EditError> {
         return Err(EditError::BadValue("空白 + ; がコメントとして読まれます"));
     }
     Ok(())
-}
-
-/// 1行を読んだ結果。
-enum Kind {
-    Other,
-    /// 読めるヘッダ（小文字の名前）。
-    Header(String),
-    /// 読めないヘッダ。次のヘッダまでの行は読まれない。
-    BadHeader,
-    /// `キー = 値`。
-    Key(String),
-}
-
-fn classify(text: &str) -> Kind {
-    let t = text.trim();
-    if t.is_empty() || t.starts_with(';') || t.starts_with('#') {
-        return Kind::Other;
-    }
-    if let Some(rest) = t.strip_prefix('[') {
-        return match rest
-            .strip_suffix(']')
-            .map(str::trim)
-            .filter(|n| !n.is_empty())
-        {
-            Some(n) => Kind::Header(n.to_ascii_lowercase()),
-            None => Kind::BadHeader,
-        };
-    }
-    match t.split_once('=') {
-        Some((k, _)) if !k.trim().is_empty() => Kind::Key(k.trim().to_ascii_lowercase()),
-        _ => Kind::Other,
-    }
 }
 
 struct Doc {
@@ -198,11 +161,7 @@ impl Doc {
                 return Err(EditError::Undecodable);
             }
         }
-        let eol: &'static [u8] = match bytes.iter().position(|&b| b == b'\n') {
-            Some(i) if i > 0 && bytes[i - 1] == b'\r' => b"\r\n",
-            Some(_) => b"\n",
-            None => b"\r\n",
-        };
+        let eol = ini::eol_of(bytes).as_bytes();
         Ok(Doc { enc, lines, eol })
     }
 
@@ -221,21 +180,22 @@ impl Doc {
         self.lines[i].ends_with(b"\n")
     }
 
-    /// `section`の`key`の行（0から）と新しい行を足す位置の目印（節の最後のキーの行かヘッダの行）。
+    /// `section`の`key`の行（0から数える）と、キーがないときに足す位置の目印の行。
+    /// 目印はカテゴリの最後のキーの行か`[名前]`の行で、新しい行はその下に足す。
     fn find(&self, section: &str, key: &str) -> (Vec<usize>, Option<usize>) {
         let (mut hits, mut anchor) = (Vec::new(), None);
         let mut in_sec = false;
         for i in 0..self.lines.len() {
             match classify(&self.text(i)) {
-                Kind::Header(n) => {
+                LineKind::Header(n) => {
                     in_sec = n == section;
                     if in_sec {
                         anchor = Some(i);
                     }
                 }
-                // 読めないヘッダの下は次のヘッダまでどの節にも数えない。
-                Kind::BadHeader => in_sec = false,
-                Kind::Key(k) if in_sec => {
+                // 読めない`[`の下は次の`[名前]`までどのカテゴリにも数えない。
+                LineKind::BadHeader => in_sec = false,
+                LineKind::Key(k, _) if in_sec => {
                     anchor = Some(i);
                     if k == key {
                         hits.push(i);
@@ -322,7 +282,7 @@ impl Doc {
             out.push(b' ');
         }
         out.extend_from_slice(new_value);
-        // 空の値の後ろの注（`k = ; 注`）は値と空白で離す（離さないと`;`が値に入る）。
+        // 空の値の後ろにコメントがあれば（`k = ; 注`）新しい値との間に空白を足す。離さないと`;`も値に入る。
         if old.is_empty() && line[b_end..].starts_with(b";") {
             out.push(b' ');
         }
@@ -361,7 +321,8 @@ fn bom_len(i: usize, line: &[u8]) -> usize {
     }
 }
 
-/// `edits`を順に当てたiniのバイト列を返す。当てる前後で変わらない行は元のバイト列のまま。
+/// `edits`を順に当てたiniのバイト列を返す。変わらない行は元のバイト列のまま。
+/// 当てた後に読み直し、書いた値にならなければ断る。
 pub fn apply(bytes: &[u8], edits: &[Edit<'_>]) -> Result<Vec<u8>, EditError> {
     let mut doc = Doc::parse(bytes)?;
     for e in edits {
@@ -399,7 +360,7 @@ pub fn apply(bytes: &[u8], edits: &[Edit<'_>]) -> Result<Vec<u8>, EditError> {
         })
         .collect();
     let read = ini::parse_lenient(&text).ini;
-    // 後の編集で消した・書き直したキーは最後の編集だけを検証する。
+    // 同じキーを何度も編集したときは最後の編集だけを検証する。
     let target = |e: &Edit<'_>| match *e {
         Edit::Set { section, key, .. } | Edit::Remove { section, key } => {
             (section.to_ascii_lowercase(), key.to_ascii_lowercase())
@@ -514,7 +475,7 @@ mod tests {
         );
         let out = run("[a]\nx = 1\n\n[b]\ny = 2\n", &[set("a", "z", "3")]);
         assert_eq!(out, "[a]\nx = 1\nz = 3\n\n[b]\ny = 2\n");
-        // キーの無い節はヘッダの後ろ。コメントだけの節も。
+        // キーのないカテゴリはヘッダの後ろ。コメントだけのカテゴリも。
         assert_eq!(
             run("[a]\n; c\n[b]\n", &[set("a", "z", "3")]),
             "[a]\nz = 3\n; c\n[b]\n"
@@ -531,16 +492,16 @@ mod tests {
             run("[a]\nx = 1\n\n", &[set("loader", "game", "v")]),
             "[a]\nx = 1\n\n[loader]\ngame = v\n"
         );
-        // 最後の行に改行が無い。
+        // 最後の行に改行がない。
         assert_eq!(
             run("[a]\nx = 1", &[set("b", "y", "2")]),
             "[a]\nx = 1\n\n[b]\ny = 2\n"
         );
         assert_eq!(run("", &[set("b", "y", "2")]), "[b]\r\ny = 2\r\n");
-        // コメントになっている`; [loader]`は節ではない。
+        // コメントになっている`; [loader]`はカテゴリではない。
         let out = run(DIST_LIKE, &[set("loader", "game", "v")]);
         assert!(out.starts_with(DIST_LIKE) && out.ends_with("\n[loader]\ngame = v\n"));
-        // キーを足す先の節が最後の行（改行なし）でも崩れない。
+        // キーを足す先のカテゴリが最後の行（改行なし）でも崩れない。
         assert_eq!(
             run("[a]\nx = 1", &[set("a", "y", "2")]),
             "[a]\nx = 1\ny = 2"
@@ -640,7 +601,7 @@ mod tests {
         let t = "[a]\nfoo\n = 5\nk = 1\n[b\nk = 2\nj = 3\n[c]\nk = 4\n";
         let out = run(t, &[set("a", "k", "9"), set("c", "k", "8")]);
         assert_eq!(out, "[a]\nfoo\n = 5\nk = 9\n[b\nk = 2\nj = 3\n[c]\nk = 8\n");
-        // 読めないヘッダの下のキーは前の節`[a]`にも`[b]`にも数えない。`[a]`に足す。
+        // 読めないヘッダの下のキーは前のカテゴリ`[a]`にも`[b]`にも数えない。`[a]`に足す。
         let out = run("[a]\nx = 1\n[b\nk = 2\n", &[set("a", "k", "9")]);
         assert_eq!(out, "[a]\nx = 1\nk = 9\n[b\nk = 2\n");
         // コメントの`; k = 1`は行として数えない。

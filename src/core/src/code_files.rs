@@ -1,12 +1,14 @@
-//! 接続コードの受け渡しに使うファイルの名前と置き場の決まり。
-//! dllの`net_code`とローダーの`code_relay`で同じでなければならない（食い違うとローダーは誰も読まない所へ書く）。
-//! そのため両方から参照できるcoreに定義する。
+//! 接続コードの受け渡しに使うファイルの名前と置き場。
+//! dllの`net_code`とローダーの`code_relay`が両方ともこの定義を使う。食い違うとローダーは誰も読まない所へ書くことになる。
 //!
-//! - 置き場はDLLのフォルダの`code\`（iniの`code_dir`で変えられる。絶対パスはそのまま使う。相対パスはDLLのフォルダから）。
-//! - `my_code.txt` … 自分のコード（dllが書き、接続したら消す）。`peer_code.txt` … 相手のコード（人かローダーが貼る。dllは読むだけ）。
-//! - `status.txt` … いまの状態（dllが書き直す。ローダーのウィンドウが「状態」の行に出す）。`mode.txt` … ウィンドウで選んだ対戦の形（ローダーが書き、dllの監視の処理が読む。対象のゲームのpidつき）。
-//! - `clip_out.txt` / `clip_in.txt` … `clipboard = file`（開発用）のときのクリップボードの代わり。dllが`clip_out.txt`へ「コピーする文字」を書き、`clip_in.txt`から「貼る文字」を読む。
-//! - 書き直しは一時の名前（`<名前>.tmp`）に書いてから置き換える（読み手が書きかけを見ない）。
+//! 置き場はDLLのフォルダの`code\`。iniの`code_dir`で変えられる。
+//! - `my_code.txt`: 自分のコード。dllが書く。接続したら消す
+//! - `peer_code.txt`: 相手のコード。人かローダーが書く。dllは読むだけ
+//! - `status.txt`: 今の状態。dllが書く。ローダーがウィンドウの「状態」の行に出す
+//! - `mode.txt`: ローダーのウィンドウで選んだ同期方式。ローダーが書いてdllが読む。対象のゲームのpidが入っている
+//! - `clip_out.txt`・`clip_in.txt`: クリップボードの代わり（開発用の`clipboard = file`のとき）。dllはコピーする文字を`clip_out.txt`へ書き、貼る文字を`clip_in.txt`から読む
+//!
+//! 書き直すときは一時的な名前（`<名前>.tmp`）に書いてから置き換える。読む側が書きかけを見ないようにするため。
 #![forbid(unsafe_code)]
 
 use std::path::{Path, PathBuf};
@@ -17,16 +19,16 @@ pub const CODE_DIR: &str = "code";
 pub const MY_CODE_FILE: &str = "my_code.txt";
 pub const PEER_CODE_FILE: &str = "peer_code.txt";
 pub const STATUS_FILE: &str = "status.txt";
-/// `peer_code.txt`を置き換える前の一時の名前（ローダーが使う）。`tmp_name(PEER_CODE_FILE)`と同じ値（検査が揃いを見る）。
+/// `peer_code.txt`を置き換える前の一時的な名前（ローダー用）。`tmp_name(PEER_CODE_FILE)`と同じ値にする。
 pub const PEER_TMP_FILE: &str = "peer_code.txt.tmp";
-/// 中身の`pid`が自分の実行と違えばdllは使わない。
+/// 中の`pid`がこのプロセスと違えばdllは使わない。
 pub const MODE_FILE: &str = "mode.txt";
-/// `tmp_name(MODE_FILE)`と同じ値（検査が揃いを見る）。
+/// `tmp_name(MODE_FILE)`と同じ値にする。
 pub const MODE_TMP_FILE: &str = "mode.txt.tmp";
 
 pub const CLIP_OUT_FILE: &str = "clip_out.txt";
 pub const CLIP_IN_FILE: &str = "clip_in.txt";
-/// クリップボードの形式`CF_UNICODETEXT`（UTF-16の終端0つき。`winuser.h`の値13）。windows-sysの定義はOleのfeatureが要るのでここに定義する。
+/// クリップボードの形式`CF_UNICODETEXT`（0で終わるUTF-16。`winuser.h`の値）。windows-sysの定義を使うにはOleのfeatureが要るのでここに書く。
 pub const CF_UNICODETEXT: u32 = 13;
 
 /// ローダーとDLLが相手のファイルを読む間隔。人が貼ってからDLLが接続し始めるまでの待ちの上限になる。
@@ -39,8 +41,8 @@ pub fn tmp_name(name: &str) -> String {
     format!("{name}.tmp")
 }
 
-/// 相手の名前を含む1行をファイルやコンソールへ出せる形にする: 制御文字（ESC・改行・NULなど）・行区切り・向きを変える文字は`?`にする。
-/// 名前は相手が決めるのでそのままでは`status.txt`の行を増やしたりコンソールの画面制御を送り込めたりする。
+/// 相手の名前を含む1行をファイルやコンソールへ出す前に制御文字（ESC・改行・NULなど）・行の区切り・文字の向きを変える文字を`?`にする。
+/// 名前は相手が決めるのでそのまま出すと`status.txt`の行を増やしたりコンソールの画面を操作したりできてしまう。
 pub fn plain_line(s: &str) -> String {
     s.chars()
         .map(|c| {
@@ -59,7 +61,7 @@ pub fn plain_line(s: &str) -> String {
         .collect()
 }
 
-/// `setting`が絶対パスならそのパス。相対パスなら`dll_dir`からの位置。無ければ`dll_dir`の`code`。`dll_dir`が分からず相対パスならNone。
+/// 接続コードの置き場。`setting`はiniの`code_dir`（なければ`code`）。相対パスは`dll_dir`からの位置。`dll_dir`が分からず相対パスなら`None`。
 pub fn code_dir(dll_dir: Option<&Path>, setting: Option<&str>) -> Option<PathBuf> {
     match dll_dir {
         Some(d) => Some(code_dir_under(d, setting)),
@@ -70,7 +72,7 @@ pub fn code_dir(dll_dir: Option<&Path>, setting: Option<&str>) -> Option<PathBuf
     }
 }
 
-/// DLLのフォルダが分かっている形（ローダー。常に決まる）。
+/// `dll_dir`が必ず分かるローダー用。
 pub fn code_dir_under(dll_dir: &Path, setting: Option<&str>) -> PathBuf {
     let p = Path::new(setting.unwrap_or(CODE_DIR));
     if p.is_absolute() {

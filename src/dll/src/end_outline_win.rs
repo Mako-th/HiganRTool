@@ -1,11 +1,13 @@
-//! マッチ終了時のメニューの項目の縁取り（Win32の層。unsafeはここに閉じ込める。1つずつ`// SAFETY:`）。
+//! マッチ終了時のメニューで1Pと2Pの選択を項目の縁取りで示し、項目の文字の色を変える。
+//! 縁取りのずらし方と色は`higanr_core::end_outline`、文字の色は`higanr_core::end_pick::item_rgb`が決める。
 //!
-//! 終わりのメニューの描画のループにある1 VMの描画の呼び出し`0x00435AD2`のrel32を、`DllMain`の中で自前の入口へ向ける。
-//! 入口は印のある項目だけ次の順に描く: VMをスタックにコピーして位置と色を変える → 色の演算を頂点の色だけにしてゲームの描画関数で先に描く → 本物のVMを描く（縁取りが文字の下に入る）。
-//! 描き方は`higanr_core::end_outline`。
-//! 項目の文字の色（`higanr_core::end_pick::item_rgb`）を変えるときは、本物のVMの代わりに色を変えたコピーを描く。
-//! ゲームのVMには書かない。ゲームのスレッドで走るので、確保・ロック・I/Oをしない。
-//! マッチの終わりの選択のイベントを本ログへ渡すバッファ（`note` → 読み取りの処理の`flush_notes`）もここに置く。
+//! ゲームは項目ごとの絵の状態をAnmVM（以下VM）に持ち、`0x00435AD2`のcallで1つずつ描く。`DllMain`の中でこのcallの飛び先を`end_outline_entry`に変える。
+//! 入口は項目1つを次の順に描く:
+//! 1. 印のある項目なら縁取りを描く。スタックにコピーしたVMの位置と色を変えながらゲームの描画関数を何回か呼ぶ
+//! 2. 文字を描く。色の指示があれば色を変えたコピー、なければ本物のVMを描く。後に描くので縁取りが文字の下に入る
+//!
+//! ゲームのVMには書かない。ゲームのスレッドで走る所は確保・ロック・I/Oをしない。
+//! マッチの終わりの選択のイベントを本ログへ渡すバッファ（`note` → `flush_notes`）もこのファイルにある。
 
 #[cfg(not(target_arch = "x86"))]
 compile_error!(
@@ -15,9 +17,7 @@ compile_error!(
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering};
 
-use higanr_core::end_outline::{
-    FLASH_FRAMES, ITEMS, ItemMarks, MAX_PASSES, MAX_WIDTH, Pass, Pick, passes,
-};
+use higanr_core::end_outline::{FLASH_FRAMES, ITEMS, ItemMarks, MAX_PASSES, Pass, Pick, passes};
 use higanr_core::end_pick::{Mark, Note, Paint, Show, item_rgb};
 
 use crate::hook_win::RealHook;
@@ -30,52 +30,54 @@ use crate::th09_addr::{
 };
 
 const LOG_LABEL: &str = "終わりのメニューの縁取り";
-/// `D3DTOP_SELECTARG2`（色は頂点の色だけ。まとめ描きを描く`0x4396A0`がCOLORARG2を頂点の色にしてある）。
+/// 絵の色を使わず頂点の色だけで塗る演算。まとめ描きを描く`0x4396A0`がCOLORARG2を頂点の色にしている。
 const D3DTOP_SELECTARG2: u32 = 3;
-/// `D3DRS_ALPHAREF`・`D3DRS_ALPHAFUNC`と`D3DCMP_GREATEREQUAL`（SDKのd3d8types.h）。
+/// αテストの設定（基準値と比べ方）と「基準値以上なら描く」の値（SDKのd3d8types.h）。
 const D3DRS_ALPHAREF: u32 = 24;
 const D3DRS_ALPHAFUNC: u32 = 25;
 const D3DCMP_GREATEREQUAL: u32 = 7;
 const VM_WORDS: usize = (ANM_VM_SIZE / 4) as usize;
 
-/// 1 VMの描画（thiscall・ecx = AnmManager・引数vm）と、まとめ描きを描く関数（thiscall・引数なし）。
+/// ゲームの関数の形。`DrawFn`: 1 VMをまとめ描きに積む（ecx = AnmManager、引数vm） / `FlushFn`: 積んだ分を実際に描く（ecx = AnmManager）
 type DrawFn = unsafe extern "thiscall" fn(u32, u32);
 type FlushFn = unsafe extern "thiscall" fn(u32);
 
-/// 項目ごと・サイドごと（0 = 1P、1 = 2P）の印。種類は 0 = なし・1 = 選択中・2 = 確定で、確定したフレームは`AT`。
+/// 項目ごと・サイドごと（0 = 1P、1 = 2P）の印。`KIND`: 0 = なし、1 = 選択中、2 = 確定済み / `AT`: 確定したときの`FRAME`の値
 static KIND: [[AtomicU8; 2]; ITEMS] = [const { [const { AtomicU8::new(0) }; 2] }; ITEMS];
 static AT: [[AtomicU32; 2]; ITEMS] = [const { [const { AtomicU32::new(0) }; 2] }; ITEMS];
-static WIDTH: AtomicU8 = AtomicU8::new(2);
-/// 縁取る画素の不透明さの下限（0〜255。絵の α がこれ以上の画素だけを縁取る）。
-static SOLID: AtomicU8 = AtomicU8::new(0xC0);
-/// 見本の表示（`[debug] end_outline_demo`。0 = なし、1・2 = その太さで4つの場面を2秒ずつ回す）。
-static DEMO: AtomicU8 = AtomicU8::new(0);
-/// 縁取りのカウンタ（項目0を描くたびに1進む）。明滅と確定の光り方に使う。
+/// 縁取りの太さ（画素）。
+const WIDTH: u8 = 2;
+/// 縁取りに使う画素の不透明度の下限（0〜255）。項目の絵のαがこれ以上の画素だけを縁取る。
+const SOLID: u32 = 0xC0;
+/// メニューを描いたフレームの数。項目0を描くたびに1進む。明滅と点滅の時計に使う。
 static FRAME: AtomicU32 = AtomicU32::new(0);
-/// 本ログ用: 縁取りを描いた項目の数・最初に読んだ色と α の演算（`COLOROP | ALPHAOP << 8`。未読なら`u32::MAX`）。
+/// 本ログ用。`DRAWN`: 縁取りを描いた項目の延べ数 / `OPS`: 最初に読んだ色とαの演算（`COLOROP | ALPHAOP << 8`。未読なら`u32::MAX`）
 static DRAWN: AtomicU32 = AtomicU32::new(0);
 static OPS: AtomicU32 = AtomicU32::new(u32::MAX);
-/// 項目の文字の色の指示（0 = ゲームの色・1 = 印のある項目だけ白・2 = 決定済みの項目を点滅）と、点滅させる項目・点滅を始めたときのカウンタの値。
+/// 項目の文字の色の指示。
+/// - `PAINT`: 0 = ゲームの色、1 = 印のある項目だけ白、2 = 決定した項目を点滅
+/// - `PAINT_ITEM`: 点滅させる項目の番号
+/// - `PAINT_AT`: 点滅を始めたときの`FRAME`の値
 static PAINT: AtomicU8 = AtomicU8::new(0);
 static PAINT_ITEM: AtomicU8 = AtomicU8::new(0);
 static PAINT_AT: AtomicU32 = AtomicU32::new(0);
-/// `[debug] end_pick = shadow`: マッチの終わりの選択はステートマシンを動かして本ログに出すだけ（feedも縁取りも変えない）。
+/// 選択を記録するだけにするかどうか（`[debug] end_pick = shadow`）。trueなら選択の判定を本ログに出すだけで、ゲームへの入力も縁取りも変えない。
 static SHADOW: AtomicBool = AtomicBool::new(false);
 
-/// 今のフレームのカウンタ（印を置く側が確定のフレームに使う）。
+/// 今の`FRAME`の値。
 pub fn frame() -> u32 {
     FRAME.load(Ordering::Relaxed)
 }
 
-/// マッチの終わりの選択をシャドウ動作にするかどうか（`[debug] end_pick = shadow`）。
+/// 選択を記録するだけにするかどうか（`SHADOW`）。
 pub fn shadow() -> bool {
     SHADOW.load(Ordering::Relaxed)
 }
 
-/// 項目`item`のサイドの印。
-/// 確定の点滅は確定したときのカウンタの値から始める。
-/// 確定を取り消したら選択中（ゆっくりの明滅）に戻す。
-/// 決定済み（`Paint::Decided`）になったら点滅を終えた形にする（後の演出で上書きする）。
+/// サイドの印`mark`を項目`item`の縁取りの状態に直す。`before`は今の状態、`now`は今の`FRAME`の値。
+/// - 確定した: 今のフレームから点滅を始める。続けて確定のままなら始まりを変えない
+/// - 確定を取り消した: 選択中（ゆっくりの明滅）に戻す
+/// - 2人の行き先が決まった（`Paint::Decided`）: 点滅を終えた状態にする。決まった項目は文字の点滅で示す
 fn pick_for(mark: Mark, item: usize, before: Pick, paint: Paint, now: u32) -> Pick {
     match mark {
         Mark::Picking(i) if usize::from(i) == item => Pick::Picking,
@@ -90,7 +92,7 @@ fn pick_for(mark: Mark, item: usize, before: Pick, paint: Paint, now: u32) -> Pi
     }
 }
 
-/// マッチの終わりの選択の出力を画面へ反映する（ゲームのスレッドから、表示が変わったtickに呼ぶ）。確定の点滅と決定の点滅の開始は、そのtickのカウンタの値にする。
+/// 選択の表示を画面に反映する。ゲームのスレッドから表示が変わったtickに呼ぶ。確定と決定の点滅はこのtickの`FRAME`の値から始まる。
 pub fn show(s: &Show) {
     for item in 0..ITEMS {
         for (seat, mark) in s.marks.iter().enumerate() {
@@ -122,7 +124,7 @@ fn stored_paint() -> Paint {
     }
 }
 
-/// 項目`item`のサイド`seat`（0 = 1P、1 = 2P）の印を置く。ゲームのスレッドから呼ぶ。
+/// 印を1つ設定する。`seat`: 0 = 1P、1 = 2P。ゲームのスレッドから呼ぶ。
 pub fn set(item: usize, seat: usize, pick: Pick) {
     let (Some(k), Some(a)) = (
         KIND.get(item).and_then(|r| r.get(seat)),
@@ -149,40 +151,8 @@ fn stored(item: usize, seat: usize) -> Pick {
     }
 }
 
-/// 見本の4つの場面（2秒ずつ）: 2人とも選択中 → 1Pが再戦で確定 → 2Pがキャラを変更で確定 → 2人が同じ項目。
-fn demo_marks(item: usize, frame: u32) -> ItemMarks {
-    const SCENE: u32 = 120;
-    let t = frame % (SCENE * 4);
-    let start = frame - t;
-    let scene = t / SCENE;
-    let c = |s: u32| Pick::Confirmed {
-        at: start + s * SCENE,
-    };
-    let (p1, p2) = match (scene, item) {
-        (0, 0) => (Pick::Picking, Pick::None),
-        (0, 1) => (Pick::None, Pick::Picking),
-        (1, 0) => (c(1), Pick::None),
-        (1, 2) => (Pick::None, Pick::Picking),
-        (2, 0) => (c(1), Pick::None),
-        (2, 1) => (Pick::None, c(2)),
-        (3, 1) => (c(3), Pick::Picking),
-        _ => (Pick::None, Pick::None),
-    };
-    ItemMarks { p1, p2 }
-}
-
-fn marks_for(item: usize, frame: u32) -> ItemMarks {
-    if DEMO.load(Ordering::Relaxed) != 0 {
-        return demo_marks(item, frame);
-    }
-    ItemMarks {
-        p1: stored(item, 0),
-        p2: stored(item, 1),
-    }
-}
-
-/// ゲームから呼ばれる入口。`0x00435AD2`のrel32がここへ向く。引数は元の描画関数と同じ。
-/// 縁取りが描けなくても・パニックしても、項目は必ず描く（色を変えたコピーを描けなかったら本物のVM）。
+/// ゲームから呼ばれる入口。`0x00435AD2`のcallがここへ来る。引数は元の描画関数と同じ。
+/// 縁取りを描けなくてもパニックしても項目は必ず描く。色を変えたコピーを描けなければ本物のVMを描く。
 pub extern "thiscall" fn end_outline_entry(this: u32, vm: u32) {
     let _ = catch_unwind(AssertUnwindSafe(|| outline(this, vm)));
     if catch_unwind(AssertUnwindSafe(|| paint(this, vm))).unwrap_or(false) {
@@ -192,25 +162,40 @@ pub extern "thiscall" fn end_outline_entry(this: u32, vm: u32) {
     unsafe { core::mem::transmute::<usize, DrawFn>(ANM_DRAW_VM_FN as usize)(this, vm) }
 }
 
-/// 色の指示があれば色1だけを変えたVMのコピーを本物の代わりに描いてtrueを返す（ゲーム自身も状態1〜3で色1だけを毎フレーム書く。α はVMの値のまま）。
-fn paint(this: u32, vm: u32) -> bool {
+/// `vm`がメニューの3項目のVMのどれかならその項目の番号。
+fn item_of(vm: u32) -> Option<usize> {
     let off = vm.wrapping_sub(END_MENU_VMS);
-    let item = off / ANM_VM_SIZE;
-    if !off.is_multiple_of(ANM_VM_SIZE) || item >= ITEMS as u32 || this == 0 {
-        return false;
-    }
-    let since = frame().wrapping_sub(PAINT_AT.load(Ordering::Relaxed));
-    let marked = KIND[item as usize]
-        .iter()
-        .any(|k| k.load(Ordering::Relaxed) != 0);
-    let Some(rgb) = item_rgb(stored_paint(), item as u8, since, marked) else {
-        return false;
-    };
+    let item = (off / ANM_VM_SIZE) as usize;
+    (off.is_multiple_of(ANM_VM_SIZE) && item < ITEMS).then_some(item)
+}
+
+/// VMをスタックへコピーする。
+///
+/// # Safety
+/// `vm`は`item_of`が`Some`を返すアドレスで、ゲームの中で呼ぶこと。
+unsafe fn copy_vm(vm: u32) -> [u32; VM_WORDS] {
     let mut copy = [0u32; VM_WORDS];
-    // SAFETY: `vm`は終わりのメニューのobjectの中の3つのVMのどれか（上で範囲と並びを見た。ゲームの静的な領域で、0x2A4バイト読み取り可能）。
+    // SAFETY: 呼び手の約束により終わりのメニューのobjectの中の3つのVMのどれか（ゲームの静的な領域で、0x2A4バイト読み取り可能）。
     unsafe {
         core::ptr::copy_nonoverlapping(vm as usize as *const u32, copy.as_mut_ptr(), VM_WORDS)
     };
+    copy
+}
+
+/// 色の指示があれば本物の代わりに色1だけを変えたVMのコピーを描く。αはVMの値のまま。
+/// 変えるのは色1だけで足りる。ゲーム自身も状態1〜3で色1だけを毎フレーム書く。
+/// 戻り値: 描いたかどうか
+fn paint(this: u32, vm: u32) -> bool {
+    let Some(item) = item_of(vm).filter(|_| this != 0) else {
+        return false;
+    };
+    let since = frame().wrapping_sub(PAINT_AT.load(Ordering::Relaxed));
+    let marked = KIND[item].iter().any(|k| k.load(Ordering::Relaxed) != 0);
+    let Some(rgb) = item_rgb(stored_paint(), item as u8, since, marked) else {
+        return false;
+    };
+    // SAFETY: `vm`は上の`item_of`を通った。ゲームのスレッドで描画の最中に呼ぶ。
+    let mut copy = unsafe { copy_vm(vm) };
     let c = (ANM_VM_COLOR1 / 4) as usize;
     copy[c] = (copy[c] & 0xFF00_0000) | rgb;
     // SAFETY: 本物と同じ描画関数を、スタック上の同じ形のコピーで呼ぶ（縁取りと同じ）。
@@ -227,32 +212,30 @@ fn paint(this: u32, vm: u32) -> bool {
 }
 
 fn outline(this: u32, vm: u32) {
-    let off = vm.wrapping_sub(END_MENU_VMS);
-    let item = (off / ANM_VM_SIZE) as usize;
-    if !off.is_multiple_of(ANM_VM_SIZE) || item >= ITEMS || this == 0 {
+    let Some(item) = item_of(vm).filter(|_| this != 0) else {
         return;
-    }
+    };
     if item == 0 {
         FRAME.fetch_add(1, Ordering::Relaxed);
     }
     let frame = FRAME.load(Ordering::Relaxed);
-    let marks = marks_for(item, frame);
+    let marks = ItemMarks {
+        p1: stored(item, 0),
+        p2: stored(item, 1),
+    };
     if marks.is_empty() {
         return;
     }
     let mut list = [Pass::default(); MAX_PASSES];
-    let n = passes(marks, frame, WIDTH.load(Ordering::Relaxed), &mut list);
+    let n = passes(marks, frame, WIDTH, &mut list);
     // SAFETY: `D3D8_DEVICE_PTR`はゲームの静的なフィールド（4バイト。描画の最中なのでデバイスは作られている）。
     let dev = unsafe { (D3D8_DEVICE_PTR as usize as *const u32).read_unaligned() };
     if n == 0 || dev == 0 {
         return;
     }
     let dev = Dev(dev);
-    let mut copy = [0u32; VM_WORDS];
-    // SAFETY: `vm`は終わりのメニューのobjectの中の3つのVMのどれか（上で範囲と並びを見た。ゲームの静的な領域で、0x2A4バイト読み取り可能）。
-    unsafe {
-        core::ptr::copy_nonoverlapping(vm as usize as *const u32, copy.as_mut_ptr(), VM_WORDS)
-    };
+    // SAFETY: `vm`は上の`item_of`を通った。ゲームのスレッドで描画の最中に呼ぶ。
+    let mut copy = unsafe { copy_vm(vm) };
     let word = |o: u32| (o / 4) as usize;
     let (x, y) = (
         f32::from_bits(copy[word(ANM_VM_POS_X)]),
@@ -282,17 +265,16 @@ fn outline(this: u32, vm: u32) {
         let _ = dev.get_render_state(D3DRS_ALPHAFUNC, &mut test_func);
         flush(this);
         dev.set_texture_stage_state(0, D3DTSS_COLOROP, D3DTOP_SELECTARG2);
-        // 項目の絵には英語の小さい文字と薄い影が半透明で入っているので、不透明に近い画素（日本語の文字）だけを縁取る。
-        // しきい値は縁取りの α に比例させる（明滅で薄くしても同じ画素が残る）。
+        // 項目の絵には英語の小さい文字と薄い影も半透明で入っている。不透明に近い画素（日本語の文字）だけを縁取る。
+        // 基準値は縁取りのαに比例させる。明滅で薄くしても同じ画素が残る。
         dev.set_render_state(D3DRS_ALPHATESTENABLE, 1);
         dev.set_render_state(D3DRS_ALPHAFUNC, D3DCMP_GREATEREQUAL);
-        let solid = u32::from(SOLID.load(Ordering::Relaxed));
         let mut last_a = u32::MAX;
         for p in &list[..n] {
             let a = (p.argb >> 24) * vm_alpha / 255;
             if a != last_a {
                 flush(this);
-                dev.set_render_state(D3DRS_ALPHAREF, (a * solid / 255).max(1));
+                dev.set_render_state(D3DRS_ALPHAREF, (a * SOLID / 255).max(1));
                 last_a = a;
             }
             copy[word(ANM_VM_POS_X)] = (x + f32::from(p.dx)).to_bits();
@@ -311,27 +293,10 @@ fn outline(this: u32, vm: u32) {
     DRAWN.fetch_add(1, Ordering::Relaxed);
 }
 
-/// 縁取りの太さと見本の表示をiniから設定する（`[debug] end_outline_demo = 0 / 1 / 2`）。起動後にゲームのスレッドの外で1回呼ぶ。
+/// `[debug] end_pick = shadow`をiniから読む。起動後にゲームのスレッドの外で1回呼ぶ。
 pub fn configure(ini_text: Option<&str>) {
-    let ini = ini_text.and_then(|t| higanr_core::ini::parse(t).ok());
-    let num = |key: &str| {
-        ini.as_ref()
-            .and_then(|i| i.get("debug", key))
-            .and_then(|v| v.parse::<u8>().ok())
-    };
-    let demo = num("end_outline_demo").unwrap_or(0).min(MAX_WIDTH);
-    if let Some(s) = num("end_outline_solid") {
-        SOLID.store(s, Ordering::Relaxed);
-    }
-    if demo != 0 {
-        WIDTH.store(demo, Ordering::Relaxed);
-        main_log::push(format!(
-            "{LOG_LABEL}: 見本の表示（太さ {demo} 画素・不透明さの下限 {}。4 つの場面を 2 秒ずつ）。",
-            SOLID.load(Ordering::Relaxed)
-        ));
-    }
-    DEMO.store(demo, Ordering::Relaxed);
-    let shadow = ini
+    let shadow = ini_text
+        .and_then(|t| higanr_core::ini::parse(t).ok())
         .as_ref()
         .and_then(|i| i.get("debug", "end_pick"))
         .is_some_and(|v| v.trim() == "shadow");
@@ -343,21 +308,24 @@ pub fn configure(ini_text: Option<&str>) {
     SHADOW.store(shadow, Ordering::Relaxed);
 }
 
-// ---- マッチの終わりの選択のイベントの本ログ（ゲームのスレッドが書き、読み取りの処理が1秒ごとに本ログへ出す）----
+// ---- 選択のイベントを本ログへ渡すバッファ（ゲームのスレッドが書き、読み取りのスレッドが1秒ごとに本ログへ出す）----
 
 const PICK_LABEL: &str = "マッチの終わりの選択";
-/// イベント (seg, 誰, 項目, frame)のバッファ。
-/// 決定は1マッチに1つ。サイドごとの確定（シャドウ動作だけ）も数回。
-/// そのため読み取りの処理の1秒の間に溢れることはまず無い（溢れたら古い方を捨てて数える）。
+/// イベントのリングバッファ。1枠の形は`pack_note`が決める。
+/// 決定は1マッチに1つ。サイドごとの確定（記録するだけのとき）も数回。1秒の間にあふれることはまずない。
+/// あふれたら古い方を捨てて数える。
 const NOTE_SLOTS: usize = 32;
 static NOTES: [AtomicU64; NOTE_SLOTS] = [const { AtomicU64::new(0) }; NOTE_SLOTS];
-/// 書いた数（ゲームのスレッドだけがReleaseで進める）と、読んだ数（読み取りの処理だけが進める）・溢れた数・決まった数。
+/// - `NOTES_WRITTEN`: 書いた数。ゲームのスレッドだけが進める
+/// - `NOTES_READ`: 読んだ数。読み取りのスレッドだけが進める
+/// - `NOTES_LOST`: あふれて捨てた数
+/// - `DECIDED_COUNT`: 行き先が決まった数
 static NOTES_WRITTEN: AtomicU32 = AtomicU32::new(0);
 static NOTES_READ: AtomicU32 = AtomicU32::new(0);
 static NOTES_LOST: AtomicU32 = AtomicU32::new(0);
 static DECIDED_COUNT: AtomicU32 = AtomicU32::new(0);
 
-/// バッファの1枠の形: seg（16 bit）・誰（0 = 1Pの確定、1 = 2Pの確定、2 = 決定）・項目・frame。
+/// 1枠の形。上の桁から順に、マッチの番号16 bit・誰8 bit（0 = 1Pの確定、1 = 2Pの確定、2 = 決定）・項目8 bit・フレーム32 bit。
 fn pack_note(seg: u16, note: Note, frame: u32) -> u64 {
     let (who, item) = match note {
         Note::Confirmed { seat, item } => (seat.min(1), item),
@@ -366,7 +334,7 @@ fn pack_note(seg: u16, note: Note, frame: u32) -> u64 {
     u64::from(seg) << 48 | u64::from(who) << 40 | u64::from(item) << 32 | u64::from(frame)
 }
 
-/// イベントをバッファへ書き込む（ゲームのスレッド。確保しない）。
+/// イベントを1つ書く。ゲームのスレッドから呼ぶ。確保しない。
 pub fn note(seg: u16, n: Note, frame: u32) {
     if matches!(n, Note::Decided(_)) {
         DECIDED_COUNT.fetch_add(1, Ordering::Relaxed);
@@ -384,7 +352,7 @@ fn item_name(item: u8) -> &'static str {
     }
 }
 
-/// バッファの1枠の本ログの行。
+/// 1枠を本ログの行にする。
 fn note_line(v: u64, shadow: bool) -> String {
     let (seg, who, item, frame) = (v >> 48, (v >> 40) & 0xFF, (v >> 32) as u8, v as u32);
     let only = if shadow { "（記録のみ）" } else { "" };
@@ -401,7 +369,7 @@ fn note_line(v: u64, shadow: bool) -> String {
     }
 }
 
-/// バッファの中身を本ログへ出す（読み取りの処理から1秒ごと）。
+/// たまったイベントを本ログへ出す。読み取りのスレッドが1秒ごとに呼ぶ。
 pub fn flush_notes() {
     let w = NOTES_WRITTEN.load(Ordering::Acquire);
     let mut r = NOTES_READ.load(Ordering::Relaxed);
@@ -419,7 +387,7 @@ pub fn flush_notes() {
     NOTES_READ.store(r, Ordering::Relaxed);
 }
 
-/// 本ログの行（縁取りを描いた数・最初に読んだ色と α の演算・選択の決定数）。
+/// 本ログに出す集計の行。
 pub fn stats_text() -> String {
     let ops = OPS.load(Ordering::Relaxed);
     let ops = if ops == u32::MAX {
@@ -438,7 +406,8 @@ pub fn stats_text() -> String {
     )
 }
 
-/// `DllMain`（`DLL_PROCESS_ATTACH`）から呼ぶ。4行を照合して呼び出し1つを入口へ向ける。1行でも合わなければ1バイトも書かない。
+/// callの飛び先を入口に変える。`DllMain`（`DLL_PROCESS_ATTACH`）から呼ぶ。
+/// `END_OUTLINE_SITES`の4行を照合し、1行でも合わなければ1バイトも書かない。
 pub fn on_attach() {
     let r = catch_unwind(AssertUnwindSafe(|| {
         let mut env = RealHook::new();
@@ -461,6 +430,17 @@ pub fn on_attach() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_the_three_end_menu_vms_have_an_item_number() {
+        let at = |n: u32| END_MENU_VMS.wrapping_add(n);
+        for k in 0..ITEMS {
+            assert_eq!(item_of(at(k as u32 * ANM_VM_SIZE)), Some(k));
+        }
+        assert_eq!(item_of(at(ITEMS as u32 * ANM_VM_SIZE)), None);
+        assert_eq!(item_of(END_MENU_VMS - ANM_VM_SIZE), None);
+        assert_eq!(item_of(at(4)), None, "VMの並びの境目でない");
+    }
 
     #[test]
     fn a_confirm_blinks_from_its_frame_and_a_cancel_or_the_decision_overrides_it() {
@@ -488,28 +468,8 @@ mod tests {
             higanr_core::end_outline::color(done, rgb, now + 7),
             Some(0xFF00_0000 | rgb)
         );
-        // ほかの項目の印は無し。
+        // ほかの項目の印はなし。
         assert_eq!(pick_for(Mark::Confirmed(1), 0, c, lit, now), Pick::None);
-    }
-
-    #[test]
-    fn the_demo_walks_four_scenes_and_confirms_at_the_scene_start() {
-        let at = |m: ItemMarks| match (m.p1, m.p2) {
-            (Pick::Confirmed { at }, _) | (_, Pick::Confirmed { at }) => Some(at),
-            _ => None,
-        };
-        let f0 = 480 * 7;
-        assert_eq!(demo_marks(0, f0 + 10).p1, Pick::Picking);
-        assert_eq!(demo_marks(1, f0 + 10).p2, Pick::Picking);
-        assert!(demo_marks(2, f0 + 10).is_empty());
-        assert_eq!(at(demo_marks(0, f0 + 130)), Some(f0 + 120));
-        assert_eq!(demo_marks(2, f0 + 130).p2, Pick::Picking);
-        assert_eq!(at(demo_marks(1, f0 + 250)), Some(f0 + 240));
-        let shared = demo_marks(1, f0 + 370);
-        assert_eq!(
-            (shared.p1, shared.p2),
-            (Pick::Confirmed { at: f0 + 360 }, Pick::Picking)
-        );
     }
 
     /// 印と色の指示は静的変数なので、置く・消す検査はこの1本にまとめる（並べて走らせると取り合う）。

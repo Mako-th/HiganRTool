@@ -1,20 +1,18 @@
-//! 接続コードの受け渡しのウィンドウ（iniの`code_side = offer | answer`のとき）。
-//! ゲームを起動した後もローダーのウィンドウを残す。
-//! このウィンドウはdllが書く`my_code.txt`をクリップボードへコピーし、貼られた相手のコードを`peer_code.txt`に書く。
-//! `status.txt`の状態も1行で出す。
-//! `my_code.txt`が消えるかゲームが終わると待ちをやめる。
-//! dllは終わり方によらず先に消すので、文言ではなくこれで終わりを見る。
-//! 相手のコードの前に`0`〜`8`か`delay`を打つと対戦の形として`mode.txt`に書く。
-//! ファイル名・フォルダ・iniの読み方はdllと同じ。ゲームのフォルダの中ならdllがネットワークの準備をしないのでウィンドウも開かない。
+//! 接続コードを受け渡すローダーのウィンドウ（iniの`code_side = offer | answer`のとき）。花映塚を起動した後もこのウィンドウを残す。
+//! DLLとは`code\`フォルダのファイルでやり取りする。名前と置き場は`higanr_core::code_files`にある。
+//! - 自分のコード: DLLが`my_code.txt`に書いたらウィンドウに出し、クリップボードへコピーする
+//! - 相手のコード: ウィンドウに貼られたら`peer_code.txt`に書く
+//! - 同期方式: ウィンドウに`0`〜`8`か`delay`と打たれたら`mode.txt`に書く。効くのは相手のコードを貼る前だけ
+//! - 状態: `status.txt`が変わったら1行で出す
+//!
+//! `my_code.txt`が消えるかゲームが終わると受け渡しを終える。DLLはどんな終わり方でも最後の状態を書く前に`my_code.txt`を消すので状態の文を読まなくても終わりが分かる。
+//! コードの置き場がゲームのフォルダの中ならウィンドウを開かない。そのときはDLLもネットワークの準備をしない。
 
-use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{Receiver, RecvTimeoutError};
 use std::time::Duration;
 
-pub const INI_FILE: &str = "HiganRTool.ini";
 const SECTION: &str = "netplay";
-// ファイル名・フォルダはdllと同じ値にするためcoreに定義する。
 pub use higanr_core::code_files::{
     MAX_FILE_BYTES as MAX_READ, MODE_FILE, MODE_TMP_FILE, MY_CODE_FILE, PEER_CODE_FILE,
     PEER_TMP_FILE, POLL, STATUS_FILE,
@@ -24,13 +22,16 @@ use higanr_core::log_names::LOG_PREFIX;
 use higanr_core::mode_pick::{self, Pick, Shape};
 use higanr_core::wire::Mode;
 
+use crate::paths::{LOGS_DIR, is_same_or_inside};
 use crate::ui_lang::by_lang;
-/// 消えた後、最後の状態の行を待つ回数（`POLL`単位）。dllは消した直後に`status.txt`を書くので2回で届く。
+
+/// 自分のコードが消えた後に最後の状態の行を待つ回数（`POLL`単位）。DLLは消した直後に`status.txt`を書くので2回で届く。
 const TAIL_POLLS: u32 = 2;
-/// 置き換えを試す回数。ウイルス対策などが一瞬つかむことがあるため。
+/// ファイルの置き換えを試す回数。ウイルス対策ソフトなどが一瞬ファイルを開いていて失敗することがあるため。
 const REPLACE_TRIES: u32 = 3;
 const REPLACE_GAP: Duration = Duration::from_millis(50);
 
+/// 接続コードの受け渡しでの役。`Offer` = 先に自分のコードを渡す側、`Answer` = 相手のコードを受けて返答コードを返す側。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Side {
     Offer,
@@ -45,26 +46,7 @@ pub struct Plan {
 
 // ---------------- iniとフォルダ（pure） ----------------
 
-/// dllが読むiniの場所。`--ini` → 親から継いだ環境変数 → DLLのフォルダの順（dllの`net_config::locate`と同じ）。
-/// 継いだ値が空・相対ならdllはネットワークの準備をしないのでNone。
-pub fn ini_location(
-    flag: Option<&Path>,
-    inherited: Option<&OsStr>,
-    dll_dir: &Path,
-) -> Option<PathBuf> {
-    if let Some(f) = flag {
-        return Some(f.to_path_buf());
-    }
-    match inherited {
-        Some(v) => {
-            let p = PathBuf::from(v);
-            (!v.is_empty() && p.is_absolute()).then_some(p)
-        }
-        None => Some(dll_dir.join(INI_FILE)),
-    }
-}
-
-/// ウィンドウで受け渡す形（`enable = 1`と`code_side = offer | answer`）ならSome(側, `code_dir`)。
+/// ウィンドウで受け渡す設定（`enable = 1`と`code_side = offer | answer`）なら（役, `code_dir`）を返す。`code_dir`が空のiniはDLLも断るので`None`。
 pub fn side_of(ini_text: &str) -> Option<(Side, Option<String>)> {
     let ini = higanr_core::ini::parse(ini_text).ok()?;
     if ini.get(SECTION, "enable") != Some("1") {
@@ -83,7 +65,7 @@ pub fn side_of(ini_text: &str) -> Option<(Side, Option<String>)> {
     Some((side, dir))
 }
 
-/// ゲームの中のメニューで接続する形（`code_side = game`）か。ウィンドウは開かない。
+/// ゲームの中のメニューで接続する設定（`code_side = game`）かどうか。このときウィンドウは開かない。
 pub fn is_game_menu(ini_text: &str) -> bool {
     let Ok(ini) = higanr_core::ini::parse(ini_text) else {
         return false;
@@ -91,35 +73,19 @@ pub fn is_game_menu(ini_text: &str) -> bool {
     ini.get(SECTION, "enable") == Some("1") && ini.get(SECTION, "code_side") == Some("game")
 }
 
-/// 項目の名前（妖怪 対 妖怪）は訳さない。
+/// 「妖怪 対 妖怪」はゲームの画面の項目の名前なので英語の文でも訳さない。
 pub const GAME_MENU_HINT: Tx = Tx {
     ja: "ゲームの中のMatch Mode →「妖怪 対 妖怪」から接続します。",
     en: "Connect from Match Mode > 妖怪 対 妖怪 in the game.",
 };
 
-/// 受け渡しのフォルダ。`code_dir`が絶対ならそれ。相対ならDLLのフォルダから。無ければDLLのフォルダの`code`。
+/// 接続コードの置き場。`setting`はiniの`code_dir`。相対パスはDLLのフォルダからの位置。なければDLLのフォルダの`code`。
 pub fn code_dir(dll_dir: &Path, setting: Option<&str>) -> PathBuf {
     higanr_core::code_files::code_dir_under(dll_dir, setting)
 }
 
-fn normalize(p: &Path) -> String {
-    let mut s = p.to_string_lossy().replace('/', "\\").to_lowercase();
-    while s.ends_with('\\') {
-        s.pop();
-    }
-    s
-}
-
-pub fn is_same_or_inside(dir: &Path, root: &Path) -> bool {
-    let d = normalize(dir);
-    let r = normalize(root);
-    if r.is_empty() {
-        return false;
-    }
-    d == r || (d.starts_with(&r) && d[r.len()..].starts_with('\\'))
-}
-
-/// ウィンドウで受け渡すか。フォルダがゲームのフォルダの中なら断る（ローダーが書けばゲームのフォルダに書くことになる）。
+/// ウィンドウで受け渡すならその役と置き場を返す。受け渡さない設定なら`Ok(None)`。
+/// 置き場がゲームのフォルダの中なら断る。ローダーがゲームのフォルダに書くことになるため。
 pub fn plan(
     ini_text: Option<&str>,
     dll_dir: &Path,
@@ -143,14 +109,14 @@ pub fn plan(
 
 // ---------------- ファイルの監視の処理（pure） ----------------
 
-/// 前後の空白とBOMを落とす。空ならNone。
+/// 前後の空白とBOMを除いた文字列。空なら`None`。
 fn bare(bytes: &[u8]) -> Option<String> {
     let t = String::from_utf8_lossy(bytes);
     let t = t.trim().trim_start_matches('\u{FEFF}').trim();
     (!t.is_empty()).then(|| t.to_string())
 }
 
-/// `status.txt`をウィンドウの1行にする。dllが書くヘッダ行（末尾が`:`）は落として残りを` / `で連結する。
+/// `status.txt`の中身をウィンドウに出す1行にする。DLLが書くヘッダの行（末尾が`:`）を除き、残りを` / `で連結する。
 pub fn status_line(bytes: &[u8]) -> Option<String> {
     let t = String::from_utf8_lossy(bytes);
     let mut lines: Vec<&str> = t
@@ -162,11 +128,11 @@ pub fn status_line(bytes: &[u8]) -> Option<String> {
     if lines.len() >= 2 && (lines[0].ends_with(':') || lines[0].ends_with('：')) {
         lines.remove(0);
     }
-    // 書く側（dll）も落とすが、ファイルは誰でも書けるのでコンソールへ出す前にここでも落とす。
+    // 制御文字はDLLも`?`に置き換えて書く。このファイルは誰でも書けるのでコンソールへ出す前にもう一度置き換える。
     (!lines.is_empty()).then(|| higanr_core::code_files::plain_line(&lines.join(" / ")))
 }
 
-/// ゲームを起動する前のファイルの中身。前の回の残りを「新しく現れた」と取り違えないため。
+/// 花映塚を起動する前のファイルの中身。前回の残りを今回のDLLが書いたものと取り違えないために覚えておく。
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Before {
     my_code: Option<String>,
@@ -197,7 +163,8 @@ fn cannot_remove(p: &Path, e: &std::io::Error, lang: Lang) -> String {
     by_lang!(lang, ja: "{shown}を消せません: {e}", en: "Cannot delete {shown}: {e}")
 }
 
-/// ゲームの強制終了でdllが消しそびれた`my_code.txt`（始める側（offer）の秘密の乱数を含む）を消す。`peer_code.txt`と`status.txt`は残す。
+/// 残っている`my_code.txt`を消す。戻り値: 消したかどうか。`peer_code.txt`と`status.txt`は残す。
+/// ゲームが強制終了されるとDLLは消せない。始める側（offer）のコードには秘密の乱数が入っているので残さない。
 pub fn cleanup_leftover_my_code(dir: &Path, lang: Lang) -> Result<bool, String> {
     let p = dir.join(MY_CODE_FILE);
     match std::fs::remove_file(&p) {
@@ -207,7 +174,8 @@ pub fn cleanup_leftover_my_code(dir: &Path, lang: Lang) -> Result<bool, String> 
     }
 }
 
-/// 前の回の`peer_code.txt`（と`.tmp`）を消す。残っているとdllが最初の回に読み、期限内なら古い相手へ接続しにいくため。
+/// 前回の`peer_code.txt`（と`.tmp`）を消す。戻り値: 消したかどうか。
+/// 残っているとDLLが最初のポーリングで読み、期限内なら前回の相手へ接続しにいくため。
 pub fn clear_stale_peer(dir: &Path, lang: Lang) -> Result<bool, String> {
     let mut removed = false;
     for name in [PEER_CODE_FILE, PEER_TMP_FILE] {
@@ -221,7 +189,8 @@ pub fn clear_stale_peer(dir: &Path, lang: Lang) -> Result<bool, String> {
     Ok(removed)
 }
 
-/// 起動前の準備: 前の回の相手のコードを取り除き、フォルダの中身を書き留める。取り除けなくても起動はやめない。
+/// 起動前の準備。前回の相手のコードと同期方式の選択を消し、残りのファイルの中身を覚える。消せなくても起動はやめない。
+/// 戻り値は（起動前のファイルの中身, ウィンドウに出す文）。
 pub fn before_launch(plan: &Plan, lang: Lang) -> (Before, Option<String>) {
     let peer = match clear_stale_peer(&plan.dir, lang) {
         Ok(true) => Some(format!("HiganRTool: {}", CLEARED_PEER.get(lang))),
@@ -232,7 +201,7 @@ pub fn before_launch(plan: &Plan, lang: Lang) -> (Before, Option<String>) {
             en: "HiganRTool: Could not clear the opponent's code from the previous run ({e}). Continuing."
         )),
     };
-    // 前の回の対戦の形の選択は黙って消す（ウィンドウに出すのは消せなかったときだけ）。
+    // 同期方式の選択は消しても知らせない。ウィンドウに出すのは消せなかったときだけ。
     let mode = clear_stale_mode(&plan.dir, lang).err().map(|e| {
         by_lang!(
             lang,
@@ -247,7 +216,7 @@ pub fn before_launch(plan: &Plan, lang: Lang) -> (Before, Option<String>) {
     (Before::read(&plan.dir), note)
 }
 
-/// 前の回の`mode.txt`を消す。プロセス番号は使い回され、dllが昔の選択を黙って使うため。
+/// 前回の`mode.txt`を消す。プロセス番号は使い回されるので残っているとDLLが前回の選択を使うことがある。
 pub fn clear_stale_mode(dir: &Path, lang: Lang) -> Result<(), String> {
     for name in [MODE_FILE, MODE_TMP_FILE] {
         let p = dir.join(name);
@@ -267,11 +236,12 @@ pub enum Event {
     MyCodeGone,
 }
 
+/// `my_code.txt`と`status.txt`の変化を見つける。
 #[derive(Debug, Clone)]
 pub struct Watch {
-    /// 起動の前の残りを含む。
+    /// 最後に読んだ自分のコード。起動前の残りを含む。
     my_code: Option<String>,
-    /// 起動の前の残りは入らない。
+    /// ウィンドウに出した自分のコード。起動前の残りは入らない。
     shown: Option<String>,
     status: Option<Vec<u8>>,
 }
@@ -289,11 +259,12 @@ impl Watch {
         self.shown.as_deref()
     }
 
+    /// 今のファイルの中身を渡し、前に呼んだときからの変化を返す。ファイルがないか読めなければ`None`を渡す。
     pub fn step(&mut self, my_code: Option<&[u8]>, status: Option<&[u8]>) -> Vec<Event> {
         let mut out = Vec::new();
         let mut gone = false;
         match my_code {
-            // 空のファイルは書きかけか手違いとして何もしない。
+            // 空のファイルは書きかけか手違いとみなして何もしない。
             Some(b) => {
                 if let Some(t) = bare(b)
                     && self.my_code.as_deref() != Some(t.as_str())
@@ -308,7 +279,7 @@ impl Watch {
             }
             None => {
                 self.my_code = None;
-                // ウィンドウに出したコードが消えたときだけ終わりと見る（起動の前の残りをdllが消したのは終わりではない）。
+                // 終わりとみなすのはウィンドウに出したコードが消えたときだけ。起動前の残りをDLLが消しても終わりではない。
                 gone = self.shown.take().is_some();
             }
         }
@@ -345,8 +316,8 @@ pub const REFUSE_SAME: Tx = Tx {
     en: "This code was already received (the result appears on the Status line).",
 };
 
-/// `own`はウィンドウに出した自分のコード。
-/// `last`は前に書いた相手のコード。
+/// 貼られた1行を相手のコードとして書くかどうかを決める。
+/// `own`: ウィンドウに出した自分のコード / `last`: 前に書いた相手のコード
 pub fn judge_paste(line: &str, own: Option<&str>, last: Option<&str>) -> Paste {
     let Some(t) = bare(line.as_bytes()) else {
         return Paste::Ignore;
@@ -360,9 +331,9 @@ pub fn judge_paste(line: &str, own: Option<&str>, last: Option<&str>) -> Paste {
     Paste::Write(t)
 }
 
-// ---------------- 対戦の形 ----------------
+// ---------------- 同期方式 ----------------
 
-/// 画面から読めない値（rollbackの入力の遅れD・delay方式）をウィンドウに出す言い方。
+/// ウィンドウに出す同期方式の言い方。ディレイ`d`を出すのはrollbackだけ。
 fn shape_words(mode: Mode, d: u8, lang: Lang) -> String {
     match (mode, lang) {
         (Mode::Rollback, Lang::Ja) => format!("rollback・ディレイ {d} フレーム"),
@@ -382,39 +353,27 @@ pub fn pick_words(p: Pick, lang: Lang) -> String {
     }
 }
 
-/// 最初にウィンドウに出す今の対戦の形の1行。rollbackの実行には変え方も添える。
+/// 最初にウィンドウに出す今の同期方式と変え方の1行。
 pub fn mode_intro(ini: Shape, lang: Lang) -> String {
     let words = shape_words(ini.mode, ini.delay, lang);
-    match (ini.mode, lang) {
-        (Mode::Rollback, Lang::Ja) => format!(
-            "HiganRTool: 同期方式: {words}。変えるなら、相手のコードを貼る前に0〜8の数字（rollbackのディレイのフレーム数）かdelayと打ってEnterを押してください（rollbackは2人とも選んだときだけ。ディレイはホストの値を使います）。"
+    match lang {
+        Lang::Ja => format!(
+            "HiganRTool: 同期方式: {words}。変えるなら、相手のコードを貼る前に0〜8の数字（rollbackのディレイのフレーム数）かdelayと打ってEnterを押してください（2人のどちらかがrollbackならrollbackになります。ディレイはホストの値を使います）。"
         ),
-        (Mode::Rollback, Lang::En) => format!(
-            "HiganRTool: Netcode: {words}. To change it, type a number 0-8 (the Delay in frames for rollback) or delay and press Enter before you paste your opponent's code (rollback is used only when both players choose it; the host's Delay is used)."
+        Lang::En => format!(
+            "HiganRTool: Netcode: {words}. To change it, type a number 0-8 (the Delay in frames for rollback) or delay and press Enter before you paste your opponent's code (rollback is used if either player chooses it; the host's Delay is used)."
         ),
-        (Mode::Delay, Lang::Ja) => "HiganRTool: 同期方式: delay方式。".to_string(),
-        (Mode::Delay, Lang::En) => "HiganRTool: Netcode: delay.".to_string(),
     }
 }
 
-/// 選択を書いた後の返事。`placed`（相手のコードを置いた後）の選択はこの接続には効かないと言う。
-pub fn pick_reply(pick: Pick, ini: Shape, placed: bool, lang: Lang) -> String {
-    let head = match (pick, ini.mode, lang) {
-        (Pick::Rollback(_), Mode::Delay, Lang::Ja) => {
-            "HiganRTool: 設定ファイルHiganRTool.iniがdelay方式になっているので、rollbackにはなりません。delay方式で接続します。".to_string()
-        }
-        (Pick::Rollback(_), Mode::Delay, Lang::En) => {
-            "HiganRTool: HiganRTool.ini is set to delay, so rollback is not used. Connecting with delay.".to_string()
-        }
-        _ => {
-            let words = pick_words(pick, lang);
-            by_lang!(
-                lang,
-                ja: "HiganRTool: 同期方式を{words}にしました。",
-                en: "HiganRTool: Netcode set to {words}."
-            )
-        }
-    };
+/// 同期方式の選択を書いた後の返事。`placed`は相手のコードをもう書いたかどうか。書いた後の選択はこの接続に効かないのでそう伝える。
+pub fn pick_reply(pick: Pick, placed: bool, lang: Lang) -> String {
+    let words = pick_words(pick, lang);
+    let head = by_lang!(
+        lang,
+        ja: "HiganRTool: 同期方式を{words}にしました。",
+        en: "HiganRTool: Netcode set to {words}."
+    );
     if placed {
         match lang {
             Lang::Ja => format!(
@@ -437,13 +396,13 @@ pub const REFUSE_SHORT: Tx = Tx {
 #[derive(Debug, Clone, Copy)]
 struct ModeUi {
     ini: Shape,
-    /// `mode.txt`に書く対象のゲームのpid。
+    /// 起動した花映塚のプロセス番号。`mode.txt`に書き、DLLが自分への選択かどうかを見分ける。
     pid: u32,
 }
 
 // ---------------- ファイルの読み書き ----------------
 
-/// 無い・読めないならNone（次の回に読み直す）。
+/// ファイルを`MAX_READ`バイトまで読む。ないか読めなければ`None`。次のポーリングで読み直す。
 fn read_small(p: &Path) -> Option<Vec<u8>> {
     use std::io::Read;
     let f = std::fs::File::open(p).ok()?;
@@ -452,7 +411,7 @@ fn read_small(p: &Path) -> Option<Vec<u8>> {
     Some(b)
 }
 
-/// 一時の名前に書き切ってから置き換える（dllが書きかけを読まない）。末尾の改行はdllの`write_my_code`と揃えた。
+/// 相手のコードを`peer_code.txt`に書く。末尾に改行を付けるのはDLLの`write_my_code`とそろえるため。
 pub fn write_peer_code(dir: &Path, code: &str, lang: Lang) -> Result<(), String> {
     replace_file(
         dir,
@@ -463,7 +422,7 @@ pub fn write_peer_code(dir: &Path, code: &str, lang: Lang) -> Result<(), String>
     )
 }
 
-/// `mode.txt`に書く。`pid`が合うときだけdllが採る。
+/// 選んだ同期方式を`mode.txt`に書く。DLLは`pid`が自分の番号と合うときだけ使う。
 pub fn write_mode_file(dir: &Path, pid: u32, pick: Pick, lang: Lang) -> Result<(), String> {
     replace_file(
         dir,
@@ -474,6 +433,7 @@ pub fn write_mode_file(dir: &Path, pid: u32, pick: Pick, lang: Lang) -> Result<(
     )
 }
 
+/// 一時的な名前に書き切ってから置き換える。DLLに書きかけを読ませないため。
 fn replace_file(
     dir: &Path,
     tmp_name: &str,
@@ -527,7 +487,7 @@ pub enum End {
     GameUnknown,
 }
 
-/// ウィンドウの外。本物は`main::RealRelayHost`。検査では偽物を使う。
+/// ゲームの状態・クリップボード・画面への出力。本物は`main.rs`の`RealRelayHost`、検査では偽物を使う。
 pub trait Host {
     fn game(&mut self) -> Game;
     fn copy(&mut self, text: &str) -> Result<(), String>;
@@ -539,6 +499,7 @@ pub struct Relay {
     plan: Plan,
     watch: Watch,
     last_written: Option<String>,
+    /// 受け渡しを終えるまでの残りのポーリングの回数。`None`ならまだ終わりが見えていない。
     tail: Option<u32>,
     clipboard: bool,
     mode: Option<ModeUi>,
@@ -563,7 +524,7 @@ impl Relay {
         self
     }
 
-    /// 同じPCで2台起動する開発の回で、使っている人のクリップボードを書き換えないため。
+    /// クリップボードへコピーしない。開発で同じPCに2つ起動するときに利用者のクリップボードを書き換えないため。
     pub fn without_clipboard(mut self) -> Relay {
         self.clipboard = false;
         self
@@ -598,16 +559,17 @@ impl Relay {
         s
     }
 
+    /// 1回分のポーリング。`pasted`は前に呼んだときから後に打たれた行。受け渡しが終わったら終わり方を返す。
     pub fn tick(&mut self, host: &mut dyn Host, pasted: &[String]) -> Option<End> {
         let lang = self.lang;
         for line in pasted {
-            // 対戦の形の選択は接続コードの判定より先に見る（接続コードは100文字を越えるので選択の文字とは一致しない）。
+            // 同期方式の選択かどうかを先に見る。接続コードは100文字を超えるので選択の文字とは一致しない。
             if let Some(m) = self.mode
                 && let Some(pick) = Pick::parse(line)
             {
                 match write_mode_file(&self.plan.dir, m.pid, pick, lang) {
                     Ok(()) => {
-                        host.say(&pick_reply(pick, m.ini, self.last_written.is_some(), lang));
+                        host.say(&pick_reply(pick, self.last_written.is_some(), lang));
                     }
                     Err(e) => host.say(&by_lang!(
                         lang,
@@ -617,7 +579,7 @@ impl Relay {
                 }
                 continue;
             }
-            // 短すぎる文字（`3`・`rollback`・打ち間違い）は書かない。書くとdllが「文字が欠けている」と言い、選択のつもりの人に原因が伝わらない。
+            // 接続コードには短すぎる行（`3`の打ち間違いや`rollback`など）は書かない。書くとDLLが「文字が欠けている」と言い、同期方式を選んだつもりの人に原因が伝わらない。
             if self.mode.is_some()
                 && let Some(t) = bare(line.as_bytes())
                 && t.chars().count() < higanr_core::code::MIN_CODE_CHARS
@@ -655,7 +617,7 @@ impl Relay {
                         (true, Lang::En) => "HiganRTool: Your connection code was renewed:",
                         (false, Lang::En) => "HiganRTool: Your connection code:",
                     });
-                    // ウィンドウから手で選んでコピーするときに余計な文字が入らないようコードだけの行にする。
+                    // ウィンドウから手で選んでコピーするときに余計な文字が入らないようにコードだけの行にする。
                     host.say(&text);
                     if !self.clipboard {
                         host.say(match lang {
@@ -720,7 +682,7 @@ impl Relay {
         }
     }
 
-    /// ゲームが終わった経路でだけ呼ぶ: 残っている自分の接続コードを消し、結果をウィンドウへ1行出す。
+    /// 残っている自分のコードを消し、結果をウィンドウに1行出す。ゲームが終わったときと状態が分からなくなったときだけ呼ぶ。
     fn cleanup_my_code(&self, host: &mut dyn Host) {
         let lang = self.lang;
         match cleanup_leftover_my_code(&self.plan.dir, lang) {
@@ -735,10 +697,8 @@ impl Relay {
     }
 }
 
-/// ウィンドウの手順が終わるまで回す。
-/// 標準入力の読みは別スレッドで止まってよい。
-/// ここは`poll`ごとにファイルとゲームを見る。
-/// 貼られた行は`poll`を待たずに書く。
+/// 受け渡しが終わるまで`tick`を繰り返す。`poll`ごとにファイルとゲームを見る。貼られた行は`poll`を待たずに書く。
+/// `pasted`は標準入力を読む別のスレッドから届く。標準入力の読み取りは人が打つまで戻らないのでここでは読まない。
 pub fn run(
     relay: &mut Relay,
     host: &mut dyn Host,
@@ -776,7 +736,8 @@ pub const AFTER_FINISH: Tx = Tx {
     en: "HiganRTool: The connection code exchange is already finished. To start over, close Touhou 9 and start it again.",
 };
 
-/// 受け渡しを終えた後ゲームが終わるまでウィンドウを残す。ショートカットから起動するとウィンドウごと消えて最後の状態の行が読めなくなるため。
+/// 受け渡しを終えた後ゲームが終わるまでウィンドウを残す。
+/// ショートカットから起動した場合はローダーが終わるとウィンドウも消え、最後の状態の行を読めなくなるため。
 pub fn linger(host: &mut dyn Host, pasted: &Receiver<String>, poll: Duration, lang: Lang) -> End {
     host.say(LINGER.get(lang));
     let mut open = true;
@@ -800,16 +761,13 @@ pub fn linger(host: &mut dyn Host, pasted: &Receiver<String>, poll: Duration, la
 
 // ---------------- ゲームが終わった後の案内（送ってほしいファイル） ----------------
 
-/// dllの`win::open_log`と同じ値。
-pub const LOGS_DIR: &str = "logs";
-
 pub const CLOSE_HINT: Tx = Tx {
     ja: "HiganRTool: Enterキーを押すと、このウィンドウを閉じます。",
     en: "HiganRTool: Press Enter to close this window.",
 };
 
-/// `logs`の中からそのプロセス番号の回ごとの本ログ（台本の実行。`dll_<日付>-<時刻>_pid<番号>.log`、重複は`_2`以降）を探す。
-/// 隣の記録（`_replay.log`など）は選ばない。複数あれば番号の大きい方。
+/// `logs`の中のファイル名`names`からプロセス番号`pid`の起動ごとの本ログ（`dll_<日付>-<時刻>_pid<番号>.log`）を探す。この名前になるのは台本・検査の実行だけ。
+/// 名前が重なって`_2`以降が付いたものがあれば番号の大きい方を選ぶ。隣の記録（`_replay.log`など）は選ばない。
 pub fn find_main_log(names: &[String], pid: u32) -> Option<String> {
     let tag = format!("_pid{pid}");
     names
@@ -830,8 +788,8 @@ pub fn find_main_log(names: &[String], pid: u32) -> Option<String> {
         .map(|(_, n)| n.clone())
 }
 
-/// 「送ってほしいファイル」の1行。読むのは一般の利用者なので内部の語・アドレス・括弧を使わない。
-/// ファイル名は並べない。`logs`フォルダごとzipにして送ってもらう（本ログもCSVも入る）。
+/// ゲームが終わった後に出す、ログを送ってもらうための1行。読むのは一般の利用者なので内部の語・アドレス・括弧を使わない。
+/// 本ログのほかにCSVも要るのでファイル名を並べずに`logs`フォルダごと送ってもらう。
 pub fn send_files_line(lang: Lang) -> String {
     by_lang!(
         lang,
@@ -840,7 +798,7 @@ pub fn send_files_line(lang: Lang) -> String {
     )
 }
 
-/// もっと詳しい記録が要るときの頼み方の文。簡潔なログで何かがうまくいかなかった場合だけ添える。送ってもらうのは本ログ。
+/// もっと詳しい記録の取り方の案内。簡潔なログで何かがうまくいかなかったときだけ添える。
 pub fn more_detail_line(lang: Lang) -> String {
     by_lang!(
         lang,
@@ -849,15 +807,15 @@ pub fn more_detail_line(lang: Lang) -> String {
     )
 }
 
-/// 簡潔なログで何かがうまくいかなかったかどうか（`log_cfg::brief_log_has_trouble`）。詳細なログはfalse。
+/// 簡潔なログにうまくいかなかったことを示す行があるかどうか（`log_cfg::brief_log_has_trouble`）。詳細なログならfalse。
 fn brief_text_went_wrong(text: &str) -> bool {
     higanr_core::log_cfg::is_brief_log(text) && higanr_core::log_cfg::brief_log_has_trouble(text)
 }
 
-/// 読む本ログの上限。簡潔なログは数十KB。
+/// 読む本ログの上限（B）。簡潔なログは数十KB。
 const LOG_READ_MAX: u64 = 4 * 1024 * 1024;
 
-/// 回ごとの本ログを先頭から上限まで読む。読めなければNone。
+/// 起動ごとの本ログを先頭から上限まで読む。読めなければ`None`。
 fn read_log_text(path: &Path) -> Option<String> {
     use std::io::Read;
     let f = std::fs::File::open(path).ok()?;
@@ -866,7 +824,7 @@ fn read_log_text(path: &Path) -> Option<String> {
     Some(String::from_utf8_lossy(&body).into_owned())
 }
 
-/// 区切りの行（`log_names::header_pid`）かどうか。
+/// 起動の区切りの行（`log_names::header_pid`）かどうか。`pid`があればそのプロセスの区切りの行だけ。
 fn is_header_of(line: &[u8], pid: Option<u32>) -> bool {
     let line = String::from_utf8_lossy(line);
     let pid_of = higanr_core::log_names::header_pid(line.trim_end_matches(['\r', '\n']));
@@ -876,9 +834,8 @@ fn is_header_of(line: &[u8], pid: Option<u32>) -> bool {
     }
 }
 
-/// 日ごとの本ログから`pid`の最後の実行の範囲を読む。
-/// 区切りの行をファイル全体から行ごとに探す（全体は持たない）。
-/// そこから次の区切りの行か上限まで読む。実行が末尾から上限より遠くにあっても見つかる。
+/// 日ごとの本ログから`pid`の最後の起動の範囲を読む。範囲は区切りの行から次の区切りの行の手前まで。`LOG_READ_MAX`を超えたらそこでやめる。
+/// 区切りの行はファイルの先頭から1行ずつ探す。全体をメモリに載せないため。末尾だけを読む形にすると長い起動の区切りの行が見つからない。
 fn read_daily_run(path: &Path, pid: u32) -> Option<String> {
     use std::io::{BufRead, BufReader, Seek, SeekFrom};
     let mut r = BufReader::new(std::fs::File::open(path).ok()?);
@@ -913,7 +870,7 @@ fn read_daily_run(path: &Path, pid: u32) -> Option<String> {
     Some(String::from_utf8_lossy(&body).into_owned())
 }
 
-/// 日ごとの本ログ（新しい日から）の中でそのPIDの最後の実行の本文を探す。
+/// 日ごとの本ログを新しい日から順に調べ、`pid`の最後の起動の文を返す。
 fn find_daily_run(logs_dir: &Path, names: &[String], pid: u32) -> Option<String> {
     let mut daily: Vec<&String> = names
         .iter()
@@ -931,7 +888,7 @@ fn find_daily_run(logs_dir: &Path, names: &[String], pid: u32) -> Option<String>
     None
 }
 
-/// 回ごとの本ログ（台本の実行）の本文を先に探し、無ければ日ごとの本ログから探す。読めなければNone。
+/// `pid`の起動の本ログの文。起動ごとの本ログがあればそれを読み、なければ日ごとの本ログから探す。読めなければ`None`。
 fn find_run_text(logs_dir: &Path, names: &[String], pid: u32) -> Option<String> {
     match find_main_log(names, pid) {
         Some(log) => read_log_text(&logs_dir.join(&log)),
@@ -939,6 +896,7 @@ fn find_run_text(logs_dir: &Path, names: &[String], pid: u32) -> Option<String> 
     }
 }
 
+/// ゲームが終わった後に出す案内。簡潔なログで何かがうまくいかなかったときはもっと詳しい記録の取り方も添える。
 pub fn send_files_for(logs_dir: &Path, pid: u32, lang: Lang) -> String {
     let names: Vec<String> = std::fs::read_dir(logs_dir)
         .map(|rd| {
@@ -955,7 +913,7 @@ pub fn send_files_for(logs_dir: &Path, pid: u32, lang: Lang) -> String {
     }
 }
 
-/// ウィンドウを閉じる前に送ってほしいファイルを1行出す。`interactive`ならEnterを待つ（ウィンドウごと閉じて読めなくなるため）。
+/// ウィンドウを閉じる前にログを送ってもらう案内を出す。`interactive`ならEnterを待つ。待たないとウィンドウが閉じて読めないため。
 pub fn farewell(
     host: &mut dyn Host,
     pasted: &Receiver<String>,
@@ -975,19 +933,10 @@ pub fn farewell(
 mod tests {
     //! 一時フォルダだけを使う。クリップボードは偽物。
     use super::*;
+    use crate::test_dir::temp_dir;
     use higanr_core::code;
     use higanr_core::lang::has_japanese;
     use std::sync::mpsc;
-
-    fn temp_dir(tag: &str) -> PathBuf {
-        let d = std::env::temp_dir().join(format!(
-            "HiganRTool_loader_relay_{tag}_{}",
-            std::process::id()
-        ));
-        let _ = std::fs::remove_dir_all(&d);
-        std::fs::create_dir_all(&d).unwrap();
-        d
-    }
 
     const INI_OFFER: &str = "[netplay]\nenable = 1\nbind = 127.0.0.1:0\ncode_side = offer\n";
 
@@ -1040,29 +989,6 @@ mod tests {
     }
 
     #[test]
-    fn ini_is_located_like_the_dll() {
-        let dll = Path::new(r"C:\tool\bin");
-        let flag = Path::new(r"C:\s\two_host.ini");
-        assert_eq!(
-            ini_location(Some(flag), Some(OsStr::new(r"C:\x\y.ini")), dll),
-            Some(flag.to_path_buf())
-        );
-        assert_eq!(
-            ini_location(None, Some(OsStr::new(r"C:\x\y.ini")), dll),
-            Some(PathBuf::from(r"C:\x\y.ini"))
-        );
-        assert_eq!(
-            ini_location(None, None, dll),
-            Some(PathBuf::from(r"C:\tool\bin\HiganRTool.ini"))
-        );
-        assert_eq!(ini_location(None, Some(OsStr::new("")), dll), None);
-        assert_eq!(
-            ini_location(None, Some(OsStr::new(r"rel\y.ini")), dll),
-            None
-        );
-    }
-
-    #[test]
     fn plan_refuses_a_code_dir_in_the_game_folder() {
         let dll = Path::new(r"C:\tool\bin");
         let game = Path::new(r"C:\g\game");
@@ -1108,7 +1034,7 @@ mod tests {
         };
         let mut w = Watch::new(before);
         assert_eq!(w.step(Some(b"STALE\r\n"), None), vec![]);
-        // 返す側のdllが開くときに前の回のものを消した: 終わりではない。
+        // 返す側のDLLはネットワークを開くときに前回の`my_code.txt`を消す。これは終わりではない。
         assert_eq!(w.step(None, None), vec![]);
         assert_eq!(
             w.step(Some("\u{FEFF}AAAA\r\n".as_bytes()), None),
@@ -1482,7 +1408,7 @@ mod tests {
         };
         let mut r = Relay::new(plan, Before::read(&d), Lang::Ja);
         let mut h = Fake::new();
-        // ウィンドウに出した（shown）コードが消えたときだけ終わりと見る。起動前の残り（STALE）は使わない。
+        // 終わりとみなすのはウィンドウに出したコード（shown）が消えたときだけなので起動した後に現れたコードを使う。
         std::fs::write(d.join(MY_CODE_FILE), "FRESH\r\n").unwrap();
         assert_eq!(
             r.tick(&mut h, &[]),
@@ -1849,7 +1775,7 @@ mod tests {
         let d = temp_dir("brief_hint");
         let logs = d.join(LOGS_DIR);
         std::fs::create_dir_all(&logs).unwrap();
-        // ウィンドウとパッドの頼まれた行が先に並んだ後に印が来る形（印は2行目とは限らない）。
+        // ほかのスレッドが頼んだ行（ウィンドウとパッド）が先に並び、簡潔なログの印が2行目より後に来る形。
         let queued = "ウィンドウ: 設置\npad: 設置\n".repeat(30);
         let brief = |tail: &str| format!("{queued}{BRIEF_MARK}（本ログだけ）\n{tail}");
         let logs_by_pid: Vec<(u32, String)> = vec![
@@ -1933,7 +1859,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&d);
     }
 
-    // ---------------- 対戦の形の選択 ----------------
+    // ---------------- 同期方式の選択 ----------------
 
     const PID: u32 = 777;
 
@@ -2056,7 +1982,7 @@ mod tests {
             "rollback",
             "d",
             "10",
-            // autoはウィンドウでは受けない（マッチの中の数字キーだけ）。
+            // autoはウィンドウでは選べない（選べるのはiniとキー）。
             "auto",
             "AUTO",
             "delay 1",
@@ -2153,14 +2079,14 @@ mod tests {
     }
 
     #[test]
-    fn the_intro_names_the_ini_shape_and_a_rollback_pick_on_a_delay_ini_is_refused_in_words() {
+    fn the_intro_names_the_ini_shape_and_either_ini_can_pick_the_other_netcode() {
         let d = temp_dir("pick_intro");
         let r = mode_relay(&d, "enable = 1\n");
         let intro = r.intro();
         let line = intro.lines().last().unwrap();
         assert_eq!(
             line,
-            "HiganRTool: 同期方式: rollback・ディレイ 1 フレーム。変えるなら、相手のコードを貼る前に0〜8の数字（rollbackのディレイのフレーム数）かdelayと打ってEnterを押してください（rollbackは2人とも選んだときだけ。ディレイはホストの値を使います）。"
+            "HiganRTool: 同期方式: rollback・ディレイ 1 フレーム。変えるなら、相手のコードを貼る前に0〜8の数字（rollbackのディレイのフレーム数）かdelayと打ってEnterを押してください（2人のどちらかがrollbackならrollbackになります。ディレイはホストの値を使います）。"
         );
         for l in intro.lines() {
             for_people(l);
@@ -2171,21 +2097,20 @@ mod tests {
                 .contains("同期方式: rollback・ディレイ 2 フレーム。")
         );
         let mut r = mode_relay(&d, "enable = 1\nmode = delay\ndelay = 0\n");
-        assert_eq!(
-            r.intro().lines().last().unwrap(),
-            "HiganRTool: 同期方式: delay方式。"
+        let intro = r.intro();
+        let line = intro.lines().last().unwrap();
+        assert!(
+            line.starts_with("HiganRTool: 同期方式: delay方式。変えるなら、"),
+            "{line}"
         );
         let mut h = Fake::new();
         assert_eq!(r.tick(&mut h, &lines(&["2"])), None);
         let said = &h.said[0];
         assert!(
-            said.contains("rollbackにはなりません")
-                && said.contains("delay方式で接続します")
-                && !said.contains("にしました"),
+            said.contains("rollback・ディレイ 2 フレームにしました"),
             "{said}"
         );
         for_people(said);
-        // 選択はそれでもファイルに書く（dllが本ログに残し、理由を状態の行に出す）。
         assert_eq!(
             mode_file(&d),
             Some(mode_pick::FileRead::Mine(mode_pick::Pick::Rollback(2)))

@@ -1,8 +1,10 @@
-//! ローダーの段階ログ（`logs\loader_YYYYMMDD.log`）とパニック・未処理例外の記録。書けなくても起動は続ける。
-//! 個人を特定できる文字は`Scrub`を通して伏せる（ゲームのパスは書かない）。
-//! ツールをゲームのフォルダの中に置いた人のゲームのフォルダには何も作らない。
-//! そのためログのファイルはゲームのフォルダが分かって「外」と判定するまで開かない。
-//! それまでの行はメモリに貯める（`StageLog::decide`）。
+//! ローダーの段階ログ（`logs\loader_YYYYMMDD.log`）。起動の手順を1行ずつ残し、パニックと未処理の例外も書く。書けなくても起動は続ける。
+//!
+//! このツールをゲームのフォルダの中に置いた人のゲームのフォルダには何も作らない。そのためファイルをすぐには開かない。
+//! 1. ゲームのフォルダが分かるまで行をメモリにためる
+//! 2. 分かったら`StageLog::decide`で決める。ログのフォルダがゲームのフォルダの外ならファイルを開いてためた行を書く。中なら何も書かない
+//!
+//! 個人を特定できる文字は`Scrub`で伏せる。ゲームのパスは書かない。
 
 use std::fmt;
 use std::fs::{File, OpenOptions};
@@ -15,8 +17,6 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use higanr_core::lang::Lang;
 use higanr_core::log_days::{is_expired as date_is_expired, parse_date8};
 use higanr_core::log_scrub::Scrub;
-
-use crate::code_relay::is_same_or_inside;
 
 pub use higanr_core::log_days::KEEP_LOG_DAYS;
 
@@ -37,8 +37,8 @@ pub fn log_file_name(t: &LocalStamp) -> String {
     format!("{LOG_PREFIX}{:04}{:02}{:02}.log", t.year, t.month, t.day)
 }
 
-/// `loader_YYYYMMDD.log`でその日が今日から`keep_days`日より前ならtrue。
-/// 名前の形が違うものと今日より先の日付（時計を戻した）は消さない。
+/// 消してよい古い段階ログかどうか。`loader_YYYYMMDD.log`の日付が今日から`keep_days`日より前ならtrue。
+/// 名前の形が違うファイルは消さない。日付が今日より先のものも、時計を戻した場合があるので消さない。
 pub fn is_expired(name: &str, today: &LocalStamp, keep_days: i64) -> bool {
     let Some(date) = name
         .strip_prefix(LOG_PREFIX)
@@ -55,7 +55,7 @@ pub fn is_expired(name: &str, today: &LocalStamp, keep_days: i64) -> bool {
     date_is_expired(today, date, keep_days)
 }
 
-/// `dir`の直下の古い`loader_…log`を消す。（消した数, 消せなかった数）。
+/// `dir`の直下の古い段階ログを消す。戻り値は（消した数, 消せなかった数）。
 pub fn prune(dir: &Path, today: &LocalStamp, keep_days: i64) -> (usize, usize) {
     let Ok(entries) = std::fs::read_dir(dir) else {
         return (0, 0);
@@ -78,60 +78,33 @@ pub fn prune(dir: &Path, today: &LocalStamp, keep_days: i64) -> (usize, usize) {
     (removed, failed)
 }
 
-/// ログのファイルを開く前に貯める行数の上限。起動の手順の行は数十行なのでこれを超えるのは異常。超えた分は捨てる。
+/// ファイルを開く前にためる行の上限。起動の手順は数十行なのでこれを超えるのは異常。超えた分は捨てて数だけ残す。
 const MAX_PENDING: usize = 400;
 
-/// 開く前に貯めた1行。区切りの行は時刻も伏せ字も付けずに書く。
+/// ファイルを開く前にためた1行。`Header`は起動の区切りの行で、時刻も伏せ字も付けずに書く。
 enum Pending {
     Header(String),
     Line(LocalStamp, String),
 }
 
 enum State {
-    /// ゲームのフォルダが分かるまで。ファイルもフォルダも作らない。
+    /// ゲームのフォルダが分かるのを待っている。ファイルもフォルダも作らない。`dropped`は上限を超えて捨てた行の数。
     Waiting {
         lines: Vec<Pending>,
         dropped: usize,
     },
     Writing(File),
-    /// 書かない（ゲームのフォルダの中、または開けなかった）。
+    /// 書かない。値は理由（ゲームのフォルダの中か、開けなかった）。
     Silent(Decision),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Decision {
     Opened,
-    /// ログのフォルダがゲームのフォルダの中なので、ファイルを作らない。
+    /// ログのフォルダがゲームのフォルダの中なのでファイルを作らない。
     InGameFolder,
-    /// フォルダを作れない・ファイルを開けない。
+    /// フォルダを作れないかファイルを開けない。
     OpenFailed,
-}
-
-/// ツールのフォルダ`tool_dir`がゲームのフォルダ`game_dir`と同じかその下かどうか。ログのフォルダ（`tool_dir\logs`）の判定に使う。
-/// `..`や別名のパス（ジャンクション・8.3）を解いた形でも比べる。
-/// どれか1つでも「中」なら中とする（ゲームのフォルダに書く誤りより書かない誤りを選ぶ）。
-pub fn is_inside_game(tool_dir: &Path, game_dir: &Path) -> bool {
-    is_same_or_inside(tool_dir, game_dir)
-        || is_same_or_inside(&resolved(tool_dir), &resolved(game_dir))
-}
-
-/// 存在する所までを`canonicalize`で解く。無い部分はそのまま足す。`\\?\`の接頭辞は外す（外さないと素のパスと比べられない）。
-fn resolved(p: &Path) -> PathBuf {
-    if let Ok(c) = std::fs::canonicalize(p) {
-        return strip_verbatim(c);
-    }
-    match (p.parent(), p.file_name()) {
-        (Some(parent), Some(name)) if !parent.as_os_str().is_empty() => resolved(parent).join(name),
-        _ => p.to_path_buf(),
-    }
-}
-
-fn strip_verbatim(p: PathBuf) -> PathBuf {
-    let s = p.to_string_lossy();
-    match s.strip_prefix(r"\\?\") {
-        Some(rest) if !rest.starts_with("UNC\\") => PathBuf::from(rest),
-        _ => p,
-    }
 }
 
 fn stamp_text(t: &LocalStamp) -> String {
@@ -141,7 +114,7 @@ fn stamp_text(t: &LocalStamp) -> String {
     )
 }
 
-/// 1行ずつ追記してそのたびにOSへ渡す。開けなかったときは何もしない。
+/// 段階ログ。1行ごとにOSへ渡すので直後にプロセスが落ちても行が残る。ファイルを開けなかったときは何もしない。
 pub struct StageLog {
     dir: PathBuf,
     state: State,
@@ -150,7 +123,7 @@ pub struct StageLog {
 }
 
 impl StageLog {
-    /// ファイルにもフォルダにも触らない。`decide`までの行はメモリに貯める。
+    /// まだファイルにもフォルダにも触らない。`decide`を呼ぶまでの行はメモリにためる。
     pub fn new(dir: &Path, clock: fn() -> LocalStamp, scrub: Scrub) -> StageLog {
         StageLog {
             dir: dir.to_path_buf(),
@@ -163,8 +136,8 @@ impl StageLog {
         }
     }
 
-    /// ログのフォルダがゲームのフォルダの中でなければフォルダとファイルを作って貯めた行を書く。中なら以後も何も書かない。
-    /// 決定後に呼んでも結果は変わらない。
+    /// ログを書くかどうかを決める。`inside_game_folder`はログのフォルダがゲームのフォルダの中かどうか。
+    /// 外ならフォルダとファイルを作ってためた行を書く。中なら以後も何も書かない。決めた後に呼んでも結果は変わらない。
     pub fn decide(&mut self, inside_game_folder: bool) -> Decision {
         if !self.is_waiting() {
             return self.decision();
@@ -217,17 +190,17 @@ impl StageLog {
         matches!(self.state, State::Writing(_))
     }
 
-    /// まだゲームのフォルダが分からず行を貯めている間。
+    /// ゲームのフォルダが分かるのを待っていて行をためている間かどうか。
     pub fn is_waiting(&self) -> bool {
         matches!(self.state, State::Waiting { .. })
     }
 
-    /// 以降の行で`path`で始まる文字列を`label`に替える。貯めた行にも効く（書き出すときに替える）。
+    /// これより後の行で`path`で始まる文字列を`label`に置き換える。ためた行も書き出すときに置き換わる。
     pub fn hide_dir(&mut self, path: &str, label: &str) {
         self.scrub = std::mem::take(&mut self.scrub).dir(path, label);
     }
 
-    /// 未処理例外のフィルターへ渡す、同じファイルを指す別のハンドル。
+    /// 同じファイルを指す別のハンドル。未処理の例外のフィルターが書くのに使う。開いていなければ`None`。
     pub fn clone_file(&self) -> Option<File> {
         match &self.state {
             State::Writing(f) => f.try_clone().ok(),
@@ -235,7 +208,7 @@ impl StageLog {
         }
     }
 
-    /// 起動の区切り。同じ日の起動は同じファイルに続くのでどこからが今回かを見分ける。
+    /// 起動の区切りの行を書く。同じ日の起動は同じファイルに続くのでどこからが今回かを見分けるため。
     pub fn begin_run(&mut self, pid: u32) {
         let t = (self.clock)();
         let head = format!(
@@ -288,7 +261,7 @@ pub fn install(log: StageLog) {
     *LOG.lock().unwrap_or_else(|e| e.into_inner()) = Some(log);
 }
 
-/// ログが入っていれば1行書く（開く前なら貯める。ゲームのフォルダの中なら捨てる）。
+/// 1行書く。ファイルを開く前ならためる。`install`の前とゲームのフォルダの中のときは捨てる。
 pub fn stage(text: &str) {
     if let Some(l) = LOG.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
         l.line(text);
@@ -301,7 +274,7 @@ pub fn hide_dir(path: &str, label: &str) {
     }
 }
 
-/// ゲームのフォルダが分かるのを待っているか。
+/// ゲームのフォルダが分かるのを待っているかどうか。
 pub fn is_waiting() -> bool {
     LOG.lock()
         .unwrap_or_else(|e| e.into_inner())
@@ -309,7 +282,7 @@ pub fn is_waiting() -> bool {
         .is_some_and(StageLog::is_waiting)
 }
 
-/// `StageLog::decide`。ログが入っていなければ開けなかった扱い。
+/// `StageLog::decide`を呼ぶ。`install`の前なら`OpenFailed`。
 pub fn decide(inside_game_folder: bool) -> Decision {
     LOG.lock()
         .unwrap_or_else(|e| e.into_inner())
@@ -325,7 +298,7 @@ pub fn clone_file() -> Option<File> {
         .and_then(StageLog::clone_file)
 }
 
-/// パニックのフックから書く用。ロックが取れなければ（書き込み中のスレッドがパニックした）諦める。
+/// パニックのフックから1行書く。ログのロックを取れなければあきらめる。書いている途中のスレッドがパニックした場合は待っても取れないため。
 fn stage_try(text: &str) {
     if let Ok(mut g) = LOG.try_lock()
         && let Some(l) = g.as_mut()
@@ -361,9 +334,8 @@ pub fn panic_text(thread: &str, message: &str, location: Option<(&str, u32, u32)
 
 type Hook = Box<dyn Fn(&PanicHookInfo<'_>) + Sync + Send + 'static>;
 
-/// パニックの文と場所を`sink`に渡し、元のフック（`default`）を呼ぶ。
-/// 主スレッドのパニックならその後`hold`を呼ぶ（ウィンドウが消える前に読めるようにする）。
-/// 他のスレッドは呼び元が続くので待たない。
+/// パニックのフックを作る。パニックの文と場所を`sink`に渡し、元のフック（`default`）を呼ぶ。
+/// メインスレッドのパニックならその後で`hold`を呼んで待つ。ウィンドウが消える前に読めるようにするため。ほかのスレッドのパニックでは呼び出し元が動き続けるので待たない。
 pub fn panic_hook(default: Hook, sink: fn(&str), hold: fn()) -> Hook {
     Box::new(move |info| {
         let payload = info.payload();
@@ -383,7 +355,7 @@ pub fn panic_hook(default: Hook, sink: fn(&str), hold: fn()) -> Hook {
     })
 }
 
-/// 本番用: ログへ書き、主スレッドなら`hold`で待つ。
+/// パニックのフックを登録する。文は段階ログに書き、メインスレッドなら`hold`で待つ。
 pub fn install_panic_hook(hold: fn()) {
     let default = std::panic::take_hook();
     std::panic::set_hook(panic_hook(default, stage_try, hold));
@@ -391,7 +363,7 @@ pub fn install_panic_hook(hold: fn()) {
 
 // ---- 未処理例外 ----
 
-/// 例外のフィルターの中で使う固定長の書き込み先（確保しない）。入りきらない分は捨てる。
+/// 固定長の書き込み先。例外のフィルターの中でメモリを確保しないために使う。入りきらない分は捨てる。
 pub struct StackBuf<const N: usize> {
     buf: [u8; N],
     len: usize,
@@ -418,7 +390,7 @@ impl<const N: usize> Default for StackBuf<N> {
 
 impl<const N: usize> fmt::Write for StackBuf<N> {
     fn write_str(&mut self, s: &str) -> fmt::Result {
-        // 文字の途中で切らない（日本語の文が壊れたログにならないように）。
+        // 文字の途中で切らない。切るとログの日本語の文が壊れる。
         let mut n = s.len().min(N - self.len);
         while !s.is_char_boundary(n) {
             n -= 1;
@@ -432,10 +404,9 @@ impl<const N: usize> fmt::Write for StackBuf<N> {
 pub struct ExceptionFacts<'a> {
     pub code: u32,
     pub address: usize,
-    /// アドレスが入っているモジュールのファイル名（フォルダを含まない。ASCII）。
-    pub module: &'a [u8],
-    pub rva: u32,
-    /// アクセス違反のときの（種類0読み / 1書き / 8実行, 触ったアドレス）。
+    /// 例外の場所を含むモジュールのファイル名とそこからのRVA。分からなければ`None`。
+    pub module: Option<(&'a str, u32)>,
+    /// アクセス違反のときの（種類, 触ったアドレス）。種類は 0 = 読み、1 = 書き、8 = 実行。
     pub access: Option<(usize, usize)>,
 }
 
@@ -443,7 +414,7 @@ fn exception_name(code: u32) -> &'static str {
     higanr_core::exception_names::name(code).unwrap_or("")
 }
 
-/// 例外の1行。確保しない（`fmt::Write`の先が固定長のときだけ使う）。
+/// 未処理の例外の1行を書く。`out`が固定長（`StackBuf`）ならメモリを確保しない。
 pub fn format_exception(out: &mut impl fmt::Write, f: &ExceptionFacts<'_>) -> fmt::Result {
     write!(
         out,
@@ -452,13 +423,9 @@ pub fn format_exception(out: &mut impl fmt::Write, f: &ExceptionFacts<'_>) -> fm
         exception_name(f.code),
         f.address
     )?;
-    if f.module.is_empty() {
-        out.write_str("(モジュール不明)")?;
-    } else {
-        for &b in f.module {
-            out.write_char(if b.is_ascii_graphic() { b as char } else { '?' })?;
-        }
-        write!(out, "+0x{:X}", f.rva)?;
+    match f.module {
+        Some((name, rva)) => write!(out, "{name}+0x{rva:X}")?,
+        None => out.write_str("(モジュール不明)")?,
     }
     if let Some((kind, at)) = f.access {
         let kind = match kind {
@@ -475,6 +442,7 @@ pub fn format_exception(out: &mut impl fmt::Write, f: &ExceptionFacts<'_>) -> fm
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_dir::temp_dir;
     use std::sync::atomic::AtomicU32;
 
     fn stamp(y: u16, m: u16, d: u16) -> LocalStamp {
@@ -491,16 +459,6 @@ mod tests {
 
     fn fixed_clock() -> LocalStamp {
         stamp(2026, 10, 14)
-    }
-
-    fn temp_dir(tag: &str) -> std::path::PathBuf {
-        let d = std::env::temp_dir().join(format!(
-            "HiganRTool_loader_crash_log_{tag}_{}",
-            std::process::id()
-        ));
-        let _ = std::fs::remove_dir_all(&d);
-        std::fs::create_dir_all(&d).unwrap();
-        d
     }
 
     /// ログのフォルダがゲームのフォルダの外と分かった後の状態にして返す。
@@ -697,7 +655,7 @@ mod tests {
             log.begin_run(9);
             log.line(&format!("ゲーム {secret}"));
             log.hide_dir(&format!(r"X:\Secret\{}", rel.replace('/', "_")), "<ゲーム>");
-            let inside = is_inside_game(&tool, &game);
+            let inside = crate::paths::tool_is_in_game(&tool, &game);
             assert_eq!(inside, !outside, "{rel}");
             let expect = if outside {
                 Decision::Opened
@@ -754,27 +712,6 @@ mod tests {
         assert!(!text.contains(&format!("行 {MAX_PENDING}\r\n")), "{text}");
         assert!(text.contains("7 行捨てた"), "{text}");
         let _ = std::fs::remove_dir_all(&d);
-    }
-
-    #[test]
-    fn a_path_that_climbs_back_into_the_game_folder_is_inside() {
-        let root = temp_dir("climb");
-        let game = root.join("game");
-        let sub = game.join("sub");
-        std::fs::create_dir_all(&sub).unwrap();
-        std::fs::create_dir_all(root.join("other")).unwrap();
-        let tricky = root.join("other").join("..").join("game").join("sub");
-        assert!(is_inside_game(&tricky, &game));
-        let upper = PathBuf::from(sub.to_string_lossy().to_uppercase());
-        assert!(is_inside_game(&upper, &game));
-        assert!(!is_inside_game(&root.join("other"), &game));
-        assert!(!is_inside_game(&root.join("game2").join("x"), &game));
-        // ゲームのフォルダが無い（まだ存在しない）ときも綴りが中なら中。
-        assert!(is_inside_game(
-            &root.join("nogame").join("logs"),
-            &root.join("nogame")
-        ));
-        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
@@ -874,8 +811,7 @@ mod tests {
             &ExceptionFacts {
                 code: 0xC000_0005,
                 address: 0x0040_1234,
-                module: b"HiganRTool.exe",
-                rva: 0x1234,
+                module: Some(("HiganRTool.exe", 0x1234)),
                 access: Some((1, 0)),
             },
         )
@@ -890,8 +826,7 @@ mod tests {
             &ExceptionFacts {
                 code: 0xE06D_7363,
                 address: 0x7700_0000,
-                module: b"",
-                rva: 0,
+                module: None,
                 access: None,
             },
         )

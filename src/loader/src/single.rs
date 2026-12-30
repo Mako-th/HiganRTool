@@ -1,9 +1,12 @@
-//! 花映塚が動いている間はもう1つ起動しない。
-//! 起動の前に花映塚の二重起動の印（`GAME_MUTEX`。素の起動・vpatch・普段のHiganRToolの起動が作る）があれば断る。
-//! 台本などの開発用の起動は印を名前なしにする（`launch::ISOLATED_INSTANCE`）のでプロセスの一覧から同じパスのth09.exeも探す。別のフォルダのコピーは印が無ければ断らない。
-//! 2つのローダーがほぼ同時に走ると互いのth09.exeがまだ一覧に無い瞬間がある。
-//! そのため確認から起動の終わりまでを、ゲームのパスから決まる名前のミューテックスで1つずつにする（取れなかったときも断る）。
-//! 一覧もミューテックスも取れなければ断らずに起動する（起動できなくなるより多重起動の方がまし）。unsafeは無い（Win32は`Host`トレイト越し）。
+//! 花映塚がもう動いていたら起動を断る（多重起動の確認）。
+//! 1. ゲームのパスから決まる名前のミューテックスを取る。取られていれば別のローダーが同じゲームを起動している途中なので断る
+//! 2. 花映塚の二重起動防止のミューテックス（`GAME_MUTEX`）があれば断る。素の起動・ほかの起動ツール・普段のHiganRToolで起動した花映塚はこれで分かる
+//! 3. プロセスの一覧に同じパスのth09.exeがあれば断る。台本などの開発用の起動は2のミューテックスを名前なしにする（`launch::ISOLATED_INSTANCE`）ので2では見つからない
+//!
+//! 1のミューテックスは起動が終わるまで持つ（`enter`から`leave`まで）。2つのローダーがほぼ同時に走ると互いのth09.exeがまだ一覧にない瞬間があるため。
+//! 別のフォルダのコピーは2のミューテックスがなければ断らない。
+//! 1と3はOSのエラーで調べられなければ飛ばして起動する。起動できなくなるより多重起動の方がまし。
+//! Win32の呼び出しは`Host`の先（本物は`real::RealSingle`）にある。
 
 use std::path::Path;
 
@@ -15,6 +18,7 @@ pub type ErrorCode = u32;
 /// ミューテックスの取得の結果。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Lock {
+    /// 取れた。値は`unlock`に渡す。
     Held(usize),
     /// 別のローダーが持っている。
     Busy,
@@ -22,7 +26,7 @@ pub enum Lock {
 }
 
 pub trait Host {
-    /// 待たずに取る。前の所有者が持ったまま終わっていた場合も取れたこととする。
+    /// 待たずに取る。前の所有者が放さずに終わっていた場合も取れたとみなす。
     fn lock(&mut self, name: &str) -> Lock;
     fn unlock(&mut self, token: usize);
     /// 全プロセスの (pid, 実行ファイル名)。
@@ -39,7 +43,7 @@ pub enum Refusal {
     Running(u32),
     /// 別のローダーが同じパスのth09.exeを起動している途中。
     Starting,
-    /// 花映塚（か永夜抄）の二重起動の印がある。
+    /// 花映塚か永夜抄の二重起動防止のミューテックスがある。
     Marker,
 }
 
@@ -52,20 +56,21 @@ pub const ALREADY_RUNNING: Tx = Tx {
     en: "Touhou 9 is already running.",
 };
 
-/// 確認する起動かどうか。`--second`と台本の起動（`--script`）は開発用で、同じ花映塚を続けて起動するので確認しない。
+/// 多重起動を確認するかどうか。`--second`と台本の起動（`--script`）は開発用で同じ花映塚を続けて起動するので確認しない。
 pub fn is_checked(second: bool, script: Option<&Path>) -> bool {
     !second && script.is_none()
 }
 
-/// 起動する花映塚の二重起動の印を名前なしにする（使っている人の花映塚と独立させる）起動かどうか。
-/// 開発用の起動（`--second`・`--script`・`--background`）だけがそうなる。
-/// 普段の起動は印の名前を残す（thpracがこの名前で花映塚を見つけ、素の花映塚の二重起動も止まる）。
+/// 花映塚の二重起動防止のミューテックスを名前なしにして、使っている人の花映塚と独立させるかどうか。
+/// trueになるのは開発用の起動（`--second`・`--script`・`--background`）だけ。
+/// 普段の起動では名前を残す。thpracはこの名前で花映塚を見つける。素の花映塚の二重起動もこの名前で止まる。
 pub fn is_isolated(second: bool, script: Option<&Path>, background: bool) -> bool {
     !is_checked(second, script) || background
 }
 
-/// `game`は絶対パス。`log`は段階ログへ書く関数。
-/// `check_marker`は花映塚の二重起動の印を見るかどうか（印を名前なしにする開発用の起動は使っている人の花映塚の印で断らないよう見ない）。
+/// 多重起動を確認する。動いていなければミューテックスを持ったまま返すので起動が終わったら`leave`に渡す。
+/// `game`: 起動する花映塚の絶対パス / `log`: ローダーのログに1行書く関数
+/// `check_marker`: 花映塚の二重起動防止のミューテックスも調べるかどうか。独立させる開発用の起動ではfalse。使っている人の花映塚があっても起動できるようにするため
 pub fn enter<H: Host>(
     h: &mut H,
     game: &Path,
@@ -73,7 +78,7 @@ pub fn enter<H: Host>(
     check_marker: bool,
     log: &dyn Fn(&str),
 ) -> Result<Held, Refusal> {
-    // 短い名前（8.3）や大文字・小文字を、実際のファイルの綴りにそろえる。ファイルが無ければ渡されたまま。
+    // 短い名前（8.3形式）と大文字小文字を実際のファイルの綴りにそろえる。ファイルがなければ渡されたまま使う。
     let real = std::fs::canonicalize(game).unwrap_or_else(|_| game.to_path_buf());
     let target = real.to_string_lossy();
 
@@ -128,7 +133,7 @@ pub fn enter<H: Host>(
     Ok(Held(held))
 }
 
-/// 起動が終わったら（成功も失敗も）呼ぶ。起動したth09.exeはもう一覧に載っているので、次のローダーには見える。
+/// 起動が終わったら成功でも失敗でも呼ぶ。起動できたth09.exeはもう一覧に載っているので次のローダーから見える。
 pub fn leave<H: Host>(h: &mut H, held: Held) {
     if let Some(t) = held.0 {
         h.unlock(t);

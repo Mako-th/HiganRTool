@@ -1,8 +1,11 @@
-//! 観戦を断る配布側: 2人のどちらかが観戦を許可していないルームマッチのホストが、観戦用のルーム（`RoomName::spectate_of`）に役hostで入る。
-//! `offer`の代わりに`refuse`を送り、ルームの期限まで残る。入ってくる観戦者はサーバーが4403で閉じるので、観戦者にはすぐ断りの文が出る。
-//! 入り直しの判断は配布側と同じ`Caster`（4408の後すぐ入り直して、また断る）。
-//! 監視のスレッド（`net_code_game::GameWatcher`）が接続したときに`spawn`し、接続の後のポーリングを終えるときに手放す（`Drop`で止めて待つ）。
-//! ゲームのスレッドは何も呼ばない。ルーム名は本ログに書かない。
+//! 観戦を断る側。対戦する2人のどちらかが観戦を許可していないルームマッチで対戦のホストが観戦者に断りを返す。
+//! 返さないと観戦者は断られたことが分からないまま待ち続ける。
+//! 1. 観戦用のルーム（`RoomName::spectate_of`）に`host`の役で入る
+//! 2. 観戦用のコードを登録する代わりに`refuse`を送り、ルームの期限まで残る。来た観戦者はサーバーが4403で閉じる
+//! 3. ルームの期限が切れたら（4408）すぐ入り直してまた断る。入り直す時刻は配信側と同じ`Caster`が決める
+//!
+//! 監視のスレッド（`net_code_game::GameWatcher`）が接続したときに`spawn`し、接続の後のポーリングを終えるときに`Refuser`を手放す。
+//! ゲームのスレッドでは呼ばない。ルーム名は本ログに書かない。
 #![forbid(unsafe_code)]
 
 use std::panic::{AssertUnwindSafe, catch_unwind};
@@ -16,22 +19,22 @@ use higanr_core::spectate_room::{Caster, CasterAction};
 
 use crate::net_room::{RoomConn, RoomOptions, SubmitRefused};
 
-/// ポーリングの間隔（ms）。配布側（`spectate_offer`）と同じ50 ms。
+/// ポーリングの間隔。配信側（`spectate_offer`）と同じ。
 const POLL: Duration = Duration::from_millis(50);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct RefuseCounts {
-    /// 役hostで入った回数。
+    /// `host`の役で入った回数。
     pub entered: u32,
     /// `refuse`を送れた回数。
     pub refused: u32,
-    /// 役guestを受けた（観戦者が先にいた）ので閉じた回数。
+    /// 役が`guest`だったので閉じた回数。自分の前の接続が残っていたか、より新しいチケットの人が`host`になっている。
     pub wrong_role: u32,
     /// ルームの手順の失敗（ルームの期限4408を含む）。
     pub failed: u32,
-    /// より新しいチケットの配布側に席を渡した回数。
+    /// より新しいチケットの人に`host`の役を取られた回数。
     pub evicted: u32,
-    /// サーバーがチケットを受けなかった（以後は入らない）。
+    /// サーバーがチケットを受け付けなかった回数。1回でもあればもう入らない。
     pub bad_ticket: u32,
     pub connect_errors: u32,
     pub panicked: u32,
@@ -90,17 +93,17 @@ impl Shared {
     }
 }
 
-/// 観戦用のルーム1つ分の処理。`step`は時刻を引数で渡す形（検査は時計を進めて直接呼ぶ）。
+/// 観戦用のルーム1つ分の処理。検査が時計を進めて直接呼べるように`step`は時刻を引数で受ける。
 pub(crate) struct Runner {
     room: RoomOptions,
-    /// 観戦用のルームの名（元のルーム名のハッシュ。`Debug`に出さない）。
+    /// 観戦用のルームの名前（元のルーム名のハッシュ）。ログにも`Debug`にも出さない。
     name: RoomName,
-    /// hostの席を取るチケット（ログに出さない）。
+    /// `host`の役で入るためのチケット。ログに出さない。
     ticket: SeatTicket,
     caster: Caster,
     conn: Option<RoomConn>,
     shared: Arc<Shared>,
-    /// 席を譲った・チケットを拒否されたことを本ログに書いた（1回だけ）。
+    /// 役を取られたことかチケットを断られたことを本ログに書いたかどうか。合わせて1回だけ書く。
     told: bool,
 }
 
@@ -129,8 +132,8 @@ impl Runner {
             }
         }
         self.drain(now_ms);
-        // `refuse`の送信が失敗すると、その失敗のイベントは次の`poll`で返る。
-        // 捨てる前に1回読まないと`Caster`が入室済みのままになり、二度と入り直さない。
+        // `refuse`の送信が失敗するとその失敗のイベントは次の`poll`で返る。
+        // 接続を捨てる前に読まないと`Caster`がルームにいる状態のままになり、二度と入り直さない。
         if self.conn.as_ref().is_some_and(RoomConn::is_finished) {
             self.drain(now_ms);
             self.conn = None;
@@ -152,7 +155,7 @@ impl Runner {
 
     fn on_event(&mut self, e: Event, now_ms: u64) {
         match e {
-            // `Caster`の「offerせよ」をここでは「断れ」と読む。
+            // `Caster`は配信側と共通なので「観戦用のコードを登録せよ」（`MakeOffer`）を返す。ここでは代わりに断りを送る。
             Event::Joined { role, .. } => match self.caster.on_joined(now_ms, role) {
                 Some(CasterAction::MakeOffer) => {
                     bump(&self.shared.entered);
@@ -161,7 +164,7 @@ impl Runner {
                     };
                     match conn.refuse() {
                         Ok(()) => bump(&self.shared.refused),
-                        // 送れなかった失敗は`step`の末尾の`drain`で届き、そこで入り直しの待ちに入る。
+                        // 失敗のイベントは`step`の最後の`drain`で届く。次に入り直す時刻はそこで決まる。
                         Err(SubmitRefused::NotSent) => {}
                         Err(SubmitRefused::Core(_)) => {
                             self.caster
@@ -176,7 +179,7 @@ impl Runner {
                 }
                 _ => {}
             },
-            // 断った後は来ない筋（サーバーは観戦を断ったルームのホストにコードを渡さない）。来たら閉じて入り直す。
+            // 断った後は来ないはず（サーバーは観戦を断ったルームのホストに観戦者のコードを渡さない）。来たら閉じて入り直す。
             Event::Matched { .. } | Event::PeerCode(_) | Event::Done | Event::Held => {
                 self.caster.on_done(now_ms);
                 self.conn = None;
@@ -211,14 +214,14 @@ impl Runner {
     }
 }
 
-/// 動いている断りのスレッド。手放すと止めて待つ（最大でポーリング1回分。ルームの接続は閉じ始めるだけで待たない）。
+/// 観戦を断るスレッドのハンドル。手放すと止めて終わるのを待つ（最長でポーリング1回分）。ルームの接続は閉じ始めるだけで待たない。
 pub struct Refuser {
     shared: Arc<Shared>,
     thread: Option<JoinHandle<()>>,
 }
 
 impl Refuser {
-    /// 止めて待ち、最後のカウントを返す。
+    /// 止めて終わるのを待ち、最後の数を返す。
     pub fn finish(mut self) -> RefuseCounts {
         self.halt();
         self.shared.counts()
@@ -238,8 +241,9 @@ impl Drop for Refuser {
     }
 }
 
-/// 断りのスレッドを作る（監視のスレッドが呼ぶ）。`room`は元のルーム名（観戦用のルームの名はここで導く。サーバーへは送らない）。
-/// `ticket`はその対戦の成立で受け取った席のチケット。
+/// 観戦を断るスレッドを作る。監視のスレッドで呼ぶ。
+/// `room`: 元のルーム名。観戦用のルームの名前を作るだけでサーバーへは送らない
+/// `ticket`: その対戦が成立したときに受け取ったチケット
 pub fn spawn(opts: RoomOptions, room: &RoomName, ticket: SeatTicket) -> Result<Refuser, String> {
     let shared = Arc::new(Shared::default());
     let mut runner = Runner::new(opts, *room, ticket, Arc::clone(&shared));
@@ -248,7 +252,7 @@ pub fn spawn(opts: RoomOptions, room: &RoomName, ticket: SeatTicket) -> Result<R
         .name("higanr-refuse".into())
         .spawn(move || {
             let t0 = Instant::now();
-            // パニックは捕捉して外へ出さない（スレッドの入口）。捕捉したら断りだけを止める。
+            // スレッドの入口なのでパニックを外へ出さない。捕捉したら断る処理だけをやめる。対戦は続く。
             let r = catch_unwind(AssertUnwindSafe(|| {
                 while !sh.stop.load(Ordering::Acquire) {
                     let now = u64::try_from(t0.elapsed().as_millis()).unwrap_or(u64::MAX);

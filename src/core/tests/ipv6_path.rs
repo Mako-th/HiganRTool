@@ -1,11 +1,12 @@
-//! IPv6の経路の組み上がりの検査。公開の入口（`Link`）だけを使う。
+//! IPv4とIPv6の候補を持つ2つの`Link`を接続し、IPv6の経路が使えることを見る。公開のAPIだけを使う。
 //!
-//! 2つの`Link`を偽のネットワーク（1 msごとに進む固定の模型）で接続する。
-//! 各`Link`はIPv4のソケットとIPv6のソケットを1つずつ持つ。
-//! 宛先のアドレスファミリと同じファミリのソケットから出て、相手の同じファミリのソケットへ着く。
-//! ファミリごとに「生きている / 全部捨てる」を切り替えられる。
-//! IPv6の送り元はOSが返す形をまねてflowinfoとscope_idを付けて渡す。
-//! `SocketAddr`の`==`はそれらも比べるので、アドレスとポートだけで比べるガードが崩れると接続できない。
+//! 偽のネットワーク（1 msごとに進む）:
+//! - 各`Link`はIPv4とIPv6のソケットを1つずつ持つ
+//! - パケットは宛先と同じアドレスファミリのソケットから出て、相手の同じファミリのソケットに届く
+//! - ファミリごとに全部届けるか全部捨てるかを選べる
+//! - IPv6の送信元にはOSが返す形をまねてflowinfoとscope_idを付ける
+//!
+//! `SocketAddr`の`==`はflowinfoとscope_idも比べるのでアドレスとポートだけで比べるガードが壊れると接続できなくなる。
 //! アドレスは文書用の範囲（203.0.113.0/24）と2400:cb00:: の架空のIPv6。
 
 use std::net::{IpAddr, Ipv6Addr, SocketAddr, SocketAddrV6};
@@ -36,7 +37,7 @@ fn b_v6() -> SocketAddr {
     sa("[2400:cb00::b]:42002")
 }
 
-/// OSが返す形をまねたIPv6の送り元（flowinfo・scope_idが0でない）。
+/// OSが返すIPv6の送信元の形にする（flowinfoとscope_idを0でない値にする）。IPv4はそのまま返す。
 fn os_v6(a: SocketAddr) -> SocketAddr {
     match a {
         SocketAddr::V6(v6) => SocketAddr::V6(SocketAddrV6::new(*v6.ip(), v6.port(), 0x0A_BCDE, 11)),
@@ -105,7 +106,7 @@ fn public_of(nonce: u64) -> [u8; higanr_core::seal::PUBLIC_LEN] {
     higanr_core::seal::Ephemeral::from_seed(&higanr_core::seal::KeySeed([nonce as u8; 32])).public()
 }
 
-/// `role`の相手がnonce `echo`のHELLOへ返す今のセッションのHELLO_ACK。
+/// `role`の相手が返す今のセッションのHELLO_ACK。nonceが`echo`のHELLOへの返答。
 fn ack(echo: u64, role: u64) -> Message {
     Message::HelloAck {
         echo_nonce: echo,
@@ -130,7 +131,7 @@ fn fam(a: SocketAddr) -> usize {
     usize::from(a.is_ipv6())
 }
 
-/// 2つの`Link`と偽のネットワーク。Aの相手の候補は`[B の IPv4, B の IPv6]`、Bは逆。
+/// 2つの`Link`と偽のネットワーク。どちらも相手のIPv4とIPv6のアドレスを候補に持つ。
 struct Net {
     a: Link,
     b: Link,
@@ -374,7 +375,7 @@ fn an_unlisted_ipv6_source_is_learned_from_a_current_ack_and_a_mapped_one_is_nev
     );
     q.0.clear();
 
-    // BのHELLOはコードの候補から届いているので学んだ送り元の返答では経路を決めず、候補の返答で決める。
+    // BのHELLOはコードの候補から届いている。学んだ送信元の返答では経路を決めず、候補の返答で決める。
     a.on_datagram(os_v6(moved), &enc(&ack(1, 2)), 5, &mut q);
     assert_eq!(a.recv_counts().learned, 1);
     assert_eq!(a.path(), None);
@@ -385,7 +386,7 @@ fn an_unlisted_ipv6_source_is_learned_from_a_current_ack_and_a_mapped_one_is_nev
         a.path()
     );
 
-    // 相手の便がコードの候補から1通も届いていなければ学んだ送り元の返答で経路を決める。
+    // 相手のパケットがコードの候補から1通も届いていなければ学んだ送信元の返答で経路を決める。
     let mut a = link(&[b_v6()], 1);
     a.poll(1, &mut q);
     q.0.clear();

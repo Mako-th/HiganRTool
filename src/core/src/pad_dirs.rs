@@ -1,24 +1,26 @@
-//! パッドの十字キー（POVハット）を花映塚の方向のビットにする純粋な部分（unsafe無し）。
+//! パッドの十字キー（POVハット）を花映塚の方向の入力に変換する。
+//! 花映塚はパッドのX・Yの軸しか読まない。そのため十字キーをPOVで報告するパッドでは十字キーが効かない。
+//! パッド1台を読むゲームの関数`0x0042B410`の戻り値にPOVから作った方向のビットを足す（`pad_extra.rs`）。
 //!
-//! 花映塚はDirectInputの`DIJOYSTATE2`のlX・lYとwinmmの`JOYINFOEX`のX・Yだけを読む。
-//! そのため十字キーがPOVで報告されるパッドでは方向が立たない。
-//! そこでパッド1台を読む関数`0x0042B410`の戻り値にPOVから作った方向のビットをORする（`pad_extra.rs` / `pad_extra_win.rs`）。
-//! ここが持つのは「POV → ビット」「どの経路で読むか」「iniの設定」「ログの間引き」だけ。Win32にもゲームのメモリにも触らない。
+//! ゲームの読み方は2通りある（`Route`）:
+//! - DirectInput: `DIJOYSTATE2`のlX・lY
+//! - winmm: `JOYINFOEX`のX・Y
+//!
+//! ゲームのメモリとWin32の呼び出しは`pad_extra_win.rs`にある。
 
 #![forbid(unsafe_code)]
 
 use crate::ini;
 
 // ---- 方向のビット ----
-// `0x0042B410`の末尾の組み立て: 上`0x0042B5BF and $0x10`・下`0x0042B5E6 and $0x20`・
-// 左`0x0042B5B0 and $0x40`・右`0x0042B5D1 and $0x80`。
+// `0x0042B410`の戻り値のビット。関数の末尾の`and`で決まる: 上`0x0042B5BF`・下`0x0042B5E6`・左`0x0042B5B0`・右`0x0042B5D1`。
 pub const DIR_UP: u32 = 0x10;
 pub const DIR_DOWN: u32 = 0x20;
 pub const DIR_LEFT: u32 = 0x40;
 pub const DIR_RIGHT: u32 = 0x80;
 pub const DIR_MASK: u32 = DIR_UP | DIR_DOWN | DIR_LEFT | DIR_RIGHT;
 
-/// 角度を8つに分けた区間の方向（0 = 上、1 = 上右、2 = 右、3 = 右下、4 = 下、5 = 下左、6 = 左、7 = 左上。時計回り）。
+/// 45度ごとの方向。0番が上で時計回り。
 const SECTOR_DIRS: [u32; 8] = [
     DIR_UP,
     DIR_UP | DIR_RIGHT,
@@ -30,12 +32,9 @@ const SECTOR_DIRS: [u32; 8] = [
     DIR_LEFT | DIR_UP,
 ];
 
-/// POVの値（100分の1度。北 = 0、時計回り）→ 方向のビット。
-///
-/// - 36000以上は0。中心もここに入る。
-///   DirectInputの中心は`0xFFFFFFFF`でwinmmの`JOY_POVCENTERED`は`0xFFFF`。どちらも65535以上なので範囲外の判定が中心の判定を兼ねる。範囲外の値も0。
-/// - それ以外は45° ずつの8区間（中心が0°・45°・…）に丸める。式は`((値 + 2250) % 36000) / 4500`。
-///   境目の2250は上右の側（切り上げ）。
+/// POVの値（100分の1度。0 = 北、時計回り）を方向のビットに変換する。45度ごとの8方向に丸める。
+/// 境目の値は時計回りで次の方向になる（2250は上右）。
+/// 36000以上は0を返す。十字キーを離しているときの値（DirectInputは`0xFFFFFFFF`、winmmは`0xFFFF`）もここに入る。
 pub fn pov_dirs(pov: u32) -> u32 {
     if pov >= 36_000 {
         return 0;
@@ -43,14 +42,14 @@ pub fn pov_dirs(pov: u32) -> u32 {
     SECTOR_DIRS[(((pov + 2250) % 36_000) / 4500) as usize]
 }
 
-/// 元の戻り値（ボタンと既に立っている方向のビット）に十字キーの方向を足す。上位16ビットも含め元のビットは落とさない。
+/// 元の戻り値に十字キーの方向を足す。元のビットは消さない。`dirs`の方向以外のビットは足さない。
 pub fn merge_dirs(ret: u32, dirs: u32) -> u32 {
     ret | (dirs & DIR_MASK)
 }
 
-/// ゲームが読む経路。
-/// `[0x004B3114]`と`[0x004B3118]`（IDirectInputDevice8へのポインタ。`th09_addr::PAD_DEVICE_SLOTS`）が**両方** 0でなければDirectInput。
-/// そうでなければwinmm（`0x0042B419`〜`0x0042B443`の`test` / `je 0x42b5f3`）。
+/// ゲームがパッドを読む方法。
+/// DirectInputのデバイスへのポインタ2つ（`[0x004B3114]`と`[0x004B3118]`。`th09_addr::PAD_DEVICE_SLOTS`）が両方とも0でなければDirectInput。
+/// 片方でも0ならwinmm（判定は`0x0042B419`〜`0x0042B443`、winmmの処理は`0x0042B5F3`から）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Route {
     DirectInput,
@@ -65,13 +64,12 @@ pub fn route(slots: [u32; 2]) -> Route {
     }
 }
 
-/// 呼び出しのデバイス番号（edx。呼び手は`(機器 != 0)`の0 / 1を渡す）→ 表の添字。範囲外は`None`（読まない）。
+/// ゲームが渡すデバイス番号（edx。0か1）を`PAD_DEVICE_SLOTS`の添字にする。2以上は`None`（読まない）。
 pub fn device_index(dev: u32) -> Option<usize> {
     (dev < 2).then_some(dev as usize)
 }
 
-/// winmmの`joyGetPosEx`に渡すデバイス番号。
-/// ゲームは`edx != 0`の0 / 1を渡す（`0x0042B601 setne %al` → `0x0042B616 push %eax`）。
+/// winmmの`joyGetPosEx`に渡すデバイス番号。ゲームと同じく0以外を1にする（`0x0042B601`〜`0x0042B616`）。
 pub fn winmm_joy_id(dev: u32) -> u32 {
     u32::from(dev != 0)
 }
@@ -79,8 +77,7 @@ pub fn winmm_joy_id(dev: u32) -> u32 {
 // ---- DirectInputの状態（`DIJOYSTATE2`）----
 /// `DIJOYSTATE2`の大きさ。ゲームの`GetDeviceState`の呼び出しが`push $0x110`（`0x0042B4B9`）。
 pub const DIJOYSTATE2_LEN: usize = 0x110;
-/// `rgdwPOV[0]`の位置。lX・lY・lZ・lRx・lRy・lRz（24 B）→ rglSlider[2]（8 B）の次。
-/// ゲームが`rgbButtons`を`+0x30`から読むことと合う。
+/// `rgdwPOV[0]`の位置。軸6つ（24バイト）とスライダー2つ（8バイト）の次。ゲームが`rgbButtons`を`+0x30`から読むこととも合う。
 pub const DIJOYSTATE2_POV0: usize = 0x20;
 
 pub fn dinput_pov0(state: &[u8]) -> Option<u32> {
@@ -89,9 +86,8 @@ pub fn dinput_pov0(state: &[u8]) -> Option<u32> {
 }
 
 // ---- winmmのハットの有無 ----
-/// `JOYCAPS::wCaps`の「POVあり」（`JOYCAPS_HASPOV`。mmsystem.hの定義）。
-/// ハットの無いパッドは`dwPOV`に0（= 北）を返し続けて方向が「上」に張り付く。
-/// そのため「ハットあり」と答えたデバイスだけ`dwPOV`を読む。
+/// `JOYCAPS::wCaps`の「POVあり」のビット（mmsystem.hの`JOYCAPS_HASPOV`）。
+/// ハットのないパッドは`dwPOV`に0（北 = 上）を返し続ける。読むと上に入力し続けるのでこのビットがあるデバイスだけ読む。
 pub const JOYCAPS_HASPOV: u32 = 0x0010;
 
 // ---- ini [pad] ----
@@ -100,11 +96,11 @@ const KEYS: [&str; 1] = ["pov"];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PovMode {
-    /// 設置しない（ゲームの読みのまま）。
+    /// フックを入れない。ゲームの読み方のまま。
     Off,
     /// 既定。winmmの経路ではWindowsが「ハットあり」と答えたデバイスだけ読む。
     Auto,
-    /// winmmの経路でも「ハットあり」の検証をしない（診断用）。
+    /// winmmでもハットの有無を調べずに読む（診断用）。
     Always,
 }
 
@@ -114,15 +110,14 @@ pub struct PadSettings {
 }
 
 impl Default for PadSettings {
-    /// カテゴリもiniも無ければ有効（後からiniで無効にできる）。
+    /// iniに書いていなければ有効。
     fn default() -> Self {
         PadSettings { pov: PovMode::Auto }
     }
 }
 
-/// iniの本文から読む。`[pad]`が無ければ既定（有効）。
-/// 知らないキー・値は断る（綴りの誤りで無効にしたつもりが有効のまま動かないように）。
-/// 値は`0` / `off`（無効）・`1` / `on`（有効）・`always`（検証を外す）。
+/// iniの`[pad]`を読む。`pov`の値は`0` / `off`（無効）、`1` / `on`（有効）、`always`（ハットの有無を調べない）。
+/// 知らないキーと値は断る。綴りを間違えると無効にしたつもりでも有効のまま動くため。
 pub fn settings_from_text(text: &str) -> Result<PadSettings, String> {
     let ini = ini::parse(text).map_err(|e| e.to_string())?;
     if !ini.has_section(SECTION) {
@@ -169,28 +164,18 @@ pub struct Counts {
     pub di: u32,
     /// winmmの経路で読んだ回数。
     pub mm: u32,
-    /// 十字キーが元の戻り値に無い方向を足した回数。
+    /// 十字キーが元の戻り値にない方向を足した回数。
     pub added: u32,
     /// 読もうとして読めなかった回数。
     pub failed: u32,
 }
 
-/// 回数が変わっても出さない間隔（ミリ秒）。1マッチの間に行が増え続けないように。
-pub const LOG_EVERY_MS: u64 = 30_000;
-
-/// いま1行出すかどうか。
-/// 経路が初めて使われたとき・初めて方向を足したとき・初めて読めなかったときはすぐ出す。
-/// その後は足した回数か読めなかった回数が変わったときだけ`LOG_EVERY_MS`ごとに出す。
-/// 呼び出しの回数だけが変わっても出さない。
-pub fn should_log(prev: &Counts, now: &Counts, since_last_ms: u64) -> bool {
-    let first = (prev.di == 0 && now.di > 0)
+/// 今の数をログに出すかどうか。どれかの数が初めて0でなくなったときだけ出す。マッチの間に行が増え続けないようにするため。
+pub fn should_log(prev: &Counts, now: &Counts) -> bool {
+    (prev.di == 0 && now.di > 0)
         || (prev.mm == 0 && now.mm > 0)
         || (prev.added == 0 && now.added > 0)
-        || (prev.failed == 0 && now.failed > 0);
-    if first {
-        return true;
-    }
-    (now.added != prev.added || now.failed != prev.failed) && since_last_ms >= LOG_EVERY_MS
+        || (prev.failed == 0 && now.failed > 0)
 }
 
 #[cfg(test)]
@@ -382,7 +367,7 @@ mod tests {
     }
 
     #[test]
-    fn log_gate_prints_firsts_at_once_and_then_every_interval() {
+    fn log_gate_prints_only_firsts() {
         let z = Counts::default();
         let c = |di, mm, added, failed| Counts {
             di,
@@ -390,22 +375,17 @@ mod tests {
             added,
             failed,
         };
-        assert!(!should_log(&z, &z, 0));
-        assert!(should_log(&z, &c(0, 1, 0, 0), 0), "winmm の経路が初めて");
-        assert!(
-            should_log(&z, &c(1, 0, 0, 0), 0),
-            "DirectInput の経路が初めて"
-        );
+        assert!(!should_log(&z, &z));
+        assert!(should_log(&z, &c(0, 1, 0, 0)), "winmm の経路が初めて");
+        assert!(should_log(&z, &c(1, 0, 0, 0)), "DirectInput の経路が初めて");
         let seen = c(0, 100, 0, 0);
-        assert!(!should_log(&seen, &c(0, 99_999, 0, 0), 60_000), "回数だけ");
-        assert!(should_log(&seen, &c(0, 120, 1, 0), 0), "初めて足した");
-        assert!(should_log(&seen, &c(0, 120, 0, 1), 0), "初めて読めなかった");
-        let after = c(0, 200, 5, 0);
-        assert!(!should_log(&after, &c(0, 300, 9, 0), LOG_EVERY_MS - 1));
-        assert!(should_log(&after, &c(0, 300, 9, 0), LOG_EVERY_MS));
+        assert!(!should_log(&seen, &c(0, 99_999, 0, 0)), "回数だけ");
+        assert!(should_log(&seen, &c(0, 120, 1, 0)), "初めて足した");
+        assert!(should_log(&seen, &c(0, 120, 0, 1)), "初めて読めなかった");
+        let after = c(0, 200, 5, 1);
         assert!(
-            !should_log(&after, &c(0, 300, 5, 0), LOG_EVERY_MS * 10),
-            "足した回数が同じ"
+            !should_log(&after, &c(0, 300, 9, 2)),
+            "2 回目からは出さない"
         );
     }
 }

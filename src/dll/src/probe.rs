@@ -1,7 +1,12 @@
-//! 照合の手順（pure）。自分のexeの同定と地点の表の各地点の期待バイト列の照合（読むだけ）をしてログに書く。
-//! 最初のフック以降はここの集計が全部通ったときだけ`session::run`が1地点を書き込む。
-//! Win32の呼び出しは`Env`の向こうへ分ける。ここは順番とログの文だけを持つ。同定が合わなければ1バイトも読まない。
-//! 注入したスレッド（ゲームスレッドではない）で走るのでファイルのI/Oとヒープの確保は構わない。
+//! 起動時に動いているのが花映塚1.50aかどうかとフック地点のバイト列が期待どおりかどうかを調べて本ログに書く。読むだけ。
+//! 1. exeのファイルを同定する。違えばゲームのメモリは1バイトも読まない
+//! 2. exeが読み込まれた位置（image base）を調べる
+//! 3. フック地点の表に誤りがないかを調べる
+//! 4. 全部の地点のバイト列を照合する
+//!
+//! `session::run`は全部の地点が一致したときだけフックを書く。
+//! 注入したスレッドで走る。ゲームのスレッドではないのでファイルの読み書きとヒープの確保をしてよい。
+//! Win32の呼び出しは`Env`の先にある。
 #![forbid(unsafe_code)]
 
 use std::io::Write;
@@ -22,7 +27,7 @@ pub enum IdentOutcome {
     Unreadable(String),
 }
 
-/// exeのファイルを読んだ結果を同定する（照合は`higanr_core::pe::check_ident`）。
+/// 読んだexeのファイルを同定する。
 pub fn ident_of_file(read: std::io::Result<Vec<u8>>, ident: &Ident<'_>) -> IdentOutcome {
     match read {
         Err(e) => IdentOutcome::Unreadable(e.to_string()),
@@ -45,19 +50,19 @@ pub trait Env {
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct Summary {
-    /// 地点の照合まで進んだか（同定・image base・表の検査のどれかで止まればfalse）。
+    /// フック地点の照合まで進んだかどうか。同定・image base・表の検査のどれかで止まればfalse。
     pub checked_sites: bool,
     pub total: usize,
     pub matched: usize,
     pub mismatched: usize,
     pub unreadable: usize,
-    /// 同定の結果（image baseが違う・表の検査が落ちたときは`Match`のまま止まる）。
+    /// 同定の結果。image baseが違うか表に誤りがあって止まったときも`Match`のまま。
     pub ident: IdentState,
-    /// 一致しなかった地点（不一致と読み取れなかったもの）の名前（試験のまとめの「フックの設置」の行）。
+    /// 一致しなかったか読めなかった地点の名前。試験のまとめの「フックの設置」の行に使う。
     pub bad_sites: Vec<&'static str>,
 }
 
-/// 起動の最初の1行（簡潔にも残す）。ビルド番号が入るのは配布するバージョンのビルドだけ（開発用は0）。
+/// 本ログの最初の行。簡潔なログにも残す。ビルド番号が入るのは配布バージョンだけで開発用は0。
 pub fn build_line() -> String {
     format!(
         "HiganRTool: ビルド {} / プロトコル {} / {}",
@@ -79,7 +84,7 @@ pub struct OsVersion {
     pub build: u32,
 }
 
-/// 起動時のヘッダの環境の1行（簡潔にも残す）。起動時だけ落ちる環境の切り分けに使う。
+/// 本ログの先頭に書く環境の行。簡潔なログにも残す。起動時だけ落ちるPCの原因を調べるために使う。
 pub fn system_line(os: Option<OsVersion>, sse2: bool, avx2: bool) -> String {
     let yn = |b: bool| if b { "あり" } else { "なし" };
     let os = match os {
@@ -89,35 +94,35 @@ pub fn system_line(os: Option<OsVersion>, sse2: bool, avx2: bool) -> String {
     format!("環境: {os}\nCPU: SSE2 {}・AVX2 {}", yn(sse2), yn(avx2))
 }
 
-/// 保存先の切り分けに要る環境。取れなかった項目は`None`。
+/// ファイルの保存先の問題を調べるための環境。取得できなかった項目は`None`。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct AccessInfo {
     /// ANSIコードページの番号（`GetACP`）。
     pub code_page: Option<u32>,
-    /// 管理者として実行しているか（トークンの`TokenElevation`）。
+    /// 管理者として実行しているかどうか（トークンの`TokenElevation`）。
     pub elevated: Option<bool>,
-    /// VirtualStoreへの差し替えが有効か（トークンの`TokenVirtualizationEnabled`）。
+    /// VirtualStoreへの差し替えが有効かどうか（トークンの`TokenVirtualizationEnabled`）。
     pub virtualization: Option<bool>,
-    /// ゲームのフォルダのパスにASCII以外の文字があるか。
+    /// ゲームのフォルダのパスにASCII以外の文字があるかどうか。
     pub game_dir_non_ascii: Option<bool>,
-    /// ゲームのフォルダのパスをANSIコードページで表せるか（表せないとゲームの`CreateFileA`が開けない）。
+    /// ゲームのフォルダのパスをANSIコードページで表せるかどうか。表せないとゲームの`CreateFileA`がファイルを開けない。
     pub game_dir_in_ansi: Option<bool>,
 }
 
-/// ゲームのフォルダにASCII以外の文字があるか。フォルダが分からなければ`None`。
-/// パスがUTF-16として不正でも非ASCIIの文字を含む。そのため置換文字になっても真になる。
+/// ゲームのフォルダのパスにASCII以外の文字があるかどうか。exeのパスが分からなければ`None`。
+/// UTF-16として不正な部分は置換文字（ASCII以外）になるのでそのときもtrueになる。
 pub fn dir_has_non_ascii(exe: Option<&std::path::Path>) -> Option<bool> {
     let dir = exe?.parent()?;
     Some(!dir.to_string_lossy().is_ascii())
 }
 
-/// ゲームのフォルダのパスを`ansi`で表せるか。フォルダが分からなければ`None`。
+/// ゲームのフォルダのパスを`ansi`で表せるかどうか。exeのパスが分からなければ`None`。
 pub fn dir_fits_ansi(exe: Option<&std::path::Path>, ansi: &dyn Ansi) -> Option<bool> {
     let dir = exe?.parent()?;
     Some(ansi.encode(&dir.to_string_lossy()).is_some())
 }
 
-/// 起動時のヘッダの保存先に関わる環境の2行（簡潔にも残す）。取れなかった項目は「取得不能」。
+/// 本ログの先頭に書く保存先に関わる環境の2行。簡潔なログにも残す。取得できなかった項目は「取得不能」。
 pub fn access_line(a: &AccessInfo) -> String {
     let yn = |b: Option<bool>, yes: &str, no: &str| match b {
         Some(true) => yes.to_string(),
@@ -136,7 +141,7 @@ pub fn access_line(a: &AccessInfo) -> String {
     )
 }
 
-/// 照合の本体。ログの行を`out`に書く（書き込めなくても続ける）。最後の「スレッドを終える」の行は呼び出し側が書く。
+/// 先頭の説明の1〜4を順に行い、結果を`out`に書く。書けなくても続ける。スレッドの終わりを示す最後の行は呼ぶ側が書く。
 pub fn run(
     env: &mut dyn Env,
     sites: &[SiteDef],
@@ -173,7 +178,7 @@ pub fn run(
 
     let base = env.image_base();
     let base_ok = base == expected_image_base as usize;
-    // 合っているときは詳細だけ。違うときは次の行の理由として残す。
+    // 合っていれば詳細なログだけに書く。違えば照合しなかった理由として簡潔なログにも残す。
     let _ = if base_ok {
         writeln!(
             detail_out(out),
@@ -190,7 +195,7 @@ pub fn run(
         return summary;
     }
 
-    // 読み込まれたDLLが同じ表を持っている証拠として表の検査をここでも行う。
+    // 表は検査でも調べているが、読み込まれたDLLの表も正しいことをここで調べて本ログに残す。
     if let Err(e) = check_table(sites, forbidden) {
         let _ = writeln!(out, "表の検査: 失敗（{e:?}）");
         let _ = writeln!(out, "フック地点の照合: 未実行（表が破損している）");
@@ -262,7 +267,7 @@ pub(crate) mod tests {
     use higanr_core::pe::IdentField;
     use std::collections::HashMap;
 
-    /// バージョンのフィールドの順・SSE2とAVX2の取り違え・取得できなかったときの文を見る。
+    /// OSのバージョンの並び・SSE2とAVX2の取り違え・取得できなかったときの文を調べる。
     #[test]
     fn system_line_names_the_os_build_and_cpu_features() {
         let v = OsVersion {

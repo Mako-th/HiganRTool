@@ -23,6 +23,8 @@ dist = []
 higanr_core = { path = "../core" }
 # WinHTTP で GET を 1 本する（更新の目録とファイル。dll も同じものを使う。自作）。
 higanr_http_win = { path = "../http_win" }
+# アドレスを含むモジュールの名前を引く（例外の記録。dll も同じものを使う。自作）。
+higanr_module_at = { path = "../module_at" }
 # std の ProcessPrng（bcryptprimitives.dll）の遅延読み込みが失敗したときの代わり（古い Wine 向け。自作）。build.rs が /DELAYLOAD を渡す。
 higanr_prng_shim = { path = "../prng_shim" }
 
@@ -45,7 +47,6 @@ higanr_prng_shim = { path = "../prng_shim" }
 #   Globalization         GetUserDefaultUILanguage（画面の言語の既定。`real::user_ui_langid`）
 #   System_SystemInformation  GetLocalTime（段階ログの時刻と日ごとのファイル名。`real::local_stamp`）
 #   System_Kernel         EXCEPTION_POINTERS / EXCEPTION_RECORD / CONTEXT（未処理例外のフィルターが例外の場所を読む。`real`）
-#   Wdk_Storage_FileSystem  NtQueryVirtualMemory（同フィルターが、例外の場所のモジュール名をローダーロックを取らずに写像から引く。`real::module_of`）
 [dependencies.windows-sys]
 version = "0.61"
 features = [
@@ -64,7 +65,6 @@ features = [
     "Win32_Globalization",
     "Win32_System_SystemInformation",
     "Win32_System_Kernel",
-    "Wdk_Storage_FileSystem",
 ]
 
 [build-dependencies]

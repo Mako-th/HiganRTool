@@ -1,4 +1,4 @@
-//! 画面の状態。Win32にもファイルにも触らない（ウィンドウは`win`、ファイルは`work`と`scan`）。
+//! 画面の状態と出力先の決め方。Win32にもファイルにも触らない（ウィンドウは`win`、ファイルは`work`と`scan`）。
 
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use higanr_core::replay::Side;
 use higanr_core::replay_rewrite::{FixPlan, PlanError};
 
-/// チャージ型。ヘッダの1バイト（0 = slow / 1 = charge。`th09.cfg`と同じ）。
+/// チャージ型。リプレイのヘッダの1バイトに対応する（0 = slow、1 = charge。`th09.cfg`と同じ値）。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Kind {
     Slow,
@@ -31,7 +31,7 @@ impl Kind {
         }
     }
 
-    /// 画面とフォルダ名に出す語。ゲームの表記に合わせて英字のまま。
+    /// 画面とフォルダ名に使う名前。ゲームの表記に合わせて英字にする。
     pub fn name(self) -> &'static str {
         match self {
             Kind::Slow => "slow",
@@ -44,7 +44,7 @@ impl Kind {
     }
 }
 
-/// (1P, 2P)の型。
+/// (1P, 2P)のチャージ型。
 pub type Pair = (Kind, Kind);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -53,7 +53,7 @@ pub enum Player {
     P2,
 }
 
-/// 出力先のフォルダ名。`<1P の型>-<2P の型>`（例`slow-charge`は 1P = slow・2P = charge）。
+/// 出力先のフォルダ名。形は`<1Pの型>-<2Pの型>`（`slow-charge`なら1Pがslowで2Pがcharge）。
 pub fn pair_dir_name(pair: Pair) -> String {
     format!("{}-{}", pair.0.name(), pair.1.name())
 }
@@ -64,7 +64,7 @@ pub fn parse_pair(s: &str) -> Option<Pair> {
     Some((Kind::from_name(a)?, Kind::from_name(b)?))
 }
 
-/// 出力先のフォルダ名（4通り）と同じ名前かどうか。たどるときに読まない（作ったコピーをもう一度直すと戻ってしまう）。
+/// `pair_dir_name`が作る名前かどうか（大文字と小文字は区別しない）。`scan`はこの名前のフォルダに入らない。直したコピーをまた直す対象にしないため。
 pub fn is_pair_dir(name: &OsStr) -> bool {
     name.to_str()
         .is_some_and(|s| parse_pair(&s.to_ascii_lowercase()).is_some())
@@ -73,16 +73,18 @@ pub fn is_pair_dir(name: &OsStr) -> bool {
 /// 直したコピーをまとめるフォルダの名前。
 pub const FIX_DIR: &str = "fix_replay";
 
-/// `fix_replay`（大文字小文字は区別しない）かどうか。たどるときに読まない。
+/// `fix_replay`かどうか（大文字と小文字は区別しない）。`scan`はこの名前のフォルダにも入らない。
 pub fn is_fix_dir(name: &OsStr) -> bool {
     name.to_str()
         .is_some_and(|s| s.eq_ignore_ascii_case(FIX_DIR))
 }
 
-/// 直したコピーの出力先: `<元のフォルダの1つ上>\fix_replay\<元のフォルダ名>\<1P の型>-<2P の型>\<同じ名前>`。
-/// 1つ上が無いとき（ドライブの直下など）は`<元のフォルダ>\fix_replay\<型>-<型>\<名前>`。
-/// 元が`fix_replay`の下にあるときは`fix_replay\fix_replay`を作らない。元のフォルダの中に型のフォルダを作る。
-/// どの場合も元のファイルとは別の場所になる。
+/// 直したコピーの出力先。どの場合も元のファイルとは別の場所になる。
+/// - ふつう: `<元のフォルダの1つ上>\fix_replay\<元のフォルダ名>\<1Pの型>-<2Pの型>\<同じ名前>`
+/// - 1つ上がないとき（ドライブの直下など）: `<元のフォルダ>\fix_replay\<型>-<型>\<同じ名前>`
+/// - 元が`fix_replay`の下にあるとき: `<元のフォルダ>\<型>-<型>\<同じ名前>`。`fix_replay`を入れ子にしない
+///
+/// `src`にファイル名がなければ`None`。
 pub fn output_path(src: &Path, pair: Pair) -> Option<PathBuf> {
     let name = src.file_name()?;
     let dir = src.parent().unwrap_or(Path::new(""));
@@ -101,27 +103,28 @@ pub fn output_path(src: &Path, pair: Pair) -> Option<PathBuf> {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Analysis {
     Fixable(Fixable),
-    /// 印に`charge`がある（新しいバージョンで保存した／直し済み）。
+    /// 直す必要がない。印に`charge`がある（新しいバージョンで保存したか直し済み）か、印のビルド番号が新しい。
     Recorded,
-    /// HiganRToolが保存したリプレイではない（印が無い・読めない）。
+    /// HiganRToolの印がないか読めない。
     NoMark,
-    /// ゲームのメニューから保存したリプレイ（HiganRToolの印はあるが、直す対象ではない）。
+    /// ゲームのメニューから保存したリプレイ。HiganRToolの印はあるが直す対象ではない。
     MenuMark,
-    /// ヘッダの値が0 / 1のどちらでもない。
+    /// ヘッダの1Pか2Pの値が0でも1でもない。
     OddValue(u8, u8),
+    /// ファイルを読めないか展開できない。中身は理由。
     Unreadable(String),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Fixable {
-    /// 保存した人の側。観戦者のリプレイは`None`。
+    /// 保存した人のサイド。観戦者が保存したリプレイは`None`。
     pub side: Option<Side>,
-    /// (1P, 2P)の名前（表示用に整えたもの）。
+    /// (1P, 2P)の名前。制御文字は空白に替えてある。
     pub names: (String, String),
     pub current: Pair,
 }
 
-/// 名前は印から来る任意の文字列なので制御文字を空白に替えてウィンドウに出せる形にする。
+/// 名前はリプレイの印に入っている任意の文字列なので制御文字を空白に替えてから画面に出す。
 fn clean_name(s: &str) -> String {
     s.chars()
         .map(|c| if c.is_control() { ' ' } else { c })
@@ -152,14 +155,14 @@ impl Analysis {
 /// 「リプレイ単体を修復」を押したときに起きること。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum MakeState {
-    /// 直せないリプレイ（ボタンを押せない）。
+    /// 直せないリプレイか、まだ調べていないリプレイ。ボタンは押せない。
     Unavailable,
     /// 直す値が元の値と同じ。
     Unchanged,
     Ready(Pair),
 }
 
-/// ウィンドウの下の知らせの行に出す内容（言語は出すときに決める）。
+/// ウィンドウの下側に出す知らせ。表示するときに今の言語の文にする。
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Notice {
     NothingFound,
@@ -173,11 +176,12 @@ pub enum Notice {
 #[derive(Debug)]
 pub struct Entry {
     pub path: PathBuf,
+    /// まだ調べていなければ`None`。
     analysis: Option<Analysis>,
     pick: Option<Pair>,
 }
 
-/// 読み込んだリプレイの並びと、いま見ている1本。調べるのは見るときだけ（フォルダに数千本あっても開くのが遅くならない）。
+/// 読み込んだリプレイの一覧と今見ている1本。リプレイの中身は表示するときに初めて調べる。数千本あるフォルダでも開くのが遅くならない。
 #[derive(Debug)]
 pub struct Session {
     entries: Vec<Entry>,
@@ -240,7 +244,7 @@ impl Session {
         }
     }
 
-    /// いまの1本をまだ調べていなければ`analyze`で調べる。最初の直す値は、リプレイに入っている値。
+    /// 今の1本をまだ調べていなければ`analyze`で調べる。「直した後の設定」の初期値はリプレイに入っている値にする。
     pub fn ensure_analyzed(&mut self, analyze: impl FnOnce(&Path) -> Analysis) {
         let e = &mut self.entries[self.index];
         if e.analysis.is_none() {
@@ -263,7 +267,7 @@ impl Session {
         }
     }
 
-    /// いまの1本の「直した後の設定」。直せないリプレイでは`None`。
+    /// 今の1本の「直した後の設定」。直せないリプレイでは`None`。
     pub fn pick(&self) -> Option<Pair> {
         self.entries[self.index].pick
     }
@@ -285,7 +289,7 @@ impl Session {
         }
     }
 
-    /// 「フォルダ全体のリプレイを同様に修復」の対象: いまのリプレイと同じフォルダにある、読み込み済みの全部。
+    /// 「フォルダ全体のリプレイを同様に修復」の対象。今の1本と同じフォルダにある読み込み済みのリプレイ全部。
     pub fn folder_targets(&self) -> Vec<PathBuf> {
         let dir = self.path().parent();
         self.entries
@@ -339,7 +343,7 @@ mod tests {
     #[test]
     fn output_without_a_parent_folder_uses_fix_replay_inside_the_folder() {
         let pair = (Kind::Slow, Kind::Charge);
-        // 元のフォルダに1つ上が無い（相対パスでファイル名だけ）。
+        // 元のフォルダに1つ上がない（相対パスでファイル名だけ）。
         assert_eq!(
             output_path(Path::new("a.rpy"), pair),
             Some(p(&["fix_replay", "slow-charge", "a.rpy"]))

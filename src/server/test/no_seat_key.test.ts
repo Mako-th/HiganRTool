@@ -1,12 +1,12 @@
-// SEAT_KEYが無いWorkerの検査（vitest.config.tsのno-seat-keyの実行環境で走る）。
-// 対戦は今までどおり成立させてチケットは載せない。観戦用のルームのhostの席と一覧への投稿だけを断る。
+// SEAT_KEYがないときの検査（vitest.config.tsのno-seat-keyの実行環境で走る）。
+// 対戦は成立するがチケットは渡らない。断るのは、観戦用のルームのhostになることと一覧に載せることだけ。
 import { env } from "cloudflare:workers";
 import { describe, expect, it } from "vitest";
 import { Close, SEAT_KEY_MIN_CHARS, WATCH_CAP_MAX, newRandomRoomName, spectateRoomName } from "../src/rules";
 import { mintTicket, seatKey } from "../src/ticket";
 import { connect, connectWatch, fakeCode, freshBuild, freshRoom, rawConnect, roomPath } from "./helpers";
 
-/** 別の鍵で作った形の正しいチケット。鍵の無いWorkerでは検証できない。 */
+/** 別の鍵で作った形の正しいチケット。鍵のないWorkerでは検証できない。 */
 async function someTicket(w: string): Promise<string> {
   const key = await seatKey("k".repeat(SEAT_KEY_MIN_CHARS));
   return mintTicket(key!, w, Math.floor(Date.now() / 1000));
@@ -28,7 +28,7 @@ describe("SEAT_KEY が無いとき", () => {
     expect(await h.next()).toEqual({ t: "matched", expires_at: expect.any(Number) });
     g.sendJson({ t: "answer", code: fakeCode("g") });
     expect(await h.next()).toEqual({ t: "peer", code: fakeCode("g") });
-    // 鍵が無くても成立の後の2人は残る。
+    // 鍵がなくても成立の後の2人は残る。
     expect(await h.silentFor(100)).toBeNull();
     expect(h.isClosed || g.isClosed).toBe(false);
     h.close();

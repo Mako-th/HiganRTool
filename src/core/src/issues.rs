@@ -1,5 +1,5 @@
-//! 不具合の報告先（公開用リポジトリのIssues）。
-//! 画面の文にURLを書く側（ローダー・DLL）が文に含めたURLとこの定数が合っているかどうかを検査する。
+//! 不具合の報告先のURL（公開用リポジトリのIssues）。
+//! 画面の文はURLを直接書いている。文のURLがこの定数と同じかどうかを文の側の検査で見る。
 
 pub const ISSUES_URL: &str = "https://github.com/Mako-th/HiganRTool/issues";
 

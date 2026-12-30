@@ -1,10 +1,9 @@
-//! 起動しようとしているth09.exeと同じパスのth09.exeがもう動いているかどうかを判定する純粋な部分。
-//! プロセスの一覧と名前つきミューテックスはWin32の層（ローダーの`single`）が受け持つ。
-//!
-//! パスは大文字・小文字を区別せず、区切り・`.` / `..`・`\\?\`の接頭辞をそろえて比べる（NTFSは大文字・小文字を区別しない）。
-//! 8.3の短い名前までは解かない。呼ぶ側が`canonicalize`した絶対パスを渡す。
+//! 起動しようとしているth09.exeがもう動いているかどうかを調べるための計算。同じパスのth09.exeを同じゲームとみなす。
+//! プロセスの一覧と名前つきミューテックスはローダーの`single`が扱う。
+//! 8.3形式の短い名前は展開しないので呼び出し側が`canonicalize`した絶対パスを渡す。
 
-/// 比べるためのパスの形。`\\?\C:\a` → `c:\a`、`\\?\UNC\s\x` → `\\s\x`。
+/// パスを比べるための形にする。区切り・`.`と`..`・`\\?\`の接頭辞をそろえ、小文字にする（NTFSは大文字小文字を区別しない）。
+/// 例: `\\?\C:\a` → `c:\a`、`\\?\UNC\s\x` → `\\s\x`
 pub fn normalize_path(path: &str) -> String {
     let s = path.replace('/', "\\");
     let (unc, rest) = if let Some(r) = s.strip_prefix("\\\\?\\UNC\\") {
@@ -44,7 +43,7 @@ pub fn file_name(path: &str) -> &str {
 }
 
 /// プロセスの一覧（pidと実行ファイル名）から`target`と同じ名前のもののpidを返す。自分は除く。
-/// 名前で絞るのは全プロセスのフルパスを取得する（権限のないものもある）のを避けるため。
+/// 先に名前で絞るのは全プロセスのフルパスを調べずに済ませるため。権限がなくて調べられないものもある。
 pub fn same_name_pids(procs: &[(u32, String)], target: &str, own_pid: u32) -> Vec<u32> {
     let want = file_name(target).to_lowercase();
     procs
@@ -54,18 +53,18 @@ pub fn same_name_pids(procs: &[(u32, String)], target: &str, own_pid: u32) -> Ve
         .collect()
 }
 
-/// 花映塚が起動すると作る二重起動の印（`0x0042D909 push $0x490244`のCreateMutexAの名前。永夜抄と同じ名前）。
-/// これがあれば花映塚（か永夜抄）が動いている。thpracもこの名前で動いているゲームを見つける。
+/// 花映塚が起動時に作る二重起動防止のミューテックスの名前（`0x0042D909 push $0x490244`のCreateMutexA）。
+/// 永夜抄も同じ名前を使う。このミューテックスがあれば花映塚か永夜抄が動いている。
 pub const GAME_MUTEX: &str = "Touhou 08 App";
 
-/// ローダー同士が「確認から起動まで」を1つずつ順に行うための名前つきミューテックスの名前。
-/// 同じゲームの実行ファイルなら同じ名前になり、別のフォルダなら別の名前になる（検査用のコピーは並べて動かせる）。
-/// `Local\`はセッションごと。名前に`\`は使えないのでパスはFNV-1aの64ビットにする。
+/// 2つのローダーが同時に走ったときに確認から起動までを1つずつ順にするためのミューテックスの名前。
+/// ゲームのパスごとに違う名前になるので別のフォルダにある検査用のコピーは並べて起動できる。
+/// `Local\`はWindowsのセッションごとに別になる接頭辞。名前にはほかに`\`を使えないのでパスはFNV-1aの64ビットにする。
 pub fn lock_name(target: &str) -> String {
-    let mut h: u64 = 0xCBF2_9CE4_8422_2325;
+    let mut h = crate::digest::FNV_BASIS;
     for b in normalize_path(target).bytes() {
         h ^= u64::from(b);
-        h = h.wrapping_mul(0x0000_0100_0000_01B3);
+        h = h.wrapping_mul(crate::digest::FNV_PRIME);
     }
     format!("Local\\HiganRTool_Launch_{h:016x}")
 }

@@ -87,7 +87,7 @@ fn constants_match_the_lobby_keys_of_the_rules_fixture() {
 
 #[test]
 fn the_reserved_prefix_is_the_one_the_room_name_check_refuses() {
-    // 見本の接頭辞の名はクライアントが打てない（ルーム名の予約）。サーバーの決まりだけなら通る。
+    // サーバーが一覧用に予約した接頭辞の名前はクライアントのルーム名としては打てない。サーバーの決まりだけなら通る。
     let list = parse_flat(RULES).expect("rules.json は平らな JSON");
     let prefix = list
         .iter()
@@ -125,10 +125,10 @@ fn the_path_holds_the_build_and_the_encoded_room_name() {
         lobby_path(u32::MAX, &RoomName::parse("x").unwrap()),
         "/v0/lobby/4294967295/x"
     );
-    // サーバーの検査と同じ符号化（日本語はUTF-8のバイトごとの%XX）。
+    // サーバーの検査と同じ符号化になる（日本語はUTF-8の1バイトごとに%XX）。
     let jp = RoomName::parse_server_rules("あ").unwrap();
     assert_eq!(lobby_path(1, &jp), "/v0/lobby/1/%E3%81%82");
-    // ルームのパスの名の部分と同じ式。
+    // パスの中のルーム名の部分はルームに入るときのパスと同じ式で作る。
     let n = RoomName::parse("Room 1").unwrap();
     assert_eq!(
         lobby_path(7, &n).strip_prefix("/v0/lobby/7/"),
@@ -224,17 +224,17 @@ fn a_list_may_be_empty_and_spaced() {
 fn rows_outside_the_rules_are_skipped_and_counted() {
     let good_wait = wait_json("Alice", ROOM);
     let bad = [
-        // 種類が無い・知らない。
+        // 種類がない・知らない種類。
         r#"{"name":"Alice","room":"r.0123456789abcdef0123456789abcd"}"#.to_owned(),
         r#"{"kind":"other","name":"Alice","room":"r.0123456789abcdef0123456789abcd"}"#.to_owned(),
-        // 待機中: 名前の決まりの外・割り当て以外の名（q.・w.）・名の形違い。
+        // 待機中: 使えない名前・割り当て以外のルーム名（q.・w.）・形の違うルーム名。
         wait_json(" Alice", ROOM),
         wait_json("", ROOM),
         wait_json("アリス", ROOM),
         wait_json("Alice", "q.0123456789abcdef0123456789abcd"),
         wait_json("Alice", "w.0123456789abcdef"),
         wait_json("Alice", "r.0123456789ABCDEF0123456789ABCD"),
-        // 試合中: watchが真偽でない・無い・観戦用でない名・数の外。
+        // 試合中: watchが真偽値でない・watchがない・観戦用でないルーム名・範囲の外の数。
         play_json("\"true\"", 3, 10),
         play_json("1", 3, 10),
         play_json("null", 3, 10),
@@ -343,7 +343,7 @@ fn pong_error_and_unknown_messages() {
         parse_lobby_message("not json"),
         Err(MsgError::NotJson { .. })
     ));
-    // 一覧でない文は短い（長いものは中を読まずに断る）。
+    // 一覧以外のメッセージは短い。長いものは中を読まずに断る。
     let long = format!(r#"{{"t":"pong","x":"{}"}}"#, "a".repeat(MESSAGE_MAX_BYTES));
     assert!(matches!(
         parse_lobby_message(&long),
@@ -366,12 +366,12 @@ fn the_posts_are_the_servers_exact_shape() {
         off.contains(r#""watch":false,"watchers":4,"cap":4,"#),
         "{off}"
     );
-    // 名前の`"`と`\`は文を壊さない。
+    // 名前に`"`と`\`があってもJSONは壊れない。
     let mut p = lobby_posting(true, 10);
     p.p1 = name(r#"a"b\c"#);
     let s = write_lobby_post(&p, 0);
     assert!(s.contains(r#""p1":"a\"b\\c""#), "{s}");
-    // 文はサーバーの読み手（平らなJSON）で読み戻せる。`watch`は真偽で届く。
+    // サーバーと同じ読み方（入れ子のないJSON）で読み戻せる。`watch`は真偽値で届く。
     let list = parse_flat(&s).unwrap();
     let f = Fields(&list);
     assert_eq!(f.str("t"), Ok("post"));
@@ -408,7 +408,7 @@ fn the_random_post_has_no_watch_field() {
     );
 }
 
-// ---------------- 載せる接続（試合中） ----------------
+// ---------------- 試合を一覧に載せる接続 ----------------
 
 fn upgraded_host(watch: bool) -> HostClient {
     let mut c = HostClient::new_lobby(lobby_posting(watch, 10), 0);
@@ -427,7 +427,7 @@ fn upgraded_host(watch: bool) -> HostClient {
 fn the_lobby_host_posts_and_counts_like_the_random_host() {
     let mut c = upgraded_host(true);
     assert_eq!(c.state(), HostState::AwaitListed);
-    // 接続の直後に届く一覧の全体は読み捨てる（載せる前も後も）。
+    // 接続の直後に届く一覧は読み捨てる。試合を載せる前も後も同じ。
     let list = list_json(&[wait_json("Alice", ROOM), play_json("true", 0, 10)]);
     assert!(c.on_text(t(5), &list).is_empty());
     assert_eq!(c.state(), HostState::AwaitListed);
@@ -469,13 +469,13 @@ fn the_lobby_host_fails_with_the_servers_reason() {
         c.on_text(t(1), r#"{"t":"error","code":"list_full"}"#),
         vec![HostAction::Notify(HostEvent::Failed(Failure::ListFull))]
     );
-    // 見る接続の上限の409は件数の上限と別のもの。
+    // 409のroom_fullは一覧を見る接続が上限に達したこと。載せる件数の上限（list_full）とは別の失敗にする。
     let mut c = HostClient::new_lobby(lobby_posting(true, 10), 0);
     assert_eq!(
         c.on_http_refused(409, r#"{"error":"room_full"}"#),
         vec![HostAction::Notify(HostEvent::Failed(Failure::RoomFull))]
     );
-    // 一覧でもlistedでもない文は誤り。
+    // 一覧でもlistedでもないメッセージは誤り。
     let mut c = upgraded_host(true);
     assert!(matches!(
         c.on_text(
@@ -487,7 +487,7 @@ fn the_lobby_host_fails_with_the_servers_reason() {
             Failure::Unresponsive(Why::BadMessage(MsgError::UnknownType))
         ))]
     ));
-    // 一覧の1通は2 KBを越えてよい。一覧でない文は越えられない。
+    // 2 KBを超えてよいのは一覧だけ。
     let mut c = upgraded_host(true);
     let long = format!(r#"{{"t":"pong","x":"{}"}}"#, "a".repeat(MESSAGE_MAX_BYTES));
     assert!(matches!(
@@ -498,7 +498,7 @@ fn the_lobby_host_fails_with_the_servers_reason() {
 
 #[test]
 fn the_random_host_still_refuses_a_list() {
-    // ランダム対戦の一覧の載せる接続は一覧を受け取らない（サーバーが送らない）。読み捨てるのはルーム名ごとの一覧の接続だけ。
+    // ランダム対戦ではサーバーが一覧を送らないので届いたら誤りにする。読み捨てるのはルーム名ごとの一覧に載せる接続だけ。
     let p = crate::watch_list::Posting {
         room: crate::room_queue::AssignedRoom::parse("q.0123456789abcdef0123456789abcd").unwrap(),
         p1: name("Alice"),
@@ -553,7 +553,7 @@ fn the_client_receives_the_list_and_every_change() {
     assert_eq!((rows.len(), *skipped), (2, 0));
     assert_eq!(c.state(), LobbyState::Viewing);
     assert!(!c.is_finished());
-    // 見る間は一覧が届く以外の期限を持たない（10分で閉じるのはサーバー。error expiredで知る）。
+    // 一覧を見ている間はクライアント側に期限がない。10分たつとサーバーがerror expiredを送って閉じる。
     assert!(c.poll(t(10_000)).is_empty());
     assert_eq!(
         c.on_text(t(600_000), r#"{"t":"error","code":"expired"}"#),
@@ -575,7 +575,7 @@ fn create_is_sent_once_after_the_first_list_and_the_room_is_reported() {
     assert_eq!(c.state(), LobbyState::AwaitCreated);
     // 2通目のcreateは送らない。
     assert!(c.create(t(41), &name("Bob")).is_empty());
-    // createの前にサーバーが送っていた一覧が届いても状態は変わらず通知もしない。
+    // サーバーがcreateを受け取る前に送った一覧が後から届いても状態は変わらず通知もしない。
     assert!(
         c.on_text(t(50), &list_json(&[wait_json("Zed", ROOM)]))
             .is_empty()
@@ -587,7 +587,7 @@ fn create_is_sent_once_after_the_first_list_and_the_room_is_reported() {
         vec![LobbyAction::Notify(LobbyEvent::Created { room: room() })]
     );
     assert_eq!(c.state(), LobbyState::Waiting);
-    // 待機中の間は一覧も期限も要らない。pingだけを送る。
+    // 待機中は一覧を読み捨て、期限も持たない。送るのはpingだけ。
     assert!(c.on_text(t(70), &list_json(&[])).is_empty());
     assert!(c.create(t(80), &name("Alice")).is_empty());
     assert!(!c.is_finished());
@@ -719,7 +719,7 @@ fn the_first_list_and_created_have_deadlines_and_pings_run_throughout() {
             Failure::Unresponsive(Why::NoRoom)
         ))]
     );
-    // pingを送り、pongが来なければ切れた扱い。見る間も待機中も同じ。
+    // pingを送ってpongが来なければ切断とみなす。一覧を見ている間も待機中も同じ。
     for waiting in [false, true] {
         let mut c = viewing();
         if waiting {
@@ -786,7 +786,7 @@ fn the_snapshot_push_stops_at_the_row_limit() {
     assert_eq!(s.rows().last(), Some(&snapshot_row(LOBBY_ROWS_MAX - 1)));
 }
 
-// ---------------- スレッドの間のワード ----------------
+// ---------------- スレッドの間で渡すワード ----------------
 
 fn play_row(watch: bool, watchers: u8, cap: u8) -> LobbyRow {
     LobbyRow::Play(PlayRow {
@@ -842,7 +842,7 @@ fn words_outside_the_rules_are_not_rows() {
     bad[1 + crate::watch_list::WATCH_NAME_MAX / 4] = 0;
     assert_eq!(LobbyRow::from_words(&bad), None, "空の名前");
     let mut bad = wait;
-    // 割り当てのルーム名の16進を大文字にする。
+    // ルーム名の16進の部分を大文字にする。
     let at = 2 + crate::watch_list::WATCH_NAME_MAX / 4;
     bad[at] = u32::from_le_bytes(*b"ABCD");
     assert_eq!(LobbyRow::from_words(&bad), None, "16進の小文字でない");

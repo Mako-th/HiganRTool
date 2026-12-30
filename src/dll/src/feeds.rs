@@ -1,13 +1,13 @@
-//! feedの記録（リングバッファ）と、読み取りのスレッドでのチェック（pure）。
+//! feedの記録と検証。feedはゲームが1 tickの入力ワードをInputManagerへ反映する関数（`0x0042ACE0`）。
+//! 台本でfeedしたtickごとに、InputManager 3本の`+0x00`〜`+0x29`（0x2Aバイト）をfeedの前と後で記録する。
 //!
-//! ゲームのスレッド（`script_win::script_on_tick`）は、台本でfeedしたtickごとに記録を1件このリングバッファへ書く（書き手はゲームのスレッドだけ）。
-//! 記録はfeedの前と後のInputManager 3本の`+0x00`〜`+0x29`（0x2Aバイト）と、tickの番号・段階・p1・p2・ローカル入力。
-//! 読み取りのスレッドは、「前」を模型（`higanr_core::input_model`）でfeedした結果と「後」を3本ともフィールドごとに比べる。
-//! 続けてfeedした2件では「前の件の後」と「次の件の前」も比べる（間にゲームが書いていないか）。
-//! 書き方と読み方はtickのリングバッファ（`stub.rs`）と同じseqlock。
-//! 書き手はチケットを0 → 中身 → チケット = 番号 + 1 の順に書く。
-//! 読み手はチケット・中身・チケットの順に読み、2回のチケットがどちらも番号 + 1 のときだけ採る。
-//! 書き手（`FeedRing::push`）は確保もパニックもしない。
+//! - 書く側: ゲームのスレッドだけ（`FeedRing::push`）。確保もパニックもしない
+//! - 読む側: 読み取りのスレッド。次の2つを3本ともフィールドごとに比べる（`FeedChecker`）
+//!   - 「前」を模型（`higanr_core::input_model`）でfeedした結果と「後」。模型がゲームと同じ動きをするかが分かる
+//!   - 前の件の「後」と次の件の「前」。間にゲームが書いていないかが分かる
+//!
+//! リングバッファの書き方はtickの記録（`stub.rs`）と同じ。書く側はチケットを0 → 中身 → チケット = 番号 + 1 の順に書く。
+//! 読む側は中身の前後でチケットを読み、2回とも番号 + 1 のときだけ使う。
 #![forbid(unsafe_code)]
 
 use core::sync::atomic::{AtomicU32, Ordering, fence};
@@ -15,24 +15,25 @@ use std::io::Write;
 
 use higanr_core::input_model::InputState;
 
+use crate::ring_read::{self, RingRead};
 use crate::th09_addr::{
     IM_CUR, IM_DOWN, IM_FEED_LEN, IM_PREV, IM_REPEAT, IM_REPEAT_COUNTERS, IM_UP,
 };
-use crate::ticks::{SlotState, classify};
+use crate::ticks::classify;
 
-/// InputManager 1本からコピーする長さ（feedが書く範囲`+0x00`〜`+0x29`）。
+/// InputManager 1本からコピーするバイト数。feedが書く範囲（`+0x00`〜`+0x29`）と同じ。
 pub const IM_BYTES: usize = IM_FEED_LEN as usize;
 
-/// リングバッファの件数（2の冪。60 fpsで約17秒ぶん）。
+/// リングバッファの件数（2の累乗）。60 fpsで約17秒ぶん。
 pub const FEED_RING_LEN: u32 = 1024;
 const FEED_RING_MASK: u32 = FEED_RING_LEN - 1;
 const _: () = assert!(FEED_RING_LEN.is_power_of_two());
 
-/// 1件の中身のワード数: k / 段階とローカル入力 / p1とp2 / 前3本 ＋ 後3本（252バイト = 63ワード）。
+/// 1件の中身: k / 段階とローカル入力 / p1とp2 / feedの前の3本と後の3本（252バイト = 63ワード）。
 const IM_ALL_BYTES: usize = IM_BYTES * 6;
 const _: () = assert!(IM_ALL_BYTES.is_multiple_of(4));
 pub const FEED_BODY_WORDS: usize = 3 + IM_ALL_BYTES / 4;
-/// 1件のワード数（中身 ＋ 予備1 ＋ チケット1。272バイト）。
+/// 1件のワード数。中身の後に予備1つとチケット1つ（合わせて272バイト）。
 pub const FEED_SLOT_WORDS: usize = FEED_BODY_WORDS + 2;
 const W_TICKET: usize = FEED_SLOT_WORDS - 1;
 const W_K: usize = 0;
@@ -42,15 +43,15 @@ const W_STEP_LOCAL: usize = 1;
 const W_KEYS: usize = 2;
 const W_BYTES: usize = 3;
 
-/// 台本でfeedした1 tickの記録。
-/// `before[i]` / `after[i]`はInputManager `[i]`（0 = 1P、1 = 2P、2 = 合成）のfeedの前と後の`+0x00`〜`+0x29`。
+/// 台本でfeedした1 tickの記録。`k`はtickの番号、`step`は台本の段階。
+/// `before`・`after`: feedの前と後のInputManager（`[0]` = 1P、`[1]` = 2P、`[2]` = 合成）の`+0x00`〜`+0x29`
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct FeedRecord {
     pub k: u32,
     pub step: u16,
     pub p1: u16,
     pub p2: u16,
-    /// ローカル入力の下位16ビット（記録だけ。feedしない）。台本だけの実行ではDLLが`0x0042BE40`で読んだ値。
+    /// ローカル入力の下位16ビット。記録するだけでfeedはしない。台本だけの実行ではゲームのローカル入力の関数`0x0042BE40`で読んだ値。
     pub local: u16,
     pub before: [[u8; IM_BYTES]; 3],
     pub after: [[u8; IM_BYTES]; 3],
@@ -93,7 +94,7 @@ impl FeedRecord {
         }
     }
 
-    /// InputManager `[i]`へfeedしたワード（`0`にp1・`1`にp2・`2`にp1|p2）。
+    /// 3本のInputManagerへfeedしたワード。合成の`[2]`へはp1とp2のORを渡す。
     pub fn words(&self) -> [u16; 3] {
         [self.p1, self.p2, self.p1 | self.p2]
     }
@@ -122,7 +123,8 @@ impl FeedRing {
         }
     }
 
-    /// 1件書く（ゲームのスレッドだけが呼ぶ）。seqlockの書き手: チケット0の後のReleaseのfenceにより、中身の書き込みがチケット0より前に見えない。
+    /// 1件書く。ゲームのスレッドだけが呼ぶ。
+    /// チケットを0にした後の`fence(Release)`は、中身の書き込みがチケットの0より先に見えないようにするため。
     pub fn push(&self, r: &FeedRecord) {
         let seq = self.next.load(Ordering::Relaxed);
         let slot = &self.slots[(seq & FEED_RING_MASK) as usize];
@@ -148,11 +150,9 @@ impl FeedRing {
             core::array::from_fn(|i| slot.words[i].load(Ordering::Relaxed));
         fence(Ordering::Acquire);
         let t2 = ticket.load(Ordering::Relaxed);
-        match classify(seq, t1, t2) {
-            SlotState::Complete => FeedRead::Record(Box::new(FeedRecord::from_words(&w))),
-            SlotState::NotYet => FeedRead::NotYet,
-            SlotState::Overwritten => FeedRead::Overwritten,
-        }
+        FeedRead::of(classify(seq, t1, t2), || {
+            Box::new(FeedRecord::from_words(&w))
+        })
     }
 }
 
@@ -164,15 +164,10 @@ impl Default for FeedRing {
 
 pub static FEED_RING: FeedRing = FeedRing::new();
 
-/// 1件を読んだ結果（`FeedRecord`は270バイトほどあるので`Box`に入れる）。
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum FeedRead {
-    Record(Box<FeedRecord>),
-    NotYet,
-    Overwritten,
-}
+/// 1件を読んだ結果。`FeedRecord`は270バイトほどあるので`Box`に入れる。
+pub type FeedRead = RingRead<Box<FeedRecord>>;
 
-/// リングバッファから新しい件を読む（`observe::drain`のfeedバージョン）。`end`は書き手の次の番号。
+/// 新しい件を読んで`out`に足す。`end`: 書き手の次の番号 / `next`: 次に読む番号 / `lost`: 読み落とした数
 pub fn drain_feeds(
     end: u32,
     read: &dyn Fn(u32) -> FeedRead,
@@ -180,25 +175,12 @@ pub fn drain_feeds(
     lost: &mut u64,
     out: &mut Vec<FeedRecord>,
 ) {
-    let behind = end.wrapping_sub(*next);
-    if behind > FEED_RING_LEN {
-        let skip = behind - FEED_RING_LEN;
-        *lost += skip as u64;
-        *next = next.wrapping_add(skip);
-    }
-    while *next != end {
-        match read(*next) {
-            FeedRead::Record(r) => out.push(*r),
-            FeedRead::Overwritten => *lost += 1,
-            FeedRead::NotYet => break,
-        }
-        *next = next.wrapping_add(1);
-    }
+    *lost += ring_read::drain(end, FEED_RING_LEN, next, read, |r| out.push(*r));
 }
 
 // ---- チェック ----
 
-/// 比べるフィールドの数（cur・prev・リピート・押した瞬間・離した瞬間・カウンタ16個。0x2Aバイトを全部覆う）。
+/// 比べるフィールドの数。cur・prev・リピート・押した瞬間・離した瞬間・キーごとのカウンタ16個で0x2Aバイト全部になる。
 pub const FIELD_COUNT: usize = 5 + 16;
 const _: () = assert!(FIELD_COUNT * 2 == IM_BYTES);
 
@@ -229,7 +211,7 @@ pub fn im_from_bytes(b: &[u8; IM_BYTES]) -> InputState {
     }
 }
 
-/// 模型の形を0x2Aバイトへ（`im_from_bytes`の逆。検査の偽のfeedと、合成の記録に使う）。
+/// `im_from_bytes`の逆。検査の偽のfeedと合成の記録に使う。
 #[cfg(test)]
 pub fn im_to_bytes(s: &InputState) -> [u8; IM_BYTES] {
     let mut b = [0u8; IM_BYTES];
@@ -284,21 +266,22 @@ fn mask_text(m: u32) -> String {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Cont {
     First,
-    /// 前の件の k + 1 でない（間に台本でfeedしなかったtickがある・読み落とし）。
+    /// kが前の件の次でない。間に台本でfeedしなかったtickがあるか、読み落としがある。
     Gap,
-    /// 前の件の「後」とこの件の「前」で値が違うフィールド（3本ごと）。全部0なら続いている。
+    /// 前の件の「後」とこの件の「前」で値が違うフィールド（InputManagerごと）。bit `i`が`field_name(i)`。全部0なら間に書かれていない。
     Pair([u32; 3]),
 }
 
-/// 1件のチェックの結果。`im[i]`はInputManager `[i]`の「前を模型でfeedした結果」と「後」で値が違うフィールド。
+/// 1件の検証の結果。`im[i]`はInputManager `[i]`で模型の結果と「後」の値が違うフィールド。bitの並びは`Cont::Pair`と同じ。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct CheckRow {
     pub im: [u32; 3],
     pub cont: Cont,
 }
 
-/// `_feed.csv`のヘッダ。im0〜im2は3本の一致（`ok`か違うフィールドの名前）。
-/// contは続きの一致（`-`最初の件 / `gap` kが飛んだ / `ok` / `im0:cur+prev`の形）。
+/// `_feed.csv`のヘッダ。
+/// - im0〜im2: 模型と一致したら`ok`、違えばそのフィールドの名前
+/// - cont: 前の件との続き。`-` = 最初の件、`gap` = kが飛んだ、`ok` = 一致、`im0:cur+prev`の形 = 違ったフィールド
 pub const FEED_CSV_HEADER: &str = "k,step,p1,p2,local,im0,im1,im2,cont";
 
 #[derive(Debug, Clone, Default)]
@@ -307,7 +290,7 @@ pub struct FeedChecker {
     pub records: u64,
     pub mismatched_records: u64,
     pub mismatch: [[u64; FIELD_COUNT]; 3],
-    /// 続けてfeedしたペア（kとk+1）の数と、そのうち前の後と次の前が違ったペアの数。
+    /// `cont_pairs`: kが続いている2件の組の数 / `cont_breaks`: そのうち前の件の「後」と次の件の「前」が違った数
     pub cont_pairs: u64,
     pub cont_breaks: u64,
     pub cont_fields: [[u64; FIELD_COUNT]; 3],

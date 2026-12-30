@@ -1,16 +1,18 @@
-//! ローダーに埋め込むアプリケーションマニフェストをリンカー（link.exe）へ渡す引数。
-//! build.rsが使う。引数の中身を固定する検査（このファイルを`main.rs`の検査へも取り込む）も同じ定義を読む。
+//! HiganRTool.exeに埋め込むアプリケーションマニフェストについてリンカー（link.exe）へ渡す引数を決める。
+//! 使うのはbuild.rs。引数の中身を検査するために`main.rs`も取り込む。
 //!
-//! 実行レベルは`/MANIFESTUAC`に任せる（昇格を求めない・UIアクセスなし）。対応OSだけをXMLで追加する。
-//! XML側に`requestedExecutionLevel`は書かない（リンカーが作る分と二重になる）。
+//! - 権限: `/MANIFESTUAC`で指定する（昇格を求めない・UIアクセスなし）
+//! - 対応OS: XMLのファイルで足す
+//!
+//! XMLに`requestedExecutionLevel`は書かない。リンカーが作る分と二重になる。
 
-/// `CARGO_MANIFEST_DIR`からの相対パス。
+/// 対応OSを書いたXML。`CARGO_MANIFEST_DIR`からの相対パス。
 pub const SUPPORTED_OS_FILE: &str = "manifest/loader.manifest";
 
 pub const EMBED: &str = "/MANIFEST:EMBED";
 pub const UAC: &str = "/MANIFESTUAC:level='asInvoker' uiAccess='false'";
 
-/// `supported_os_file`は絶対パス。`/MANIFESTINPUT`は相対パスをリンカーの作業フォルダ基準で解決するため。
+/// `supported_os_file`は絶対パスで渡す。相対パスだとリンカーの作業フォルダから探される。
 pub fn link_args(supported_os_file: &str) -> [String; 3] {
     [
         EMBED.to_string(),

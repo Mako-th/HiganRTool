@@ -1,12 +1,12 @@
-//! 認証タグ（HMAC-SHA256の先頭16バイト。暗号化はしない）。
+//! 認証タグ。パケットを作ったのが秘密を知る相手で、途中で変えられていないことを検証する。ここでは暗号化はしない。
 //!
-//! - 秘密の乱数: 接続を始める側が生成する16バイト（dllがOSの乱数を取得して渡す）。
-//! - 鍵: `K = HMAC-SHA256(key = 秘密, msg = "HGRT v0 auth" ‖ session_id（LE 4 B）)`。接続ごとに1回（`AuthKey::derive`）。
-//! - タグ: `HMAC-SHA256(K, ヘッダ ‖ 本文)`の先頭16バイト。比較はcrateの定数時間の検証（`Mac::verify_truncated_left`）で行う。
+//! 1. 接続を始める側が16バイトの秘密の乱数を作る（DLLがOSの乱数を取得して渡す）
+//! 2. 接続ごとに鍵`K = HMAC-SHA256(key = 秘密, msg = "HGRT v0 auth" ‖ session_id（LE 4 B）)`を1回作る（`AuthKey::derive`）
+//! 3. 1通ごとに`HMAC-SHA256(K, ヘッダ ‖ 本文)`の先頭16バイトをタグにする（`AuthKey::tag`）。受けた側は定数時間の比較で調べる（`AuthKey::verify`）
 //!
-//! 暗号は自作しない: RustCryptoの`hmac` 0.13と`sha2` 0.11（どちらもMIT OR Apache-2.0）を呼ぶ形をここにまとめる。
-//! ヒープを使わない: タグはゲームスレッドで1通ごとに作る・比較する。鍵を設定し終えたHMACの状態（数百バイト）を`AuthKey`に持つ。1通ごとにスタックの上でコピーしてから本文を足す（鍵から作り直すと圧縮が2回余計にかかる）。
-//! 鍵は16 Bと32 Bだけ（HMACは64 B未満の鍵を0で足す。RFC 2104）なので64 Bの配列にして`KeyInit::new`に渡す（失敗の分岐もunwrapも要らない）。
+//! HMACとSHA-256は自作せずRustCryptoの`hmac`と`sha2`（どちらもMIT OR Apache-2.0）を使う。
+//! タグはゲームスレッドで1通ごとに計算するのでヒープを使わない。
+//! 鍵を設定し終えたHMACを`AuthKey`に持ち、1通ごとにスタックへコピーして本文を足す。鍵から作り直すとSHA-256の圧縮が2回余計にかかる。
 
 use hmac::digest::Key;
 use hmac::{Hmac, KeyInit, Mac};
@@ -14,13 +14,12 @@ use sha2::Sha256;
 
 pub const SECRET_LEN: usize = 16;
 pub const TAG_LEN: usize = 16;
-/// 鍵を作るときに秘密の乱数の後ろに付ける文字。プロトコルのバージョン（`wire::PROTO_VER`）を上げても変えない。
-/// 文字をバージョンごとに変えると違うバージョンの相手のパケットはタグ違いで落ちる。すると「コードの取り違え」と「相手のバージョンが違う」を見分けられない。
-/// 変えなければタグの合ったパケットのヘッダのバージョンを読んで接続前に「相手のバージョンが違う」と言える（`wire::decode`の`BadVersion`）。
-/// 文字の中の "v0" は鍵の作り方のバージョン。プロトコルのバージョンではない。
+/// 鍵を作るときのメッセージの先頭の文字列。`v0`は鍵の作り方のバージョンで、プロトコルのバージョン（`wire::PROTO_VER`）ではない。
+/// プロトコルのバージョンを上げても変えない。変えるとバージョンの違う相手のパケットがタグ違いになり、接続コードの取り違えと見分けられない。
+/// 変えなければタグが合うのでヘッダのバージョンを読んで接続前に「相手のバージョンが違う」と言える（`wire::decode`の`BadVersion`）。
 pub const KEY_LABEL: &[u8] = b"HGRT v0 auth";
 
-/// SHA-256のブロック長（B）。この長さ以下の鍵は後ろに0を足して使う。
+/// SHA-256のブロック長（B）。HMACはこれより短い鍵の後ろに0を足して使う（RFC 2104）。
 const BLOCK_LEN: usize = 64;
 
 type HmacSha256 = Hmac<Sha256>;
@@ -80,7 +79,9 @@ fn hex_val(c: u8) -> Option<u8> {
     }
 }
 
-/// 64 B以下の鍵を0で64 Bにし、その鍵を設定し終えたHMACを作る。64 Bを越える鍵は渡さない（越えた分は切り捨てるのでRFC 2104と違う値になる。`hmac_matches_rfc4231_samples`が64 B以下だけを見るのはそのため）。
+/// `key`を設定し終えたHMACを作る。鍵は64 B以下だけを渡す（使うのは16 Bと32 B）。
+/// 64 Bを越える分は切り捨てるのでRFC 2104と違う値になる。
+/// 0を足して64 Bの配列にしてから渡すので失敗の分岐が要らない。
 fn keyed(key: &[u8]) -> HmacSha256 {
     let mut k = [0u8; BLOCK_LEN];
     for (d, s) in k.iter_mut().zip(key.iter()) {
@@ -134,7 +135,7 @@ impl AuthKey {
         out
     }
 
-    /// `tag`が`data`のタグかどうか。長さが`TAG_LEN`でなければ偽。
+    /// `tag`が`data`のタグかどうか。長さが`TAG_LEN`でなければfalse。
     pub fn verify(&self, data: &[u8], tag: &[u8]) -> bool {
         if tag.len() != TAG_LEN {
             return false;
@@ -157,7 +158,7 @@ pub(crate) mod tests {
             .collect()
     }
 
-    /// RFC 4231 §4.2〜§4.6（Test Case 1〜5。鍵4〜25 B）。Test Case 6・7は鍵が131 Bで`keyed`の前提の外なので含めない。
+    /// RFC 4231 §4.2〜§4.6（Test Case 1〜5。鍵4〜25 B）。Test Case 6・7は鍵が131 Bで`keyed`に渡せる長さを越えるので含めない。
     #[test]
     fn hmac_matches_rfc4231_samples() {
         let cases: [(Vec<u8>, &[u8], &str); 5] = [

@@ -1,10 +1,12 @@
-//! ルーム名ごとの一覧の画面の接続（`lobby_feed.rs`）の検査。偽のルームサーバー（loopback）と本物のWinHTTPで実時間に回すものは`#[ignore]`。
-//! 外へは接続しない（`127.0.0.1`と`Proxy::Direct`）。名前・ルーム名は合成の値だけ。
+//! ルーム名ごとの一覧の画面の接続の検査。偽のルームサーバー（loopback）と本物のWinHTTPで実時間に動かすものは`#[ignore]`。
+//! 外へは接続しない（`127.0.0.1`と`Proxy::Direct`）。名前とルーム名は合成の値だけ。
 use super::*;
 
-use std::time::Instant;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
 
 use higanr_core::lobby::LobbySnapshot;
+use higanr_core::room::Failure;
 use higanr_core::watch_list::WatchName;
 
 use crate::net_room::Base;
@@ -78,7 +80,7 @@ impl Reader {
     }
 }
 
-/// 一覧へ`create`して待機中の1件として載る（作った人の代わり）。
+/// 一覧へ`create`を送り、待機中の1件として載る。ルームを作った人の代わり。
 fn creator(srv: &FakeServer, name: &str, who: &str) -> LobbyConn {
     let mut c = LobbyConn::start_lobby(&opts(&srv.base()), BUILD, &room(name)).unwrap();
     let t0 = Instant::now();
@@ -136,7 +138,7 @@ fn a_list_written_under_the_previous_generation_is_not_taken() {
     assert!(link.publish_lobby_list(old, ListStatus::Ready, &[wait_row(1, "old")]));
     let new = link.next_lobby_generation();
     let mut snap = Box::new(LobbySnapshot::EMPTY);
-    // 読み始めのバージョンはその書き込みより前だった形（0）。
+    // 読み手が最後に見たのはその書き込みより前（0）。
     let mut seen = 0;
     assert!(
         !link.read_lobby_list(&mut snap, &mut seen, new),
@@ -177,15 +179,21 @@ fn an_old_and_a_new_writer_never_leave_an_old_list() {
             wrote
         })
     };
+    // 2,000回書き、読み手が1回受け取るまで続ける（混んでいて読み手が遅れても書き手だけで終わらない）。
+    let was_read = Arc::new(AtomicBool::new(false));
     let w_new = {
-        let link = Arc::clone(&link);
+        let (link, was_read) = (Arc::clone(&link), Arc::clone(&was_read));
         std::thread::spawn(move || {
-            (0..2_000u32)
-                .filter(|i| {
-                    let rows: Vec<_> = (0..(i % 5) as u8).map(|k| wait_row(k, "new")).collect();
-                    link.publish_lobby_list(new, ListStatus::Ready, &rows)
-                })
-                .count()
+            let t0 = Instant::now();
+            let (mut tries, mut wrote) = (0u32, 0u32);
+            while tries < 2_000
+                || (!was_read.load(Ordering::Acquire) && t0.elapsed() < Duration::from_secs(20))
+            {
+                let rows: Vec<_> = (0..(tries % 5) as u8).map(|k| wait_row(k, "new")).collect();
+                wrote += u32::from(link.publish_lobby_list(new, ListStatus::Ready, &rows));
+                tries += 1;
+            }
+            (tries, wrote)
         })
     };
     let mut taken = 0u32;
@@ -194,6 +202,7 @@ fn an_old_and_a_new_writer_never_leave_an_old_list() {
         r.poll();
         if r.seen != before {
             taken += 1;
+            was_read.store(true, Ordering::Release);
         }
         for row in r.snap.rows() {
             let LobbyRow::Wait(w) = row else {
@@ -203,11 +212,9 @@ fn an_old_and_a_new_writer_never_leave_an_old_list() {
         }
     }
     stop.store(true, Ordering::Release);
-    assert_eq!(
-        w_new.join().unwrap(),
-        2_000,
-        "いまの世代の書き込みが断られた"
-    );
+    let (tries, wrote) = w_new.join().unwrap();
+    assert!(tries >= 2_000);
+    assert_eq!(wrote, tries, "いまの世代の書き込みが断られた");
     assert_eq!(w_old.join().unwrap(), 0, "古い世代の書き手が書いた");
     assert!(taken > 0, "一度も読めていない");
 }
@@ -306,7 +313,7 @@ fn the_lobby_feed_silently_rejoins_when_the_view_expires() {
             );
             std::thread::sleep(Duration::from_millis(5));
         }
-        // 入り直した接続の一覧を受けてから次の期限切れを起こす（続けて期限切れなら失敗にする作り）。
+        // 入り直した接続で一覧を受け取るのを待ってから次の期限切れを起こす。受け取る前に続けて期限切れになると失敗として扱われる。
         let t0 = Instant::now();
         while srv.lobby_views(BUILD, "exp") != 1 {
             assert!(t0.elapsed() < Duration::from_secs(5));

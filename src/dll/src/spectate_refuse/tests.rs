@@ -1,6 +1,6 @@
-//! 観戦者へ断りを送る配布側（`spectate_refuse.rs`）の検査。ルーム名は合成の値だけ。
-//! 接続する検査はloopbackの偽サーバー（`net_room::fake`）と本物のWinHTTPで実時間に回すので`#[ignore]`にしてある。全件の回が`--ignored`で走らせる。
-//! 外へは接続しない（`127.0.0.1`と`Proxy::Direct`）。
+//! 観戦を断る側（`spectate_refuse.rs`）の検査。
+//! サーバーに接続する検査はloopbackの偽サーバー（`net_room::fake`）と本物のWinHTTPを使い、実時間がかかるので`#[ignore]`にしてある。全件の検査が`--ignored`で走らせる。
+//! 外へは接続しない（`127.0.0.1`と`Proxy::Direct`）。ルーム名は合成の値だけ。
 use super::*;
 
 use std::sync::atomic::Ordering;
@@ -61,7 +61,7 @@ fn dropping_the_refuser_stops_its_thread_even_when_the_server_is_unreachable() {
     )
     .unwrap();
     std::thread::sleep(Duration::from_millis(200));
-    // 止まらないとjoinが返らないので、別のスレッドで手放して時間の上限で待つ。
+    // 止まらないと`drop`から戻らない。別のスレッドで手放して時間の上限を付けて待つ。
     let (tx, rx) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
         drop(r);

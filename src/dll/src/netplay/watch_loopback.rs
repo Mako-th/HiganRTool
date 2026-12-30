@@ -1,9 +1,9 @@
-//! 観戦者の側の組み上がりの検査のうち本物のUDPの上（loopback）で実時間に走るもの。
-//! dllの観戦者（`WatchPlay` ＋本物の通信層`net_udp`）を次のように動かす。
-//! - peer_simのホスト（`--spectate-host`。選択の台本つき）とpeer_simのゲストに接続する（`a_dll_watcher_follows_peer_sim_players_*`）。
-//! - dllのホスト（偽のゲーム）とpeer_simのゲストの対戦に接続して、観戦者への遅れを測る。観戦者がいても対戦する側のstallが増えないかも見る（`the_watch_lag_*`・`a_watcher_does_not_add_stalls_to_the_players`）。
+//! 観戦者の処理（`WatchPlay`）を本物のUDP（loopback）の上で実時間で動かす検査。
+//! - `a_dll_watcher_*`: peer_simどうしの対戦（ホストは`--spectate-host`と選択の台本つき）をDLLの観戦者が見る
+//! - `the_watch_lag_*`: DLLのホスト（偽のゲーム）とpeer_simのゲストの対戦をDLLの観戦者が見て、観戦者への遅れを測る
+//! - `a_watcher_does_not_add_stalls_to_the_players`: 同じ対戦で、観戦者がいても対戦する側のstallが増えないかを見る
 //!
-//! 実時間で走る（1本10〜30秒）ので`#[ignore]`にしてある。全件の検査（`build.bat`）が`--ignored`で走らせる。
+//! 1本10〜30秒かかるので`#[ignore]`にしてある。全件の検査（`build.bat`）が`--ignored`で実行する。
 use std::net::{SocketAddr, UdpSocket};
 use std::sync::Arc;
 use std::thread;
@@ -37,7 +37,7 @@ fn lo() -> SocketAddr {
     SocketAddr::from(([127, 0, 0, 1], 0))
 }
 
-/// 選択の台本（peer_simの`tests/loopback.rs`の`MENU_HOST` / `MENU_GUEST`と同じ。あちらはexeの外へ出していないのでコピーした）。
+/// 選択の台本。peer_simの`tests/loopback.rs`の`MENU_HOST` / `MENU_GUEST`と同じもの。あちらは公開されていないのでコピーした。
 const MENU_HOST: &str = "\
 screen=7 press=cancel                    # step 0: 難易度の画面の取消で選択の外へ（両者とも）
 screen=8 word=RIGHT+X hold=5             # X は画面を移るビットなので落ち、RIGHT（0x80）だけが届く
@@ -179,7 +179,7 @@ fn a_dll_watcher_follows_peer_sim_players_through_selection_and_rematches() {
             sock: spec_sock,
             session_id: SPEC_SESSION,
             secret: SPEC_SECRET,
-            // 観戦者が式で公開鍵を作る検査（上の`host_public`）なので、固定の種。
+            // 観戦者は決まった式で公開鍵を作る（上の`host_public`）ので、ホストの鍵のシードも同じ式で決める。
             key_seed: peer_sim::keys::spectate_host_seed(&SPEC_SECRET, SPEC_SESSION),
             fault: FaultConfig::default(),
         };
@@ -322,7 +322,7 @@ fn a_dll_watcher_still_in_a_match_ends_as_host_ended_when_the_host_leaves_the_la
             sock: spec_sock,
             session_id: SPEC_SESSION,
             secret: SPEC_SECRET,
-            // 観戦者が式で公開鍵を作る検査（上の`host_public`）なので、固定の種。
+            // 観戦者は決まった式で公開鍵を作る（上の`host_public`）ので、ホストの鍵のシードも同じ式で決める。
             key_seed: peer_sim::keys::spectate_host_seed(&SPEC_SECRET, SPEC_SESSION),
             fault: FaultConfig::default(),
         };
@@ -383,9 +383,9 @@ struct WatchRun {
     end: Option<WatchEnd>,
 }
 
-/// 走らせ方。
-/// `follow` = peer_sim がdllに付いていく形。マッチごとに長さが違い、メニューへ戻って次の選択に入る（485フレーム）。dllの側はいつもワードが揃っているのでstallは0。
-/// 偽 = peer_sim が先に進む形（3マッチ360フレーム）。peer_simの読み込み300 msをdllが待つのでstallが出る。
+/// 対戦の進め方。
+/// - `follow`がtrue: peer_simがDLLに付いていく。マッチごとに長さが違い、毎回メニューへ戻って次の選択に入る（合わせて485フレーム）。DLLの側はいつもワードが揃っているのでstallは0
+/// - `follow`がfalse: peer_simが先に進む（3マッチで360フレーム）。peer_simの読み込みの300 msをDLLが待つのでstallが出る
 #[derive(Clone, Copy)]
 struct Scenario {
     follow: bool,
@@ -409,8 +409,8 @@ fn fake(seed: u64, sc: Scenario) -> FakeGame {
     g
 }
 
-/// dllのホスト（サイドは2P）とpeer_simのゲスト（付いていく形）を実時間で回す。
-/// `with_watcher`なら、ホストの観戦のポートにdllの観戦者（別のスレッド。偽のゲームは選択の画面を持たないv0）を接続する。
+/// DLLのホスト（2P）とpeer_simのゲストを実時間で対戦させる。
+/// `with_watcher`なら、ホストの観戦のポートにDLLの観戦者も接続する。観戦者は別のスレッドで動き、偽のゲームは選択の画面を持たない（v0）。
 fn play(with_watcher: bool, sc: Scenario) -> Play {
     let psock = UdpSocket::bind(lo()).expect("loopback に bind できる");
     let paddr = psock.local_addr().unwrap();
@@ -438,7 +438,6 @@ fn play(with_watcher: bool, sc: Scenario) -> Play {
         fault: FaultConfig::default(),
         max_ms: 60_000,
     };
-    let sim_thread = thread::spawn(move || sim::run(&scfg, psock));
     let mut np = NetPlay::new(
         link::Config {
             handshake: handshake::Config {
@@ -489,6 +488,8 @@ fn play(with_watcher: bool, sc: Scenario) -> Play {
             thread::sleep(Duration::from_millis(1));
         }
     }
+    // peer_simは接続できないまま10秒経つと終わるので観戦者が揃うのを待った後に始める。
+    let sim_thread = thread::spawn(move || sim::run(&scfg, psock));
     let t0 = Instant::now();
     let mut next = t0;
     let mut closed = false;
@@ -502,8 +503,18 @@ fn play(with_watcher: bool, sc: Scenario) -> Play {
             np.close(ByeReason::Finished);
             closed = true;
         }
-        if closed && sim_thread.is_finished() {
-            break;
+        if sim_thread.is_finished() {
+            if closed {
+                break;
+            }
+            panic!(
+                "peer_sim が先に終わった: {:?} / dll {:?} {:?}",
+                sim_thread
+                    .join()
+                    .map(|r| r.map(|rep| peer_sim::record::summary(&rep))),
+                np.phase(),
+                np.stats()
+            );
         }
         assert!(
             t0.elapsed() < Duration::from_secs(40),
@@ -652,7 +663,7 @@ fn the_watch_lag_is_a_margin_of_frames_and_the_columns_match() {
         "遅れの中央値が大きい: {} µs",
         pct(&lag, 0.5)
     );
-    // 実時間のloopbackの1走行の値（変える前は、観戦者へ送った1,369通のうち再送が877。変えた後は492通のうち0。観戦者1人・494記録）。
+    // loopbackでは再送はほとんど起きない。
     let h = p.spec.expect("観戦のホストの数");
     eprintln!(
         "ホストの観戦の送り（loopback、観戦者 1 人・{} 記録）: 送った {} 通・送り直し {}（送り直し / 送った通数 = {:.3}）",
@@ -675,45 +686,23 @@ fn the_watch_lag_is_a_margin_of_frames_and_the_columns_match() {
 #[ignore = "loopback の実時間の検査。全件の回（build.bat）で --ignored で走る"]
 fn a_watcher_does_not_add_stalls_to_the_players() {
     let sc = Scenario { follow: false };
-    let base: Vec<Play> = (0..3).map(|_| play(false, sc)).collect();
-    let with: Vec<Play> = (0..3).map(|_| play(true, sc)).collect();
+    let (mut base, mut with) = (Vec::new(), Vec::new());
+    for _ in 0..3 {
+        base.push(play(false, sc));
+        with.push(play(true, sc));
+    }
     for p in &with {
         assert_eq!(p.recs, base[0].recs, "対戦者の列が観戦者で変わった");
-        // 観戦者が本当に付いていた（付いていなければ「増えない」は何も言っていない）。
+        // 観戦者が本当に見ていたことを先にチェックする。見ていなければ、stallが増えなくても何も分からない。
         let w = p.watch.as_ref().expect("観戦者");
         assert_eq!(w.recs, p.recs, "観戦者の列");
         assert_eq!(w.end, Some(WatchEnd::HostEnded(ByeReason::Finished)));
     }
     assert!(base.iter().all(|p| p.watch.is_none()));
-    let stalls = |v: &[Play]| v.iter().map(|p| p.stalls).collect::<Vec<_>>();
-    let runs = |v: &[Play]| {
+    let stalls = |v: &[Play]| {
         v.iter()
-            .map(|p| u64::from(p.max_stall_run))
+            .map(|p| (p.stalls, u64::from(p.max_stall_run)))
             .collect::<Vec<_>>()
     };
-    eprintln!(
-        "対戦者の stall（dll のホスト。回数 / 最長の連続）: 観戦者なし {:?} / {:?}、観戦者あり {:?} / {:?}",
-        stalls(&base),
-        runs(&base),
-        stalls(&with),
-        runs(&with)
-    );
-    let (bm, wm) = (
-        stalls(&base).into_iter().max().unwrap_or(0),
-        stalls(&with).into_iter().max().unwrap_or(0),
-    );
-    let (br, wr) = (
-        runs(&base).into_iter().max().unwrap_or(0),
-        runs(&with).into_iter().max().unwrap_or(0),
-    );
-    assert!(
-        wm <= bm + STALL_JITTER && wr <= br + STALL_JITTER,
-        "観戦者ありで stall が増えた: {wm} 回（最長 {wr}）> {bm} 回（最長 {br}）+ {STALL_JITTER}"
-    );
+    super::loopback::assert_no_added_stalls(&stalls(&base), &stalls(&with));
 }
-
-/// stallの回数の揺らぎとして許す幅。`loopback.rs`の`STALL_JITTER`（12）と同じ考え方。
-/// 観戦者を対戦する側のゲームのスレッドが待てば、1フレームごとにstallが出て数百回増える。そのため揺らぎの最大の差を越える値にする。
-/// 実測では観戦者なし・ありとも6走行ずつ全部24回（最長15）で、揺れは0。
-/// 観戦者なしの別の測定は24〜35回で、12はその最大の差（11）を越える値。
-const STALL_JITTER: u64 = 12;

@@ -1,29 +1,28 @@
-//! 記録: フレームごとの (seg, frame, 1P, 2P)の列と終わりの要約。
-//! 要約は総フレーム数・stallの総数と最大連続・「到着 → 適用」のp50 / p95 / p99 / max・捨てたものの数。
+//! 走った結果を記録のファイルに書く。中身は使った入力ワードの列（1フレーム1行）と、終わり方・stall・「到着 → 適用」の時間・捨てたものの数の要約。
 //!
-//! 実行ごとに別名のファイルを`create_new`で作り、既存のファイルを上書きしない。
-//! 出力先のフォルダの中か上に`th09.exe`があれば（ゲームのフォルダ）書かずに断る。
+//! 走るたびに別の名前のファイルを作り、既存のファイルには上書きしない。
+//! 出力先かその上のフォルダに`th09.exe`があればゲームのフォルダとみなして書かずに断る。
 
 use std::fmt::Write as _;
 use std::fs::OpenOptions;
 use std::io::{ErrorKind, Write as _};
 use std::path::{Path, PathBuf};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::SystemTime;
 
 use higanr_core::handshake::FailReason;
 
 use crate::sim::{End, Report};
 
-/// 同じ秒に同じ名前で何度作ってよいか（`_2`〜の末尾を付けて探す回数）。
+/// 同じ名前のファイルがあるときに末尾の番号（`_2`から）を変えて試す回数の上限。
 const NAME_ATTEMPTS: u32 = 100;
 
-/// 最近順位法の百分位（`permille`は千分率。950 = p95）。並べた列で。空ならNone。
+/// 百分位の値（最近順位法）。`permille`は千分率（950 = p95）、`sorted`は小さい順に並べた列。空なら`None`。
 pub fn percentile(sorted: &[u64], permille: u64) -> Option<u64> {
     if sorted.is_empty() {
         return None;
     }
     let n = sorted.len() as u64;
-    // 順位 = ceil(n × p)。1から数えるので添字はその1つ前。
+    // 順位（ceil(n × p)）は1から数えるので添字は1つ前。
     let rank = (n * permille).div_ceil(1_000).max(1);
     sorted.get((rank - 1) as usize).copied()
 }
@@ -44,12 +43,12 @@ pub fn summary(rep: &Report) -> String {
         End::Finished { peer_bye: false } => {
             "全部の seg を終えた（相手の BYE は届かず、相手が 60 秒黙った）".to_string()
         }
-        // 相手のHiganRToolのバージョンが違う: dllと同じ文字（自分は名乗ったバージョン）。
+        // DLLの画面と同じ文にする。自分のバージョンは名乗ったもの。
         End::HandshakeFailed(FailReason::OtherVersion { theirs }) => format!(
             "接続できなかった: {}",
             higanr_core::net_menu::other_version_text(rep.proto_ver, theirs)
         ),
-        // 相手のビルドが違う（バージョン5）: dllと同じ文字（自分は`update::wire_build()`）。
+        // これもDLLの画面と同じ文。自分のビルドは`update::wire_build()`。
         End::HandshakeFailed(FailReason::OtherBuild { theirs }) => format!(
             "接続できなかった: {}",
             higanr_core::net_menu::other_build_text(higanr_core::update::wire_build(), theirs)
@@ -65,7 +64,7 @@ pub fn summary(rep: &Report) -> String {
         End::MenuDiverged { step, mismatch } => format!(
             "入った押下が選択の模型に合わなかった（BYE(取消) を出した）: {step:?} / {mismatch:?}"
         ),
-        // 打ち切りで終えた実行を相手の側（dllの記録の「相手が終えた」）と突き合わせられるようBYEを出したかを添える。
+        // 相手のDLLの記録の「相手が終えた」と突き合わせられるようBYEを出したかどうかを添える。
         End::Deadline if rep.deadline_bye => format!(
             "打ち切りの時刻（{} ms）を過ぎた（--max-sec。相手へ BYE(終了) を 1 通出して終えた）",
             rep.max_ms
@@ -114,7 +113,7 @@ pub fn summary(rep: &Report) -> String {
     }
     let frames = rep.recs.len();
     match rep.follow {
-        // 付いていく形は相手のワードを待って使うのが常なのでstallは数えない（`sim.rs`のモジュールdoc）。
+        // `--follow`では相手の入力ワードを待ってから使うのがふつうなのでstallは数えない。
         Some(f) => {
             let _ = writeln!(
                 s,
@@ -219,8 +218,7 @@ pub fn log_text(rep: &Report, args_line: &str) -> String {
     let mut s = String::new();
     let _ = writeln!(s, "# peer_sim の記録");
     let _ = writeln!(s, "# 引数: {args_line}");
-    // 入った押下は`#`の行に書く。
-    // `#`でない行は (seg frame 1P 2P delay)の列だけにしてdllの`_net_frames.csv`や相手の記録と行ごとに突き合わせられる形を保つ。
+    // 押下は`#`の行に書く。ほかの行を入力ワードの列だけにしてDLLの`_net_frames.csv`や相手の記録と行ごとに突き合わせられるようにする。
     let _ = writeln!(s, "# 押下 step kind value screen（入った順）");
     for st in &rep.presses {
         let _ = writeln!(
@@ -253,6 +251,7 @@ pub fn log_text(rep: &Report, args_line: &str) -> String {
     s
 }
 
+/// 出力先がゲームのフォルダの中なら断る。
 pub fn refuse_game_folder(dir: &Path) -> Result<(), String> {
     let abs = if dir.is_absolute() {
         dir.to_path_buf()
@@ -273,6 +272,7 @@ pub fn refuse_game_folder(dir: &Path) -> Result<(), String> {
     Ok(())
 }
 
+/// ファイル名に使える文字列にする。英数字と`-`のほかは`_`に替え、32文字で切る。
 fn safe(s: &str) -> String {
     let t: String = s
         .chars()
@@ -288,37 +288,16 @@ fn safe(s: &str) -> String {
     if t.is_empty() { "_".to_string() } else { t }
 }
 
-/// UTCの`YYYYMMDD_HHMMSSZ`（stdだけで作る。地方時はstdでは取れない）。
+/// UTCの`YYYYMMDD_HHMMSSZ`。stdでは現地の時刻を取れない。
 pub fn utc_stamp(t: SystemTime) -> String {
-    let secs = t
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0);
-    let days = (secs / 86_400) as i64;
-    let rem = secs % 86_400;
-    // 1970-01-01からの日数を年月日へ（civil_from_daysの考え方）。
-    let z = days + 719_468;
-    let era = z.div_euclid(146_097);
-    let doe = z.rem_euclid(146_097);
-    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let d = doy - (153 * mp + 2) / 5 + 1;
-    let m = if mp < 10 { mp + 3 } else { mp - 9 };
-    let y = yoe + era * 400 + i64::from(m <= 2);
-    format!(
-        "{y:04}{m:02}{d:02}_{:02}{:02}{:02}Z",
-        rem / 3_600,
-        rem / 60 % 60,
-        rem % 60
-    )
+    format!("{}Z", higanr_core::log_days::utc_stamp(t))
 }
 
 pub fn write_log(dir: &Path, name: &str, text: &str) -> Result<PathBuf, String> {
     write_named(dir, name, ".log", text)
 }
 
-/// 末尾（`suffix`。`.log`・`_watch_frames.csv`など）を選べる`write_log`。観戦者のCSV（`watch`）が使う。
+/// 末尾（`.log`・`_watch_frames.csv`など）を選べる`write_log`。観戦者のCSVに使う。
 pub fn write_named(dir: &Path, name: &str, suffix: &str, text: &str) -> Result<PathBuf, String> {
     refuse_game_folder(dir)?;
     std::fs::create_dir_all(dir).map_err(|e| format!("{} を作れない: {e}", dir.display()))?;
@@ -352,6 +331,7 @@ pub fn write_named(dir: &Path, name: &str, suffix: &str, text: &str) -> Result<P
 mod tests {
     use super::*;
     use std::time::Duration;
+    use std::time::UNIX_EPOCH;
 
     #[test]
     fn percentile_nearest_rank() {

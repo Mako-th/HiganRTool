@@ -1,10 +1,15 @@
-//! inline detour（5バイトの`E9 rel32` ＋ トランポリン）の設置（pure）。
+//! ゲームのコードの途中に自前の処理を割り込ませる（inline detour）。命令の先頭に`E9 rel32`（jmp）を書いて自前の入口へ飛ばす。
+//! 上書きする元の命令はトランポリン（別に確保したページ）へコピーしておく。入口がトランポリンへ飛ぶと元の命令を実行して続きへ戻る。
 //!
-//! 表の`Use::Detour`の行に`E9 rel32`（命令の全長が5バイトより長ければ残りはNOP）を書く。
-//! トランポリン（元の命令列 ＋ 戻りの`E9`）は止める前に確保して書き、実行できる保護にしておく（止めている間はヒープも確保も使わない）。
-//! 手順はcall先の差し替えと同じ（`hook::run_attempts`）。止める → EIPを全長で見る → 止めたまま全長を読み直す → 全長を書く → 再開する。上限も同じ50回。
-//! トランポリンのアドレスはJMPを書く前に入口の静的変数に設定する。書いた後に読み返して飛び先が入口と一致するかをログに書く。外す手順は作らない。
-//! バイトの組み立てと署名の照合は`higanr_core::patch`。Win32は`DetourEnv`の向こう（本物は`hook_win::RealHook`）。
+//! 設置の手順（`install_detour`）:
+//! 1. 表の行といまのバイト列を照合する。合わなければ何も書かない
+//! 2. トランポリンを確保し、元の命令と戻りの`E9`を書いて実行可能にする。スレッドを止めた後は確保できないので先に済ませる
+//! 3. トランポリンのアドレスを入口の静的変数に設定する。`E9`を書いた直後から入口が呼ばれうるため
+//! 4. ほかのスレッドを止めて`E9`を書く。命令が5バイトより長ければ残りをNOPで埋める。止め方はcallの差し替えと共通（`hook::run_attempts`）
+//! 5. 読み返して飛び先が入口になったかをログに書く
+//!
+//! 一度書いたら元に戻さない。
+//! バイト列の組み立てと照合は`higanr_core::patch`、Win32の呼び出しは`DetourEnv`の先（`hook_win::RealHook`）にある。
 #![forbid(unsafe_code)]
 
 use std::io::Write;
@@ -12,23 +17,23 @@ use std::io::Write;
 use higanr_core::patch::{self, PatchBuf, SiteError, TrampolineBuf};
 
 use crate::hook::{
-    Abort, CodeBytes, HookEnv, Rewrite, Tried, Tries, abort_text, gave_up_text, run_attempts,
-    tries_line, written_text,
+    Abort, CodeBytes, HookEnv, ReadBack, Rewrite, Tried, Tries, WriteDone, abort_text,
+    gave_up_text, run_attempts, site_text, tries_line, written_text, wrote_cleanly,
 };
 use crate::sites::{SiteDef, Use, hex_bytes};
 
-/// inline detourが外から得るもの。`HookEnv`に次を足したもの: トランポリンのページの確保・書き込み・実行可能な保護・解放と、入口の静的変数。
+/// inline detourの設置に要る操作。`HookEnv`にトランポリンのページの操作と入口の設定を足す。
 pub trait DetourEnv: HookEnv {
-    /// トランポリンのページを`len`バイトぶん確保する（**止める前に**呼ぶ）。返すのはページの先頭。確保できなければ`Err(GetLastError)`。
+    /// トランポリンのページを確保する。スレッドを止める前に呼ぶ。戻り値: ページの先頭のアドレス。失敗したら`GetLastError`の値
     fn alloc_trampoline(&mut self, len: usize) -> Result<u32, u32>;
-    /// 確保したトランポリンに`bytes`を書き、実行可能な保護にする。
-    /// アドレスが決まってから戻りの`E9`のrel32を作るので、`alloc_trampoline`の後に呼ぶ。
+    /// 確保したページに`bytes`を書いて実行可能な保護にする。
+    /// 戻りの`E9`の中身は置くアドレスで変わるので`bytes`は確保の後に作る。
     fn write_and_seal_trampoline(&mut self, addr: u32, bytes: &[u8]) -> Result<(), u32>;
-    /// 確保したトランポリンのページを返す（まだ誰も指していないページだけ）。
+    /// ページを解放する。このページへ飛ぶ命令がまだないときだけ呼ぶ。
     fn free_trampoline(&mut self, addr: u32);
-    /// 入口がトランポリンへ飛ぶためのアドレスを設定する（JMPを書く前に呼ぶ。0の間はこの入口へ向くJMPは無い）。
+    /// 入口が飛ぶトランポリンのアドレスを設定する。`E9`を書く前に呼ぶ。0のままだと入口が0アドレスへ飛ぶ。
     fn set_trampoline(&mut self, addr: u32);
-    /// 差し替え先の入口。`HookEnv::entry_address`はcall先の差し替えの入口なので別に持つ。
+    /// `E9`の飛び先になる入口のアドレス。`HookEnv::entry_address`はcallの差し替えに使う入口なので別に持つ。
     fn detour_entry_address(&self) -> u32;
 }
 
@@ -44,11 +49,11 @@ pub enum TrampError {
 pub enum DetourRefusal {
     /// 表の行がinline detour（`Use::Detour`）でない。
     NotDetourRow,
-    /// 署名の照合（`check_site`）に落ちた（長さ不足・相対の分岐・禁止の範囲・境目の和）。
+    /// 署名の照合（`check_site`）で断られた（長さ不足・相対の分岐・書き換え禁止の範囲・命令ごとの長さの和の違い）。
     Site(SiteError),
-    /// `E9 rel32`を設定できない（全長が5..=16でない）。
+    /// 命令の全長が5〜16バイトでないので`E9 rel32`を書けない。
     PatchShape,
-    /// トランポリンが長すぎる（盗んだ命令 ＋ 5が上限を越える）。
+    /// トランポリンが長すぎる（元の命令 ＋ 5バイトが上限を超える）。
     TrampolineTooLong,
     /// いまのバイト列が読み取れない。
     Unreadable,
@@ -63,22 +68,22 @@ pub enum DetourOutcome {
     Refused(DetourRefusal),
     Aborted(Abort),
     GaveUp { last_eip: u32 },
-    Written,
+    Written(WriteDone),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct DetourPlan {
     pub addr: u32,
-    /// いまあるはずの書き換える命令の全長のバイト列。
+    /// いまあるはずのバイト列。書き換える命令の全長ぶん。
     pub expected: &'static [u8],
     /// 入口のアドレス（`E9 rel32`の飛び先）。
     pub entry: u32,
-    /// `addr`に書く`E9 rel32`（＋ 残りがNOP）。書くのは全長ぶん。
+    /// `addr`に書くバイト列。`E9 rel32`と残りを埋めるNOPで`expected`と同じ長さ。
     pub patch: PatchBuf,
 }
 
 impl DetourPlan {
-    /// 確保したアドレス`tramp_at`からトランポリンの中身を作る。
+    /// アドレス`tramp_at`に置くトランポリンの中身を作る。
     pub fn trampoline(&self, tramp_at: u32) -> Option<TrampolineBuf> {
         let site = self.core_site();
         patch::trampoline_bytes(&site, tramp_at)
@@ -89,14 +94,14 @@ impl DetourPlan {
             name: "detour",
             addr: self.addr,
             expected: self.expected,
-            // 戻りのJMPの計算は境目を使わないので空でよい（`trampoline_bytes`は`expected`の長さだけを見る）。
+            // `trampoline_bytes`は`expected`の長さだけを見る。命令ごとの長さは空でよい。
             instr_lens: &[],
         }
     }
 
-    /// 止めている間の手順に渡す形（EIPを見る範囲・読み直す範囲・書く範囲はどれも命令の全長）。
+    /// スレッドを止めている間の手順（`run_attempts`）へ渡す形。EIPを見る範囲・読み直す範囲・書く範囲はどれも命令の全長。
     pub fn rewrite(&self) -> Rewrite {
-        // 全長は5..=16（`PatchShape`を通っている）なので`CodeBytes`に収まる。
+        // `plan_detour`を通ったので全長は5〜16。`CodeBytes`に必ず収まる。
         let expected = CodeBytes::new(self.expected).unwrap_or(CodeBytes::from([0u8; 5]));
         let write = CodeBytes::new(&self.patch.bytes[..self.patch.len]).unwrap_or(expected);
         Rewrite {
@@ -108,7 +113,7 @@ impl DetourPlan {
     }
 }
 
-/// 表の行と入口のアドレスから書く中身を決める（署名の照合は`higanr_core::patch::check_site`）。
+/// 表の行を照合し（`higanr_core::patch::check_site`）、書くバイト列を作る。ゲームのメモリには触らない。
 pub fn plan_detour(
     def: &SiteDef,
     entry: u32,
@@ -125,7 +130,7 @@ pub fn plan_detour(
     };
     patch::check_site(&site, forbidden).map_err(DetourRefusal::Site)?;
     let patch = patch::patch_bytes(&site, entry).ok_or(DetourRefusal::PatchShape)?;
-    // トランポリンの長さはアドレスに依らない（盗んだ長さ ＋ 5）のでアドレス0で作れるかだけ先に見る。
+    // トランポリンの長さは置くアドレスによらない。長すぎないかをページを確保する前に見る。
     if patch::trampoline_bytes(&site, 0).is_none() {
         return Err(DetourRefusal::TrampolineTooLong);
     }
@@ -143,17 +148,17 @@ pub struct DetourReport {
     pub plan: Option<DetourPlan>,
     pub trampoline: Option<u32>,
     pub tries: Tries,
-    /// 書いた後に読み返した全長のバイト列（書いたときだけ）。
+    /// 書いた後に読み返した命令の全長。書いたときだけ。
     pub readback: Option<CodeBytes>,
 }
 
 impl DetourReport {
     pub fn written(&self) -> bool {
-        matches!(self.outcome, DetourOutcome::Written)
+        matches!(self.outcome, DetourOutcome::Written(_))
     }
 }
 
-/// inline detourを1地点に設置する。条件（同定・image base・表・全地点の照合）は呼び出し側が先にチェックする。
+/// inline detourを1地点に設置する。exeの同定・image base・表・全地点の照合は呼び手が先に済ませる。
 pub fn install_detour(
     env: &mut dyn DetourEnv,
     def: &SiteDef,
@@ -186,7 +191,7 @@ pub fn install_detour(
         ));
         return report;
     }
-    // トランポリンは止める前に確保する。アドレスが決まってから戻りの`E9`のrel32を作って書き、実行可能な保護にする。
+    // 確保はスレッドを止める前にする。戻りの`E9`はアドレスが決まってから作る。
     let tramp_len = n + 5;
     let tramp_at = match env.alloc_trampoline(tramp_len) {
         Ok(a) => a,
@@ -212,8 +217,8 @@ pub fn install_detour(
 
     let tried = run_attempts(env, &plan.rewrite(), &mut report.tries);
     match tried {
-        Tried::Written(_) => {
-            report.outcome = DetourOutcome::Written;
+        Tried::Written(done) => {
+            report.outcome = DetourOutcome::Written(done);
             let mut back = [0u8; higanr_core::patch::MAX_PATCH_LEN];
             if env.read_code(plan.addr, &mut back[..n]) {
                 report.readback = CodeBytes::new(&back[..n]);
@@ -221,7 +226,7 @@ pub fn install_detour(
         }
         Tried::Aborted(a) => {
             report.outcome = DetourOutcome::Aborted(a);
-            // まだ誰も指していないトランポリンは返す（設置のJMPを書いていないのでこのページへは飛べない）。
+            // `E9`を書いていないのでトランポリンへ飛ぶ命令はない。解放してよい。
             env.free_trampoline(tramp_at);
         }
         Tried::GaveUp { last_eip } => {
@@ -255,7 +260,7 @@ fn refusal_text(e: &DetourRefusal, expected: &[u8]) -> String {
     }
 }
 
-/// 何も問題なく書けたときは詳細だけ（`hook::write_report`と同じ分け方）。
+/// 設置の結果をログに書く。問題なく書けたときは詳細のログだけに書く（`hook::write_report`と同じ）。
 pub fn write_report(out: &mut dyn Write, def: &SiteDef, r: &DetourReport) {
     if report_is_clean(r) {
         write_report_all(&mut crate::log_mode::detail_out(out), def, r);
@@ -264,36 +269,27 @@ pub fn write_report(out: &mut dyn Write, def: &SiteDef, r: &DetourReport) {
     }
 }
 
+fn read_back(r: &DetourReport, p: &DetourPlan) -> ReadBack {
+    ReadBack::new(r.readback, p.addr, p.entry, patch::jmp_target)
+}
+
 fn report_is_clean(r: &DetourReport) -> bool {
-    let (DetourOutcome::Written, Some(p)) = (&r.outcome, &r.plan) else {
-        return false;
-    };
-    let readback_ok = r
-        .readback
-        .and_then(|b| b.head5())
-        .and_then(|b| patch::jmp_target(p.addr, &b))
-        == Some(p.entry);
-    r.tries.resume_failures == 0 && readback_ok
+    match (&r.outcome, &r.plan) {
+        (DetourOutcome::Written(done), Some(p)) => wrote_cleanly(done, &r.tries, &read_back(r, p)),
+        _ => false,
+    }
 }
 
 fn write_report_all(out: &mut dyn Write, def: &SiteDef, r: &DetourReport) {
+    let site = site_text(def);
     let _ = match (&r.plan, r.trampoline) {
         (Some(p), Some(t)) => writeln!(
             out,
-            "inline detour: フック地点 {} 0x{:08X}（{}）に E9 で入口 0x{:08X} へ向けました。トランポリン 0x{t:08X}（盗んだ {} バイト ＋ 戻り）",
-            def.name,
-            def.addr,
-            def.use_label(),
+            "inline detour: {site}に E9 で入口 0x{:08X} へ向けました。トランポリン 0x{t:08X}（盗んだ {} バイト ＋ 戻り）",
             p.entry,
             p.expected.len()
         ),
-        _ => writeln!(
-            out,
-            "inline detour: フック地点 {} 0x{:08X}（{}）",
-            def.name,
-            def.addr,
-            def.use_label()
-        ),
+        _ => writeln!(out, "inline detour: {site}"),
     };
     let head = match &r.outcome {
         DetourOutcome::Refused(e) => format!(
@@ -301,12 +297,9 @@ fn write_report_all(out: &mut dyn Write, def: &SiteDef, r: &DetourReport) {
             refusal_text(e, def.expected)
         ),
         DetourOutcome::Aborted(a) => abort_text(a, def.expected),
-        DetourOutcome::GaveUp { last_eip } => gave_up_text(*last_eip),
-        DetourOutcome::Written => written_text(
-            &crate::hook::WriteDone {
-                protect_restored: true,
-                flushed: true,
-            },
+        DetourOutcome::GaveUp { last_eip } => gave_up_text(*last_eip, &r.tries),
+        DetourOutcome::Written(done) => written_text(
+            done,
             &format!(
                 "E9 rel32 ＋ {} バイトの NOP",
                 r.plan.map_or(0, |p| p.patch.len - 5)
@@ -315,30 +308,8 @@ fn write_report_all(out: &mut dyn Write, def: &SiteDef, r: &DetourReport) {
     };
     let _ = writeln!(out, "inline detour: {head}");
     let _ = writeln!(out, "{}", tries_line("inline detour の設置", &r.tries));
-    if let (DetourOutcome::Written, Some(p)) = (&r.outcome, &r.plan) {
-        let _ = match r.readback.and_then(|b| b.head5()) {
-            Some(b) => {
-                let target = patch::jmp_target(p.addr, &b);
-                let verdict = if target == Some(p.entry) {
-                    "入口と一致"
-                } else {
-                    "入口と不一致"
-                };
-                match target {
-                    Some(t) => writeln!(
-                        out,
-                        "読み返し: {} → E9 の飛び先 0x{t:08X}（{verdict}）",
-                        hex_bytes(b.as_slice())
-                    ),
-                    None => writeln!(
-                        out,
-                        "読み返し: {}（E9 で始まらない。{verdict}）",
-                        hex_bytes(&b)
-                    ),
-                }
-            }
-            None => writeln!(out, "読み返し: 読み取り不能"),
-        };
+    if let (DetourOutcome::Written(_), Some(p)) = (&r.outcome, &r.plan) {
+        let _ = writeln!(out, "{}", read_back(r, p).text("E9", "E9 の飛び先"));
     }
 }
 
@@ -484,7 +455,13 @@ mod tests {
         let mut f = fake_for_detour();
         let r = install_detour(&mut f, &def, &[]);
         assert!(r.written(), "{r:?}");
-        assert_eq!(r.outcome, DetourOutcome::Written);
+        assert_eq!(
+            r.outcome,
+            DetourOutcome::Written(WriteDone {
+                protect_restored: true,
+                flushed: true,
+            })
+        );
         assert_eq!(f.mem[0], 0xE9, "オペコードが E9 でない");
         assert_eq!(
             patch::jmp_target(SITE_ADDR, &f.mem[..5].try_into().unwrap()),
@@ -507,6 +484,32 @@ mod tests {
         let back = r.readback.and_then(|b| b.head5()).unwrap();
         assert_eq!(patch::jmp_target(SITE_ADDR, &back), Some(f.detour_entry));
         assert_detour_balanced(&f, &r);
+    }
+
+    #[test]
+    fn detour_report_keeps_what_failed_after_the_write_even_in_brief_mode() {
+        let def = detour_def();
+        let cases = [
+            (true, true, None),
+            (false, true, Some("保護の戻し = できなかった")),
+            (true, false, Some("命令キャッシュ = 流せなかった")),
+        ];
+        for (protect_restored, flushed, want) in cases {
+            let mut f = fake_for_detour();
+            f.write_done = WriteDone {
+                protect_restored,
+                flushed,
+            };
+            let r = install_detour(&mut f, &def, &[]);
+            assert!(r.written(), "{r:?}");
+            let mut out = Vec::new();
+            crate::log_mode::with_detail(false, || write_report(&mut out, &def, &r));
+            let text = String::from_utf8(out).unwrap();
+            match want {
+                Some(w) => assert!(text.contains(w), "{w} が無い: {text:?}"),
+                None => assert!(text.is_empty(), "問題の無い報告は詳細だけ: {text}"),
+            }
+        }
     }
 
     #[test]

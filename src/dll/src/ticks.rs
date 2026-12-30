@@ -1,11 +1,11 @@
-//! tickごとの記録の形・チケットの判定・集計・CSVの行（pure。unsafe無し）。
+//! ゲームの1 tickごとの記録を読み取って集計し、CSVの行にする。
+//! 1. 入口（`stub.rs`のアセンブリ、ゲームのスレッド）がリングバッファに1 tickにつき1枠を書く
+//! 2. 読み取りのスレッドが枠を「チケット → 中身 → チケット」の順に読む。2つのチケットから書き終わった枠かどうかを判定する（`classify`）
+//! 3. 読めた記録を集計し（`summarize`）、CSVの行にする（`TickCsv`）
 //!
-//! 入口（`stub.rs`の素のアセンブリ）は1件1024バイトの枠をリングバッファに書く。
-//! 先頭の64バイトは前のバージョンと同じ配置で、その後ろにコピーの表の範囲が続く。
-//! 読み取りのスレッドは枠をチケット・中身・チケットの順に読む。
-//! ここが持つのは次のもの。「枠のどこに何があるか」（入口のアセンブリもこの定数を使う）・読んだチケットの判定・読んだ件の集計・出口の判定・CSVの行。
-//! Win32にもゲームのメモリにも触らない。
-//! 読み取りのスレッドで走るのでヒープもI/Oも使ってよい。
+//! 枠は1024バイト。先頭の64バイトに時刻や場面の番号などを、その後ろにゲームのメモリのコピー（`COPY_TABLE`）を置く。
+//! 枠の中の位置の定数は入口のアセンブリも使う。
+//! Win32にもゲームのメモリにも触らない。読み取りのスレッドで走るのでヒープもI/Oも使ってよい。
 #![forbid(unsafe_code)]
 
 use std::collections::BTreeMap;
@@ -16,23 +16,20 @@ use crate::th09_addr::{
     SEATS_RANGE,
 };
 
-/// リングバッファの件数（60 fpsで約68秒分）。2の冪（番号から枠を`and`で求めるため）。
+/// リングバッファの枠の数（60 fpsで約68秒分）。番号から枠の位置を`and`で求めるので2の冪にする。
 pub const RING_LEN: u32 = 4096;
 pub const RING_MASK: u32 = RING_LEN - 1;
-/// 1件の大きさ。リングバッファは4096件 = 4 MiBでDLLの .bss。
+/// 1枠のバイト数。リングバッファは全部で4 MiB。DLLの .bssに置く。
 pub const SLOT_BYTES: u32 = 1024;
-/// 枠の番号 → リングバッファの先頭からのバイト数の`shl`の値（1024 = 1 << 10）。
+/// 枠の番号を左シフトするとリングバッファの先頭からのバイト数になる量（1024 = 1 << 10）。
 pub const SLOT_SHIFT: u32 = 10;
 pub const SLOT_WORDS: usize = (SLOT_BYTES / 4) as usize;
-/// 先頭の大きさ。前のバージョンの64バイトの枠と同じ配置。
-/// チケットは`+48`。`+52`は描画だけのフレームの印。`+56`〜`+63`は予備。
-/// コピーはこの後ろにだけ書く。
+/// 枠の先頭部分のバイト数。`+48`がチケット、`+52`〜`+63`は予備。ゲームのメモリのコピーはこの後ろに置く。
 pub const HEAD_BYTES: u32 = 64;
-// チケットと先頭のフィールドは先頭の中にある。
-// コピーがどれも先頭の後ろならチケットを潰さない。
+// チケットが先頭部分に収まっていればコピーで上書きされない。
 const _: () = assert!(OFF_TICKET + 4 <= HEAD_BYTES);
 
-/// コピーの表の1行: ゲームの`src`から`len`バイトを枠の`dst`バイト目へコピーする。
+/// ゲームのメモリのコピー1つ分。アドレス`src`から`len`バイトを枠の`dst`バイト目へコピーする。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct CopyRow {
     pub src: u32,
@@ -40,16 +37,16 @@ pub struct CopyRow {
     pub dst: u32,
 }
 
-/// コピーの表の行の上限。このバージョンは6行を使い、2行は予備。
+/// コピーの表の行数の上限。使っているのは6行。
 pub const COPY_MAX_ROWS: usize = 8;
 
-// コピー先の位置（枠の中）。先頭の直後から4バイト境界にそろえて順に詰める。
-// 合計548バイトで612まで。612〜1023は予備の2行のための空き。
-/// サイドのブロックからマップ・一時停止までの範囲（320バイト）。
+// コピー先の位置（枠の先頭からのバイト数）。先頭部分の直後から4バイト境界にそろえて詰める。
+// 合計548バイトで612まで使う。612〜1023は空き。
+/// 1Pと2Pのサイドのブロックからマップ・一時停止までの範囲（320バイト）。
 pub const OFF_COPY_SEATS: u32 = HEAD_BYTES;
 /// 初期ライフ・読み込みの終わり・対戦の登録の範囲（48バイト）。
 pub const OFF_COPY_MATCH: u32 = OFF_COPY_SEATS + SEATS_LEN;
-/// 乱数の12バイト。
+/// 乱数の状態と抽選回数（12バイト）。
 pub const OFF_COPY_RNG: u32 = OFF_COPY_MATCH + MATCH_LEN;
 /// InputManager 3本の`+0x00`〜`+0x37`（56バイトずつ）。
 pub const OFF_COPY_INPUT: [u32; 3] = [
@@ -58,7 +55,7 @@ pub const OFF_COPY_INPUT: [u32; 3] = [
     OFF_COPY_RNG + RNG_LEN + 2 * INPUT_COPY_LEN,
 ];
 
-/// このバージョンのコピーの表（6行）。アドレスは`th09_addr`、位置は上の`OFF_COPY_*`から作る。
+/// 毎tickコピーする範囲の表。
 pub const COPY_TABLE: [CopyRow; 6] = [
     CopyRow {
         src: SEATS_RANGE,
@@ -92,7 +89,7 @@ pub const COPY_TABLE: [CopyRow; 6] = [
     },
 ];
 
-/// 枠1件ぶんの中身（チケット・中身・チケットの読みを通ったもの）とその先頭を読んだもの。
+/// 読み終えた枠1つ。`rec`は先頭部分を読み取った値、`words`は枠全体。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Snap {
     pub rec: Record,
@@ -109,13 +106,13 @@ impl Snap {
         }
     }
 
-    /// 枠の`off`バイト目の1バイト（範囲の外は`None`）。ワードはリトルエンディアンで並ぶ（x86の並びと同じ）。
+    /// 枠の`off`バイト目の1バイト。枠の外なら`None`。
     pub fn byte(&self, off: u32) -> Option<u8> {
         let w = self.words.get((off / 4) as usize)?;
         Some(w.to_le_bytes()[(off % 4) as usize])
     }
 
-    /// 枠の`off`バイト目から`width`（1〜4）バイトをリトルエンディアンの数として読む（4バイト境界に無くてよい）。
+    /// 枠の`off`バイト目から`width`（1〜4）バイトをリトルエンディアンの数として読む。`off`は4バイト境界でなくてよい。枠の外にかかれば`None`。
     pub fn read(&self, off: u32, width: u32) -> Option<u32> {
         let mut v = 0u32;
         for i in 0..width {
@@ -124,55 +121,44 @@ impl Snap {
         Some(v)
     }
 
-    /// 枠の1024バイト（`_snap.bin`に書く形）。
+    /// 枠の1024バイト。`_snap.bin`にこのまま書く。
     pub fn bytes(&self) -> Vec<u8> {
         self.words.iter().flat_map(|w| w.to_le_bytes()).collect()
     }
 }
 
-/// TSC（`rdtsc`）の下位 / 上位。
+// 先頭部分の中の位置（バイト）。
+/// CPUの時刻カウンタTSC（`rdtsc`）の下位と上位。
 pub const OFF_TSC_LO: u32 = 0;
 pub const OFF_TSC_HI: u32 = 4;
-/// ウィンドウ`+0x2C`（今の時刻のdouble）の8バイト。ウィンドウのアドレスが0なら0。
+/// ゲームの今の時刻（ウィンドウの構造体の`+0x2C`、double、秒）。ウィンドウのアドレスが0なら0。
 pub const OFF_NOW_LO: u32 = 8;
 pub const OFF_NOW_HI: u32 = 12;
-/// ウィンドウ`+0x3C`（期限のdouble）の8バイト。ウィンドウのアドレスが0なら0。
+/// 次のフレームを始める時刻（ウィンドウの構造体の`+0x3C`、double、秒）。ウィンドウのアドレスが0なら0。
 pub const OFF_DEADLINE_LO: u32 = 16;
 pub const OFF_DEADLINE_HI: u32 = 20;
-/// on_tickのthisの`+0x454`（tickごとに1増えるフィールド）。
+/// tickごとに1増える数（on_tickのthisの`+0x454`）。
 pub const OFF_SUP_FRAME: u32 = 24;
-/// on_tickのthisの`+0x58C`（今の場面）/ `+0x590`（次の場面の要求）。
+/// 今の場面（on_tickのthisの`+0x58C`）と次の場面の要求（`+0x590`）。1 = メニュー、2 = マッチなど。
 pub const OFF_SCENE_CUR: u32 = 28;
 pub const OFF_SCENE_REQ: u32 = 32;
-/// esiそのもの（on_tickのthis）。
+/// 入口に来た時点のesi。on_tickのthisを指す。
 pub const OFF_ESI: u32 = 36;
-/// スレッドID（`fs:[0x24]`）。
+/// 入口を実行したスレッドのID（`fs:[0x24]`）。
 pub const OFF_TID: u32 = 40;
-/// FPUのコントロールワード（`fnstcw`の2バイト。上位2バイトは0）。
+/// FPUのコントロールワード（`fnstcw`の2バイト）。上位2バイトは0。
 pub const OFF_FPUCW: u32 = 44;
-/// 番号のチケット（seq + 1）。0は「書いている途中」。
+/// チケット。枠に書いた記録の番号 + 1。0 = 書いている途中。
 pub const OFF_TICKET: u32 = 48;
-/// 中身のワード数（チケットの手前まで）。`+52`の印は`render_only_mark`で読む。`+56`〜`+63`は予備。入口は書かない。
+/// チケットの手前までのワード数。
 pub const BODY_WORDS: usize = (OFF_TICKET / 4) as usize;
-/// 描画だけのフレームの印（4バイト）。
-/// 入口は毎回書く（普通の件は0、描画だけのフレームは1）。
-/// リングバッファは一周して枠を使い回す。普通の件で0を書かないと前の周の1が残る。
-/// チケットより前に書く（チケット・中身・チケットの読みで中身と一緒に採れる）。
-pub const OFF_RENDER_ONLY: u32 = 52;
-const _: () = assert!(OFF_RENDER_ONLY == OFF_TICKET + 4 && OFF_RENDER_ONLY + 4 <= HEAD_BYTES);
 
-impl Snap {
-    pub fn render_only_mark(&self) -> bool {
-        self.read(OFF_RENDER_ONLY, 4) == Some(1)
-    }
-}
-
-/// 読み取りのスレッドが1回の実行で持つ件数の上限（先頭だけ。1件56バイト）。
-/// 15分を60 fpsで54,000件。1フレームに3回呼ばれ続けても162,000件なので、その上の2の冪（約14 MiB）。
-/// 越えた分は数だけ数える（CSVとスナップには書く）。
+/// 集計のためにメモリに持つ記録の数の上限（1件56バイト、全部で約14 MiB）。
+/// 60 fpsで15分なら54,000件。1フレームに3回呼ばれ続けた場合の162,000件より大きい2の冪にした。
+/// 超えた分は集計に入らず数だけ数える。CSVと`_snap.bin`には書く。
 pub const MAX_RECORDS: usize = 1 << 18;
 
-/// 出口の判定の長さ。
+/// 出口の判定で「満たす」とする連なりの長さ（件数）。
 pub const EXIT_RUN: usize = 600;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -186,7 +172,7 @@ pub struct Record {
     pub scene_req: u32,
     pub esi: u32,
     pub tid: u32,
-    /// `+44`の4バイト（下位2バイトがコントロールワードで上位2バイトは0のはず）。
+    /// `fnstcw`の値は下位2バイト。上位2バイトは0のはず。
     pub fpucw: u32,
 }
 
@@ -242,21 +228,20 @@ impl Record {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SlotState {
     Complete,
-    /// まだ書かれていない・書いている途中（チケットが0か前の周の値）。次に読みに来る。
+    /// まだ書かれていないか書いている途中（チケットが0か前の周の値）。後でもう一度読む。
     NotYet,
-    /// チケットが seq + 1 より大きい: 読む前に一周して上書きされた（読み落とし = 欠番）。
+    /// 読む前にリングバッファが一周して上書きされた。この番号の記録は失われた。
     Overwritten,
 }
 
-/// `t`が`want`より後の周のチケットかどうか（32ビットで回り込む番号を差の符号で比べる。0は「書いている途中」）。
+/// チケット`t`が`want`より後の周のものかどうか。番号は32ビットで一周するので差の符号で比べる。`t`が0なら書いている途中なのでfalse。
 fn is_later(t: u32, want: u32) -> bool {
     t != 0 && (t.wrapping_sub(want) as i32) > 0
 }
 
-/// 番号`seq`の枠を読んだときのチケット2つ（中身の前`t1`と後`t2`）を判定する。
-/// どちらも seq + 1 のときだけ採る。チケットが大きければ読み落とし。
-/// seqが32ビットを一周すると（60 fpsで約2.2年）チケットが0になり「途中」と区別できない。
-/// ただし読み取りのスレッドは60秒で終わるので扱わない。
+/// 番号`seq`の枠を読めたかどうかを判定する。`t1`は中身を読む前のチケット、`t2`は読んだ後のチケット。
+/// 両方が seq + 1 なら読んでいる間に書き換えられていない。
+/// seqが32ビットを一周するとチケットが0になり「途中」と区別できない。60 fpsで約2.2年かかるので扱わない。
 pub fn classify(seq: u32, t1: u32, t2: u32) -> SlotState {
     let want = seq.wrapping_add(1);
     if t1 == want && t2 == want {
@@ -278,9 +263,9 @@ pub enum SlotRead {
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Collected {
     pub records: Vec<Record>,
-    /// 読み落とし（チケットが大きかった件と、リングバッファを一周以上遅れて読まずに飛ばした件）。
+    /// 読む前に上書きされて失われた件数。リングバッファの一周以上遅れて読まずに飛ばした分も含む。
     pub lost: u64,
-    /// 採ったが`MAX_RECORDS`を越えて持たなかった件。
+    /// 読めたが`MAX_RECORDS`を超えたので持たなかった件数。
     pub overflow: u64,
 }
 
@@ -294,12 +279,11 @@ impl Collected {
     }
 }
 
-/// 間隔の区分の境目（ミリ秒）。
-/// 60 fpsの1周期16.67 msの前後を細かく分ける。1フレームに2回の近い間隔は1 ms未満で分ける。
-/// 区分は「境目より小さい」の順に並べ、最後は「最後の境目以上」。
+/// 間隔の分布を数えるときの境目（ミリ秒）。各区分は「前の境目以上で次の境目未満」。最後に「40 ms以上」の区分が付く。
+/// 60 fpsの1周期16.67 msの前後は細かく分ける。1 ms未満は1フレームに2回呼ばれたときの間隔。
 pub const INTERVAL_EDGES_MS: [f64; 8] = [1.0, 8.0, 15.0, 16.0, 17.0, 18.0, 25.0, 40.0];
 
-/// 間隔の統計（マイクロ秒）。番号が隣り合う2件のTSCの差だけから取る（読み落としをまたぐ間隔は2 tick分になるので含めない）。
+/// tickの間隔の統計（マイクロ秒）。番号が隣り合う2件のTSCの差から求める。間の記録が失われていると2 tick以上の長さになるので含めない。
 #[derive(Debug, Clone, PartialEq)]
 pub struct IntervalStats {
     pub count: usize,
@@ -317,7 +301,7 @@ pub struct SceneChange {
     pub req: u32,
 }
 
-/// 出口の判定の連なり（「番号が1ずつ・`+0x454`が1ずつ・ウィンドウ`+0x2C`が前の件より進む」が続いた件の列）。
+/// 正しく進んだ記録の連なり。隣り合う2件が全部`step_ok`を満たす。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Run {
     pub len: usize,
@@ -330,17 +314,17 @@ pub struct TickSummary {
     pub lost: u64,
     pub overflow: u64,
     pub seq_breaks: usize,
-    /// スレッドID・esi・FPUのコントロールワードの種類と件数（値の順）。
+    /// スレッドID・esi・FPUのコントロールワードの値ごとの件数。
     pub tids: Vec<(u32, usize)>,
     pub esis: Vec<(u32, usize)>,
     pub fpucws: Vec<(u32, usize)>,
     pub interval: Option<IntervalStats>,
-    /// 番号が隣り合う2件のうちウィンドウ`+0x2C`のビットが前の件と同じ（= 同じdo_frameの中の2回目以降）数。
+    /// ゲームの今の時刻が前の件と同じだった数。1回のdo_frameの中でon_tickが2回以上呼ばれたことを示す。
     pub same_frame: usize,
-    /// 番号が隣り合う2件の`+0x454`の増え方（符号つき）ごとの件数。
+    /// tickの数（`+0x454`）が前の件からいくつ増えたかとその件数。
     pub d_frame: Vec<(i64, usize)>,
     pub scenes: Vec<SceneChange>,
-    /// TSCで区切った1秒ごとの件数（最初の件からの秒。最後の1秒は途中まで）。周波数が分からなければ空。
+    /// 最初の件から1秒ごとの件数。最後の1秒は途中まで。TSCの周波数が分からなければ空。
     pub per_second: Vec<u32>,
     pub longest: Option<Run>,
 }
@@ -351,7 +335,7 @@ impl TickSummary {
     }
 }
 
-/// `+0x454`の増え方（32ビットで回り込むフィールドなので差を符号つきで取る）。
+/// tickの数（`+0x454`）の増え方。32ビットで一周しても正しく出るよう差を符号つきで取る。
 pub fn frame_delta(prev: u32, cur: u32) -> i64 {
     cur.wrapping_sub(prev) as i32 as i64
 }
@@ -360,13 +344,14 @@ pub fn same_frame(prev: &Record, cur: &Record) -> bool {
     prev.now_bits == cur.now_bits
 }
 
+/// 前の件から正しく1 tick進んだかどうか。番号とtickの数が1ずつ増え、ゲームの今の時刻が進んでいること。
 pub fn step_ok(prev: &Record, cur: &Record) -> bool {
     cur.seq.wrapping_sub(prev.seq) == 1
         && frame_delta(prev.sup_frame, cur.sup_frame) == 1
         && cur.game_now() > prev.game_now()
 }
 
-/// 最長の連なり（件がなければ`None`）。同じ長さなら先に来た方。
+/// 最も長い連なり。同じ長さなら先のもの。記録がなければ`None`。
 pub fn longest_run(records: &[Record]) -> Option<Run> {
     let first = records.first()?;
     let mut best = Run {
@@ -390,7 +375,7 @@ pub fn longest_run(records: &[Record]) -> Option<Run> {
     Some(best)
 }
 
-/// nearest-rank法のパーセンタイル（小さい順に並べた`sorted`のceil(p * n / 100)番目。1始まり）。空なら`None`。
+/// パーセンタイル（nearest-rank法）。`sorted`は小さい順に並べておく。空なら`None`。
 pub fn percentile(sorted: &[f64], p: usize) -> Option<f64> {
     let n = sorted.len();
     if n == 0 {
@@ -404,8 +389,8 @@ pub fn tsc_to_us(ticks: u64, freq_hz: f64) -> f64 {
     ticks as f64 * 1_000_000.0 / freq_hz
 }
 
-/// TSCの周波数（Hz）を始めと終わりの (TSC, QPC)のペアとQPCの周波数から求める。
-/// どちらかの差が0以下・QPCの周波数が0以下なら`None`。
+/// TSCの周波数（Hz）。始めと終わりに読んだ (TSC, QPC)とQPCの周波数から求める。
+/// TSCかQPCが進んでいないときとQPCの周波数が0以下のときは`None`。
 pub fn tsc_frequency(start: (u64, i64), end: (u64, i64), qpc_freq: i64) -> Option<f64> {
     let dtsc = end.0.checked_sub(start.0)?;
     let dqpc = end.1.checked_sub(start.1)?;
@@ -449,8 +434,9 @@ pub fn summarize(c: &Collected, freq_hz: Option<f64>) -> TickSummary {
         *d_frame
             .entry(frame_delta(a.sup_frame, b.sup_frame))
             .or_default() += 1;
-        if let Some(f) = freq_hz {
-            intervals.push(tsc_to_us(b.tsc.wrapping_sub(a.tsc), f));
+        // TSCはスリープからの復帰などで巻き戻ることがある（推定）。差が巨大な値になるので数えない。
+        if let (Some(f), Some(d)) = (freq_hz, b.tsc.checked_sub(a.tsc)) {
+            intervals.push(tsc_to_us(d, f));
         }
     }
 
@@ -488,7 +474,15 @@ pub fn summarize(c: &Collected, freq_hz: Option<f64>) -> TickSummary {
     let mut per_second: Vec<u32> = Vec::new();
     if let (Some(f), Some(first)) = (freq_hz, rs.first()) {
         for r in rs {
-            let sec = (tsc_to_us(r.tsc.wrapping_sub(first.tsc), f) / 1_000_000.0) as usize;
+            // 最初の件よりTSCが前なら（巻き戻り）何秒目か決まらない。
+            let Some(d) = r.tsc.checked_sub(first.tsc) else {
+                continue;
+            };
+            let sec = (tsc_to_us(d, f) / 1_000_000.0) as usize;
+            // TSCが大きく飛んだとみなして数えない。そのまま伸ばすとメモリの確保に失敗してパニックする。
+            if sec >= MAX_RECORDS {
+                continue;
+            }
             if per_second.len() <= sec {
                 per_second.resize(sec + 1, 0);
             }
@@ -627,10 +621,12 @@ pub fn write_summary(out: &mut dyn Write, s: &TickSummary) {
 
 pub const CSV_HEADER: &str = "seq,t_us,dt_us,game_now,game_deadline,sup454,d454,scene_cur,scene_req,esi,tid,fpucw,same_frame";
 
-/// tickごとの行（先頭の13列）を作る。記録を1件ずつ渡す。
-/// 1秒ごとの追記で呼ばれるので、最初の件のTSCと前の件を呼び出しをまたいで持つ。
-/// `t_us`は最初の件のTSCからのµs。`dt_us`と`d454`と`same_frame`は前の行（番号が飛んでいても前に採った件）との差。
-/// 最初の行は空。周波数が分からなければ時刻の2列は空。
+/// 記録を1件ずつ受け取り、CSVの行の先頭13列（`CSV_HEADER`）を作る。
+/// 1秒ごとの追記で呼ばれるので最初の件のTSCと前の件を持ち続ける。
+/// - `t_us`: 最初の件からの時間（µs）
+/// - `dt_us`・`d454`・`same_frame`: 前の行との差。番号が飛んでいても前に読めた件と比べる。最初の行は空
+///
+/// TSCの周波数が分からなければ`t_us`と`dt_us`は空にする。
 #[derive(Debug, Clone, Default)]
 pub struct TickCsv {
     pub freq_hz: Option<f64>,
@@ -864,6 +860,45 @@ pub(crate) mod tests {
         );
         assert!(s.exit_met());
         assert!(!summarize(&collected(sixty_fps(599)), Some(F)).exit_met());
+    }
+
+    #[test]
+    fn a_rewound_tsc_stays_out_of_the_per_second_counts_and_the_intervals() {
+        // 途中の1件だけ先頭より前、もう1件は秒が件数の上限を越える。
+        let mut rs = sixty_fps(120);
+        rs[70].tsc = 0;
+        rs[100].tsc = u64::MAX;
+        let s = summarize(&collected(rs), Some(F));
+        assert_eq!(s.per_second, vec![60, 58]);
+        assert_eq!(s.records, 120);
+
+        // 先頭より前の件は差が回り込んで小さな値になる場合も数えない。
+        let mut rs = sixty_fps(2);
+        rs[0].tsc = u64::MAX - 10;
+        rs[1].tsc = 5;
+        assert_eq!(summarize(&collected(rs), Some(F)).per_second, vec![1]);
+
+        // 60件目からTSCが0から数え直す。
+        let mut rs = sixty_fps(120);
+        for (i, r) in rs.iter_mut().enumerate().skip(60) {
+            r.tsc = (i as u64 - 60) * 1_000;
+        }
+        let s = summarize(&collected(rs), Some(F));
+        assert_eq!(s.per_second, vec![60]);
+        let i = s.interval.unwrap();
+        assert_eq!(i.count, 118, "巻き戻った所の1組だけ数えない");
+        assert!((i.max_us - 1_000_000.0 / 60.0).abs() < 0.01, "{}", i.max_us);
+    }
+
+    #[test]
+    fn the_last_counted_second_is_one_below_the_record_cap() {
+        let second = F as u64;
+        let mut rs = sixty_fps(3);
+        rs[1].tsc = rs[0].tsc + (MAX_RECORDS as u64 - 1) * second;
+        rs[2].tsc = rs[0].tsc + MAX_RECORDS as u64 * second;
+        let s = summarize(&collected(rs), Some(F));
+        assert_eq!(s.per_second.len(), MAX_RECORDS);
+        assert_eq!(s.per_second.iter().sum::<u32>(), 2);
     }
 
     #[test]

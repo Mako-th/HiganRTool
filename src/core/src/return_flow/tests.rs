@@ -5,9 +5,8 @@ use crate::ui_entry::{cursor_after_move, cursor_after_move_n};
 const ENTER: u16 = 0x1000;
 const Q: u16 = pause::KEY_TO_TITLE;
 
-/// ゲームの模型。
-/// 逆アセンブルの処理の順そのまま（入力の地点のfeed → そのtickのハンドラが`+0x06`（押した瞬間）を読む）。
-/// 場面2は一時停止（`0x00434740`）と終わりのメニュー（`0x004355F0`）。場面1はMainMenuの画面1・6・7・8・14・15・16。
+/// ゲームのメニューの模型。場面2は一時停止（`0x00434740`）と終わりのメニュー（`0x004355F0`）、場面1はMainMenuの画面1・6・7・8・14・15・16。
+/// 1 tickの順はゲームと同じ。入力の地点で入力ワードを渡し、同じtickのメニューの処理が押した瞬間（`+0x06`）を読む。
 #[derive(Debug, Clone)]
 struct Sim {
     ims: [InputState; 3],
@@ -18,26 +17,26 @@ struct Sim {
     pause: MenuState,
     end_menu: bool,
     end: MenuState,
-    /// 画面15で保存を飛ばす印（`save_skip`）が立っている。
+    /// 保存の画面（15）を飛ばす印を立てたかどうか（`save_skip`）。
     skip_mark: bool,
     screen: u32,
     sub: u32,
     trans: u32,
-    /// `[M+0x1B230]`（タイトルの決定は10以上で読む —— `0x0042A127`）。
+    /// 画面に入ってからのフレーム（`[M+0x1B230]`）。タイトルは10以上で決定を読む（`0x0042A127`）。
     anim: u32,
     cursor: i32,
     decided: [u32; 2],
     extra: bool,
-    /// MainMenuの作り直しの後に画面1 → 6 → 7 → 8を押下なしで進む（`[M+0x1B23C]`）。
+    /// 試合から戻った直後かどうか。画面1 → 6 → 7 → 8とキーなしで進む（`[M+0x1B23C]`）。
     auto_walk: bool,
-    /// 起きてはいけないことの記録。
+    // ここから下は、起きてはいけないことと起きたことの回数。
     resumed: u32,
     retried: u32,
     rematch: u32,
     chara_change: u32,
     leaked: u32,
     wrong_decide: u32,
-    /// 画面6で決定が押された（カーソルを問わず）。
+    /// 画面6で決定が押された数。カーソルの位置は問わない。
     mode_decides: u32,
     x_presses: u32,
     frozen: u32,
@@ -125,7 +124,7 @@ impl Sim {
         self.anim = 0;
     }
 
-    /// 1フレーム。`out`は呼び手の答え。`user`は人の入力ワード（`Pass`ならゲーム自身がそれを読む）。
+    /// 1フレーム進める。`out`は`Flow`の答え、`user`は人の入力ワード。`Pass`なら`user`がゲームに入る。
     fn frame(&mut self, out: Out, user: u16) {
         let words = match out {
             Out::Freeze => {
@@ -141,7 +140,7 @@ impl Sim {
         let p0 = self.ims[0].pressed;
         let p2 = self.ims[2].pressed;
         let edge2 = p2 | self.ims[2].repeat;
-        // 場面の切替は更新の後半（今 ← 次）。
+        // 場面の切替は更新の後に起きる。
         let switching = self.next != self.scene;
         match self.scene {
             MATCH if !switching => self.match_frame(p2),
@@ -155,7 +154,7 @@ impl Sim {
                 self.loading = 30;
                 return;
             }
-            // 要求1と6はどちらもMainMenuを作る（6は画面14から）。
+            // 次の場面の要求は1も6もMainMenuを作る。6なら画面14から始まる。
             self.scene = MENU;
             self.next = MENU;
             self.paused = false;
@@ -181,7 +180,7 @@ impl Sim {
         } else if self.end_menu {
             self.end_menu_frame(p2);
         } else if p2 & ESC != 0 {
-            // GameManagerのtick（`0x0041AB8C`）。メニューは次のフレームから。
+            // 一時停止を開くのはGameManagerの更新（`0x0041AB8C`）。メニューが動くのは次のフレームから。
             self.paused = true;
         }
     }
@@ -232,7 +231,7 @@ impl Sim {
                     m.state = if orig == YES { NO } else { YES };
                 }
                 if p & DECIDE_BITS != 0 {
-                    // 決定は上下の後の状態を読む（`0x00434C3D` / `0x00434D5D`）。
+                    // ゲームは上下を先に処理し、動いた後の項目を決定する（`0x00434C3D`・`0x00434D5D`）。
                     if orig == YES {
                         m.state = if m.state == YES { LEAVING } else { 9 };
                     } else if m.state == NO {
@@ -321,7 +320,7 @@ impl Sim {
                 let before = self.cursor;
                 let c = cursor_after_move_n(self.cursor, edge2, TITLE_ITEMS);
                 self.cursor = if c != before && !self.extra && c == 1 {
-                    // 未解放のExtraを飛ばす（`0x0042A0D1`: 動いた向き + 1）。
+                    // Extraが未解放なら項目1を飛ばす（`0x0042A0D1`）。
                     if c < before || (before == TITLE_ITEMS - 1 && c == 0) {
                         0
                     } else {
@@ -340,7 +339,7 @@ impl Sim {
                 }
             }
             6 => {
-                // 上下の処理の後のカーソルで決定を読む（`ui_entry`の模型）。
+                // 決定は上下で動いた後のカーソルで読む（`ui_entry`の模型と同じ）。
                 self.cursor = cursor_after_move(self.cursor, edge2);
                 if p2 & DECIDE_BITS != 0 {
                     self.mode_decides += 1;
@@ -408,7 +407,7 @@ impl Run {
         }
     }
 
-    /// 1 tick: 答えを取り、`save_quit`なら呼び手と同じに保存を飛ばす印を立て、ゲームを1フレーム進める。
+    /// 1 tick進める。`save_quit`がtrueなら呼び手と同じように保存の画面を飛ばす印を立てる。
     fn tick(&mut self, user: u16) -> Step {
         let f = self.sim.facts();
         let mut rd = Rd {
@@ -471,7 +470,7 @@ fn the_hold_freezes_the_match_and_drops_every_key() {
     }
     assert_eq!(r.sim.frozen, HOLD_TICKS);
     assert!(!r.sim.paused);
-    // 読み込み中の試合とメニューの場面は止めずに0を渡す（読み込みを止めない）。
+    // 読み込み中とメニューの場面では画面を止めない。止めると読み込みが進まない。
     let mut sim = Sim::in_match();
     sim.loading = 50;
     let mut r = Run::new(sim);
@@ -541,7 +540,7 @@ fn mashing_keys_never_resumes_retries_or_decides_on_screen_six() {
             }
         }
     }
-    // 押し続ければいつかは「タイトルへ戻る」→「はい」・保存して終了を選ぶ。0なら検査が空。
+    // 0に近ければ検査になっていない。でたらめに押してもいつかは「はい」か「保存して終了」を選ぶ。
     assert!(reached > 20, "着いた回 {reached} / 80");
 }
 
@@ -567,7 +566,7 @@ fn in_the_pause_no_goes_back_to_the_title_item_and_yes_leaves_to_screen_six() {
         pause::TITLE,
         "「いいえ」の決定が「タイトルへ戻る」へ戻らない"
     );
-    // 押したtickの直後に見る（「再開」へ動いてもこちらが次のtickに下で戻すので後では見分けられない）。
+    // 押したtickの直後に見る。「再開」に動いても次のtickに戻されるので後からでは分からない。
     for k in [UP, DOWN, UP | DOWN] {
         r.tick(k);
         assert_eq!(r.sim.pause.state, pause::TITLE, "{k:#x} で「再開」へ動いた");
@@ -647,7 +646,7 @@ fn the_title_walk_reaches_match_with_and_without_extra() {
 
 #[test]
 fn cancels_on_the_selection_screens_follow_the_seat_flags() {
-    // (画面, 1P・2Pの旗, 取消の回数)
+    // (画面, 1P・2Pが決定済みかどうか, キャンセルの回数)
     for (screen, decided, xs) in [
         (8, [0, 0], 2),
         (8, [1, 0], 3),
@@ -659,7 +658,7 @@ fn cancels_on_the_selection_screens_follow_the_seat_flags() {
         let mut sim = Sim::on_screen(screen, 3);
         sim.decided = decided;
         let mut r = Run::new(sim);
-        // キャンセルと決定を押し続けても数は変わらない。画面6では決定を離すまでゲームへ制御を返さない。
+        // 押し続けてもキャンセルの回数は変わらない。画面6では決定を離すまで終わらない。
         r.until_done(|_, t| if t < 300 { X | Z } else { 0 }, 1_000);
         assert_eq!(
             r.finish,
@@ -694,7 +693,7 @@ fn screen_six_walks_the_shorter_way_to_four_and_never_presses_decide() {
             }
         }
     }
-    // 決定を押したまま着いたら離すまでゲームへ制御を返さない（返すと次のtickに入口のメニューが開く）。
+    // 決定を押したまま着いたときは離すまで終わらない。終わると次のtickに「妖怪 対 妖怪」のメニューが開く。
     let mut r = Run::new(Sim::on_screen(6, 4));
     r.until_done(|_, _| Z, 400);
     assert_eq!(r.finish, None, "決定を押したまま手を返した");
@@ -754,7 +753,7 @@ fn values_out_of_range_give_up_without_feeding() {
         f.step(&facts, &mut rd).finish,
         Some(Finish::GaveUp(GiveUp::Unreadable))
     );
-    // 画面6のカーソルが範囲の外・戻り道に無い画面。
+    // 画面6のカーソルが範囲の外・戻り道にない画面。
     for (screen, cursor, why) in [
         (6, 5, GiveUp::Unreadable),
         (6, -1, GiveUp::Unreadable),
@@ -769,7 +768,7 @@ fn values_out_of_range_give_up_without_feeding() {
 
 #[test]
 fn presses_that_do_nothing_give_up_instead_of_holding_the_input_forever() {
-    // 一時停止が開かない（読み込みでも終わりのメニューでもないのに、一時停止のバイトが立たない）。
+    // Escを押しても一時停止が開かない。
     let mut f = Flow::new();
     let facts = Sim::in_match().facts();
     let sim = Sim::in_match();
@@ -805,7 +804,7 @@ fn presses_that_do_nothing_give_up_instead_of_holding_the_input_forever() {
         fin = fin.or(f.step(&facts, &mut rd).finish);
     }
     assert_eq!(fin, Some(Finish::GaveUp(GiveUp::Stuck)));
-    // 選択の画面が押下を読まないまま（移る途中が終わらない）。
+    // 画面の切り替えが終わらず、キーが読まれない。
     let mut s = Sim::on_screen(8, 0);
     s.trans = 5;
     let mut f = Flow::new();
@@ -831,7 +830,7 @@ fn a_rematch_decided_before_the_flow_ends_in_a_new_match_that_is_left_by_the_pau
         frames: 0,
     };
     let mut r = Run::new(sim);
-    // 人は8 tickごとに1回押す（押しっぱなしは押下にならない）。
+    // 人は8 tickごとに1回押す。
     r.until_done(
         |s, t| {
             if t % 8 != 0 || !s.paused {
@@ -873,8 +872,7 @@ fn the_reason_lines_name_the_cause_and_keep_the_next_step() {
     }
 }
 
-/// 入力止めの前から押しっぱなしの決定は押下にならない。
-/// ロックが人の入力ワードを通し始めても同じ（押しっぱなしで何かを選ばない）。
+/// 入力止めの前から押しっぱなしの決定では何も選ばれない。
 #[test]
 fn keys_held_since_the_hold_never_become_presses_in_the_locks() {
     for end in [false, true] {

@@ -1,28 +1,29 @@
-//! プレイヤー名（ゲーム内メニューの「名前」。pure・確保しない）。
+//! プレイヤー名（ゲーム内メニューの「名前」）に使える文字の決まりと編集。
+//! 名前は接続するときにHELLOで相手へ送る（`handshake::Name`。UTF-8で32バイトまで）。元の値はiniの`name`。
+//! - メニューで打つ名前: 半角の0x20〜0x7Eのうち`` ` `` `;` `/` 以外で32文字まで。ルーム名と同じ文字
+//! - iniの`name`: 文字は調べない。任意のUTF-8を32バイトで切る。メニューで打てない文字があれば打ち直すときに空から始める
 //!
-//! 名前はHELLOで相手に名乗る値（`handshake::Name`。UTF-8の32バイトまで）。iniの`name`が元になる。
-//! ここが持つのはウィンドウで打つ名前の文字の決まりと編集だけ。文字の受け取りとiniの書き換えはdllの仕事。
-//! 打てる文字は印字できる半角（0x20〜0x7E）のうち`` ` `` `;` `/` 以外（ルーム名と同じ）で、最大 `wire::NAME_MAX`（32バイト）= 32文字。
-//! iniの`name`は検査しない（任意のUTF-8を32バイトで切る）。ウィンドウで打ち直すときは空から始める。
+//! 文字の受け取りとiniの書き換えはDLLがする。`NameBuf`は確保しない。
 
 use crate::room::RoomName;
-use crate::room_input::{Edit, TextKey, UNIT_BACKSPACE, classify_by};
+use crate::text_field::{FieldKind, TextBuf, TextInput};
 use crate::wire::NAME_MAX;
 
 /// 名前の長さの上限（バイト）。HELLOのnameのフィールド（`wire::NAME_MAX`）と同じ。
 pub const PLAYER_NAME_MAX: usize = NAME_MAX;
 
-/// 以前のバージョンが名前を覚えていたファイルの名前（置き場は接続コードの置き場）。今は読まない。起動時にDLLの`ini_save::migrate_legacy`がiniの`name`へ移して消す。
+/// 以前のバージョンが名前を保存していたファイル。接続コードと同じフォルダにある。
+/// 起動時にDLLの`ini_save::migrate_legacy`がiniの`name`へ移して消す。
 pub const PLAYER_NAME_FILE: &str = "player_name.txt";
 
-/// `NameBuf`をアトミック変数のワードに詰めた長さ（32バイトを4バイトずつ ＋ 長さ1ワード）。
+/// `NameBuf`をu32の列に詰めたときの長さ。文字を4バイトずつ詰め、最後に文字数の1ワードを置く。
 pub const NAME_BUF_WORDS: usize = PLAYER_NAME_MAX / 4 + 1;
 const _: () = assert!(PLAYER_NAME_MAX.is_multiple_of(4));
 
-/// 利用者が名前を設定する前の初期の名前（配布するiniの`name`の値）。メニューはこの名前のままの間は「設定」でプレイヤー名を設定するよう案内する。
+/// 初期設定の名前（配布するiniの`name`の値）。この名前のままの間メニューは「設定」でプレイヤー名を設定するよう案内する。
 pub const DEFAULT_NAME: &str = "HiganRTool";
 
-/// 名前に打てる文字かどうか。文字の表はルーム名の`RoomName::accepts_char`の1か所で定義する。
+/// 名前に打てる文字かどうか。ルーム名と同じ。
 pub fn accepts_char(c: char) -> bool {
     RoomName::accepts_char(c)
 }
@@ -33,70 +34,34 @@ pub enum NameWhy {
     BadChar,
 }
 
-/// 打っている名前（ASCII）。
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub struct NameBuf {
-    buf: [u8; PLAYER_NAME_MAX],
-    len: usize,
-    /// `lossy`が受けない文字を`?`に直した（`?`自体は打てる文字なので文字からは見分けられない）。
+/// 名前の入力欄。
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct NameKind {
+    /// `lossy`が打てない文字を`?`に直したかどうか。`?`も打てる文字なので文字を見ても区別できない。
     replaced: bool,
 }
 
-impl Default for NameBuf {
-    fn default() -> Self {
-        NameBuf::new()
+impl FieldKind for NameKind {
+    const EMPTY: Self = NameKind { replaced: false };
+    fn accepts(c: char) -> bool {
+        accepts_char(c)
+    }
+}
+
+/// 入力中の名前（ASCII）。
+pub type NameBuf = TextBuf<NameKind, PLAYER_NAME_MAX>;
+
+impl core::fmt::Debug for NameBuf {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("NameBuf")
+            .field("text", &self.as_str())
+            .field("replaced", &self.kind.replaced)
+            .finish()
     }
 }
 
 impl NameBuf {
-    pub const fn new() -> NameBuf {
-        NameBuf {
-            buf: [0; PLAYER_NAME_MAX],
-            len: 0,
-            replaced: false,
-        }
-    }
-
-    pub fn len(&self) -> usize {
-        self.len
-    }
-
-    pub fn is_empty(&self) -> bool {
-        self.len == 0
-    }
-
-    pub fn as_str(&self) -> &str {
-        // 書き込むのは受ける文字と`?`だけなので常に正しいUTF-8。
-        core::str::from_utf8(self.buf.get(..self.len).unwrap_or(&[])).unwrap_or("")
-    }
-
-    /// 受けない文字か上限なら足さずにfalse。
-    pub fn push(&mut self, c: char) -> bool {
-        if !accepts_char(c) {
-            return false;
-        }
-        match self.buf.get_mut(self.len) {
-            Some(slot) => {
-                *slot = c as u8;
-                self.len += 1;
-                true
-            }
-            None => false,
-        }
-    }
-
-    pub fn pop(&mut self) -> bool {
-        if self.len == 0 {
-            return false;
-        }
-        self.len -= 1;
-        if let Some(slot) = self.buf.get_mut(self.len) {
-            *slot = 0;
-        }
-        true
-    }
-
-    /// 前後の空白を除いた名前。受けない文字を含めば`None`。
+    /// 前後の空白を除いた名前を作る。空・長すぎる・打てない文字があるときは`None`。
     pub fn from_name(s: &str) -> Option<NameBuf> {
         let t = s.trim_matches(' ');
         if t.is_empty() {
@@ -111,20 +76,17 @@ impl NameBuf {
         Some(b)
     }
 
-    /// 表示用: 任意のUTF-8をASCIIにする。受けない文字は`?` 1つにし、`PLAYER_NAME_MAX`文字で切る。
+    /// 表示用の名前を作る。打てない文字は`?`にし、`PLAYER_NAME_MAX`文字で切る。
     pub fn lossy(s: &str) -> NameBuf {
         let mut b = NameBuf::new();
         for c in s.trim_matches(' ').chars().take(PLAYER_NAME_MAX) {
             let shown = if accepts_char(c) {
                 c
             } else {
-                b.replaced = true;
+                b.kind.replaced = true;
                 '?'
             };
-            if let Some(slot) = b.buf.get_mut(b.len) {
-                *slot = shown as u8;
-                b.len += 1;
-            }
+            b.push(shown);
         }
         b
     }
@@ -134,9 +96,9 @@ impl NameBuf {
         self.as_str() == DEFAULT_NAME
     }
 
-    /// `lossy`が`?`に直した文字を含まないかどうか。含むならウィンドウでの打ち直しは空から始める。
+    /// 今の名前の続きから編集できるかどうか。`lossy`が`?`に直した名前はfalse。メニューで打ち直すときは空から始める。
     pub fn is_editable(&self) -> bool {
-        !self.replaced
+        !self.kind.replaced
     }
 
     pub fn parse(&self) -> Result<NameBuf, NameWhy> {
@@ -146,81 +108,27 @@ impl NameBuf {
         NameBuf::from_name(self.as_str()).ok_or(NameWhy::Empty)
     }
 
-    /// アトミック変数のワードに詰める（監視の処理・ソケットを開くスレッドへ渡す）。
+    /// u32の列に詰める。アトミック変数で別のスレッド（監視の処理・ソケットを開くスレッド）へ渡すため。
     pub fn to_words(&self) -> [u32; NAME_BUF_WORDS] {
-        let mut w = [0u32; NAME_BUF_WORDS];
-        for (d, chunk) in w.iter_mut().zip(self.buf.chunks(4)) {
-            let mut b = [0u8; 4];
-            for (x, s) in b.iter_mut().zip(chunk) {
-                *x = *s;
-            }
-            *d = u32::from_le_bytes(b);
-        }
-        w[NAME_BUF_WORDS - 1] = self.len as u32;
-        w
+        self.pack()
     }
 
-    /// `to_words`の逆。壊れたワードでも受けるところまでで切ってパニックしない。
+    /// `to_words`の逆。壊れた値なら読める所までで切る。パニックしない。
     pub fn from_words(w: &[u32; NAME_BUF_WORDS]) -> NameBuf {
-        let len = (w[NAME_BUF_WORDS - 1] as usize).min(PLAYER_NAME_MAX);
-        let mut bytes = [0u8; PLAYER_NAME_MAX];
-        for (chunk, word) in bytes.chunks_mut(4).zip(w) {
-            for (d, s) in chunk.iter_mut().zip(word.to_le_bytes()) {
-                *d = s;
-            }
-        }
-        let mut b = NameBuf::new();
-        for &x in bytes.iter().take(len) {
-            if !b.push(char::from(x)) {
-                break;
-            }
-        }
-        b
+        Self::unpack(w)
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub struct NameInput {
-    buf: NameBuf,
-}
+pub type NameInput = TextInput<NameBuf>;
 
+#[cfg(test)]
 impl NameInput {
-    pub fn new(initial: NameBuf) -> NameInput {
-        NameInput { buf: initial }
-    }
-
-    pub fn text(&self) -> &NameBuf {
-        &self.buf
-    }
-
-    pub fn feed(&mut self, unit: u16) -> Edit {
-        match classify_by(unit, accepts_char) {
-            TextKey::Char(c) => {
-                if self.buf.push(c) {
-                    Edit::Changed
-                } else {
-                    Edit::Nothing
-                }
-            }
-            TextKey::Backspace => {
-                if self.buf.pop() {
-                    Edit::Changed
-                } else {
-                    Edit::Nothing
-                }
-            }
-            TextKey::Enter => Edit::Enter,
-            TextKey::Rejected => Edit::Rejected,
-            TextKey::Ignore => Edit::Nothing,
-        }
-    }
-
-    pub const BACKSPACE: u16 = UNIT_BACKSPACE;
+    const BACKSPACE: u16 = crate::room_input::UNIT_BACKSPACE;
 }
 
-/// 以前のバージョンが覚えたファイル（`PLAYER_NAME_FILE`）の中身を読む（引き継ぎ用）。
-/// BOMと前後の空白を除いて最初の1行だけを見る。空・制御文字を含む行は`None`。
-/// 手書きの日本語の名前も通す。`PLAYER_NAME_MAX`バイトを越える分は文字の境界で切る。
+/// 以前のバージョンが保存したファイル（`PLAYER_NAME_FILE`）から名前を読む。見るのは最初の1行だけ。
+/// 日本語の名前も読む。`PLAYER_NAME_MAX`バイトを超える分は文字の境目で切る。
+/// 空の行と制御文字を含む行は`None`。
 pub fn parse_file(text: &str) -> Option<String> {
     let first = text.trim_start_matches('\u{FEFF}').lines().next()?.trim();
     if first.is_empty() || first.chars().any(char::is_control) {
@@ -241,7 +149,7 @@ pub fn parse_file(text: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::room_input::{UNIT_ENTER, UNIT_LINE_FEED};
+    use crate::room_input::{Edit, UNIT_ENTER, UNIT_LINE_FEED};
 
     /// ルーム名の表との一致に加えて名前の仕様（0x20〜0x7Eのうち`` ` `` `;` `/` 以外）そのものも見る。
     #[test]

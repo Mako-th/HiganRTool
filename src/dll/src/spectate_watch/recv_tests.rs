@@ -1,5 +1,5 @@
-//! 受信スレッドの受け取り（`recv.rs`・`feed.rs`）の組み上がりの検査。
-//! 仮の時計の模型（coreの`SpectateHost` ＋ 仮のネットワーク ＋ `WatchPlay`。受信スレッドの代わりは`FakeNet::run_watch`）と本物の通信層（`net_udp`。loopback）を使う。
+//! 受信スレッドの受け取り（`recv.rs`・`feed.rs`）を`WatchPlay`と組み合わせた検査。
+//! 偽の時計とネットワークで動かすもの（`Model`。受信スレッドの代わりは`FakeNet::run_watch`）と、本物の通信層（`net_udp`。loopback）で動かすものがある。
 use std::cell::Cell;
 use std::net::{SocketAddr, UdpSocket};
 use std::rc::Rc;
@@ -19,12 +19,13 @@ use super::*;
 use crate::net_udp::{self, GameNet, RecvThread};
 use crate::netplay::fake::FakeNet;
 use crate::netplay::{Action, BadValue, Game, Net, Phase, SCENE_MATCH};
+use crate::udp_recv_win::UdpRecv;
 
 const SESSION: u32 = 0x5EC7_0A3A;
 const SECRET: Secret = Secret(*b"feed-model-0001!");
 const HOST_SEED: KeySeed = KeySeed([0x61; 32]);
 const WATCHER_SEED: KeySeed = KeySeed([0x62; 32]);
-/// 模型の1歩（µs）。仮のネットワークの片道は1 msなのでACKは2歩でホストへ戻る。
+/// `Model`の1ステップの長さ（µs）。偽のネットワークの片道は1 msなのでACKは2ステップでホストへ戻る。
 const STEP_US: u64 = 4_000;
 const FRAME_US: u64 = 16_667;
 
@@ -98,7 +99,7 @@ impl Game for InMatch {
     }
 }
 
-/// 仮の時計の模型。観戦者のゲームのスレッド（`WatchPlay`のtick）は検査が回したときだけ動く。受信スレッドの代わりは歩ごとに回る。
+/// 偽の時計で動くホストと観戦者。観戦者のゲームのスレッド（`WatchPlay`のtick）は検査が呼んだときだけ動く。受信スレッドの代わりはステップごとに動く。
 struct Model {
     host: SpectateHost,
     hnet: FakeNet,
@@ -119,7 +120,7 @@ impl Model {
         slot.offer(watcher_cfg(ha, host.public_key()));
         let mut wp =
             WatchPlay::with_feed_len(Arc::clone(&slot), watch_cfg(wait_budget_us), feed_len);
-        // 最初の手入れが受け取りを受信スレッド（の代わり）へ渡す。
+        // 最初の`tend`が受け取りの処理（`WatchRecv`）を受信スレッドの代わりへ渡す。
         wp.tend(&mut wnet);
         Model {
             host,
@@ -137,7 +138,7 @@ impl Model {
         self.pushed.push(r);
     }
 
-    /// 1歩: 時計を進める。`host_on`の間はホストが受信と送信をする。受信スレッドの代わりも回る。
+    /// 時計を1ステップ進めて受信スレッドの代わりを動かす。`host_on`ならホストも受信と送信をする。
     fn step(&mut self, host_on: bool) {
         self.clock.set(self.clock.get() + STEP_US);
         if host_on {
@@ -152,7 +153,7 @@ impl Model {
         self.wnet.run_watch();
     }
 
-    /// 1フレームぶん（60 Hz）歩く。
+    /// 1フレーム分（60 Hz）のステップを進める。
     fn frame_time(&mut self, host_on: bool) {
         let until = self.clock.get() + FRAME_US;
         while self.clock.get() < until {
@@ -210,7 +211,7 @@ fn a_silent_host_does_not_end_the_watch_until_the_buffered_records_are_used() {
         m.frame_time(true);
     }
     assert_eq!(m.wp.feed().len(), N + 1);
-    // ここからホストは黙る。観戦者のゲームのスレッドが動き出す。1 tickに1フレームずつ使う。
+    // ここからホストは何も送らない。観戦者のゲームのスレッドが動き出し、1 tickに1フレームずつ使う。
     let mut g = InMatch;
     let _ = m.wp.on_input(&mut g, &mut m.wnet);
     assert_eq!(m.wp.phase(), Phase::Selecting, "接続を見ていない");
@@ -329,7 +330,7 @@ fn a_reset_from_the_host_after_records_were_used_ends_lost_after_the_records_bef
         m.frame_time(true);
     }
     assert_eq!(m.wp.feed().len(), 6, "最初の 6 記録が届いていない");
-    // ここからは届ける前に積む（ネットワークが詰まった形）。マッチ1で埋まる。マッチ0の残りは捨てられる。
+    // ここからは届ける前に積む（ネットワークが詰まった状態）。マッチ1でリングバッファが埋まり、マッチ0の残りは捨てられる。
     for f in 5..10 {
         m.push(frame(f));
     }
@@ -428,7 +429,7 @@ fn a_watcher_left_on_a_screen_that_uses_no_records_ends_20_seconds_after_the_hos
     }
     assert_eq!(m.wp.phase(), Phase::Selecting);
     assert!(m.wp.feed().len() > 100, "記録が溜まっていない");
-    // ここからホストは黙る。観戦者はタイトルに留まる。記録は使わない。
+    // ここからホストは何も送らない。観戦者はタイトルに留まり、記録を使わない。
     let silent_at = m.clock.get();
     for _ in 0..(HOST_SILENT_END_MS as u64 * 1_000 / FRAME_US + 120) {
         m.frame_time(false);
@@ -475,7 +476,7 @@ fn a_game_thread_that_resumes_after_30_seconds_with_a_silent_host_uses_the_buffe
         }
     }
     assert!(played.len() > 250, "追いついて見ていない: {}", played.len());
-    // ゲームのスレッドが30秒止まる。最初の5秒はホストが送り続ける。その後は黙る。
+    // ゲームのスレッドが30秒止まる。ホストは最初の5秒だけ送り続け、その後は何も送らない。
     for t in 0..30 * 60 {
         let host_on = t < 5 * 60;
         if host_on {
@@ -525,10 +526,11 @@ impl Outlet for UdpOut<'_> {
     }
 }
 
-/// 本物の通信層の観戦者と検査のスレッドで回すホスト（coreの`SpectateHost` ＋ loopbackのソケット）。
+/// 本物の通信層の観戦者と、検査のスレッドで動かすホスト（coreの`SpectateHost`とloopbackのソケット）。
 struct Real {
     host: SpectateHost,
-    sock: UdpSocket,
+    sock: Arc<UdpSocket>,
+    sock_rx: UdpRecv,
     net: GameNet,
     rx: RecvThread,
     wp: WatchPlay,
@@ -537,9 +539,8 @@ struct Real {
 
 impl Real {
     fn new(prep: impl FnOnce(&mut WatchPlay)) -> Real {
-        let sock = UdpSocket::bind("127.0.0.1:0").expect("loopback に bind できる");
-        sock.set_read_timeout(Some(Duration::from_millis(1)))
-            .expect("待ちの上限を置ける");
+        let sock = Arc::new(UdpSocket::bind("127.0.0.1:0").expect("loopback に bind できる"));
+        let sock_rx = UdpRecv::new(Arc::clone(&sock)).expect("受信の用意ができる");
         let host = SpectateHost::new(host_cfg());
         let (net, rx) =
             net_udp::open_for_code(SocketAddr::from(([127, 0, 0, 1], 0))).expect("通信層を開ける");
@@ -550,6 +551,7 @@ impl Real {
         Real {
             host,
             sock,
+            sock_rx,
             net,
             rx,
             wp,
@@ -557,17 +559,12 @@ impl Real {
         }
     }
 
-    /// ホストの1周（受けた便を処理して送る）。
+    /// ホストの1周。受けたパケットを処理して送る。
     fn host_round(&mut self) {
         let now = self.t0.elapsed().as_millis() as u32;
-        let mut buf = [0u8; 2048];
-        while let Ok((n, from)) = self.sock.recv_from(&mut buf) {
-            self.host.on_datagram(
-                from,
-                buf.get(..n).unwrap_or(&[]),
-                now,
-                &mut UdpOut(&self.sock),
-            );
+        while let Ok((bytes, from)) = self.sock_rx.recv(Duration::from_millis(1)) {
+            self.host
+                .on_datagram(from, bytes, now, &mut UdpOut(&self.sock));
         }
         self.host.poll(now, &mut UdpOut(&self.sock));
     }
@@ -596,7 +593,7 @@ fn the_receive_thread_takes_the_stream_and_wakes_the_game_threads_wait_without_a
     );
     assert!(r.rx.stats().watch.installed);
     r.join();
-    // 起きている印を捨てる（記録を移すたびに立つ。自動で戻るイベント）。
+    // 前の記録で立ったイベントを先に消す。イベントは記録を移すたびに立ち、待ちが返ると自動で戻る。
     while !r.net.wait(5_000) {}
     let had = r.wp.feed().len();
     r.host.push(frame(0)).unwrap();
@@ -609,7 +606,7 @@ fn the_receive_thread_takes_the_stream_and_wakes_the_game_threads_wait_without_a
         "記録が届いても待ちが起きない: {took:?}"
     );
     assert_eq!(r.wp.feed().len(), had + 1);
-    // ゲームのスレッドの経路（手入れと判断）で確保しない。
+    // ゲームのスレッドで動く処理（`tend`と`on_input`）は確保しない。
     for n in 1..5 {
         r.host.push(frame(n)).unwrap();
     }
@@ -637,7 +634,7 @@ fn the_receive_thread_takes_the_stream_and_wakes_the_game_threads_wait_without_a
     assert!(r.rx.stats().watch.sent > 0, "受信スレッドから送っていない");
 }
 
-/// パニックは検査用のフック（`panic_on_service`）で受け取りの最初の周回に起こす。
+/// 受信スレッドが受け取りを処理する最初の周回でパニックさせる（検査用の`panic_on_service`）。
 #[test]
 fn a_panic_in_the_watchers_receiving_stops_only_the_watching_and_the_receive_thread_keeps_going() {
     let mut r = Real::new(|wp| {
@@ -679,7 +676,7 @@ fn a_panic_in_the_watchers_receiving_stops_only_the_watching_and_the_receive_thr
     assert_eq!(got, 20, "パニックの後に受信スレッドが受けない");
 }
 
-/// ホストへ届いたBYE（自分で抜けた）の数を来なくなるまで回して数える。
+/// ホストへ届いたBYE（自分で抜けた）の数。最初の1通が届くか`limit`が過ぎるまで回す。
 fn left_after(r: &mut Real, limit: Duration) -> u64 {
     let deadline = Instant::now() + limit;
     while r.host.counts().left == 0 && Instant::now() < deadline {
@@ -719,6 +716,7 @@ fn a_bye_from_esc_goes_out_even_when_the_network_stops_right_after() {
     let Real {
         mut host,
         sock,
+        mut sock_rx,
         net,
         rx,
         t0,
@@ -727,11 +725,10 @@ fn a_bye_from_esc_goes_out_even_when_the_network_stops_right_after() {
     let _ = rx.stop();
     drop(net);
     let deadline = Instant::now() + Duration::from_secs(2);
-    let mut buf = [0u8; 2048];
     while host.counts().left == 0 && Instant::now() < deadline {
         let now = t0.elapsed().as_millis() as u32;
-        while let Ok((n, from)) = sock.recv_from(&mut buf) {
-            host.on_datagram(from, buf.get(..n).unwrap_or(&[]), now, &mut UdpOut(&sock));
+        while let Ok((bytes, from)) = sock_rx.recv(Duration::from_millis(1)) {
+            host.on_datagram(from, bytes, now, &mut UdpOut(&sock));
         }
     }
     assert_eq!(

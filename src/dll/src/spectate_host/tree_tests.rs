@@ -1,6 +1,10 @@
-//! 中継の木のホストの側の配線の検査（loopback）。
-//! 構成は次のとおり。ホストは本物の受信スレッドに置いた`SpectateSender`。中継役の候補は本物の受信スレッドの観戦者（`WatchPlay` ＋ 配信する側）。その子は検査のスレッドで回すcoreの`Watcher`。
-//! 上りの測り（MEASURE → PAIRのµsの到着 → 見積もり）から中継役の選び・紹介・子への記録・中継役が抜けた後のREHOMEまでを、1つの実行で通す。
+//! 観戦の中継のうちホストの側をloopbackで通しに動かす検査。
+//! 登場するもの:
+//! - ホスト: 本物の受信スレッドの中の`SpectateSender`
+//! - 中継役の候補: 本物の受信スレッドを持つ観戦者（`WatchPlay`と中継用の配信側）
+//! - 子: 検査のスレッドが動かすcoreの`Watcher`
+//!
+//! 上り回線の測定（MEASURE → PAIRが届いた時刻 → 見積もり）・中継役の選択・子への紹介・子への記録・中継役が抜けた後のREHOMEを1つの検査で続けて見る。
 use super::tests::{MATCH_SESSION, lo, wait_active};
 use super::*;
 use std::time::{Duration, Instant};
@@ -12,8 +16,9 @@ use higanr_core::spectate_rate::RELAY_MIN_BPS;
 
 use crate::net_udp::{self, GameNet, RecvThread, SecondStun};
 use crate::spectate_watch::{WATCH_MARGIN_FRAMES, WatchConfig, WatchPlay, WatchSlot};
+use crate::udp_recv_win::UdpRecv;
 
-/// 中継役に向く上りの太さ。
+/// 中継役に選ばれる上り回線の速さ。
 const THICK: u32 = 2 * RELAY_MIN_BPS;
 
 struct UdpOut<'a>(&'a UdpSocket);
@@ -32,7 +37,7 @@ fn frame(n: u32) -> Record {
     }
 }
 
-/// 観戦用のコード（ホストが書いたもの）から作る観戦者の設定。
+/// ホストが作った観戦用のコードから観戦者の設定を作る。
 fn watcher_cfg(code_text: &str, nonce: u64) -> WatcherConfig {
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -61,17 +66,18 @@ struct Cluster {
     _relay_rx: RecvThread,
     relay_wp: WatchPlay,
     raddr: SocketAddr,
-    csock: UdpSocket,
+    csock: Arc<UdpSocket>,
+    crx: UdpRecv,
     caddr: SocketAddr,
     child: Option<Watcher>,
     child_got: Vec<(u32, Record)>,
-    /// ホストのゲームのスレッドが書いた列（通し番号 = 位置）。
+    /// ホストのゲームのスレッドが書いた記録。添字が通し番号になる。
     log: Vec<Record>,
     t0: Instant,
 }
 
 impl Cluster {
-    /// `fake`: iniの`[spectate] fake_uplink`（上りの見積もりを替える。Noneならloopbackの本物の測り）。
+    /// `fake`: iniの`[spectate] fake_uplink`。上りの見積もりをこの値にする。`None`ならloopbackで本当に測る。
     fn new(fake: Option<u32>) -> Cluster {
         let peer = UdpSocket::bind(lo(0)).unwrap();
         let peer_addr = peer.local_addr().unwrap();
@@ -94,7 +100,7 @@ impl Cluster {
 
         let (relay_net, relay_rx) =
             net_udp::open_for_code(SocketAddr::from(([127, 0, 0, 1], 0))).unwrap();
-        // loopbackでは2か所目のSTUNに問い合わせないので届く側のネットワーク種別のフラグを設定する。
+        // loopbackでは2か所目のSTUNに問い合わせないので外から届くネットワークだという結果を直接設定する。
         relay_net.set_second_stun_for_test(SecondStun::Compared(higanr_core::stun::Mapping::Same));
         let raddr = relay_net.local_addr().unwrap();
         let slot = Arc::new(WatchSlot::new());
@@ -110,10 +116,8 @@ impl Cluster {
             },
             4_096,
         );
-        let csock = UdpSocket::bind(lo(0)).unwrap();
-        csock
-            .set_read_timeout(Some(Duration::from_millis(1)))
-            .unwrap();
+        let csock = Arc::new(UdpSocket::bind(lo(0)).unwrap());
+        let crx = UdpRecv::new(Arc::clone(&csock)).unwrap();
         let caddr = csock.local_addr().unwrap();
         let mut c = Cluster {
             _peer: peer,
@@ -127,6 +131,7 @@ impl Cluster {
             relay_wp,
             raddr,
             csock,
+            crx,
             caddr,
             child: None,
             child_got: Vec::new(),
@@ -158,7 +163,10 @@ impl Cluster {
         self.child.as_ref().expect("子を始めていない")
     }
 
-    /// 1周でやること: ホストのゲームのスレッドが16 msごとに1記録を書く・中継役のゲームのスレッドの手入れ・子が記録を受けて送信元へackを返し親へJOINを送り直す。
+    /// 1周分の処理。
+    /// 1. ホストのゲームのスレッドの代わりに16 msごとに1記録を書く
+    /// 2. 中継役のゲームのスレッドの代わりに`tend`を呼ぶ
+    /// 3. 子を動かす。記録を受けて送信元へACKを返し、親へJOINを送り直す
     fn round(&mut self) {
         let ms = self.t0.elapsed().as_millis() as u32;
         while self.log.len() as u32 <= ms / 16 {
@@ -170,9 +178,8 @@ impl Cluster {
             std::thread::sleep(Duration::from_millis(1));
             return;
         };
-        let mut buf = [0u8; 2048];
-        while let Ok((n, from)) = self.csock.recv_from(&mut buf) {
-            child.on_datagram(from, &buf[..n], ms, &mut UdpOut(&self.csock));
+        while let Ok((bytes, from)) = self.crx.recv(Duration::from_millis(1)) {
+            child.on_datagram(from, bytes, ms, &mut UdpOut(&self.csock));
         }
         child.poll(ms, &mut UdpOut(&self.csock));
         while let Some(x) = child.pop_indexed() {
@@ -193,7 +200,7 @@ impl Cluster {
         }
     }
 
-    /// 子が受けた列が番号の抜け・重なりなしでホストの列と同じ。
+    /// 子が受けた記録がホストの記録と同じで番号の抜けも重なりもないかどうか。
     fn child_matches_log(&self) -> bool {
         let Some(&(first, _)) = self.child_got.first() else {
             return false;
@@ -203,7 +210,7 @@ impl Cluster {
         })
     }
 
-    /// 中継役が接続して上りの測りが決まるまで回す。
+    /// 中継役がホストに接続し、上りの測定が終わるまで進める。
     fn until_measured(&mut self) {
         self.until("中継役がホストに接続しない", 10, |c| {
             c.relay_wp.is_joined()
@@ -230,7 +237,7 @@ fn a_measured_viewer_becomes_the_relay_its_child_follows_it_and_goes_home_when_i
     );
     assert_eq!(c.snap().relays, 0, "子が入る前に中継役の印が付いた");
 
-    // 子への穴あけの予定を先に作る。子へはホストが中継役を紹介する（中継役の下へ回す）。子のJOINを中継役が受けられるので穴あけは止まる。
+    // 子への穴あけを先に頼んでおく。ホストは子に中継役を紹介し、子は中継役から受けるようになる。子のJOINが来るので穴あけは止まる。
     let shared = c.host_rx.spectate_shared().expect("共有");
     shared.request_punch(Candidates::from_addrs(&[c.caddr]).unwrap());
     c.until("穴あけの予定を作らない", 5, |c| {
@@ -243,7 +250,7 @@ fn a_measured_viewer_becomes_the_relay_its_child_follows_it_and_goes_home_when_i
     });
     let snap = c.snap();
     assert_eq!((snap.relays, snap.host.intros), (1, 1), "{snap:?}");
-    // 止めた数は送っている途中の予定だけを数える（送り切った後のJOINは数えない）。
+    // `stopped`は途中で止めた予定だけを数える。送り終えた後に来たJOINは数えない。
     assert_eq!(
         (snap.punch.started, snap.punch.stopped),
         (1, 1),
@@ -270,7 +277,7 @@ fn a_measured_viewer_becomes_the_relay_its_child_follows_it_and_goes_home_when_i
         assert!(lines.contains(want), "{want:?} が無い: {lines}");
     }
 
-    // 中継役が抜ける: ホストがBYEを受け、子がREHOMEで元のホストへ戻り、列が続く。
+    // 中継役が抜けるとホストがBYEを受け、子はREHOMEで元のホストに戻って続きを受ける。
     let (left, had) = (c.host().left, c.child_got.len());
     c.relay_wp.feed().end(Some(ByeReason::Cancelled));
     let haddr = c.haddr;
@@ -289,7 +296,7 @@ fn a_measured_viewer_becomes_the_relay_its_child_follows_it_and_goes_home_when_i
     assert!(c.child_matches_log(), "戻った後の列に抜けか重なりがある");
 }
 
-/// 受信スレッドを止めた後でも止めた時点の木・上りの測りの数を読み取れる（止めた後は`RecvThread`のハンドルが無く、本ログの終わりの全文では読めない）。
+/// 受信スレッドを止めた後は`RecvThread`から数を読めない。止めた時点の数が残っていないと本ログの終わりに中継と測定の行を出せない。
 #[test]
 fn the_tree_and_measure_counts_survive_stopping_the_receive_thread() {
     let mut c = Cluster::new(Some(THICK));
@@ -360,7 +367,7 @@ fn a_relay_that_goes_silent_like_a_crash_sends_its_child_home_after_rejoin_ms_an
         c.child().host_addr() == Some(raddr) && c.child_got.len() >= 20
     });
     let (left, had) = (c.host().left, c.child_got.len());
-    // 中継役が子とホストへ送るパケットを全部捨てる（BYEもREHOMEも出ない。強制終了と同じ）。
+    // 中継役が子とホストへ送るパケットを全部捨てる。強制終了と同じでBYEもREHOMEも出ない。
     c.relay_net.mute_watch_for_test(true);
     let muted_at = Instant::now();
     c.until("子が元のホストへ戻らない", 10, |c| {
@@ -373,7 +380,7 @@ fn a_relay_that_goes_silent_like_a_crash_sends_its_child_home_after_rejoin_ms_an
         (1, 0),
         "黙った親からでなく戻った: {t:?}"
     );
-    // 最後の記録は黙らせる直前に届いている（記録は16 msごと）。
+    // 子が最後に記録を受けたのは捨て始める少し前（記録は16 msごと）。その分だけ早く戻ってもよい。
     assert!(
         waited + Duration::from_millis(200)
             >= Duration::from_millis(u64::from(higanr_core::spectate::REJOIN_MS)),

@@ -1,21 +1,26 @@
-//! アロケータ（pure）。マッチの中のゲームのスレッドの確保をDLLが予約した1つの領域から割り当てる。
+//! マッチの間のゲームのスレッドの確保をDLLが予約した1つの領域から割り当てるアロケータ。rollbackでメモリの確保と解放も巻き戻すために使う。
 //!
-//! 自前にする理由: CRTのヒープのままだとコピーを書き戻してもヒープの「どこが空いているか」は戻らない。そのため書き戻した本体が解放済みのブロックを指してしまう。
-//! 確保をこの領域に集める。アロケータの状態（`ArenaState`）と領域の中身をいっしょにコピーして書き戻せば確保と解放も巻き戻る。
-//! giurollの「確保を追跡して巻き戻す」考えを参考にした。コードはコピーしていない。
+//! CRTのヒープのままだとコピーしたゲームの状態を書き戻してもヒープの「どこが空いているか」は戻らない。書き戻した状態が解放済みのブロックを指してしまう。
+//! 確保をこの領域に集めればアロケータの状態（`ArenaState`）と領域の中身を一緒にコピーして書き戻すだけで確保と解放も巻き戻る。
+//! 確保を追跡して巻き戻す考えはgiurollを参考にした。コードはコピーしていない。
 //!
-//! - サイズクラス（16 << cバイト。c = 0..CLASSES）ごとの空きの列と上へ伸ばすだけの`top`。サイズクラスの中のブロックは使い回すだけ。同じ順の確保・解放には必ず同じ位置を返す。
-//! - ブロックのヘッダ（16バイト）は領域の中にある: 印・サイズクラス・求められた大きさ・4ワード目（確保した者のタグか空きの列の次）。比べから外す所を持つブロックはタグで見分ける。
-//! - 解放したブロックはヘッダの後ろの中身をサイズクラスの大きさ全部0で埋める。ゲームは解放したブロックを読まない（推定）ので前の所有者の中身が残って「同じ状態なのに中身が違う」と見えるのを消せる。
-//! - 領域の中身には`ArenaMem`を通してだけ触る。失敗は`None` / `Err`で返す。パニックしない（ゲームのスレッドの確保の中で呼ばれる）。確保できなければ呼び出し側はCRTへ素通しする。
+//! しくみ:
+//! - ブロックの中身の大きさは`16 << c`バイト（c = 0..CLASSES）。このcをサイズクラスと呼ぶ
+//! - 解放したブロックはサイズクラスごとの空きの列に入れて使い回す。列が空なら`top`を上へ伸ばす。同じ順の確保と解放には必ず同じ位置を返す
+//! - ブロックの先頭に16バイトのヘッダを置く。順に、印・サイズクラス・求められた大きさ・4ワード目（使用中は確保した者のタグ、空きなら列の次）
+//! - 解放したブロックの中身は全部0で埋める。前の中身が残ると同じ状態どうしを比べても違って見えるため。ゲームは解放したブロックを読まない（推定）
+//!
+//! ゲームのスレッドの確保の中で呼ばれるのでパニックせず、失敗は`None`か`Err`で返す。確保できなければ呼び出し側がCRTに任せる。
+//! 領域の中身は`ArenaMem`を通して読み書きする。
 
 pub const ALIGN: u32 = 16;
 pub const HEADER: u32 = 16;
-/// サイズクラスの数。サイズクラスcの中身は`16 << c`バイト（c = 27 で2 GiB。領域がそれより小さければ`top`の検査で断る）。
+/// サイズクラスの数。サイズクラスcの中身は`16 << c`バイト（c = 27 で2 GiB）。領域に入らない大きさは`top`の検査で断る。
 pub const CLASSES: usize = 28;
+/// 空きの列の終わりかタグなしを表す値。
 pub const NONE: u32 = u32::MAX;
 
-/// 使っているブロックの印（ヘッダの1ワード目）。解放済み・壊れたヘッダと見分けるためだけの値。
+/// ヘッダの1ワード目に書く印。使用中のブロック・空きのブロック・壊れたヘッダを見分けるためだけの値。
 const MAGIC_USED: u32 = 0x5242_5553;
 const MAGIC_FREE: u32 = 0x5242_4546;
 
@@ -23,19 +28,19 @@ const MAGIC_FREE: u32 = 0x5242_4546;
 const H_MAGIC: u32 = 0;
 const H_CLASS: u32 = 4;
 const H_SIZE: u32 = 8;
-/// 空きの列にある間は列の次。使っている間はタグ（`alloc_tagged`の`tag`）。同じワードを使うのはヘッダの大きさと中身の境界を変えないため。
+/// 空きのブロックでは列の次の位置、使用中のブロックではタグ（`alloc_tagged`の`tag`）。同じワードを使うのはヘッダの大きさと中身の境界を変えないため。
 const H_NEXT: u32 = 12;
 const H_TAG: u32 = H_NEXT;
 
-/// 領域の中身（4バイトのワードで読み書き）。`off`は領域の先頭からのバイトで4の倍数・`len`未満だけを渡す。
+/// 領域の中身を4バイトのワードで読み書きする。`off`は領域の先頭からのバイト数。4の倍数で`len`未満のものだけを渡す。
 // 領域は空にならない。
 #[allow(clippy::len_without_is_empty)]
 pub trait ArenaMem {
     fn len(&self) -> u32;
     fn read(&self, off: u32) -> u32;
     fn write(&mut self, off: u32, v: u32);
-    /// `[off, off + len)`を0で埋める（4の倍数で領域に収まる所だけ）。既定は1ワードずつの`write`。
-    /// 本物はまとめて埋める（ゲームのスレッドで走るのでワードごとの呼び出しを重ねない）。
+    /// `[off, off + len)`を0で埋める。4の倍数で領域に収まる範囲だけを渡す。
+    /// 既定は1ワードずつ書く。DLLの実装は1回でまとめて埋める。解放のたびにゲームのスレッドで呼ばれるため。
     fn zero(&mut self, off: u32, len: u32) {
         for o in (off..off + len).step_by(4) {
             self.write(o, 0);
@@ -43,20 +48,7 @@ pub trait ArenaMem {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct BlockInfo {
-    /// ヘッダの位置。中身の位置は`at + HEADER`。
-    pub at: u32,
-    /// 中身のサイズクラスのバイト数（`16 << c`）。
-    pub payload_bytes: u32,
-    pub used: bool,
-    /// 確保時に求められた大きさ（空きのブロックでも残る）。
-    pub size: u32,
-    /// 使っているブロックのタグ（空きのブロックでは`None`）。
-    pub tag: Option<u32>,
-}
-
-/// アロケータの状態（これと領域の`[0, top)`をコピーすれば巻き戻せる）。
+/// アロケータの状態。これと領域の`[0, top)`をコピーして書き戻せば巻き戻る。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ArenaState {
     /// 次に上へ伸ばす位置。`[top, len)`は一度も割り当てていない（DLLは0のまま保つ）。
@@ -65,7 +57,7 @@ pub struct ArenaState {
     /// 使っているブロックの数とその求められた大きさの和。
     pub live_blocks: u32,
     pub live_bytes: u32,
-    /// これまでの確保・解放の回数（巻き戻すと戻る。期間の中の回数を差で取る）。
+    /// これまでの確保・解放の回数。巻き戻すと一緒に戻る。ある期間の回数は前後の差で求める。
     pub allocs: u32,
     pub frees: u32,
     /// 空きの列の先頭が壊れていた回数。壊れた列は捨てて上へ伸ばす。
@@ -114,7 +106,7 @@ impl ArenaState {
         self.alloc_tagged(mem, size, NONE)
     }
 
-    /// `alloc`と同じに割り当ててヘッダにタグ`tag`を書き込む（`for_each_used`が返す）。
+    /// `alloc`と同じように割り当て、ヘッダにタグ`tag`を書く。
     pub fn alloc_tagged<M: ArenaMem>(&mut self, mem: &mut M, size: u32, tag: u32) -> Option<u32> {
         let c = class_of(size)?;
         let block = HEADER.checked_add(class_bytes(c))?;
@@ -146,7 +138,7 @@ impl ArenaState {
         Some(at + HEADER)
     }
 
-    /// ブロックを空きの列へ戻す。中身はサイズクラスの大きさ全部0で埋める。ヘッダが合わなければ何も書かずに断る。
+    /// ブロックを空きの列へ戻し、中身をサイズクラスの大きさまで全部0で埋める。ヘッダが合わなければ何も書かずに断る。
     pub fn free<M: ArenaMem>(&mut self, mem: &mut M, payload: u32) -> Result<(), FreeError> {
         if !payload.is_multiple_of(ALIGN) || payload < HEADER {
             return Err(FreeError::Misaligned);
@@ -163,7 +155,7 @@ impl ArenaState {
             return Err(FreeError::BadHeader);
         }
         let size = mem.read(at + H_SIZE);
-        // サイズクラスの大きさ全部を埋める（求められた大きさの後ろの余りも、使い回されても書かれない）。ヘッダのワードは下で書く。
+        // 求められた大きさの後ろの余りも埋める。余りは使い回された後も書かれないことがあり、前の中身が残るため。ヘッダは下で書く。
         mem.zero(at + HEADER, class_bytes(c));
         mem.write(at + H_MAGIC, MAGIC_FREE);
         mem.write(at + H_NEXT, self.heads[c]);
@@ -186,46 +178,6 @@ impl ArenaState {
             return false;
         };
         end <= self.top && mem.read(at + H_MAGIC) == magic && mem.read(at + H_CLASS) as usize == c
-    }
-
-    /// 使っているブロックを先頭から順に`f(中身の位置, 求められた大きさ, 札)`で渡す。
-    /// ヘッダが壊れたブロックに当たったらそこで止めて`false`を返す。
-    /// その先は渡さない（比べから外すブロックが減るだけで食い違いを隠す向きには働かない）。
-    pub fn for_each_used<M: ArenaMem>(&self, mem: &M, mut f: impl FnMut(u32, u32, u32)) -> bool {
-        let mut at = 0u32;
-        while at < self.top {
-            let magic = mem.read(at + H_MAGIC);
-            let c = mem.read(at + H_CLASS) as usize;
-            if (magic != MAGIC_USED && magic != MAGIC_FREE) || !self.is_block(mem, at, c, magic) {
-                return false;
-            }
-            if magic == MAGIC_USED {
-                f(at + HEADER, mem.read(at + H_SIZE), mem.read(at + H_TAG));
-            }
-            at += HEADER + class_bytes(c);
-        }
-        true
-    }
-
-    /// ヘッダの位置`at`のブロック1つの情報。`at`が`top`以上かヘッダが壊れていれば`None`。次のヘッダは`at + HEADER + payload_bytes`。
-    /// 空きのブロックではタグが列の次と同じワードに置き換わるので`None`。
-    pub fn block_at<M: ArenaMem>(&self, mem: &M, at: u32) -> Option<BlockInfo> {
-        if at >= self.top {
-            return None;
-        }
-        let magic = mem.read(at + H_MAGIC);
-        let c = mem.read(at + H_CLASS) as usize;
-        if (magic != MAGIC_USED && magic != MAGIC_FREE) || !self.is_block(mem, at, c, magic) {
-            return None;
-        }
-        let used = magic == MAGIC_USED;
-        Some(BlockInfo {
-            at,
-            payload_bytes: class_bytes(c),
-            used,
-            size: mem.read(at + H_SIZE),
-            tag: used.then(|| mem.read(at + H_TAG)),
-        })
     }
 
     pub fn to_words(&self) -> [u32; STATE_WORDS] {
@@ -279,30 +231,6 @@ mod tests {
         fn write(&mut self, off: u32, v: u32) {
             self.0[(off / 4) as usize] = v;
         }
-    }
-
-    #[test]
-    fn block_at_walks_used_and_free_blocks() {
-        let mut m = VecMem::new(1 << 16);
-        let mut s = ArenaState::new();
-        let a = s.alloc_tagged(&mut m, 676, 0xAAAA).unwrap();
-        let b = s.alloc_tagged(&mut m, 40, 0xBBBB).unwrap();
-        s.free(&mut m, a).unwrap();
-        let x = s.block_at(&m, 0).unwrap();
-        assert_eq!(
-            (x.at, x.payload_bytes, x.used, x.size, x.tag),
-            (0, 1024, false, 676, None)
-        );
-        let y = s.block_at(&m, HEADER + x.payload_bytes).unwrap();
-        assert_eq!(y.at, b - HEADER);
-        assert_eq!(
-            (y.payload_bytes, y.used, y.size, y.tag),
-            (64, true, 40, Some(0xBBBB))
-        );
-        assert_eq!(s.block_at(&m, y.at + HEADER + y.payload_bytes), None);
-        assert_eq!(s.block_at(&m, 4), None, "先頭でない位置");
-        m.write(HEADER + x.payload_bytes + 4, 99);
-        assert_eq!(s.block_at(&m, y.at), None, "サイズクラスが壊れた頭");
     }
 
     #[test]
@@ -567,34 +495,20 @@ mod tests {
     }
 
     #[test]
-    fn used_blocks_are_walked_with_their_tags() {
+    fn the_header_holds_the_class_the_size_and_the_tag_and_reuse_replaces_them() {
         let mut m = VecMem::new(1 << 12);
         let mut s = ArenaState::new();
+        let head = |m: &VecMem, p: u32| [0, 4, 8, 12].map(|o| m.read(p - HEADER + o));
         let a = s.alloc_tagged(&mut m, 0x79, 0x0042_03F2).unwrap();
         let b = s.alloc(&mut m, 20).unwrap();
         let c = s.alloc_tagged(&mut m, 300, 7).unwrap();
-        let walk = |s: &ArenaState, m: &VecMem| {
-            let mut v = Vec::new();
-            let ok = s.for_each_used(m, |p, n, t| v.push((p, n, t)));
-            (ok, v)
-        };
-        assert_eq!(
-            walk(&s, &m),
-            (
-                true,
-                vec![(a, 0x79, 0x0042_03F2), (b, 20, NONE), (c, 300, 7)]
-            )
-        );
+        assert_eq!(head(&m, a), [MAGIC_USED, 3, 0x79, 0x0042_03F2]);
+        assert_eq!(head(&m, b), [MAGIC_USED, 1, 20, NONE], "タグなし");
+        assert_eq!(head(&m, c), [MAGIC_USED, 5, 300, 7]);
         s.free(&mut m, a).unwrap();
-        assert_eq!(walk(&s, &m), (true, vec![(b, 20, NONE), (c, 300, 7)]));
         assert_eq!(s.alloc_tagged(&mut m, 100, 9), Some(a));
-        assert_eq!(
-            walk(&s, &m),
-            (true, vec![(a, 100, 9), (b, 20, NONE), (c, 300, 7)])
-        );
-        m.write(b - HEADER, 0x1234_5678);
-        assert_eq!(walk(&s, &m), (false, vec![(a, 100, 9)]));
-        assert_eq!(walk(&ArenaState::new(), &m), (true, vec![]));
+        assert_eq!(head(&m, a), [MAGIC_USED, 3, 100, 9]);
+        assert_eq!(head(&m, b), [MAGIC_USED, 1, 20, NONE]);
     }
 
     #[test]

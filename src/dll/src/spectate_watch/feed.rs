@@ -1,10 +1,12 @@
-//! 観戦者の受け渡し（受信スレッド → ゲームのスレッド）。組み立てが連続にした記録のリングと、接続の状態・集計のアトミック変数を持つ。
+//! 観戦者が受けた記録を受信スレッドからゲームのスレッドへ渡すリング。接続の状態と集計もアトミック変数で渡す。
 //!
-//! - リングの書き手は観戦者の受け取り（`recv.rs`。2本の受信スレッドのうちロックを取れた方）だけ。読み手はゲームのスレッドだけ。
-//! - 書き手は枠を`Relaxed`で書いてから、書いた数を`Release`で進める。読み手は書いた数を`Acquire`で読んでから枠を読む（`spectate_ring`と同じ）。
-//! - 1枠は10ワード。記録9ワード（`spectate_ring::pack`の詰め方）と、使えるようになった時刻（µsの下位32 bit。余裕の起点）。
-//!   ワード0のbit 9は「流れが飛んだ（`reset`）後の最初の記録」。
-//! - 読み手の側は確保・ロック待ち・パニックしうる添字を持たない。確保は作成時（観戦者のセッションを開くスレッド）の1回だけ。
+//! - 書くのは観戦者の受け取り（`recv.rs`）だけ。受信スレッドは2本あるが、ロックを取れた方だけが動かす。読むのはゲームのスレッドだけ
+//! - 書く側は枠を`Relaxed`で書いてから書いた数を`Release`で進める。読む側は書いた数を`Acquire`で読んでから枠を読む（`spectate_ring`と同じ）
+//! - 読む側は確保・ロック待ち・パニックしうる添字を使わない。確保は作るときの1回だけで観戦者のセッションを作るスレッドがする
+//!
+//! 1枠は10ワード:
+//! - 0〜8: 記録（`spectate_ring::pack`の詰め方）。ワード0のbit 9は`FLAG_JUMP`、bit 10は`FLAG_TIMELESS`
+//! - 9: 記録が使えるようになった時刻（µsの下位32 bit）。使うまでの時間を測るのに使う
 #![forbid(unsafe_code)]
 
 use std::net::SocketAddr;
@@ -17,32 +19,32 @@ use higanr_core::wire::{ByeReason, Record};
 use crate::net_ring::{ADDR_WORDS, decode_addr, encode_addr};
 use crate::spectate_ring::{WORDS as REC_WORDS, pack, unpack};
 
-/// 枠の数（約1時間）。
-/// 記録は1秒に約60（マッチの1フレームか選択の1 tickに1つ）。さらにマッチの間の約1秒ごとに対戦の状態と照合の記録が入る。
-/// 220,000 ÷ 62 ≈ 3,550秒。1枠40 Bで約8.8 MB。
+/// 枠の数。約1時間ぶんで約8.8 MB（1枠40 B）。
+/// 記録は1秒に約62。選択かマッチの1 tickに1つで約60、マッチの間は対戦の状態と照合が約1秒ごとに1つずつ加わる。
 pub const FEED_LEN: usize = 220_000;
 const CELL_WORDS: usize = REC_WORDS + 1;
 const T_WORD: usize = REC_WORDS;
+/// ワード0のbit 9。記録の番号が飛んだ（`reset`）後の最初の記録に付ける。
 const FLAG_JUMP: u32 = 1 << 9;
-/// ワード0のbit 10: 時間を使わない記録（`Record::takes_time`が偽）。読み手が返すときに数える。
+/// ワード0のbit 10。再生に1 tickを使わない記録（名前・対戦の状態・照合。`Record::takes_time`）に付ける。読む側が`timed_read`に数えないために見る。
 const FLAG_TIMELESS: u32 = 1 << 10;
 const WC_LEN: usize = 14;
 const AC_LEN: usize = 4;
 const TREE_LEN: usize = 12;
 const SIDE_LEN: usize = 12;
-/// 受信スレッドだけが数えるもの: 照合のずれで戻らなかった数・UPnPの結果・知らせのJOINの送った数と送らなかった数。
+/// 受信スレッドの側で数える4つ: 照合のずれで元のホストへ戻らなかった数・UPnPの結果・知らせのJOINを送った数・送らなかった数。
 const OWN_LEN: usize = 4;
-/// 中継の数のワード: 設定・作れなかった回数・epoch・親が元のホスト・直接だけ・断られた・配信側あり ＋ 木の数 ＋ 配信側の数 ＋ 受信スレッドの数。
+/// 中継の集計のワード数。並びは`relay_words`。最初の7つは設定・作れなかった回数・epoch・親が元のホストか・直接だけか・断られたか・配信側があるか。
 pub(crate) const RELAY_LEN: usize = 7 + TREE_LEN + SIDE_LEN + OWN_LEN;
-/// u64のワードにu32の値を書き込むときの「値あり」のフラグ（下位32 bitが値）。
+/// u64のワードに値が入っているかどうかのビット。値は下位32 bit。0のワードと「値が0」を区別する。
 const SOME: u64 = 1 << 32;
-/// 照合のずれの要求のワード（`WatchFeed::mismatch`）: `SOME` ＋ このフラグ ＋ 下位32 bitの位置。
+/// `WatchFeed::mismatch`のビット。そのマッチでゲームのポーズが崩れていたかどうか。
 const MISMATCH_BROKEN: u64 = 1 << 33;
 
-/// 中継の配信側の数（`SpectateHost::counts`のうち中継に関わるもの）。
+/// 中継の配信側の数。`SpectateHost::counts`のうち中継に関わるもの。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct RelaySideCounts {
-    /// いまの子の数（受け入れてJOINを待っている子を含まない）。
+    /// 今の子の数。受け入れてJOINを待っている子は含まない。
     pub children: u64,
     pub pushed: u64,
     pub relay_jumps: u64,
@@ -58,25 +60,25 @@ pub struct RelaySideCounts {
     pub punches_sent: u64,
 }
 
-/// 中継の配信側を持つ観戦者のUPnPの結果。
+/// 観戦者のUPnPの結果。割り当てるのは中継の配信側を持つ観戦者だけ。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum WatchUpnp {
-    /// 頼んでいない（中継しない・ルームの経路でない・scopeがinternetでない・iniの upnp = off・家の中のIPv4でない）。
+    /// 頼んでいない。中継しない・ルームから観戦していない・scopeがinternetでない・iniの`upnp = off`・自分のIPv4がLANのアドレスでない、のどれか。
     #[default]
     NotAsked,
     /// 頼んで結果を待っている。
     Waiting,
-    /// 割り当てて自分の候補に足した。
+    /// 割り当てて外側のアドレスを自分の候補に足した。
     Mapped,
     /// ルーターの外側のアドレスがSTUNで見えたアドレスと違う（二重NATの見込み）。割り当ては取り下げた。
     Behind,
-    /// 外側のアドレスを突き合わせられない。割り当ては取り下げた。
+    /// 外側のアドレスを比べられない。割り当ては取り下げた。
     Unchecked,
-    /// 割り当てたが自分の候補の並びに足せない。割り当ては取り下げた。
+    /// 割り当てたが、自分の候補に空きがない。割り当ては取り下げた。
     NoRoom,
-    /// 割り当てられなかった（応じない・断られた・通信の誤り）。
+    /// 割り当てられなかった。ルーターが応じない・断られた・通信の誤り。
     Failed,
-    /// 割り当てたが接続した受け取りに中継の配信側が無い（作れなかった）。割り当ては取り下げた。
+    /// 割り当てたが、中継の配信側を作れないまま接続した。割り当ては取り下げた。
     NoRelay,
 }
 
@@ -121,27 +123,28 @@ impl WatchUpnp {
     }
 }
 
-/// 観戦者の中継の木の数（本ログ用）。
+/// 観戦者の中継の集計（本ログ用）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct RelayCounts {
-    /// 中継する設定（iniの`[spectate] relay = 1`）。
+    /// 中継する設定かどうか（iniの`[spectate] relay = 1`）。
     pub enabled: bool,
-    /// 中継する設定なのに鍵の種を生成できない・リングを確保できないので中継しなかった回数。
+    /// 中継する設定なのに鍵の種を作れないかリングを確保できなくて中継しなかった回数。
     pub failed: u64,
+    /// 親を替えるたびに1進む番号。
     pub epoch: u64,
     pub parent_is_home: bool,
     pub direct_only: bool,
-    /// 一度接続した後に元のホストに断られた（満員）。
+    /// 一度接続した後に元のホストに満員で断られたかどうか。
     pub refused: bool,
     pub tree: TreeCounts,
-    /// 子の観戦者へ記録を中継する側（持っていなければNone）。
+    /// 子の観戦者へ記録を配信する側の数。持っていなければ`None`。
     pub side: Option<RelaySideCounts>,
-    /// 照合がずれたときに親が中継役だったのに、元のホストへ直接戻らなかった数（ずれた記録を前の親が運んだ・そのマッチでポーズが崩れた）。
+    /// 照合がずれたときに親が中継役なのに元のホストへ戻らなかった数。ずれた記録を前の親が運んだか、そのマッチでポーズが崩れていたとき。
     pub mismatch_stays: u64,
     pub upnp: WatchUpnp,
-    /// 接続した後に候補・ネットワーク種別のフラグの変化を元のホストへ知らせたJOINの数。
+    /// 接続した後に候補かネットワーク種別のフラグの変化を元のホストへ知らせたJOINの数。
     pub announces_sent: u64,
-    /// 知らせを送らなかった回数（中継役になった後・親が中継役・元のホストのアドレスが無い）。
+    /// 知らせを送らなかった回数。中継役になった後・親が中継役・元のホストのアドレスがない、のどれか。
     pub announces_skipped: u64,
 }
 
@@ -213,7 +216,7 @@ pub(crate) fn relay_words(c: &RelayCounts) -> [u64; RELAY_LEN] {
     ]
 }
 
-/// `relay_words`の逆。
+/// `relay_words`のワードを元に戻す。並びは`relay_words`に合わせる。
 pub(crate) fn relay_counts_of(w: [u64; RELAY_LEN]) -> RelayCounts {
     let [
         enabled,
@@ -294,13 +297,13 @@ pub(crate) fn relay_counts_of(w: [u64; RELAY_LEN]) -> RelayCounts {
     }
 }
 
-/// リングから読んだ1つ。
+/// リングから読んだ記録。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Entry {
     pub rec: Record,
     /// 使えるようになった時刻（µsの下位32 bit）。
     pub t_us: u32,
-    /// 流れが飛んだ後の最初の記録。
+    /// 記録の番号が飛んだ後の最初の記録かどうか。
     pub jump: bool,
 }
 
@@ -308,32 +311,32 @@ pub struct WatchFeed {
     cells: Box<[[AtomicU32; CELL_WORDS]]>,
     written: AtomicU32,
     read: AtomicU32,
-    /// `written` / `read`のうち時間を使う記録の数（書き手と読み手がそれぞれ数える）。
-    /// 溜まりの数と1表示に届いた数はこれで数える。名前・対戦の状態・照合は含めない。
+    /// `written` / `read`のうち、再生に1 tickを使う記録だけの数。書く側と読む側がそれぞれ数える。
+    /// 溜まった数と1表示に届いた数はこちらで数える。名前・対戦の状態・照合を入れると実際の遅れより多く見える。
     timed_written: AtomicU32,
     timed_read: AtomicU32,
-    /// 読み手が戻せなかった枠（起きないはず）。
+    /// 記録に戻せなかった枠の数。起きないはず。
     bad: AtomicU32,
     // ---- 受信スレッドが書く ----
     full: AtomicBool,
     broken: AtomicBool,
     has_watcher: AtomicBool,
-    /// ホストの最初のSTREAMを受けた（`host`を書いた後に立てる）。
+    /// ホストの最初のSTREAMを受けたかどうか。`host`を書いた後にtrueにする。
     joined: AtomicBool,
     host: [AtomicU32; ADDR_WORDS],
-    /// 時刻（ms）。上位32 bitが1なら値あり。
+    /// 時刻（ms）。上位32 bitが1なら値がある（`SOME`）。順に最後に何かを受けたとき・コードを受け取ったとき・接続したとき。
     last_heard: AtomicU64,
     code_at: AtomicU64,
     joined_at: AtomicU64,
     wc: [AtomicU64; WC_LEN],
     ac: [AtomicU64; AC_LEN],
     relay: [AtomicU64; RELAY_LEN],
-    /// 一度接続した後に元のホストに断られた（満員。ゲームのスレッドが溜めた記録を使い切ってから終える）。
+    /// 一度接続した後に元のホストに満員で断られたかどうか。ゲームのスレッドは溜めた記録を使い切ってから観戦を終える。
     refused: AtomicBool,
     // ---- ゲームのスレッドが書く ----
-    /// 照合がずれた（受信スレッドが取る）: ずれたCheckの記録の位置（読んだ数）とそのマッチでポーズが崩れていたか。
+    /// 照合がずれたことの受信スレッドへの連絡。`SOME` ＋ `MISMATCH_BROKEN` ＋ ずれた`Check`の記録の位置（下位32 bit）。受信スレッドが取ると0に戻る。
     mismatch: AtomicU64,
-    /// 観戦を終えた（受信スレッドはBYEを出して以後は何もしない）。`bye`を書いた後に立てる。
+    /// 観戦を終えたかどうか。`bye`を書いた後にtrueにする。受信スレッドはBYEを送り、その後は何もしない。
     ended: AtomicBool,
     bye: AtomicU32,
 }
@@ -417,7 +420,7 @@ fn bye_code(r: Option<ByeReason>) -> u32 {
 }
 
 impl WatchFeed {
-    /// 枠の数を指定して作る（0は1に上げる）。確保するのはここだけ。確保できなければ`None`。
+    /// 枠の数を指定して作る。0なら1にする。確保するのはここだけ。確保できなければ`None`。
     pub fn try_with_len(len: usize) -> Option<Self> {
         let n = len.max(1);
         let mut cells = Vec::new();
@@ -461,7 +464,7 @@ impl WatchFeed {
         (w.wrapping_sub(r) as usize) < self.cells.len()
     }
 
-    /// 1つ書く。満杯なら書かずにfalse。
+    /// 記録を1つ書く。戻り値: 書けたかどうか。満杯なら書かない。
     pub(super) fn push(&self, rec: &Record, jump: bool, t_us: u32) -> bool {
         if !self.has_room() {
             return false;
@@ -485,7 +488,7 @@ impl WatchFeed {
             t.store(t_us, Ordering::Relaxed);
         }
         if !timeless {
-            // 読み手はこの数だけを読む（`written`とペアでは読まない）ので1つ先に見えることはあっても減らない。
+            // 読む側はこの数を`written`と組み合わせて使わない。先に進んで見えても減ることはないので困らない。
             let n = self.timed_written.load(Ordering::Relaxed);
             self.timed_written
                 .store(n.wrapping_add(1), Ordering::Release);
@@ -494,7 +497,7 @@ impl WatchFeed {
         true
     }
 
-    /// 検査だけ: 戻せない枠（種類のフィールドが0）を1つ書く。
+    /// 検査だけ: 記録に戻せない枠（種類が0）を1つ書く。
     #[cfg(test)]
     pub(super) fn push_unreadable_for_test(&self) {
         assert!(self.push(&Record::Seg { seg: 0 }, false, 0));
@@ -555,23 +558,23 @@ impl WatchFeed {
         }
     }
 
-    /// 受信スレッドが周回ごとに、断られた状態かどうかをゲームのスレッドが読めるようアトミック変数に書く（断られた後に入り直せたら下ろす）。
+    /// 元のホストに断られた状態かどうかをゲームのスレッドへ渡す。受信スレッドが周回ごとに書く。入り直せたらfalseに戻る。
     pub(super) fn set_refused(&self, on: bool) {
         self.refused.store(on, Ordering::Release);
     }
 
-    /// これまでに書いた数（書き手だけが呼ぶ。記録のリングの位置）。
+    /// これまでに書いた数。リングの中の位置として使う。書く側だけが呼ぶ。
     pub(super) fn written_pos(&self) -> u32 {
         self.written.load(Ordering::Relaxed)
     }
 
-    /// 照合のずれの要求を取る（位置, ポーズが崩れていたか）。
+    /// 照合がずれた連絡を取り出す。戻り値は（ずれた記録の位置, ポーズが崩れていたかどうか）。
     pub(super) fn take_mismatch(&self) -> Option<(u32, bool)> {
         let v = self.mismatch.swap(0, Ordering::Acquire);
         (v & SOME != 0).then_some((v as u32, v & MISMATCH_BROKEN != 0))
     }
 
-    /// ゲームのスレッドが観戦を終えたかどうかと、受信スレッドが親へ出してほしいBYE。
+    /// ゲームのスレッドが観戦を終えていれば`Some`。中身は受信スレッドが親へ送るBYE（送らないなら`None`）。
     pub(super) fn end_request(&self) -> Option<Option<ByeReason>> {
         self.ended
             .load(Ordering::Acquire)
@@ -580,20 +583,20 @@ impl WatchFeed {
 
     // ---------------- 読み手（ゲームのスレッド） ----------------
 
-    /// 検査だけ: 書いてあって読んでいない数（時間を使わない記録も含む。溜まりは`timed_len`）。
+    /// 検査だけ: 読んでいない記録の数。1 tickを使わない記録も含む。
     #[cfg(test)]
     pub fn len(&self) -> u32 {
         let r = self.read.load(Ordering::Relaxed);
         self.written.load(Ordering::Acquire).wrapping_sub(r)
     }
 
-    /// 検査だけ: これまでに書いた数（時間を使わない記録も含む。1表示に届いた数は`timed_written`）。
+    /// 検査だけ: これまでに書いた数。1 tickを使わない記録も含む。
     #[cfg(test)]
     pub fn written(&self) -> u32 {
         self.written.load(Ordering::Acquire)
     }
 
-    /// 次の1つを読む（進めない）。
+    /// 次の記録を読む。位置は進めない。進めるのは`advance`。
     pub fn peek(&self) -> Option<Entry> {
         loop {
             let r = self.read.load(Ordering::Relaxed);
@@ -622,20 +625,20 @@ impl WatchFeed {
         }
     }
 
-    /// 次に`peek`で読む記録の位置（読み手だけが呼ぶ。`written_pos`と同じ数え方）。
+    /// 次に`peek`で読む記録の位置。`written_pos`と同じ数え方。読む側だけが呼ぶ。
     pub fn read_pos(&self) -> u32 {
         self.read.load(Ordering::Relaxed)
     }
 
-    /// 照合がずれたことを渡す。`pos`（`read_pos`で取ったCheckの記録の位置）と、そのマッチでポーズが崩れていたかどうかを渡す。
-    /// 受信スレッドは、親が中継役で記録がいまの親から来たなら、直接の元のホストへ戻る。
-    /// 取られる前に次が来たら上書きする。
+    /// 照合がずれたことを受信スレッドへ知らせる。前の連絡がまだ取られていなければ上書きする。
+    /// `pos`: ずれた`Check`の記録の位置（`read_pos`） / `broken`: そのマッチでポーズが崩れていたかどうか
+    /// 親が中継役でその記録が今の親から来ていれば受信スレッドは元のホストへ直接戻る。
     pub fn request_mismatch(&self, pos: u32, broken: bool) {
         let v = SOME | if broken { MISMATCH_BROKEN } else { 0 } | u64::from(pos);
         self.mismatch.store(v, Ordering::Release);
     }
 
-    /// `peek`で読んだ1つを使い終えた（枠を返す）。
+    /// `peek`で読んだ記録を使い終えた。枠を空ける。
     pub fn advance(&self) {
         let r = self.read.load(Ordering::Relaxed);
         if self.written.load(Ordering::Acquire) != r {
@@ -651,12 +654,12 @@ impl WatchFeed {
         }
     }
 
-    /// これまでに書いた時間を使う記録の数（1表示の間に届いた数を差で取る）。
+    /// これまでに書いた、1 tickを使う記録の数。1表示の間に届いた数を差で求める。
     pub fn timed_written(&self) -> u32 {
         self.timed_written.load(Ordering::Acquire)
     }
 
-    /// 書いてあって読んでいない、時間を使う記録の数（溜まり）。
+    /// まだ読んでいない、1 tickを使う記録の数。
     pub fn timed_len(&self) -> u32 {
         let n = self
             .timed_written()
@@ -687,13 +690,13 @@ impl WatchFeed {
         Some(decode_addr(&w))
     }
 
-    /// 最後に何かを聞いてからのms（何も聞いていなければ`None`）。
+    /// 最後に何かを受けてからの時間（ms）。何も受けていなければ`None`。
     pub fn silent_ms(&self, now_ms: u32) -> Option<u32> {
-        // 受信スレッドの書いた時刻が読んだ`now_ms`より少し後のこともある（`elapsed`は0にする）。
+        // 受信スレッドが書いた時刻は`now_ms`より少し後のことがある。そのときは`elapsed`が0にする。
         opt_ms(self.last_heard.load(Ordering::Acquire)).map(|t| elapsed(now_ms, t))
     }
 
-    /// 受信スレッドが`Watcher`を受け取ってから、ホストの最初のSTREAMを受けるまでのms。
+    /// 受信スレッドが`Watcher`を受け取ってからホストの最初のSTREAMを受けるまでの時間（ms）。
     pub fn join_wait_ms(&self) -> Option<u32> {
         let code = opt_ms(self.code_at.load(Ordering::Relaxed))?;
         let joined = self
@@ -726,7 +729,8 @@ impl WatchFeed {
         })
     }
 
-    pub fn relay_counts(&self) -> Option<RelayCounts> {
+    /// 中継の集計のワード。並びは`relay_words`。
+    pub(super) fn relay_raw(&self) -> Option<[u64; RELAY_LEN]> {
         if !self.has_watcher.load(Ordering::Acquire) {
             return None;
         }
@@ -734,19 +738,24 @@ impl WatchFeed {
         for (dst, src) in w.iter_mut().zip(self.relay.iter()) {
             *dst = src.load(Ordering::Relaxed);
         }
-        Some(relay_counts_of(w))
+        Some(w)
+    }
+
+    #[cfg(test)]
+    pub fn relay_counts(&self) -> Option<RelayCounts> {
+        self.relay_raw().map(relay_counts_of)
     }
 
     pub fn is_refused(&self) -> bool {
         self.refused.load(Ordering::Acquire)
     }
 
-    /// 読み手が戻せなかった枠の数（起きないはず。本ログに出す）。
+    /// 記録に戻せなかった枠の数。起きないはず。本ログに出す。
     pub fn bad(&self) -> u32 {
         self.bad.load(Ordering::Relaxed)
     }
 
-    /// 観戦を終えた。`bye`があれば受信スレッドがホストへ1通出す。2回目からは何もしない。
+    /// 観戦を終えたことを受信スレッドに知らせる。`bye`があれば受信スレッドがホストへ1通送る。2回目からは何もしない。
     pub fn end(&self, bye: Option<ByeReason>) {
         if self.ended.load(Ordering::Relaxed) {
             return;
@@ -795,7 +804,7 @@ mod tests {
         assert_eq!(f.peek(), None);
         f.advance();
         assert_eq!(f.len(), 0, "空のときの advance で進んだ");
-        // 長い名前の枠に短い記録・短い名前を書いても前の中身が混ざらない。
+        // 長い名前を入れた枠に短い記録を書いても前の中身が混ざらない。
         assert!(f.push(&frame(4), false, 1));
         assert_eq!(f.peek().map(|e| e.rec), Some(frame(4)));
         assert_eq!((f.written(), f.bad()), (5, 0));

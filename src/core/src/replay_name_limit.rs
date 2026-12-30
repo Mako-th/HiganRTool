@@ -1,6 +1,13 @@
-//! 自動保存のリプレイ名の長さの上限（pure。パスの文字列と環境の判定結果から決める）。
-//! 上限は保存先のフォルダのパスの長さ・NTFSのファイル名の長さ・Wine上のUTF-8のバイト数のうち最小のもの。
-//! 重複時の接尾辞（`_999`）と`.rpy`の分を除いた名前の本体に対する上限。収まらない名前は末尾から切る。
+//! 自動保存のリプレイの名前の長さの上限を決め、長い名前を末尾から切る。
+//!
+//! 上限は次のうち一番短いもの。どれも後ろに付く`_999`と`.rpy`の分を引いておく:
+//! - パス全体の上限（`PATH_UNITS`）から保存先のフォルダの長さを引いた残り
+//! - NTFSのファイル名の上限（`FILE_UNITS`）
+//! - Linuxのファイル名のUTF-8のバイト数の上限（`FILE_BYTES`。Wine上だけ）
+//!
+//! 保存先が`Program Files`などにあるとWindowsが書き込み先をVirtualStoreのフォルダへ差し替えることがある。
+//! そのパスを求める処理と、保存したファイルが差し替えられたかを調べる処理もここにある。
+//! 扱うのはパスの文字列だけ。ファイルがあるかどうかは呼び手が調べて渡す。
 
 #![forbid(unsafe_code)]
 
@@ -12,7 +19,7 @@ pub const PATH_UNITS: usize = 259;
 pub const FILE_UNITS: usize = 255;
 /// ファイル名1つの長さ（UTF-8のバイト。Linuxの上限。Wine上でだけ数える）。
 pub const FILE_BYTES: usize = 255;
-/// 切った後の名前の本体がこれより短くなるときはテンプレートを使わない。
+/// 切った後の名前がこれより短くなるとき（UTF-16の単位）はテンプレートの名前を使わない。
 pub const MIN_BODY: usize = 8;
 
 /// 重複時に付く`_2`〜`_999`の最大の長さ。
@@ -29,7 +36,7 @@ pub struct NameLimit {
     pub bytes: Option<usize>,
     /// 数えた保存先のフォルダのパスの長さ（末尾の`\`を含むUTF-16の単位）。
     pub dir_units: usize,
-    /// 実際のパスより差し替え先（VirtualStore）のパスの方が長く、そちらで数えたかどうか。
+    /// 差し替え先（VirtualStore）のパスの方が実際のパスより長く、差し替え先で数えたかどうか。
     pub virtual_counted: bool,
 }
 
@@ -37,7 +44,7 @@ fn units_of(s: &str) -> usize {
     s.encode_utf16().count()
 }
 
-/// `/`を`\`にし、末尾の`\`を取る。
+/// パスの形をそろえる。`/`を`\`にし、先頭の`\\?\`と末尾の`\`を取る。
 fn normal(path: &str) -> String {
     let p = path.replace('/', "\\");
     let p = p.strip_prefix("\\\\?\\").unwrap_or(&p);
@@ -53,7 +60,7 @@ fn is_under(dir: &str, root: &str) -> bool {
 }
 
 /// `path`の差し替え先`<local_app_data>\VirtualStore\<ドライブ文字を除いた path>`。
-/// `local_app_data`が空・`path`にドライブ文字が無い（UNCなど）ときは`None`。
+/// `local_app_data`が空・`path`にドライブ文字がない（UNCなど）ときは`None`。
 fn virtual_path(path: &str, local_app_data: &str) -> Option<String> {
     let d = normal(path);
     let local = normal(local_app_data);
@@ -72,9 +79,9 @@ fn virtual_path(path: &str, local_app_data: &str) -> Option<String> {
     Some(format!("{local}\\VirtualStore{rest}"))
 }
 
-/// `dir`が保護された場所（`protected_roots`のどれかの下）ならWindowsが書き先を差し替えることがある。
-/// その差し替え先`<local_app_data>\VirtualStore\<ドライブ文字を除いた dir>`を返す。保護された場所の外・ドライブ文字の無いパスは`None`。
-/// 差し替えは書き込みの権限が無いとき（推定）だけだが、長さは安全側で常に両方を見る。
+/// `dir`が保護された場所（`protected_roots`のどれかの下）ならWindowsが書き込み先として差し替えうるフォルダを返す。
+/// 差し替え先は`<local_app_data>\VirtualStore\<ドライブ文字を除いた dir>`。保護された場所の外とドライブ文字のないパスは`None`。
+/// 実際に差し替えるのは書き込みの権限がないときだけ（推定）。長さは安全側に取り、権限によらずいつも両方のパスを見る。
 pub fn virtual_store_dir(
     dir: &str,
     protected_roots: &[String],
@@ -94,7 +101,7 @@ pub fn virtual_store_dir(
 pub enum VirtualCopy {
     /// 差し替え先に同じファイルがある（保存したパスを開くと差し替え先が開く）。
     Present,
-    /// 差し替え先にファイルが無い。
+    /// 差し替え先にファイルがない。
     Absent,
     /// 差し替え先に同名のファイルがあるが、保存したファイルとは別のもの。
     OtherWithSameName,
@@ -102,10 +109,12 @@ pub enum VirtualCopy {
     Unknown,
 }
 
-/// 保存したファイル`saved`が差し替え先にあるかを決める。
-/// `exists`は差し替え先のパスを受けて存在を返す。
-/// `same`は差し替え先に在るときだけ呼ばれ、保存したパスと差し替え先が同じファイルかを返す（どちらも調べられなければ`None`）。
-/// OSが開き先を黙って差し替えるため、保存したパスの存在では見分けられない。差し替え先を直接調べる。
+/// 保存したファイル`saved`がVirtualStoreへ差し替えられたかどうかを調べる。
+/// Windowsは開くときも黙って差し替えるので`saved`があるかどうかでは見分けられない。差し替え先のパスを直接調べる。
+/// - `exists`: 差し替え先のパスを受け取り、ファイルがあるかどうかを返す
+/// - `same`: `saved`と差し替え先が同じファイルかどうかを返す。差し替え先にファイルがあるときだけ呼ぶ
+///
+/// `exists`と`same`はそれぞれ調べられなかったときに`None`を返す。
 pub fn virtual_copy(
     saved: &str,
     local_app_data: &str,
@@ -137,8 +146,8 @@ pub fn saved_line(file: &str, place: &str, copy: VirtualCopy) -> String {
     format!("自動保存: {file} を保存しました（保存先 {place}・VirtualStore への差し替え {copy}）")
 }
 
-/// 保存先のフォルダ`dir`（と差し替え先`virtual_dir`）から名前の上限を決める。
-/// 260文字の制限が差し替え前と後のどちらのパスにかかるかは未確認なので長い方で数える。
+/// 保存先のフォルダ`dir`と差し替え先`virtual_dir`から名前の上限を決める。
+/// パスの長さの制限が差し替えの前と後のどちらにかかるかは未確認なので長い方で数える。
 pub fn name_limit(dir: &str, virtual_dir: Option<&str>, wine: bool) -> NameLimit {
     let real = units_of(&normal(dir)) + 1;
     let virt = virtual_dir.map(|v| units_of(&normal(v)) + 1);
@@ -180,7 +189,7 @@ pub struct Fitted {
     pub name: String,
     /// `name`のUTF-16の単位。
     pub units: usize,
-    /// 切ったときの、切る前のUTF-16の単位。
+    /// 切る前の長さ（UTF-16の単位）。切らなかったときは`None`。
     pub cut_from: Option<usize>,
 }
 
@@ -215,14 +224,14 @@ impl FitError {
     }
 }
 
-/// `stem`（`.rpy`と重複の末尾を除いた名前）が`limit`で切られた長さかどうか。
-/// `fit`は次の1文字（UTF-16で2単位・UTF-8で4バイトまで）が入らない所で切るのでその幅の分だけ短くても当てる。
+/// `stem`（`.rpy`と`_2`などを除いた名前）が`limit`で切られたものとみなせる長さかどうか。
+/// `fit`は次の1文字が入らない所で切る。1文字はUTF-16で2単位・UTF-8で4バイトまであるのでその分だけ上限より短い名前も含める。
 pub fn is_cut_length(stem: &str, limit: &NameLimit) -> bool {
     units_of(stem) + 2 > limit.units || limit.bytes.is_some_and(|m| stem.len() + 4 > m)
 }
 
-/// 展開した名前`base`（`.rpy`を除く）を`limit`に収める。サロゲートペアとUTF-8の文字は途中で割らない。
-/// 切った後に予約の名前になるものは断る。
+/// 値を当てはめた名前`base`（`.rpy`を除く）を`limit`に収める。1つの文字の途中（サロゲートペアやUTF-8の途中）では切らない。
+/// 切った後の名前がWindowsの予約名なら断る。
 pub fn fit(base: &str, limit: &NameLimit) -> Result<Fitted, FitError> {
     let total = units_of(base);
     let mut name = String::new();
@@ -555,7 +564,6 @@ mod tests {
         assert_eq!(f.name, exact);
     }
 
-    /// 差し替え先の有無と同一性の組み合わせごとの結果。`same`は差し替え先に在るときしか呼ばれない。
     #[test]
     fn the_virtual_copy_is_decided_from_the_virtual_path_alone() {
         let saved = "C:\\Program Files (x86)\\Game\\Vault\\a.rpy";
@@ -593,7 +601,7 @@ mod tests {
         assert_eq!(at(None, Some(true)), (VirtualCopy::Unknown, ask, 0));
     }
 
-    /// 保護された場所の判定を使わない。LOCALAPPDATAが空・ドライブ文字が無いときは調べずに確認不能。
+    /// `virtual_copy`は保護された場所かどうかを見ない。差し替え先のパスを作れないときは調べずに`Unknown`にする。
     #[test]
     fn the_virtual_copy_is_unknown_without_a_virtual_path() {
         let never = |_: &str| -> Option<bool> { panic!("調べてはいけない") };
@@ -605,7 +613,7 @@ mod tests {
             virtual_copy("\\\\host\\share\\a.rpy", LOCAL, never, never),
             VirtualCopy::Unknown
         );
-        // 保護された場所の外でも差し替え先は調べる（無ければなし）。
+        // 保護された場所の外でも差し替え先は調べる。
         assert_eq!(
             virtual_copy("D:\\Games\\a.rpy", LOCAL, |_| Some(false), never),
             VirtualCopy::Absent

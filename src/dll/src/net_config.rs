@@ -1,13 +1,14 @@
-//! ネットワークの設定（`HiganRTool.ini`の`[netplay]`の節）を読む（pure。unsafe無し）。
+//! iniの`[netplay]`を読んでネットワークの設定（`NetSettings`）にする。観戦の`[spectate]`と、対戦に関わる`[ui]`・`[input]`の値もここで読む。
+//! ネットワークを使うのは`enable = 1`のときだけ。台本がなくても使う（人が操作する）。
 //!
-//! iniは **DLLのフォルダ**（台本`script.txt`と同じ所。ゲームのフォルダではない）にある。
-//! `enable = 1`と書いた節があるときだけネットワークを開く（台本が無くても開く。人が選択を押し、マッチを操作する）。
-//! 知らないキーは断る（綴りの誤りで既定の値のまま走らないように）。
-//! 宛先とソケットはネットワークの範囲`scope`の中だけ（ガードは`higanr_core::guard`。開くときの`net_udp::open_scoped`でももう一度チェックする）。
-//! 知らない`scope`の値は既定に落とさず断る。ネットワークも開かない（`lan`のつもりの誤記でloopbackのまま開くと接続できない理由が設定だと分からないため）。
-//! キーの一覧は`KEYS`（知らないキーは断る）。
-//! iniの置き場: ローダーの`--ini` / `--script`が子の環境変数（`higanr_core::ini::PATH_ENV` / `higanr_core::script::PATH_ENV`）に設定したパスがあればそれを読む。無ければDLLのフォルダの`HiganRTool.ini` / `script.txt`を読む（`locate`）。
-//! 同じPCで2つのゲームを起動するとDLLのフォルダは1つになる。環境変数のパスはゲームごとに別のini（ソケット）と台本を持たせるため。
+//! 読めない行の扱い:
+//! - 多くのキー: その行だけ捨てて既定値で続ける。知らないキーも捨てる。捨てた行は`NetSettings::ini_notes`に残し、ログとメニューに出す
+//! - `enable`・`code_side`や、開発用のキーの多く: `Err`にする。呼び手はネットワークなしで実行する。一緒に書けないキーの組み合わせも同じ
+//!
+//! 宛先とソケットに使えるのはネットワークの範囲`scope`の中のアドレスだけ（`higanr_core::guard`）。開くときに`net_udp::open_scoped`でもう一度調べる。
+//!
+//! iniと台本の場所は`locate`が決める。ふつうはDLLのフォルダ（ゲームのフォルダではない）の`HiganRTool.ini`と`script.txt`。
+//! ローダーの`--ini`・`--script`で起動したときはローダーが環境変数に入れたパスを使う。同じPCで2つのゲームを起動するときに別々のソケットと台本を使えるようにするため。
 #![forbid(unsafe_code)]
 
 use std::ffi::OsStr;
@@ -36,20 +37,18 @@ use crate::rollback_resim::SeTiming;
 
 pub const INI_FILE: &str = "HiganRTool.ini";
 pub const SECTION: &str = "netplay";
-/// iniの`delay = auto`（書いていないときも）の希望latency（peer_simの`--latency`の既定と同じ。両者の大きい方になる）。
+/// `delay = auto`のときのdelay方式のディレイの希望。2人の希望の大きい方が使われる。peer_simの`--latency`の既定と同じ値。
 pub const DEFAULT_LATENCY: u8 = 2;
-/// `code_side = game`で`bind`が無い・読めないときのポート（配布用のiniの`bind = auto:17723`と同じ。LANのホストが待つ既定のポートでもある）。
+/// `code_side = game`で`bind`がないか読めないときのポート。配布用のiniの`bind = auto:17723`とLANのホストが待つポートの既定も同じ値。
 pub use higanr_core::lan_addr::DEFAULT_PORT as DEFAULT_BIND_PORT;
 pub use higanr_core::player_name::DEFAULT_NAME;
-/// 配布用のiniの`scope`・`stun`・`stun2`。`code_side = game`でこれらが読めないときに使う（`room_server`は`update::UPDATE_SERVER`、`bind`は`DEFAULT_BIND_PORT`）。
-/// 配布用のiniと食い違うと検査が落ちる。
+/// `code_side = game`で`scope`・`stun`・`stun2`が読めないときに使う値。配布用のiniと同じにしておく（検査で照合している）。
 const SHIPPED_SCOPE: Scope = Scope::Internet;
 const SHIPPED_STUN: &str = "stun.cloudflare.com:3478";
 const SHIPPED_STUN2: &str = "stun.l.google.com:19302";
 
-/// iniの`name`から名乗る名前を作る。
-/// 使える文字（`player_name::accepts_char`）以外は取り除き、長さは`PLAYER_NAME_MAX`で切る。前後の空白も取り除く。
-/// 空になったら既定の名前。設定の誤りでネットワークを開かない形にはしない。
+/// iniの`name`から相手に見せる名前を作る。使えない文字（`player_name::accepts_char`）と前後の空白を除き、`PLAYER_NAME_MAX`文字で切る。空になれば既定の名前。
+/// 名前の書き誤りでネットワークが使えなくならないよう断らない。
 fn player_name_of(raw: Option<&str>) -> String {
     use higanr_core::player_name::{PLAYER_NAME_MAX, accepts_char};
     let kept: String = raw
@@ -66,12 +65,11 @@ fn player_name_of(raw: Option<&str>) -> String {
     }
 }
 
-// 望むモードの既定（iniの`mode`）はcoreの`mode_pick::DEFAULT_MODE`（ウィンドウと共有）。実際にHELLOで名乗るかは`ANNOUNCE_ROLLBACK`（下）も見る。
+// iniに`mode`を書いていないときの同期方式は`mode_pick::DEFAULT_MODE`（接続コードのウィンドウと共有）。
 
-/// rollbackのモードをHELLOで名乗るかどうか。
-/// falseにするとiniの`mode`がrollbackでもdelay方式を載せる（trueのままrollbackに決まると相手は予測で進めるのにこちらは待つ）。
-/// 実際に名乗るのは入口を全部書けた実行だけ（`NetSettings::mode_wish_if`）。
-/// falseに戻せば全部delay方式になる（フラグはこの1か所）。
+/// HELLOでrollbackを名乗ってよいかどうか。falseにするとiniの`mode`がrollbackでも全部の対戦がdelay方式になる。
+/// trueでもrollbackのフックを全部書けた実行だけが名乗る（`NetSettings::mode_wish_if`）。
+/// 書けていないのに名乗ってrollbackに決まると相手は予測で進めるのにこちらは待つことになる。
 pub const ANNOUNCE_ROLLBACK: bool = true;
 
 const KEYS: [&str; 30] = [
@@ -107,37 +105,35 @@ const KEYS: [&str; 30] = [
     "head_wait",
 ];
 
-/// `delay`の前の遅延のキー。このキーは読まない。書いてあっても節は断らない（前に配布したiniに`latency`が入っているので、断るとネットワークの設定が丸ごと使われなくなる）。
-const OLD_DELAY_KEYS: [&str; 2] = ["latency", "rollback_delay"];
-
-/// 観戦の節。`[netplay]`の`enable = 1`と一緒にだけ効く（ネットワークが無ければ観戦もしない）。
-/// この節が無い・`enable = 0`なら観戦のホストは何もしない。
-/// `ff_fps`と`relay`は観戦者の側の設定で`enable`に関わらず効く。
+/// 観戦のカテゴリ。`[netplay]`が`enable = 1`のときだけ読む。
+/// - `enable`・`code_dir`・`fake_uplink`: 観戦者へ配信する側の設定。`enable = 1`でなければ配信しない
+/// - `ff_fps`・`relay`: 観戦する側の設定。`enable`に関わらず使う
 pub const SPECTATE_SECTION: &str = "spectate";
 const SPECTATE_KEYS: [&str; 5] = ["enable", "code_dir", "ff_fps", "relay", "fake_uplink"];
 
-/// iniの`[spectate] enable = 1`のときの設定（ホストの側。観戦者は`[netplay] code_side = spectate`）。
+/// 観戦者へ配信する側の設定（iniの`[spectate] enable = 1`）。観戦する側は`[netplay] code_side = spectate`。
 ///
-/// `code_side = game`（配布用のzipの形）では観戦用のコードをファイルに書かない。
-/// ルームで会った相手のマッチのホストが、観戦用のルーム（`spectate_offer`）で観戦者へコードを渡す。
-/// この形では`[spectate]`は`enable`だけを読む（`code_dir`を書くと断る）。
+/// 観戦用のコードの渡し方は`code_side`で違う:
+/// - `game`（配布用のini）: ルームで会った相手との対戦のホストが、観戦用のルームで観戦者へ渡す（`spectate_offer`）。ファイルには書かないので`code_dir`を書くと断る
+/// - それ以外: ファイル`spectate_code.txt`に書く
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct SpectateSettings {
-    /// 観戦用の接続コード`spectate_code.txt`の置き場（相対ならDLLのフォルダから。無ければ`[netplay]`の`code_dir`。それも無ければDLLのフォルダの`code`）。
-    /// 同じPCで3台を起動するときにゲームごとに分けるため。`code_side = game`では使わない。
+    /// `spectate_code.txt`を置くフォルダ（相対パスはDLLのフォルダから）。なければ`[netplay]`の`code_dir`、それもなければDLLのフォルダの`code`。
+    /// 同じPCで3台を起動するときにゲームごとに分けるため。
     pub code_dir: Option<String>,
-    /// 開発用（配布用のiniには書かない）: 観戦者の上りの見積もり（B/s）を、測定で2組以上そろった番でこの値にする。
-    /// 実機のテストで片方を中継役に向く太さに、もう片方を細く見せる。
+    /// 開発用。観戦者の上りの見積もり（B/s）をこの値に置き換える。置き換えるのは測定で使えるペアが2つ以上そろった観戦者だけ。
+    /// 実機のテストで片方の観戦者だけを中継役に向く速さに見せるために使う。
     pub fake_uplink: Option<u32>,
 }
 
-fn spectate_of(ini: &Ini, notes: &mut Vec<IniNote>) -> Result<Option<SpectateSettings>, String> {
+fn spectate_of(r: &mut Reader) -> Result<Option<SpectateSettings>, String> {
+    let ini = r.ini;
     if !ini.has_section(SPECTATE_SECTION) {
         return Ok(None);
     }
     for (k, line) in ini.keys(SPECTATE_SECTION) {
         if !SPECTATE_KEYS.contains(&k) {
-            notes.push(IniNote::ignored(
+            r.notes.push(IniNote::ignored(
                 line,
                 SPECTATE_SECTION,
                 k,
@@ -153,102 +149,100 @@ fn spectate_of(ini: &Ini, notes: &mut Vec<IniNote>) -> Result<Option<SpectateSet
         Some("") => return Err("[spectate] の code_dir が空です".to_string()),
         Some(v) => Some(v.to_string()),
     };
-    let enable = match ini.get(SPECTATE_SECTION, "enable") {
-        Some("1") => true,
-        Some("0") | None => false,
-        Some(v) => {
-            let why = format!("enable の値 {v:?} は 0 か 1 にしてください");
-            soft(notes, ini, SPECTATE_SECTION, "enable", Err(why), false)
-        }
-    };
-    let fake_uplink = match ini.get(SPECTATE_SECTION, "fake_uplink") {
-        None => None,
-        Some(v) => {
-            let read = num_in::<u32>(v, "fake_uplink").and_then(|n| {
-                if n == 0 {
-                    Err("fake_uplink の値は 1 以上の B/s にしてください".to_string())
-                } else {
-                    Ok(Some(n))
-                }
-            });
-            soft(notes, ini, SPECTATE_SECTION, "fake_uplink", read, None)
-        }
-    };
+    let enable = r
+        .pick(SPECTATE_SECTION, "enable", &ZERO_ONE)
+        .unwrap_or(false);
+    let fake_uplink = ini.get(SPECTATE_SECTION, "fake_uplink").and_then(|v| {
+        let read = num_in::<u32>(v, "fake_uplink").and_then(|n| {
+            if n == 0 {
+                Err("fake_uplink の値は 1 以上の B/s にしてください".to_string())
+            } else {
+                Ok(Some(n))
+            }
+        });
+        r.soft(SPECTATE_SECTION, "fake_uplink", read, None)
+    });
     Ok(enable.then_some(SpectateSettings {
         code_dir,
         fake_uplink,
     }))
 }
 
-/// iniの`[spectate] ff_fps`（観戦者の早送りの速さ。毎秒の更新の数。480なら8倍）。
-/// 観戦者の側の設定なので`enable`に関わらず読む。範囲の外・数でない値は注を残して既定に戻す。
-fn ff_fps_of(ini: &Ini, notes: &mut Vec<IniNote>) -> u32 {
-    let Some(v) = ini.get(SPECTATE_SECTION, "ff_fps") else {
+/// 観戦者の早送りの速さ（1秒の更新の数。480なら8倍）。読めない値は注を残して既定に戻す。
+fn ff_fps_of(r: &mut Reader) -> u32 {
+    let Some(v) = r.ini.get(SPECTATE_SECTION, "ff_fps") else {
         return FF_FPS_DEFAULT;
     };
-    let read = num_in::<u32>(v, "ff_fps").and_then(|n| {
-        if (FF_FPS_MIN..=FF_FPS_MAX).contains(&n) {
-            Ok(n)
-        } else {
-            Err(format!(
-                "ff_fps の値 {n} は {FF_FPS_MIN}〜{FF_FPS_MAX} にしてください"
-            ))
-        }
-    });
-    soft(notes, ini, SPECTATE_SECTION, "ff_fps", read, FF_FPS_DEFAULT)
+    let read = num_within(v, "ff_fps", FF_FPS_MIN, FF_FPS_MAX);
+    r.soft(SPECTATE_SECTION, "ff_fps", read, FF_FPS_DEFAULT)
 }
 
-/// iniの`[spectate] relay`（観戦中にほかの観戦者へ中継するかどうか。既定1）。観戦者の側の設定なので`enable`に関わらず読む。
-/// 0・1以外は注を残して既定に戻す。
-fn relay_of(ini: &Ini, notes: &mut Vec<IniNote>) -> bool {
-    let read = match ini.get(SPECTATE_SECTION, "relay") {
-        None | Some("1") => Ok(true),
-        Some("0") => Ok(false),
-        Some(v) => Err(format!("relay の値 {v:?} は 0 か 1 にしてください")),
-    };
-    soft(notes, ini, SPECTATE_SECTION, "relay", read, true)
-}
+const ZERO_ONE: [(&str, bool); 2] = [("0", false), ("1", true)];
+const ON_OFF: [(&str, bool); 2] = [("on", true), ("off", false)];
 
-/// 読めた値を返す。読めなければ注を足して`default`（その行は無いものとして扱う）。
-fn soft<T>(
-    notes: &mut Vec<IniNote>,
-    ini: &Ini,
-    section: &str,
-    key: &str,
-    read: Result<T, String>,
-    default: T,
-) -> T {
-    read.unwrap_or_else(|why| {
-        let line = ini.line_of(section, key).unwrap_or(0);
-        notes.push(IniNote::ignored(line, section, key, why));
-        default
+/// `table`から値を選ぶ。表にない値は選べる値を並べた理由で断る。
+fn choice<T: Copy>(v: &str, key: &str, table: &[(&str, T)]) -> Result<T, String> {
+    let found = table.iter().find(|(s, _)| *s == v);
+    found.map(|&(_, t)| t).ok_or_else(|| {
+        let names: Vec<&str> = table.iter().map(|(s, _)| *s).collect();
+        let what = match names[..] {
+            [a, b] => format!("{a} か {b} "),
+            _ => format!("{} のどれか", names.join(" / ")),
+        };
+        format!("{key} の値 {v:?} は {what}にしてください")
     })
 }
 
+/// iniの値を読む。読めない行は注（`IniNote`）を残し、書いていないものとして扱う。
+struct Reader<'a> {
+    ini: &'a Ini,
+    notes: Vec<IniNote>,
+}
+
+impl Reader<'_> {
+    /// 読めた値を返す。読めなければ注を足して`default`。
+    fn soft<T>(&mut self, section: &str, key: &str, read: Result<T, String>, default: T) -> T {
+        read.unwrap_or_else(|why| {
+            let line = self.ini.line_of(section, key).unwrap_or(0);
+            self.notes.push(IniNote::ignored(line, section, key, why));
+            default
+        })
+    }
+
+    /// 表にある値が書いてあればその値。書いていないか表にない（注を足す）なら`None`。
+    fn pick<T: Copy>(&mut self, section: &str, key: &str, table: &[(&str, T)]) -> Option<T> {
+        let read = choice(self.ini.get(section, key)?, key, table);
+        self.soft(section, key, read.map(Some), None)
+    }
+}
+
+/// 台本が終わった後の動き（iniの`after_script`）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum AfterScript {
-    /// 台本の終わりにBYE(終了)でネットワークを閉じる（既定）。
+    /// BYE（終了）を送ってネットワークを閉じる（既定）。
     #[default]
     Bye,
-    /// ネットワークを閉じない（以後は人の入力で続く）。
-    /// 台本が途中で止まったとき（条件を待ちきれなかった）はBYE(中止)で閉じる（台本の想定から外れた画面で人に渡さない）。
+    /// ネットワークを閉じず、人の入力で続ける。
+    /// 台本が途中で止まったとき（条件を待ちきれなかった）はBYE（中止）で閉じる。台本の想定から外れた画面で人に渡さないため。
     Keep,
 }
 
+/// 接続コードをどちらの側で受け渡すか（iniの`code_side`）。相手のアドレスを`peer`に書く実行にはない。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CodeSide {
-    /// 始める側（秘密の乱数・session・自分の候補を載せたコードを書き、相手の返す側のコードを待つ）。
+    /// 始める側。秘密の乱数・session・自分の候補を載せたコードを書き、返す側のコードを待つ。
     Offer,
-    /// 返す側（相手の始める側のコードを待ち、自分の候補とタグを載せたコードを返す）。
+    /// 返す側。始める側のコードを待ち、自分の候補とタグを載せたコードを返す。
     Answer,
-    /// 見るだけの側。ホストが書く観戦用のコード（種別3）を置き場の`peer_code.txt`から読む。返答のコードは書かない。
-    /// 対戦用のコード（種別1・2）は種別で断る。対戦のセッション（`Link`）は作らない。ホストへJOINして配信を受信するだけ（`spectate_watch.rs`）。
+    /// 観戦だけする側。配信する側が書いた観戦用のコード（種別3）を`code_dir`の`peer_code.txt`から読む。返答のコードは書かない。
+    /// 対戦用のコード（種別1・2）は断る。対戦のセッション（`Link`）は作らない。配信する側へJOINを送って配信を受けるだけ（`spectate_watch.rs`）。
     Spectate,
-    /// ゲームの中のメニューで始める側か返す側かを決める。
-    /// ソケット・STUN・監視の処理は起動時には開かない。メニューで最初に「作る」か「貼る」を選んだときに別のスレッドがそれらを開く。監視の処理は側を決めないまま待つ。
-    /// 「接続コードを作る」を選ぶと始める側になる。
-    /// 「相手の接続コードを貼る」を選ぶと、自分のコードがまだ無ければ返す側になり、あれば相手の返すコードとして読む。
-    /// コードの受け渡しにはクリップボード（iniの`clipboard`）を使い、ファイルは使わない（開発用の`clipboard = file`を除く）。
+    /// ゲームの中のメニューで側を決める（配布用のini）。
+    /// - 「接続コードを作る」: 始める側になる
+    /// - 「相手の接続コードを貼る」: 自分のコードがまだなければ返す側になる。あれば相手が返したコードとして読む
+    ///
+    /// ソケット・STUN・監視の処理は起動時には始めない。メニューで最初に選んだときに別のスレッドで始める。監視の処理は側が決まる前から動いて待つ。
+    /// コードの受け渡しはクリップボード。開発用の`clipboard = file`のときだけファイルを使う。
     Game,
 }
 
@@ -256,16 +250,17 @@ pub enum CodeSide {
 pub enum ClipboardKind {
     #[default]
     System,
-    /// 置き場（`code_dir`）の`clip_out.txt` / `clip_in.txt`（開発用。検査と実機の検証が利用者のクリップボードを書き換えないため）。
+    /// `code_dir`の`clip_out.txt`と`clip_in.txt`。開発用。検査や実機の検証で利用者のクリップボードを書き換えないため。
     File,
 }
 
+/// 自分の接続コードに載せる候補（iniの`candidates`）。並べ方は`NetSettings::candidates_with`。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum OwnCandidates {
-    /// ソケットと、STUNで見えたアドレス（今までどおり）。
+    /// ソケットのアドレスとSTUNで見えたアドレス（既定）。
     #[default]
     All,
-    /// STUNで見えたアドレスだけ（開発用。ヘアピンNATを通る場合）。
+    /// STUNで見えたアドレスだけ。開発用。同じルーターの内側どうしを外側のアドレスで接続させる（ヘアピンNAT）ときに使う。
     Mapped,
 }
 
@@ -278,10 +273,11 @@ impl OwnCandidates {
     }
 }
 
+/// iniか台本の場所。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Located {
     pub path: PathBuf,
-    /// ローダーが環境変数で渡したパス（`Some(変数の名前)`）かDLLのフォルダ（`None`）か。
+    /// ローダーが渡した環境変数のパスならその変数の名前。DLLのフォルダなら`None`。
     pub from_env: Option<&'static str>,
 }
 
@@ -298,10 +294,9 @@ impl Located {
     }
 }
 
-/// 置き場を決める（pure。環境変数の値は呼ぶ側が読んで渡す）。
-/// `env_value`があればそれを使う。空・相対パスなら断る（ローダーは絶対パスに直して渡すので、そうでないなら渡し方の誤り）。
-/// 黙ってDLLのフォルダへ戻すと2つのゲームが同じiniのソケットを取り合うので、戻さずに断る。
-/// 環境変数が無ければDLLのフォルダの`file_name`。
+/// iniか台本の場所を決める。環境変数の値`env_value`があればそのパス、なければDLLのフォルダの`file_name`。
+/// 環境変数が空か相対パスなら断る。ローダーは絶対パスに直して渡すので渡し方の誤りとみなす。
+/// 黙ってDLLのフォルダへ戻すと同じPCの2つのゲームが同じiniのソケットを取り合う。
 pub fn locate(
     env_name: &'static str,
     env_value: Option<&OsStr>,
@@ -335,101 +330,98 @@ pub fn locate(
     }
 }
 
+/// iniから読んだネットワークの設定。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NetSettings {
-    /// ネットワークの範囲（iniの`scope`。既定loopback）。ソケット・相手の候補・STUNの宛先と、送る直前のガードが使う。
+    /// ネットワークの範囲（既定はloopback）。ソケット・相手の候補・STUNの宛先に使えるのはこの範囲のアドレスだけ。送る直前にも調べる。
     pub scope: Scope,
-    /// 自分のソケット（手で書いたアドレスか`auto:ポート`。開くときに`net_udp::resolve_bind`がアドレスにする）。
+    /// 自分のソケットのアドレス。`auto:ポート`のアドレスは開くときに決まる（`net_udp::resolve_bind`）。
     pub bind: Bind,
-    /// 相手のソケット（候補の列の最初）。`code_side`の形ではNone（相手の候補は接続コードから）。
+    /// 相手のアドレス（iniの`peer`の1つ目）。`code_side`があるときは接続コードから取るのでNone。
     pub peer: Option<SocketAddr>,
-    /// 相手の候補の残り（`peer`の行の2つ目から）。
+    /// `peer`の2つ目から後ろ。
     pub extra_peers: Vec<SocketAddr>,
     pub code_side: Option<CodeSide>,
-    /// 接続コードのファイルの置き場（iniの`code_dir`）。`code_side`の形だけ。
+    /// 接続コードのファイルを置くフォルダ。`code_side`があるときだけ書ける。
     pub code_dir: Option<String>,
-    /// ゲームの中のメニューがコードを受け渡す場所（iniの`clipboard`）。`code_side = game`のときだけ書ける。
+    /// ゲームの中のメニューがコードを受け渡す場所。`code_side = game`のときだけ書ける。
     pub clipboard: ClipboardKind,
-    /// 自分の接続コードに載せる候補（iniの`candidates`。`code_side`の形だけ書ける。既定`All`）。
+    /// `code_side`があるときだけ書ける。
     pub candidates: OwnCandidates,
-    /// 両者で同じ値（接続コードの代わり）。`peer`の形では必ずSome。
-    /// `code_side`の形では始める側はiniの値か開くときにOSの乱数で生成した値（None）、返す側はいつもNone（始める側のコードから取る）。
+    /// セッションの番号。2人が同じ値を使う。`code_side`がなければ必ずSome。
+    /// `code_side`があってNoneなら始める側はOSの乱数で作り、返す側と観戦する側は相手のコードから取る。
     pub session_id: Option<u32>,
-    /// 接続の秘密の乱数。Noneなら開くときにOSの乱数で生成する。
+    /// 接続の認証に使う秘密の乱数。Noneなら、返す側と観戦する側は相手のコードから取り、ほかはOSの乱数で作る。
     pub secret: Option<Secret>,
-    /// STUNの問い合わせ先（アドレスはネットワークの範囲の中だけ。名前は開くときに解決したアドレスをガードに通す。Noneなら問い合わせない）。
+    /// STUNの問い合わせ先。Noneなら問い合わせない。名前で書いたときは開くときに解決し、そのアドレスが`scope`の範囲かを調べる。
     pub stun: Option<StunTarget>,
-    /// 2か所目のSTUNの問い合わせ先（iniの`stun2`。Noneなら聞かない。`stun`が無ければ書いてあっても聞かない）。
+    /// 2か所目のSTUNの問い合わせ先。Noneなら問い合わせない。使うのは`stun`も書いてあって`scope = internet`のときだけ。
     pub stun2: Option<StunTarget>,
-    /// IPv6の経路を使うかどうか（iniの`ipv6`。`on`が既定。`scope = internet`のときだけ実際に開く —— `net_udp::open_ipv6`）。
+    /// IPv6の経路を使うかどうか（既定はtrue）。実際に開くのは`scope = internet`のときだけ（`net_udp::open_ipv6`）。
     pub ipv6: bool,
-    /// UPnPでポートの割り当てを頼むかどうか（iniの`upnp`。`on`が既定。`scope = internet`のときだけ実際に頼む —— `net_udp::upnp_begin`）。
+    /// ルーターにUPnPでポートの割り当てを頼むかどうか（既定はtrue）。実際に頼むのは`scope = internet`のときだけ（`net_udp::upnp_begin`）。
     pub upnp: bool,
-    /// 役割を決める乱数（大きい方がホスト）。無ければ開くときに時刻とプロセス番号から作る。ゲーム内のメニューの接続ではホストの決め方も使う（`LinkSlot::set_host_pick`）。
+    /// 役割を決める乱数。大きい方がホストになる。Noneなら開くときに時刻とプロセス番号から作る。
+    /// ゲーム内のメニューの接続でNoneのときは回線の様子でホストを決める（`LinkSlot::set_host_pick`）。
     pub role_nonce: Option<u64>,
-    /// 希望latency（iniの`delay`。0〜8。auto（書かないときも）なら`DEFAULT_LATENCY`になり`latency_auto`がtrueになる）。
+    /// delay方式のディレイの希望（0〜8）。`delay = auto`なら`DEFAULT_LATENCY`。
     pub latency: u8,
-    /// iniの`delay`がauto。delay方式のとき、メニューを触らなければautoで始める（`start_delay`）。
+    /// iniの`delay`がautoかどうか（書いていないときもtrue）。trueならメニューでディレイを変えない限りautoで始める（`start_delay`）。
     pub latency_auto: bool,
     pub host_seat: Seat,
-    /// iniに`host_seat`を書いたかどうか。書いてあればメニューの「サイド」の初期値はそれになる（台本を決まったサイドで走らせる）。書いていなければ「おまかせ」。
+    /// iniに`host_seat`を書いてあるかどうか。メニューの「サイド」の初期値を決める（true = `host_seat`の値、false = 「おまかせ」）。
+    /// 書いておけば台本の実行がいつも同じサイドになる。
     pub host_seat_given: bool,
     pub name: String,
     pub check: CheckSource,
     pub wait_budget_us: u32,
-    /// latencyの切替の予定（検査用。ホストのとき）。
-    /// `lat_plan = F:N F:N …`の形で、使ったlockstepのフレームの数がFに達したらdelayをNにする。空白で区切りFの小さい順に並べる。
+    /// 検査用。自分がホストのとき対戦の途中でディレイを変える予定。
+    /// iniには`lat_plan = F:N F:N …`と空白で区切ってFの小さい順に書く。この接続で使ったフレームの数がFに達したらディレイをNにする。
     pub lat_plan: LatPlan,
     pub after_script: AfterScript,
-    /// 観戦のホスト（`[spectate] enable = 1`）。Noneなら観戦しない。
+    /// 観戦者へ配信する側の設定。Noneなら配信しない。
     pub spectate: Option<SpectateSettings>,
-    /// 観戦者の早送りの速さ（iniの`[spectate] ff_fps`。120〜6000の毎秒の更新の数。既定は`FF_FPS_DEFAULT`。観戦のホストの設定とは別に`enable`に関わらず読む）。
+    /// 観戦する側の早送りの速さ（1秒の更新の数。120〜6000）。`spectate`がNoneでも使う。
     pub ff_fps: u32,
-    /// 観戦中にほかの観戦者へ中継するかどうか（iniの`[spectate] relay`。既定true。観戦のホストの設定とは別で`enable`に関わらず読む）。
+    /// 観戦中にほかの観戦者へ中継するかどうか（既定はtrue）。`spectate`がNoneでも使う。
     pub relay: bool,
-    /// 望むモード（iniの`mode = rollback | delay`。既定rollback）。両者がrollbackを望んだときだけrollback
-    /// （`handshake::ModeWish`）。HELLOに載せるのは`mode_wish`（`ANNOUNCE_ROLLBACK`を見る）。
+    /// 望む同期方式（既定はrollback）。2人のどちらかがrollbackを望めばrollbackになる（`handshake::ModeWish`）。
+    /// HELLOに載せるのはこの値ではなく`mode_choice`か`mode_wish_if`の結果。
     pub mode: Mode,
-    /// rollbackに決まったときのD（iniの`delay`。0〜8。auto（書かないときも）なら `rollback::DEFAULT_DELAY` = 1 になり`rollback_delay_auto`がtrueになる）。
-    /// ホストの値が使われる。
+    /// rollbackのディレイ（0〜8）。ホストの値を2人とも使う。`delay = auto`なら`rollback::DEFAULT_DELAY`。
     pub rollback_delay: u8,
-    /// iniの`delay`がauto（`latency_auto`と同じ値）。rollbackのとき、メニューを触らなければautoで始める（`start_delay`）。
+    /// `latency_auto`と同じ値。rollbackのときに見る。
     pub rollback_delay_auto: bool,
-    /// rollbackに決まったときのR（iniの`rollback_ahead`。1〜16、既定 `rollback::DEFAULT_AHEAD` = 8）。ネットワークに載せない。
+    /// rollbackのR（予測で先へ進める上限のフレーム数。1〜16）。相手には送らない。
     pub rollback_ahead: u8,
-    /// rollbackのときの被弾音の鳴らし方（iniの`rollback_hit_se = confirmed | live`。既定`confirmed`。ネットワークに載せない）。
+    /// rollbackで被弾音を鳴らす時期。相手には送らない。
     pub rollback_hit_se: SeTiming,
-    /// rollbackのときのカットインの音の鳴らし方（iniの`rollback_cutin_se = confirmed | live`。既定`confirmed`。ネットワークに載せない）。
+    /// rollbackでカットインの音を鳴らす時期。相手には送らない。
     pub rollback_cutin_se: SeTiming,
-    /// ルームサーバーの接続先（iniの`room_server`。`https://`は`wss://`に読み替える）。
-    /// Noneならゲーム内のメニューに「ルームマッチ」を出さない。
-    /// 使うのは`code_side = game`だけ。ほかの形でも読むが使わない（配布用のiniの`code_side`の1行だけを書き換えた形が読めるように）。
+    /// ルームサーバーの接続先。Noneならゲーム内のメニューに「ルームマッチ」を出さない。
+    /// 使うのは`code_side = game`だけ。ほかの`code_side`でも断らないのは配布用のiniの`code_side`だけを書き換えて使えるようにするため。
     pub room_server: Option<Base>,
-    /// ルーム名の初期値（iniの`room`。打った文字のまま）。
-    /// メニューの「ルームマッチ」の入力の初期値になるだけで、ルーム名そのものは入力で決める。
-    /// 文字の決まり（`room::RoomName::parse`）は読むときには見ない。入力の初期値にするとき（`room_input::initial`）に見る（決まりの外なら黙って空にする。iniで断るとネットワークごと開かない）。
-    /// **本ログ・iniの行の文に名を書かない**（`RoomText`の`Debug`も名を出さない）。
+    /// ルーム名の入力の初期値（iniに書いた文字のまま）。
+    /// ルーム名に使えない文字があっても読むときには断らない。断るとネットワークごと使えなくなるため。入力の初期値にするときに調べて、使えなければ空にする（`room_input::initial`）。
+    /// ルーム名は本ログに書かない（`RoomText`の`Debug`も出さない）。
     pub room: Option<RoomText>,
-    /// LANの「クライアント」「観戦」で最後に打ったホストのアドレス（iniの`lan_host`）。
-    /// 次にアドレスを打つときの初期値になるだけで、打つ前に接続はしない。
-    /// 決まりの外（LANのアドレスでない・形が違う）の値は読まずに注を残す。
+    /// LANの「クライアント」と「観戦」で最後に打ったホストのアドレス。次に打つときの初期値になるだけで打つ前に接続はしない。
+    /// 読むときに調べるのは形とポートだけ。範囲はメニューが使うときに調べる。
     pub lan_host: Option<LanAddr>,
-    /// delay方式のlockstepでフレームの始まり（自分の入力を読む前）に相手のワードを待つかどうか（iniの`head_wait`。0か1。既定1）。
-    /// 待つ上限は`netplay::HEAD_WAIT_CAP_US`。rollbackのモード・観戦者・ネットワークを使わない実行には効かない（読んでも使わない）。
+    /// delay方式でフレームの始まり（自分の入力を読む前）に相手の入力ワードを待つかどうか（既定はtrue）。先に待てば自分の入力を読む時刻が後ろへ寄り、入力してから画面に出るまでの遅れが減る。
+    /// 待つ上限は`netplay::HEAD_WAIT_CAP_US`。rollbackと観戦では使わない。
     pub head_wait: bool,
-    /// マッチ中の通信の状態の行を左右どちらに置くか（iniの`[ui] status_side`。節は`[netplay]`でない）。ネットワークに載せない。
+    /// 対戦中の通信の状態の行を画面の左右どちらに出すか（iniの`[ui] status_side`）。相手には送らない。
     pub status_side: StatusSide,
-    /// 接続時と切断時の知らせの音の音量（iniの`[ui] chime_volume`。0〜100。0は鳴らさない）。
+    /// 接続時と切断時の通知音の音量（iniの`[ui] chime_volume`）。0〜100。0なら鳴らさない。
     pub chime_volume: u8,
-    /// ローカルの人間 対 人間でキーボード2台を1P・2Pに分けるかどうか（iniの`[input] split_keyboards`）。
+    /// 1台のPCで遊ぶ人間 対 人間でキーボード2台を1Pと2Pに分けるかどうか（iniの`[input] split_keyboards`）。
     pub split_keyboards: bool,
-    /// 書いてあったが読まなかった古いキー（`OLD_DELAY_KEYS`。書いた順）。読んだ側が本ログに1行ずつ出す（`old_key_notes`）。
-    pub old_keys: Vec<&'static str>,
-    /// 読めない行を捨てて既定値で動かした注（行の番号の順）。ログに全部、メニューに1か所。
+    /// 読めずに既定値へ戻した行の注。ログに全部、メニューに1か所出す。`session.rs`が行の番号の順に並べ直す。
     pub ini_notes: Vec<IniNote>,
 }
 
-/// iniの`room`の文字（ルーム名）。`{:?}`で設定を丸ごと本ログへ書いても名が出ないよう、`Debug`は中身を書かない。
+/// iniの`room`に書いたルーム名。設定を`{:?}`でログに書いても名前が出ないよう`Debug`では伏せる。
 #[derive(Clone, PartialEq, Eq)]
 pub struct RoomText(pub String);
 
@@ -439,8 +431,8 @@ impl std::fmt::Debug for RoomText {
     }
 }
 
-/// iniの`room_server`を読む。`https://` → `wss://`、`http://` → `ws://`に読み替えて`net_room::Base::parse`へ渡す。
-/// 平文は接続先が`127.0.0.1`か`localhost`のときだけ許す（接続コードは秘密の乱数を含むので外へはTLSの上だけで渡す）。
+/// iniの`room_server`を読む。`https://`は`wss://`、`http://`は`ws://`に読み替える。
+/// 暗号化しない`http://`は接続先が`127.0.0.1`か`localhost`のときだけ許す。接続コードは秘密の乱数を含むので外へは暗号化して渡す。
 fn room_server_of(v: &str) -> Result<Base, String> {
     let lower = v.get(..8).map(str::to_ascii_lowercase).unwrap_or_default();
     let ws = if lower.starts_with("https://") {
@@ -487,37 +479,46 @@ fn num_in<T: TryFrom<u64>>(s: &str, key: &str) -> Result<T, String> {
     T::try_from(v).map_err(|_| format!("{key} の値 {v} が大きすぎます"))
 }
 
+fn num_within<T>(s: &str, key: &str, min: T, max: T) -> Result<T, String>
+where
+    T: TryFrom<u64> + PartialOrd + std::fmt::Display,
+{
+    let n = num_in::<T>(s, key)?;
+    if n < min || n > max {
+        return Err(format!("{key} の値 {n} は {min}〜{max} にしてください"));
+    }
+    Ok(n)
+}
+
 fn addr(s: &str, key: &str) -> Result<SocketAddr, String> {
     s.parse::<SocketAddr>().map_err(|_| {
         format!("{key} の値 {s:?} が IP:ポート として読み取り不能（名前は使えません）")
     })
 }
 
-/// `bind = auto`が選んだアドレスの出どころ。
+/// `bind = auto`のアドレスをどこから取ったか。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AddrSource {
-    /// 外へ出る経路の送信元（`net_udp::probe_route_ip`）。
+    /// 外へ出る経路の送信元のアドレス（`net_udp::probe_route_ip`）。
     Route,
-    /// 経路が取得できなかったのでアダプターの一覧から選んだ（`adapter_pick::choose`）。
+    /// 経路が取れなかったのでアダプターの一覧から選んだアドレス（`adapter_pick::choose`）。
     Adapters,
 }
 
-/// 自分のソケット（iniの`bind`）。手で書いた`IP:ポート`か、開くときに自分のアドレスを選ぶ`auto:ポート`。
-///
-/// `auto`があるのはlan / internetで使う人が自分のLANのアドレスを調べてiniに書く手間を省くため。
-/// アドレスは経路表を取得しないと分からない（OSの状態を見るのでpureでない）。そのため選ぶのは開くときに読み取りのスレッドで行う（`net_udp::resolve_bind`）。
-/// ここは形だけ持つ。
+/// 自分のソケットのアドレス（iniの`bind`）。
+/// `auto`は利用者が自分のLANのアドレスを調べてiniに書かなくて済むようにするためのもの。
+/// アドレスはOSの経路表を見ないと分からないので開くときに読み取りのスレッドで決める（`net_udp::resolve_bind`）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Bind {
-    /// 手で書いたアドレス（ポート0ならOSが選ぶ）。
+    /// 手で書いたアドレス。ポートが0ならOSが選ぶ。
     Fixed(SocketAddr),
-    /// `auto:ポート`（ポートは1〜65535。0は書けない —— 自分の接続コードに載せるアドレスはポートが決まっていないと相手へ渡せない）。
+    /// `auto:ポート`。ポートは1〜65535。0は断る。ポートが決まっていないと接続コードに載せて相手へ渡せないため。
     Auto(u16),
 }
 
 impl Bind {
     /// 手で書いたアドレス。`auto`ならNone。
-    #[cfg_attr(not(test), allow(dead_code))]
+    #[cfg(test)]
     pub fn fixed(self) -> Option<SocketAddr> {
         match self {
             Bind::Fixed(a) => Some(a),
@@ -525,21 +526,13 @@ impl Bind {
         }
     }
 
-    /// 開くときのソケットのアドレスを決める。
-    /// `route`は「外へ出る出口の自分のアドレス」を取得するツール（本物は`net_udp::probe_route_ip`。検査はアドレスを注入する）。
-    /// 範囲loopbackでは取得せず127.0.0.1にする。
-    /// lan / internetではIPv4の出口のアドレスを採る。範囲のガード（`guard::check_bind`）を通らなければ、ネットワークを開かせないために理由と「手で書く」案内の文を返す。
-    /// 戻りの文字列はログの1行に足す。
-    #[cfg_attr(not(test), allow(dead_code))]
-    pub fn resolve(
-        self,
-        scope: Scope,
-        route: impl FnOnce() -> Result<IpAddr, String>,
-    ) -> Result<(SocketAddr, String), String> {
-        self.resolve_by(scope, || route().map(|ip| (ip, AddrSource::Route)))
-    }
-
-    /// `resolve`の、アドレスの出どころ（経路かアダプターの一覧か）も返すツールを渡す形。出どころはログの文に出る。
+    /// 開くソケットのアドレスを決める。戻り値はアドレスと、ログの行に足す文（手で書いたアドレスなら空）。
+    /// `auto`のときのアドレス:
+    /// - `scope`がloopback: 127.0.0.1（`pick`を呼ばない）
+    /// - `scope`がlanかinternet: `pick`が返すアドレス。IPv4だけ
+    ///
+    /// 選んだアドレスが`scope`の範囲になければErr。呼び手はネットワークを開かない。文には「手で書く」という案内を添える。
+    /// `pick`は外へ出るときの自分のアドレスとその出どころを返す。本物は`net_udp::resolve_bind`が渡し、検査は決まったアドレスを渡す。
     pub fn resolve_by(
         self,
         scope: Scope,
@@ -596,7 +589,7 @@ impl Bind {
     }
 }
 
-/// `bind`の値を読む。`IP:ポート`は範囲のガードを通す（`0.0.0.0`は断るまま）。`auto:ポート`はポートの範囲だけ。
+/// iniの`bind`を読む。`IP:ポート`は`scope`の範囲かも調べる（`0.0.0.0`は断る）。`auto:ポート`はポートの範囲だけを調べる。
 fn bind_of(s: &str, scope: Scope) -> Result<Bind, String> {
     if s == "auto" || s.starts_with("auto:") {
         let p = s.strip_prefix("auto:").unwrap_or_default();
@@ -615,15 +608,14 @@ fn bind_of(s: &str, scope: Scope) -> Result<Bind, String> {
     Ok(Bind::Fixed(a))
 }
 
-/// STUNの問い合わせ先（iniの`stun`）。`IP:ポート`か`名前:ポート`（例`stun.cloudflare.com:3478`）。
-///
-/// 公開のSTUNのアドレスは事業者が変えうる。そのため利用者のiniにアドレスを書かせないよう名前を許す。
-/// 名前の解決はDNSへの問い合わせ（外への通信）になる。読むときは形だけ見て、解決は開くときに読み取りのスレッドで行う（`net_udp::resolve_stun`。ゲームのスレッドでは解決しない）。
+/// STUNの問い合わせ先（iniの`stun`・`stun2`）。`IP:ポート`か`名前:ポート`（例`stun.cloudflare.com:3478`）。
+/// 名前でも書けるのは公開のSTUNサーバーのアドレスが変わりうるため。
+/// 名前の解決はDNSへの問い合わせ（外への通信）になるのでiniを読むときにはしない。開くときに読み取りのスレッドで行う（`net_udp::resolve_stun`）。ゲームのスレッドでは行わない。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum StunTarget {
-    /// アドレス。読むときに範囲のガードを通してある。
+    /// アドレス。`scope`の範囲かは調べてある。
     Addr(SocketAddr),
-    /// 名前とポート。名前は`guard::check_host_name`を通してある。範囲のガードは解決した後のアドレスに掛ける。
+    /// 名前とポート。調べてあるのは名前の文字の形だけ（`guard::check_host_name`）。範囲は解決した後のアドレスで調べる。
     Name { host: String, port: u16 },
 }
 
@@ -636,7 +628,7 @@ impl StunTarget {
     }
 }
 
-/// `stun`の値を読む。アドレスなら範囲のガードを通す。名前なら文字の形とポート（1〜65535）だけ（範囲は解決した後のアドレスで見る）。
+/// `stun`の値を読む。アドレスなら`scope`の範囲も調べる。名前なら文字の形とポート（1〜65535）だけを調べる。
 fn stun_of(v: &str, scope: Scope) -> Result<StunTarget, String> {
     if let Ok(a) = v.parse::<SocketAddr>() {
         guard::check_peer(a, scope)?;
@@ -659,7 +651,7 @@ fn stun_of(v: &str, scope: Scope) -> Result<StunTarget, String> {
     })
 }
 
-/// iniの本文から読む。`[netplay]`の節が無い・`enable = 0`なら`Ok(None)`（ネットワークなしで走る）。
+/// iniの本文から設定を読む。`[netplay]`がないか`enable`が1でなければ`Ok(None)`（ネットワークなしで実行する）。
 pub fn from_text(text: &str) -> Result<Option<NetSettings>, String> {
     let ini = ini::parse(text).map_err(|e| e.to_string())?;
     from_ini(&ini)
@@ -669,15 +661,13 @@ pub fn from_ini(ini: &Ini) -> Result<Option<NetSettings>, String> {
     if !ini.has_section(SECTION) {
         return Ok(None);
     }
-    let mut old_keys = Vec::new();
-    let mut notes = Vec::new();
+    let mut r = Reader {
+        ini,
+        notes: Vec::new(),
+    };
     for (k, line) in ini.keys(SECTION) {
-        if let Some(old) = OLD_DELAY_KEYS.iter().find(|o| **o == k) {
-            old_keys.push(*old);
-            continue;
-        }
         if !KEYS.contains(&k) {
-            notes.push(IniNote::ignored(
+            r.notes.push(IniNote::ignored(
                 line,
                 SECTION,
                 k,
@@ -686,29 +676,27 @@ pub fn from_ini(ini: &Ini) -> Result<Option<NetSettings>, String> {
         }
     }
     let get = |k: &str| ini.get(SECTION, k);
-    match get("enable") {
-        Some("1") => {}
-        Some("0") | None => return Ok(None),
-        Some(v) => return Err(format!("enable の値 {v:?} は 0 か 1 にしてください")),
+    let enable = get("enable")
+        .map(|v| choice(v, "enable", &ZERO_ONE))
+        .transpose()?;
+    if enable != Some(true) {
+        return Ok(None);
     }
     let need = |k: &str| get(k).ok_or(format!("[{SECTION}] に {k} がありません"));
-    let code_side = match get("code_side") {
-        None => None,
-        Some("offer") => Some(CodeSide::Offer),
-        Some("answer") => Some(CodeSide::Answer),
-        Some("spectate") => Some(CodeSide::Spectate),
-        Some("game") => Some(CodeSide::Game),
-        Some(v) => {
-            return Err(format!(
-                "code_side の値 {v:?} は offer / answer / spectate / game のどれかにしてください"
-            ));
-        }
-    };
-    // ゲーム内のメニューの形（配布用のini）は読めない行を配布用のiniの値に戻す。ほかの形（開発用）は書かないときの値にする。
+    let code_side = get("code_side")
+        .map(|v| {
+            let table = [
+                ("offer", CodeSide::Offer),
+                ("answer", CodeSide::Answer),
+                ("spectate", CodeSide::Spectate),
+                ("game", CodeSide::Game),
+            ];
+            choice(v, "code_side", &table)
+        })
+        .transpose()?;
+    // 読めない行の既定値は配布用のini（`code_side = game`）なら配布用のiniの値、ほか（開発用）なら書いていないときの値にする。
     let shipped = code_side == Some(CodeSide::Game);
-    let scope = soft(
-        &mut notes,
-        ini,
+    let scope = r.soft(
         SECTION,
         "scope",
         match get("scope") {
@@ -726,12 +714,10 @@ pub fn from_ini(ini: &Ini) -> Result<Option<NetSettings>, String> {
             Scope::default()
         },
     );
-    // ゲーム内のメニューの形はbindの既定を持つ。ほかの形（開発用）は従来どおり必須。
+    // `bind`を省けるのは配布用のini（`code_side = game`）だけ。ほか（開発用）では必須。
     let bind = match (code_side, get("bind")) {
         (Some(CodeSide::Game), None) => Bind::Auto(DEFAULT_BIND_PORT),
-        (Some(CodeSide::Game), Some(v)) => soft(
-            &mut notes,
-            ini,
+        (Some(CodeSide::Game), Some(v)) => r.soft(
             SECTION,
             "bind",
             bind_of(v, scope),
@@ -739,17 +725,17 @@ pub fn from_ini(ini: &Ini) -> Result<Option<NetSettings>, String> {
         ),
         _ => bind_of(need("bind")?, scope)?,
     };
-    let spectate = spectate_of(ini, &mut notes)?;
-    let ff_fps = ff_fps_of(ini, &mut notes);
-    let relay = relay_of(ini, &mut notes);
+    let spectate = spectate_of(&mut r)?;
+    let ff_fps = ff_fps_of(&mut r);
+    let relay = r.pick(SPECTATE_SECTION, "relay", &ZERO_ONE).unwrap_or(true);
     let clipboard = match (code_side, get("clipboard")) {
         (_, None) => ClipboardKind::default(),
-        (Some(CodeSide::Game), Some("system")) => ClipboardKind::System,
-        (Some(CodeSide::Game), Some("file")) => ClipboardKind::File,
         (Some(CodeSide::Game), Some(v)) => {
-            return Err(format!(
-                "clipboard の値 {v:?} は system か file にしてください"
-            ));
+            let table = [
+                ("system", ClipboardKind::System),
+                ("file", ClipboardKind::File),
+            ];
+            choice(v, "clipboard", &table)?
         }
         (_, Some(_)) => {
             return Err(
@@ -759,7 +745,7 @@ pub fn from_ini(ini: &Ini) -> Result<Option<NetSettings>, String> {
         }
     };
     if code_side == Some(CodeSide::Game) {
-        // コードを作るたびにOSの乱数で秘密の乱数とsessionを生成する。iniで固定しても使われない値になるので断る。
+        // sessionと秘密の乱数は接続コードを作るたびにOSの乱数で作る。iniに書いても使われないので断る。
         for k in ["session", "secret"] {
             if get(k).is_some() {
                 return Err(format!(
@@ -769,9 +755,8 @@ pub fn from_ini(ini: &Ini) -> Result<Option<NetSettings>, String> {
         }
     }
     if code_side == Some(CodeSide::Spectate) {
-        // 見るだけの側は相手の候補・session・秘密の乱数を観戦用のコードから取る。対戦のセッションは作らない。書いても使われない値は断る。
-        // delay・host_seat・check・lat_plan・after_scriptは対戦のセッションの値で、見るだけの側は使わない。
-        // ホストのiniをコピーしてcode_sideだけ書き換えた形が読めるよう、これらは断らずに読み捨てる。
+        // 観戦だけする側は相手の候補・session・秘密の乱数を観戦用のコードから取る。書いても使われないので断る。
+        // delay・host_seat・check・lat_plan・after_scriptも使わないが断らない。ホストのiniをコピーしてcode_sideだけを書き換えれば使えるようにするため。
         for k in ["peer", "session", "secret", "stun", "stun2", "candidates"] {
             if get(k).is_some() {
                 return Err(format!(
@@ -803,7 +788,7 @@ pub fn from_ini(ini: &Ini) -> Result<Option<NetSettings>, String> {
                 guard::check_peer(a, scope)?;
                 peers.push(a);
             }
-            // 候補のガード（数の上限・重なり）も読むときに見る（開いてから並べられないと分かるのを避ける）。
+            // 候補の数の上限と重なりもここで調べる。ソケットを開いてから使えないと分かるのを避ける。
             Candidates::from_addrs(&peers)
                 .map_err(|e| format!("peer の候補 {peers:?} を並べられません: {e:?}"))?;
             let (&peer, extra) = peers.split_first().ok_or("peer が空です")?;
@@ -829,12 +814,12 @@ pub fn from_ini(ini: &Ini) -> Result<Option<NetSettings>, String> {
                     .to_string(),
             );
         }
-        (Some(_), Some("all")) => OwnCandidates::All,
-        (Some(_), Some("mapped")) => OwnCandidates::Mapped,
         (Some(_), Some(v)) => {
-            return Err(format!(
-                "candidates の値 {v:?} は all か mapped にしてください"
-            ));
+            let table = [
+                ("all", OwnCandidates::All),
+                ("mapped", OwnCandidates::Mapped),
+            ];
+            choice(v, "candidates", &table)?
         }
     };
     if candidates == OwnCandidates::Mapped && get("stun").is_none_or(str::is_empty) {
@@ -858,12 +843,10 @@ pub fn from_ini(ini: &Ini) -> Result<Option<NetSettings>, String> {
         (Some(_), None) => None,
     };
     let secret = get("secret").map(Secret::from_hex).transpose()?;
-    // `stun`・`stun2`が読めないときは配布用の形なら配布用のiniの問い合わせ先を使い、開発の形なら問い合わせない（書かないのと同じ）。
+    // 読めないときは配布用のini（`code_side = game`）なら配布用の問い合わせ先を使い、ほか（開発用）なら問い合わせない。
     let mut stun_of_key = |key: &str, shipped_value: &str| match get(key) {
         None | Some("") => None,
-        Some(v) => soft(
-            &mut notes,
-            ini,
+        Some(v) => r.soft(
             SECTION,
             key,
             stun_of(v, scope).map(Some),
@@ -874,31 +857,18 @@ pub fn from_ini(ini: &Ini) -> Result<Option<NetSettings>, String> {
     };
     let stun = stun_of_key("stun", SHIPPED_STUN);
     let stun2 = stun_of_key("stun2", SHIPPED_STUN2);
-    // 空の値も書き損じとして注にする（`ipv6 =`を`off`と読むと使うつもりが切れる）。
-    let mut on_off = |key: &str| match get(key) {
-        None | Some("on") => true,
-        Some("off") => false,
-        Some(v) => soft(
-            &mut notes,
-            ini,
-            SECTION,
-            key,
-            Err(format!("{key} の値 {v:?} は on か off にしてください")),
-            true,
-        ),
-    };
-    let ipv6 = on_off("ipv6");
-    let upnp = on_off("upnp");
+    // 空の値も書き誤りとして注を残す。`ipv6 =`を`off`と読むと使うつもりの人のIPv6が使われなくなる。
+    let ipv6 = r.pick(SECTION, "ipv6", &ON_OFF).unwrap_or(true);
+    let upnp = r.pick(SECTION, "upnp", &ON_OFF).unwrap_or(true);
     let role_nonce = get("nonce").map(|v| num(v, "nonce")).transpose()?;
-    // rollbackのDとdelay方式の希望latencyは同じ`delay`から作る。autoのときの数だけが方式ごとに違う（Dは`rollback::DEFAULT_DELAY`、latencyは`DEFAULT_LATENCY`）。
-    // 望むモードとDの読み方は、接続コードのウィンドウ（ローダー）がiniから今の形を出す方法と同じでなければならない。
-    // そのためcoreの`mode_pick::ini_shape`にある。
-    // 読めない行はその行だけ無いものとして渡す。
+    // rollbackとdelay方式のディレイは同じ`delay`から作る。autoのときの値だけが違う（`rollback::DEFAULT_DELAY`と`DEFAULT_LATENCY`）。
+    // 接続コードのウィンドウ（ローダー）もiniから今の同期方式を読んで表示する。読み方が食い違わないようcoreの`mode_pick::ini_shape`を両方で使う。
+    // `ini_shape`は読めない値があると全体を断る。1つのキーだけを渡して調べ、読めないキーだけを捨てる。
     let mut readable = |key: &'static str| {
         let alone = mode_pick::ini_shape(|k| if k == key { get(k) } else { None });
         match alone {
             Ok(_) => get(key),
-            Err(why) => soft(&mut notes, ini, SECTION, key, Err(why), None),
+            Err(why) => r.soft(SECTION, key, Err(why), None),
         }
     };
     let (mode_v, delay_v) = (readable("mode"), readable(mode_pick::DELAY_KEY));
@@ -908,34 +878,18 @@ pub fn from_ini(ini: &Ini) -> Result<Option<NetSettings>, String> {
         DelayChoice::Fixed(d) => d,
     };
     let delay_auto = delay == DelayChoice::Auto;
-    let host_seat_wish = match get("host_seat") {
-        None => None,
-        Some("1") => Some(Seat::P1),
-        Some("2") => Some(Seat::P2),
-        Some(v) => soft(
-            &mut notes,
-            ini,
-            SECTION,
-            "host_seat",
-            Err(format!("host_seat の値 {v:?} は 1 か 2 にしてください")),
-            None,
-        ),
-    };
+    let seats = [("1", Seat::P1), ("2", Seat::P2)];
+    let host_seat_wish = r.pick(SECTION, "host_seat", &seats);
     let host_seat_given = host_seat_wish.is_some();
     let host_seat = host_seat_wish.unwrap_or(Seat::P1);
     let name = player_name_of(get("name"));
-    let check = match get("check") {
-        None | Some("game") => CheckSource::Game,
-        Some("digest") => CheckSource::InputDigest,
-        Some(v) => soft(
-            &mut notes,
-            ini,
-            SECTION,
-            "check",
-            Err(format!("check の値 {v:?} は game か digest にしてください")),
-            CheckSource::Game,
-        ),
-    };
+    let checks = [
+        ("game", CheckSource::Game),
+        ("digest", CheckSource::InputDigest),
+    ];
+    let check = r
+        .pick(SECTION, "check", &checks)
+        .unwrap_or(CheckSource::Game);
     let wait_budget_us = match get("wait_budget_us") {
         Some(v) => num_in::<u32>(v, "wait_budget_us")?,
         None => WAIT_BUDGET_US,
@@ -947,31 +901,27 @@ pub fn from_ini(ini: &Ini) -> Result<Option<NetSettings>, String> {
         None => LatPlan::default(),
         Some(v) => lat_plan(v)?,
     };
-    let after_script = match get("after_script") {
-        None | Some("bye") => AfterScript::Bye,
-        Some("keep") => AfterScript::Keep,
-        Some(v) => {
-            return Err(format!(
-                "after_script の値 {v:?} は bye か keep にしてください"
-            ));
-        }
-    };
+    let after_script = get("after_script")
+        .map(|v| {
+            let table = [("bye", AfterScript::Bye), ("keep", AfterScript::Keep)];
+            choice(v, "after_script", &table)
+        })
+        .transpose()?
+        .unwrap_or(AfterScript::Bye);
     if code_side == Some(CodeSide::Game)
         && spectate.as_ref().is_some_and(|sp| sp.code_dir.is_some())
     {
-        // ゲーム内のメニューの経路の観戦では、観戦用のコードをファイルに書かない。ホストがルームサーバーで観戦者へ渡す（`spectate_offer`）。
-        // 置き場は使われないので書いたつもりで走らないよう断る。
+        // ゲーム内のメニューの接続では観戦用のコードをファイルに書かずルームサーバーで渡す（`spectate_offer`）。
+        // 置き場を書いても使われないので断る。
         return Err(
             "code_side = game では [spectate] の code_dir を書けません（観戦用のコードはファイルに書かず、ルームサーバーで観戦者へ渡します）"
                 .to_string(),
         );
     }
-    // ルームサーバー。空の値は書かないのと同じ（`stun`と同じ扱い。配布用のiniの行を空にすればルームの項目が消える）。
+    // 空の値は書かないのと同じ。配布用のiniの行を空にすれば「ルームマッチ」がメニューから消える。
     let room_server = match get("room_server") {
         None | Some("") => None,
-        Some(v) => soft(
-            &mut notes,
-            ini,
+        Some(v) => r.soft(
             SECTION,
             "room_server",
             room_server_of(v).map(Some),
@@ -982,9 +932,7 @@ pub fn from_ini(ini: &Ini) -> Result<Option<NetSettings>, String> {
     };
     let room = match get("room") {
         None | Some("") => None,
-        Some(_) if room_server.is_none() => soft(
-            &mut notes,
-            ini,
+        Some(_) if room_server.is_none() => r.soft(
             SECTION,
             "room",
             Err("room は room_server と一緒にのみ書けます（ルームサーバーがないとルーム名は使われません）"
@@ -995,12 +943,10 @@ pub fn from_ini(ini: &Ini) -> Result<Option<NetSettings>, String> {
     };
     let lan_host = match get("lan_host") {
         None | Some("") => None,
-        Some(v) => soft(
-            &mut notes,
-            ini,
+        Some(v) => r.soft(
             SECTION,
             "lan_host",
-            // 形とポートだけ見る。VPNのアドレスも書かれるが起動時はVPNが接続しているか分からないので、範囲はメニューが使うときに見る。
+            // 調べるのは形とポートだけ。VPNのアドレスも書かれるが起動時はVPNに接続しているか分からない。範囲はメニューが使うときに調べる。
             lan_addr::parse_form(v).map(Some).map_err(|_| {
                 format!(
                     "lan_host の値 {v:?} は 192.168.0.2 か 192.168.0.2:17723 の形にしてください（LAN のアドレスとポート）"
@@ -1019,59 +965,35 @@ pub fn from_ini(ini: &Ini) -> Result<Option<NetSettings>, String> {
     })?;
     let rollback_ahead = match get("rollback_ahead") {
         None => rollback::DEFAULT_AHEAD,
-        Some(v) => num_in::<u8>(v, "rollback_ahead")?,
-    };
-    if !(rollback::MIN_AHEAD..=rollback::MAX_AHEAD).contains(&rollback_ahead) {
-        return Err(format!(
-            "rollback_ahead の値 {rollback_ahead} は {}〜{} にしてください",
+        Some(v) => num_within(
+            v,
+            "rollback_ahead",
             rollback::MIN_AHEAD,
-            rollback::MAX_AHEAD
-        ));
-    }
-    let mut se_timing = |key: &str| match get(key) {
-        None => SeTiming::default(),
-        Some(v) => soft(
-            &mut notes,
-            ini,
-            SECTION,
-            key,
-            SeTiming::parse(key, v),
-            SeTiming::default(),
-        ),
+            rollback::MAX_AHEAD,
+        )?,
+    };
+    let mut se_timing = |key: &str| {
+        get(key).map_or_else(SeTiming::default, |v| {
+            let read = SeTiming::parse(key, v);
+            r.soft(SECTION, key, read, SeTiming::default())
+        })
     };
     let rollback_hit_se = se_timing("rollback_hit_se");
     let rollback_cutin_se = se_timing("rollback_cutin_se");
-    let head_wait = match get("head_wait") {
-        None | Some("1") => true,
-        Some("0") => false,
-        Some(v) => soft(
-            &mut notes,
-            ini,
-            SECTION,
-            "head_wait",
-            Err(format!("head_wait の値 {v:?} は 0 か 1 にしてください")),
-            true,
-        ),
-    };
-    let status_side = soft(
-        &mut notes,
-        ini,
+    let head_wait = r.pick(SECTION, "head_wait", &ZERO_ONE).unwrap_or(true);
+    let status_side = r.soft(
         higanr_core::lang::SECTION,
         higanr_core::status_side::KEY,
         higanr_core::status_side::from_ini(ini),
         StatusSide::default(),
     );
-    let chime_volume = soft(
-        &mut notes,
-        ini,
+    let chime_volume = r.soft(
         higanr_core::lang::SECTION,
         higanr_core::chime_volume::KEY,
         higanr_core::chime_volume::from_ini(ini),
         higanr_core::chime_volume::DEFAULT,
     );
-    let split_keyboards = soft(
-        &mut notes,
-        ini,
+    let split_keyboards = r.soft(
         higanr_core::split_kb::SECTION,
         higanr_core::split_kb::KEY,
         higanr_core::split_kb::from_ini(ini),
@@ -1118,8 +1040,7 @@ pub fn from_ini(ini: &Ini) -> Result<Option<NetSettings>, String> {
         status_side,
         chime_volume,
         split_keyboards,
-        old_keys,
-        ini_notes: notes,
+        ini_notes: r.notes,
     }))
 }
 
@@ -1134,32 +1055,33 @@ fn lat_plan(v: &str) -> Result<LatPlan, String> {
     LatPlan::new(&items)
 }
 
+/// 名乗る同期方式を何から決めたか。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ModeFrom {
-    /// iniの`mode` / `delay`。
+    /// iniの`mode`と`delay`。
     Ini,
-    /// 接続コードのウィンドウで選んだ形（`mode.txt`）。
+    /// 利用者の選択（接続コードのウィンドウの`mode.txt`か、ゲーム内のメニュー）。
     Window,
 }
 
+/// 利用者が選んだrollbackを使えない理由。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Unmet {
-    /// フラグ`ANNOUNCE_ROLLBACK`がfalse。
+    /// `ANNOUNCE_ROLLBACK`がfalse。
     FlagOff,
-    /// iniが`mode = delay`（rollbackの入口を1バイトも書かない実行）。
-    IniDelay,
-    /// rollbackのマッチの経路の入口を全部は書けていない。
+    /// rollbackのフックを全部は書けなかった。
     NotWired,
 }
 
+/// `NetSettings::mode_choice`の結果。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ModeChoice {
-    /// HELLOで名乗る形（`Link::set_mode`へ渡す）。
+    /// HELLOで名乗る同期方式（`Link::set_mode`へ渡す）。
     pub wish: ModeWish,
     pub from: ModeFrom,
-    /// ウィンドウで選んだ形（選んでいなければNone）。
+    /// 利用者の選択。選んでいなければNone。
     pub picked: Option<Pick>,
-    /// ウィンドウのrollbackの選択を採れなかった理由（採れたとき・rollbackを選んでいないときはNone）。
+    /// 選んだrollbackを使えなかった理由。使えたときと、rollbackを選んでいないときはNone。
     pub unmet: Option<Unmet>,
 }
 
@@ -1185,22 +1107,17 @@ impl ModeChoice {
                 "（ウィンドウで選んだ rollback の D {d} は使えない: {}）",
                 match u {
                     Unmet::FlagOff => "旗 ANNOUNCE_ROLLBACK が false",
-                    Unmet::IniDelay =>
-                        "ini が mode = delay で、rollback の入口を書いていない実行のため",
                     Unmet::NotWired =>
-                        "rollback の試合の経路の入口を全部は書けていない（ログの巻き戻しの行を見る）",
+                        "rollback のマッチの経路の入口を全部は書けていない（ログの巻き戻しの行を見る）",
                 }
             ));
         }
         t
     }
 
-    /// ウィンドウ（`status.txt`）の「状態」の行に足す文。ウィンドウで選んだrollbackを採れなかったときだけ。利用者が読む文なので内部の語を使わない。
+    /// ウィンドウの「状態」の行（`status.txt`）に足す文。選んだrollbackを使えなかったときだけ返す。利用者が読むので内部の語を使わない。
     pub fn show_text(&self, lang: higanr_core::lang::Lang) -> Option<&'static str> {
         match (self.picked, self.unmet) {
-            (Some(Pick::Rollback(_)), Some(Unmet::IniDelay)) => {
-                Some(crate::show_text::ROLLBACK_INI_DELAY.get(lang))
-            }
             (Some(Pick::Rollback(_)), Some(Unmet::FlagOff | Unmet::NotWired)) => {
                 Some(crate::show_text::ROLLBACK_NOT_READY.get(lang))
             }
@@ -1216,7 +1133,7 @@ impl NetSettings {
         v
     }
 
-    /// iniとフラグ（`ANNOUNCE_ROLLBACK`）から決まる望むモード。iniがrollbackでフラグがtrueのときだけrollbackを望む。
+    /// iniと`ANNOUNCE_ROLLBACK`から決まる望む同期方式。フックを書けたかどうかは`mode_wish_if`が見る。
     pub fn mode_wish(&self) -> ModeWish {
         match self.mode {
             Mode::Rollback if ANNOUNCE_ROLLBACK => ModeWish::rollback(self.rollback_delay),
@@ -1227,9 +1144,8 @@ impl NetSettings {
         }
     }
 
-    /// HELLOで名乗る望むモード（`Link::set_mode`へ渡す）。
-    /// `wired`はrollbackのマッチの経路の入口を全部書けたかどうか（`rollback_play_win::armed`）。
-    /// 書けていないのにrollbackを名乗ると相手は予測で進めるのにこちらは待つ。そのため書けていない実行はiniがrollbackでもdelay方式を名乗る。
+    /// HELLOで名乗る同期方式（`Link::set_mode`へ渡す）。`wired`はrollbackのフックを全部書けたかどうか（`rollback_play_win::armed`）。
+    /// 書けていなければiniがrollbackでもdelay方式を名乗る。
     pub fn mode_wish_if(&self, wired: bool) -> ModeWish {
         if wired {
             self.mode_wish()
@@ -1241,10 +1157,10 @@ impl NetSettings {
         }
     }
 
-    /// ウィンドウで選んだ形`pick`（接続コードのウィンドウが`mode.txt`に書いたもの。`None`なら選んでいない）をiniより先に採用し、HELLOで名乗る形を決める。
-    /// ウィンドウの選択がiniに勝つが、**rollbackを名乗れるのは今までと同じ条件のときだけ**（フラグ`ANNOUNCE_ROLLBACK`・iniがrollback・入口を全部書けた`wired`）。
-    /// ウィンドウでrollbackを選んでも条件が揃わなければdelay方式を名乗る。理由は`ModeChoice::unmet`で返す。
-    /// iniがdelayの実行は`arm_rollback`が1バイトも書かないので、ウィンドウでrollbackを選んでもrollbackのフックは増えない。
+    /// 利用者の選択`pick`（`None`なら選んでいない）をiniより優先してHELLOで名乗る同期方式を決める。
+    /// rollbackを選んでも名乗るのは次の条件が全部そろったときだけ。そろわなければdelay方式を名乗り、理由を`ModeChoice::unmet`に入れる。
+    /// - `ANNOUNCE_ROLLBACK`がtrue
+    /// - rollbackのフックを全部書けた（`wired`）。対戦ならiniがdelay方式でも起動時に書く（`install_wish`）
     pub fn mode_choice(&self, wired: bool, pick: Option<Pick>) -> ModeChoice {
         let delay = ModeWish {
             mode: Mode::Delay,
@@ -1256,8 +1172,6 @@ impl NetSettings {
             Some(Pick::Rollback(d)) => {
                 let unmet = if !ANNOUNCE_ROLLBACK {
                     Some(Unmet::FlagOff)
-                } else if self.mode == Mode::Delay {
-                    Some(Unmet::IniDelay)
                 } else if !wired {
                     Some(Unmet::NotWired)
                 } else {
@@ -1287,10 +1201,9 @@ impl NetSettings {
         }
     }
 
-    /// 接続のセッションの設定（`peer`の形。`secret`はiniの値か開くときにOSの乱数で生成した値）。
-    /// 候補は読むときにガードを通してあるので、ここで並べられないことは無い（あれば候補を空にして何も送らず何も受けない）。
-    /// sessionも`peer`の形では読むときに必ずSomeにしてある。
-    /// `key_seed`は使い捨ての鍵のシード（呼び手がOSの乱数で生成する。`net_udp::draw_key_seed`）。
+    /// 相手のアドレスを`peer`に書いた実行の接続の設定。
+    /// `secret`: iniの値か、開くときにOSの乱数で作った値 / `key_seed`: 使い捨ての鍵のシード。呼び手がOSの乱数で作る（`net_udp::draw_key_seed`）
+    /// 候補とsessionはiniを読むときに検証してある。それでも候補を並べられなければ空にする。空なら何も送らず何も受けない。
     pub fn link_config(
         &self,
         role_nonce: u64,
@@ -1305,8 +1218,8 @@ impl NetSettings {
         }
     }
 
-    /// 自分の候補の列（自分のソケット`local`・STUNで見えたアドレス`mapped`・IPv6のソケット`v6`。ソケットと同じなら重ねない）。
-    /// 始める側のコードと返す側のコードの両方に載せる。`v6`は世界に通じるアドレス（`candidate::own_ipv6_candidate`）のときだけ載せる。
+    /// 自分の接続コード（始める側と返す側の両方）に載せる候補を並べる。同じアドレスは1つにする。
+    /// `local`: 自分のソケット / `mapped`: STUNで見えたアドレス / `v6`: IPv6のソケット。世界に通じるアドレス（`candidate::own_ipv6_candidate`）のときだけ載せる
     pub fn own_candidates(
         local: SocketAddr,
         mapped: Option<SocketAddr>,
@@ -1315,7 +1228,7 @@ impl NetSettings {
         Self::own_candidates_upnp(local, mapped, v6, None)
     }
 
-    /// `own_candidates`にUPnPで割り当てた外側のポート`upnp_port`の候補を足したもの（STUNで見えた外側のアドレス ＋ そのポート）。
+    /// `own_candidates`に、UPnPで割り当てた外側のポート`upnp_port`の候補を足したもの。
     pub fn own_candidates_upnp(
         local: SocketAddr,
         mapped: Option<SocketAddr>,
@@ -1338,10 +1251,10 @@ impl NetSettings {
         Ok(own)
     }
 
-    /// STUNで見えたIPv4のアドレスに自分のソケットのポートを足した候補。
-    /// ルーターが外側のポートを付け替えると、開けたポートは`mapped`のポートと違う。
-    /// この候補のアドレスとポートは開けたポートを指すので、相手のHELLOがそこへ届けば、自分が学んだ候補（HELLOの本当の送信元）へ返答する。
-    /// アドレスがIPv6のときとポートが同じときは足さない。外側のアドレスと同じ優先で並ぶので`mapped`の直後になる。
+    /// STUNで見えたアドレスに、自分のソケットのポートを付けた候補を足す。IPv4でポートが違うときだけ。
+    /// ルーターが外側のポートを付け替えると利用者がルーターで開けたポートと`mapped`のポートが違ってしまう。この候補は開けたポートを指す。
+    /// 相手のHELLOがそこへ届けばHELLOの送信元を候補として覚えてそこへ返答する。
+    /// 優先は外側のアドレスと同じなので`mapped`の直後に並ぶ。
     fn push_local_port_on_mapped(
         own: &mut Candidates,
         local: SocketAddr,
@@ -1362,9 +1275,9 @@ impl NetSettings {
         Ok(())
     }
 
-    /// STUNで見えたIPv4の外側のアドレスにUPnPで割り当てた外側のポートを足した候補。
-    /// 相手のHELLOがそこへ届けば、割り当てたポートを通ってソケットに着く。
-    /// STUNの答えが無い（外側のアドレスが分からない）ときと、同じ候補が既にあるときは足さない。
+    /// STUNで見えたアドレスに、UPnPで割り当てた外側のポートを付けた候補を足す。IPv4だけ。
+    /// 相手のHELLOがそこへ届けば割り当てたポートを通ってソケットに着く。
+    /// STUNの返答がなければ外側のアドレスが分からないので足さない。
     fn push_upnp_port_on_mapped(
         own: &mut Candidates,
         mapped: Option<SocketAddr>,
@@ -1394,9 +1307,9 @@ impl NetSettings {
         Ok(())
     }
 
-    /// 自分のコードに載せる候補（iniの`candidates`）。`All`は`own_candidates`。
-    /// `Mapped`はSTUNで見えたアドレス（`mapped`）だけを載せる。ソケット`local`は載せない（IPv6のソケット`v6`は世界に通じるアドレスなので載せる）。
-    /// 載せる候補が空になるとき（`mapped`も`v6`も無い）はErrを返す。呼び手はネットワークを開かず、理由を本ログとウィンドウへ出す。
+    /// 自分の接続コードに載せる候補をiniの`candidates`に合わせて並べる。
+    /// `Mapped`では自分のソケット`local`を載せない。IPv6のソケット`v6`は世界に通じるアドレスなので載せる。
+    /// 1つも載せられなければErr。呼び手はネットワークを開かず、理由を本ログとウィンドウに出す。
     pub fn candidates_for(
         &self,
         local: SocketAddr,
@@ -1417,7 +1330,7 @@ impl NetSettings {
         Self::candidates_with(self.candidates, local, mapped, v6, upnp_port)
     }
 
-    /// `candidates_for_upnp`の本体（設定を持たずに作り直す呼び手のために`candidates`の値を引数で受ける）。
+    /// `candidates_for_upnp`の本体。`NetSettings`を持たずに候補を作り直す呼び手のために`candidates`の値を引数で受ける。
     pub fn candidates_with(
         mode: OwnCandidates,
         local: SocketAddr,
@@ -1450,7 +1363,7 @@ impl NetSettings {
         }
     }
 
-    /// 自分の始める側の接続コード。候補は`candidates_for`。有効期限は今から`code::DEFAULT_TTL_SECS`。
+    /// 始める側の接続コードを作る。有効期限は今から`code::DEFAULT_TTL_SECS`。
     pub fn initiator_code(
         &self,
         secret: Secret,
@@ -1472,7 +1385,7 @@ impl NetSettings {
         .map_err(|e| format!("接続コードを書けません: {e:?}"))
     }
 
-    /// ログ用の接続コードの置き場（ユーザー名を含みうる絶対パスは書かない。最後の1要素だけ）。
+    /// ログに出す`code_dir`。絶対パスはWindowsのユーザー名を含みうるので最後の1要素だけにする。
     fn code_dir_leaf(&self) -> &str {
         crate::log_mode::leaf(self.code_dir.as_deref().unwrap_or("code"))
     }
@@ -1585,7 +1498,7 @@ impl NetSettings {
             )
     }
 
-    /// ログの「ルームサーバー」のフィールド（接続先とルーム名の初期値の出どころ。**ルーム名そのものは書かない**）。
+    /// ログの「ルームサーバー」の部分。ルーム名は書かず、初期値がiniにあるかどうかだけを書く。
     fn room_text(&self) -> String {
         match &self.room_server {
             None => " / ルームサーバー 使わない".to_string(),
@@ -1610,8 +1523,8 @@ impl NetSettings {
 
     fn mode_text(&self) -> String {
         let base = self.mode_text_ini();
-        // 接続コードのウィンドウで形を選べる実行（offer / answer。観戦は選べない）でもこの行はiniの形のまま出す。
-        // ウィンドウで形を選んだ場合は、後に出る接続コードの行と、接続した後の「対戦の形が決まった」の行が実際の形を示す。
+        // 利用者が同期方式を選べる実行でもここに出すのはiniの値。
+        // 実際の値は後に出る接続コードの行と、接続した後の「対戦の形が決まった」の行に出る。
         match self.code_side {
             Some(CodeSide::Offer | CodeSide::Answer) => {
                 format!("{base}（接続コードのウィンドウで選べば、後の接続コードの行が勝つ）")
@@ -1621,19 +1534,6 @@ impl NetSettings {
             }
             _ => base,
         }
-    }
-
-    /// 読み捨てた古いキーごとの本ログの1行。
-    pub fn old_key_notes(&self) -> Vec<String> {
-        self.old_keys
-            .iter()
-            .map(|k| {
-                format!(
-                    "古いキー {k} は読みません。{} を使います。",
-                    mode_pick::DELAY_KEY
-                )
-            })
-            .collect()
     }
 
     fn latency_text(&self) -> String {
@@ -1649,7 +1549,7 @@ impl NetSettings {
         match (self.mode, named) {
             (Mode::Delay, _) => "delay 方式".to_string(),
             (Mode::Rollback, Mode::Rollback) => format!(
-                "rollback（D {}{}・R {}。相手も望めば rollback）",
+                "rollback（D {}{}・R {}。相手も使えれば rollback）",
                 self.rollback_delay,
                 if self.rollback_delay_auto {
                     "・auto"
@@ -1672,6 +1572,29 @@ mod tests {
 
     const OK: &str =
         "[netplay]\nenable = 1\nbind = 127.0.0.1:0\npeer = 127.0.0.1:7002\nsession = 0x48475254\n";
+
+    /// 経路から取得したアドレスで`resolve_by`を呼ぶ。
+    fn resolve(
+        b: Bind,
+        scope: Scope,
+        route: impl FnOnce() -> Result<IpAddr, String>,
+    ) -> Result<(SocketAddr, String), String> {
+        b.resolve_by(scope, || route().map(|ip| (ip, AddrSource::Route)))
+    }
+
+    #[test]
+    fn a_refused_choice_names_every_allowed_value() {
+        let two = [("on", 1), ("off", 0)];
+        assert_eq!(choice("off", "k", &two), Ok(0));
+        assert_eq!(
+            choice("Off", "k", &two),
+            Err("k の値 \"Off\" は on か off にしてください".to_string())
+        );
+        assert_eq!(
+            choice("", "k", &[("a", 1), ("b", 2), ("c", 3)]),
+            Err("k の値 \"\" は a / b / c のどれかにしてください".to_string())
+        );
+    }
 
     #[test]
     fn locate_prefers_the_env_and_refuses_bad_values() {
@@ -1770,7 +1693,7 @@ mod tests {
             (Mode::Rollback, 1, 8),
             "既定"
         );
-        // フラグ`ANNOUNCE_ROLLBACK`をfalseに戻すと下の3行で落ちる。
+        // `ANNOUNCE_ROLLBACK`をfalseにすると下の3つが失敗する。
         const {
             assert!(
                 ANNOUNCE_ROLLBACK,
@@ -1790,7 +1713,7 @@ mod tests {
         );
         assert!(
             s.text()
-                .contains("rollback（D 1・auto・R 8。相手も望めば rollback）"),
+                .contains("rollback（D 1・auto・R 8。相手も使えれば rollback）"),
             "{}",
             s.text()
         );
@@ -1857,8 +1780,7 @@ mod tests {
             "delay = 0x2\n",
             "delay = auto\n",
             "mode = delay\ndelay = 7\n",
-            "mode = rollback\nrollback_delay = 5\n",
-            "mode = rollback\nrollback_delay = 5\ndelay = 2\n",
+            "mode = rollback\ndelay = 2\n",
             "mode = Rollback\n",
             "mode = 1\n",
             "delay = 10\n",
@@ -1871,7 +1793,7 @@ mod tests {
                 .map(|s| (s.mode, s.delay));
             match (dll, window) {
                 (Ok(Some(a)), Ok(b)) => assert_eq!(a, b, "{extra:?}"),
-                // ウィンドウは読めない行で断る。dllはその行だけ捨てて続ける。
+                // ウィンドウは読めない行があると断る。DLLはその行だけを捨てて続ける。
                 (Ok(Some(_)), Err(_)) => {
                     let s = from_text(&text).unwrap().unwrap();
                     assert!(!s.ini_notes.is_empty(), "{extra:?}");
@@ -1882,7 +1804,7 @@ mod tests {
     }
 
     #[test]
-    fn a_window_pick_beats_the_ini_but_rollback_is_named_only_when_it_can_be() {
+    fn a_window_pick_beats_the_ini_and_rollback_is_named_only_when_wired() {
         let ini = |extra: &str| from_text(&format!("{OK}{extra}")).unwrap().unwrap();
         let rb5 = ini("mode = rollback\ndelay = 5\n");
         let dl3 = ini("mode = delay\ndelay = 3\n");
@@ -1911,12 +1833,12 @@ mod tests {
         );
         assert_eq!(
             named(dl3.mode_choice(false, Some(Pick::Rollback(1)))),
-            (Mode::Delay, 3, ModeFrom::Window, Some(Unmet::IniDelay))
+            (Mode::Delay, 3, ModeFrom::Window, Some(Unmet::NotWired))
         );
         assert_eq!(
             named(dl3.mode_choice(true, Some(Pick::Rollback(1)))),
-            (Mode::Delay, 3, ModeFrom::Window, Some(Unmet::IniDelay)),
-            "入口があっても ini が delay なら名乗らない"
+            (Mode::Rollback, 1, ModeFrom::Window, None),
+            "ini が delay でも選んだ rollback を名乗る"
         );
         assert_eq!(
             named(rb5.mode_choice(false, Some(Pick::Rollback(1)))),
@@ -1927,16 +1849,15 @@ mod tests {
             (Mode::Delay, 3, ModeFrom::Window, None)
         );
         let said = |c: ModeChoice| c.show_text(higanr_core::lang::Lang::Ja);
-        assert!(
-            said(dl3.mode_choice(false, Some(Pick::Rollback(1))))
-                .is_some_and(|t| t.contains("HiganRTool.ini"))
-        );
-        assert!(
-            said(rb5.mode_choice(false, Some(Pick::Rollback(1))))
-                .is_some_and(|t| t.contains("準備ができなかった"))
-        );
+        for s in [&dl3, &rb5] {
+            assert!(
+                said(s.mode_choice(false, Some(Pick::Rollback(1))))
+                    .is_some_and(|t| t.contains("準備ができなかった"))
+            );
+        }
         for c in [
             rb5.mode_choice(true, Some(Pick::Rollback(0))),
+            dl3.mode_choice(true, Some(Pick::Rollback(0))),
             rb5.mode_choice(true, Some(Pick::Delay)),
             rb5.mode_choice(true, None),
             dl3.mode_choice(false, Some(Pick::Delay)),
@@ -1948,9 +1869,9 @@ mod tests {
         assert!(t.contains("窓で選んだ形で名乗る: rollback（D 0）"), "{t}");
         let t = rb5.mode_choice(true, None).log_text();
         assert!(t.contains("ini の形で名乗る: rollback（D 5）"), "{t}");
-        let t = dl3.mode_choice(true, Some(Pick::Rollback(2))).log_text();
+        let t = dl3.mode_choice(false, Some(Pick::Rollback(2))).log_text();
         assert!(
-            t.contains("delay 方式") && t.contains("D 2 は使えない") && t.contains("mode = delay"),
+            t.contains("delay 方式") && t.contains("D 2 は使えない") && t.contains("書けていない"),
             "{t}"
         );
     }
@@ -2104,68 +2025,23 @@ mod tests {
             assert_eq!(delays(&s), (1, true, 2, true), "{bad:?}");
             assert_eq!(note_keys(&s), vec!["delay"], "{bad:?}");
         }
-        assert!(read("").old_keys.is_empty());
-        assert!(read("").old_key_notes().is_empty());
     }
 
     #[test]
-    fn the_old_delay_keys_are_read_past_without_refusing_the_section() {
+    fn an_unknown_delay_key_is_noted_and_does_not_change_the_delay() {
         let read = |extra: &str| from_text(&format!("{OK}{extra}")).unwrap().unwrap();
-        // 前に配布したiniの形（`latency = 2`）と古いキーの2つ。値は読まない（範囲の外や文字列でも断らない）。
-        for (extra, want) in [
-            ("latency = 2\n", vec!["latency"]),
-            ("rollback_delay = 5\n", vec!["rollback_delay"]),
-            ("LATENCY = 7\n", vec!["latency"]),
-            ("latency = 99\n", vec!["latency"]),
-            ("rollback_delay = x\n", vec!["rollback_delay"]),
-            (
-                "rollback_delay = 5\nlatency = 6\n",
-                vec!["rollback_delay", "latency"],
-            ),
-        ] {
-            let s = read(extra);
-            assert_eq!(
-                delays(&s),
-                (1, true, 2, true),
-                "{extra:?}: 古いキーを読んだ"
-            );
-            assert_eq!(s.old_keys, want, "{extra:?}");
-            let notes = s.old_key_notes();
-            assert_eq!(notes.len(), want.len(), "{extra:?}");
-            for (n, k) in notes.iter().zip(&want) {
-                assert_eq!(n, &format!("古いキー {k} は読みません。delay を使います。"));
-            }
-        }
-        // 古いキーと新しいキーが両方あれば新しいキーだけ。
-        for (extra, n) in [
-            ("latency = 6\nrollback_delay = 5\ndelay = 3\n", 3),
-            ("delay = 0\nlatency = 6\n", 0),
-        ] {
-            let s = read(extra);
-            assert_eq!(delays(&s), (n, false, n, false), "{extra:?}");
-            assert!(!s.old_keys.is_empty(), "{extra:?}");
-        }
-        let s = read("latency = 6\nrollback_delay = 5\ndelay = auto\n");
-        assert_eq!(delays(&s), (1, true, 2, true));
-        // 古いキーを読み捨てても新しいキーの誤りは注になる。
-        let s = read("latency = 2\ndelay = 9\n");
-        assert_eq!(
-            (note_keys(&s), &s.old_keys),
-            (vec!["delay"], &vec!["latency"])
-        );
-        // 同じ形の綴り違いは知らないキーとして注にする（古いキーの読み捨ては2つの名前だけ）。
-        for (typo, key) in [
-            ("latancy = 2\n", "latancy"),
-            ("rollback_dalay = 1\n", "rollback_dalay"),
+        for (extra, key) in [
+            ("latency = 2\n", "latency"),
+            ("rollback_delay = 5\n", "rollback_delay"),
             ("delays = 1\n", "delays"),
         ] {
-            let s = read(typo);
-            assert_eq!(
-                (note_keys(&s), s.old_keys.len()),
-                (vec![key], 0),
-                "{typo:?}"
-            );
+            let s = read(extra);
+            assert_eq!(delays(&s), (1, true, 2, true), "{extra:?}");
+            assert_eq!(note_keys(&s), vec![key], "{extra:?}");
         }
+        let s = read("latency = 6\ndelay = 3\n");
+        assert_eq!(delays(&s), (3, false, 3, false));
+        assert_eq!(note_keys(&s), vec!["latency"]);
     }
 
     #[test]
@@ -2200,7 +2076,7 @@ mod tests {
             assert_eq!(s.lan_host, None, "{bad}");
             assert_eq!(note_keys(&s), vec!["lan_host"], "{bad}");
         }
-        // LANの外のアドレス（VPNの26/8など）はVPNが接続する前の起動でも注にしない。使うかは入力のフィールドがVPNのネットワークと突き合わせて決める。
+        // LANの外のアドレスでも注を残さない。VPN（26/8など）に接続する前に起動することがあるため。
         for outside in ["26.12.34.56:19000", "25.1.2.3", "8.8.8.8"] {
             let s = from_text(&format!("{OK}lan_host = {outside}\n"))
                 .unwrap()
@@ -2474,7 +2350,7 @@ mod tests {
             "{}",
             s.text()
         );
-        // 同じ本文で範囲を書かない・loopbackと書くと私設のアドレスを断る（lanの行が効いている証拠）。
+        // 同じ本文で`scope`を書かないかloopbackにするとLANのアドレスを断る。`scope = lan`が効いていることを示す。
         for text in [
             lan.replace("scope = lan\n", ""),
             lan.replace("scope = lan", "scope = loopback"),
@@ -2571,7 +2447,7 @@ mod tests {
     fn bind_auto_resolves_by_scope_and_refuses_outside_it() {
         let ip = |s: &str| -> Result<IpAddr, String> { Ok(s.parse().unwrap()) };
         let never = || -> Result<IpAddr, String> { panic!("経路を引いた") };
-        let (a, note) = Bind::Auto(47001).resolve(Scope::Loopback, never).unwrap();
+        let (a, note) = resolve(Bind::Auto(47001), Scope::Loopback, never).unwrap();
         assert_eq!(a, "127.0.0.1:47001".parse().unwrap());
         assert!(
             note.contains("auto:47001") && note.contains("127.0.0.1:47001"),
@@ -2579,7 +2455,7 @@ mod tests {
         );
         let fixed: SocketAddr = "192.168.1.9:47003".parse().unwrap();
         assert_eq!(
-            Bind::Fixed(fixed).resolve(Scope::Lan, never),
+            resolve(Bind::Fixed(fixed), Scope::Lan, never),
             Ok((fixed, String::new()))
         );
         for (scope, route, ok) in [
@@ -2588,7 +2464,7 @@ mod tests {
             (Scope::Lan, "172.16.0.8", true),
             (Scope::Lan, "169.254.1.2", true),
             (Scope::Lan, "203.0.113.5", false),
-            // CGNAT（100.64/10）がPCのアドレスの回線: lanとは見なさずinternetでは通す（`guard.rs`のreach）。
+            // CGNAT（100.64/10）のアドレスを直に持つPC。lanには入れず、internetでは通す。
             (Scope::Lan, "100.64.0.1", false),
             (Scope::Lan, "172.32.0.8", false),
             (Scope::Lan, "127.0.0.1", false),
@@ -2602,7 +2478,7 @@ mod tests {
             (Scope::Internet, "0.0.0.0", false),
             (Scope::Internet, "2001:db8::5", false),
         ] {
-            let r = Bind::Auto(47001).resolve(scope, || ip(route));
+            let r = resolve(Bind::Auto(47001), scope, || ip(route));
             match (ok, r) {
                 (true, Ok((a, note))) => {
                     assert_eq!(
@@ -2623,16 +2499,15 @@ mod tests {
                 (ok, r) => panic!("{scope:?} {route}: 期待 {ok} 実際 {r:?}"),
             }
         }
-        let e = Bind::Auto(47001)
-            .resolve(Scope::Lan, || ip("203.0.113.5"))
-            .unwrap_err();
+        let e = resolve(Bind::Auto(47001), Scope::Lan, || ip("203.0.113.5")).unwrap_err();
         assert!(
             e.contains("scope = lan") && e.contains("scope = internet"),
             "{e}"
         );
-        let e = Bind::Auto(47001)
-            .resolve(Scope::Lan, || Err("ネットワークに届かない".to_string()))
-            .unwrap_err();
+        let e = resolve(Bind::Auto(47001), Scope::Lan, || {
+            Err("ネットワークに届かない".to_string())
+        })
+        .unwrap_err();
         assert!(
             e.contains("ネットワークに届かない") && e.contains("手で書いてください"),
             "{e}"
@@ -2785,7 +2660,7 @@ mod tests {
     }
 
     /// UPnPで割り当てた外側のポートは「STUNで見えた外側のアドレス ＋ そのポート」として載る。
-    /// 載らない場合: 割り当てが無い・外側のアドレスが分からない・外側のアドレスがIPv6・同じ候補が既にある。
+    /// 載らない場合: 割り当てがない・外側のアドレスが分からない・外側のアドレスがIPv6・同じ候補が既にある。
     #[test]
     fn the_upnp_port_joins_the_candidates_on_the_mapped_address_only() {
         let local: SocketAddr = "192.168.0.5:47101".parse().unwrap();
@@ -2793,7 +2668,7 @@ mod tests {
         let addrs = |c: Candidates| c.as_slice().iter().map(|c| c.addr).collect::<Vec<_>>();
         let sa = |s: &str| -> SocketAddr { s.parse().unwrap() };
         let all = from_text(OK).unwrap().unwrap();
-        // 割り当てが無ければ今までの候補のまま。
+        // 割り当てがなければ`candidates_for`と同じ。
         let base = addrs(all.candidates_for(local, Some(seen), None).unwrap());
         assert_eq!(
             addrs(
@@ -2822,7 +2697,7 @@ mod tests {
                 .unwrap(),
         );
         assert_eq!(same_as_seen, base, "重なった");
-        // 外側のアドレスが分からない・IPv6なら載せない（アドレスが無いのでポートだけの候補は作れない）。
+        // 外側のアドレスが分からない・IPv6なら載せない（アドレスがないのでポートだけの候補は作れない）。
         assert_eq!(
             addrs(
                 all.candidates_for_upnp(local, None, None, Some(52_000))
@@ -3048,71 +2923,6 @@ mod tests {
         }
     }
 
-    #[cfg(dev_assets)]
-    #[test]
-    fn the_m2_sample_ini_reads_as_documented() {
-        let text = include_str!("../../../scripts/m2_netplay.ini");
-        let s = from_text(text)
-            .unwrap()
-            .expect("見本でネットワークが開かない");
-        assert_eq!(s.bind, Bind::Fixed("127.0.0.1:47001".parse().unwrap()));
-        assert_eq!(s.peer, Some("127.0.0.1:47002".parse().unwrap()));
-        assert_eq!(s.session_id, Some(peer_sim::cli::DEFAULT_SESSION));
-        assert_eq!(s.secret, Some(peer_sim::cli::DEFAULT_SECRET));
-        assert!(s.extra_peers.is_empty() && s.stun.is_none());
-        assert!(s.role_nonce.is_some_and(|n| n > 1));
-        assert_eq!(
-            (s.latency, s.host_seat, s.check),
-            (2, Seat::P1, CheckSource::InputDigest)
-        );
-    }
-
-    #[cfg(dev_assets)]
-    #[test]
-    fn the_m6_3_watch_ini_is_a_spectator_that_keeps_measuring() {
-        let s = from_text(include_str!("../../../scripts/m6_3_watch.ini"))
-            .unwrap()
-            .expect("見本でネットワークが開かない");
-        assert_eq!(s.code_side, Some(CodeSide::Spectate));
-        assert_eq!(s.after_script, AfterScript::Keep);
-        assert_eq!(s.code_dir.as_deref(), Some("spec_watch"));
-        let taken: [SocketAddr; 3] = [
-            "127.0.0.1:47101".parse().unwrap(),
-            "127.0.0.1:47102".parse().unwrap(),
-            "127.0.0.1:47111".parse().unwrap(),
-        ];
-        assert!(matches!(s.bind, Bind::Fixed(a) if !taken.contains(&a)));
-        assert!(s.peer.is_none() && s.scope == Scope::Loopback);
-    }
-
-    #[cfg(dev_assets)]
-    #[test]
-    fn the_two_game_inis_mirror_each_other() {
-        let h = from_text(include_str!("../../../scripts/two_host.ini"))
-            .unwrap()
-            .expect("ホストの見本でネットワークが開かない");
-        let g = from_text(include_str!("../../../scripts/two_guest.ini"))
-            .unwrap()
-            .expect("ゲストの見本でネットワークが開かない");
-        assert_eq!(h.bind, Bind::Fixed("127.0.0.1:47001".parse().unwrap()));
-        assert_eq!(h.peer, Some("127.0.0.1:47002".parse().unwrap()));
-        assert_eq!((g.bind.fixed(), g.peer), (h.peer, h.bind.fixed()));
-        assert!(h.extra_peers.is_empty() && g.extra_peers.is_empty());
-        assert!(h.secret.is_some());
-        assert_eq!(
-            (h.session_id, h.secret, h.latency, h.host_seat, h.check),
-            (g.session_id, g.secret, g.latency, g.host_seat, g.check)
-        );
-        assert_eq!(h.host_seat, Seat::P1);
-        let (hn, gn) = (h.role_nonce.unwrap(), g.role_nonce.unwrap());
-        assert!(
-            hn > gn,
-            "ホストの nonce {hn} がゲストの {gn} より大きくない"
-        );
-        assert!(h.lat_plan.is_empty() && g.lat_plan.is_empty());
-        assert!(h.stun.is_none() && g.stun.is_none());
-    }
-
     #[test]
     fn code_side_reads_offer_and_answer() {
         let base = "[netplay]\nenable = 1\nbind = 127.0.0.1:0\n";
@@ -3173,36 +2983,6 @@ mod tests {
         ] {
             assert!(from_text(&bad).is_err(), "通した: {bad}");
         }
-    }
-
-    #[cfg(dev_assets)]
-    #[test]
-    fn the_code_inis_pair_up() {
-        let o = from_text(include_str!("../../../scripts/code_offer.ini"))
-            .unwrap()
-            .expect("始める側の見本でネットワークが開かない");
-        let a = from_text(include_str!("../../../scripts/code_answer.ini"))
-            .unwrap()
-            .expect("返す側の見本でネットワークが開かない");
-        assert_eq!(
-            (o.code_side, a.code_side),
-            (Some(CodeSide::Offer), Some(CodeSide::Answer))
-        );
-        assert_ne!(o.code_dir, a.code_dir, "置き場が同じ");
-        assert!(o.code_dir.is_some() && a.code_dir.is_some());
-        for s in [&o, &a] {
-            assert!(s.peer.is_none() && s.session_id.is_none() && s.secret.is_none());
-            assert_eq!(
-                s.bind.fixed().map(|a| a.port()),
-                Some(0),
-                "受信ソケットのポートを決め打ちしている"
-            );
-        }
-        assert!(o.role_nonce.unwrap() > a.role_nonce.unwrap());
-        assert_eq!(
-            (o.latency, o.host_seat, o.check, o.after_script),
-            (a.latency, a.host_seat, a.check, a.after_script)
-        );
     }
 
     #[test]
@@ -3278,43 +3058,6 @@ mod tests {
         );
     }
 
-    #[cfg(dev_assets)]
-    #[test]
-    fn the_hairpin_inis_pair_up() {
-        let o = from_text(include_str!("../../../scripts/hairpin_offer.ini"))
-            .unwrap()
-            .expect("始める側の見本でネットワークが開かない");
-        let a = from_text(include_str!("../../../scripts/hairpin_answer.ini"))
-            .unwrap()
-            .expect("返す側の見本でネットワークが開かない");
-        assert_eq!(
-            (o.code_side, a.code_side),
-            (Some(CodeSide::Offer), Some(CodeSide::Answer))
-        );
-        for s in [&o, &a] {
-            assert_eq!(s.candidates, OwnCandidates::Mapped);
-            assert!(!s.upnp, "実機の検証で使う人のルーターを書き換えない");
-            assert_eq!(s.scope, Scope::Internet);
-            assert!(matches!(s.stun, Some(StunTarget::Name { port: 3478, .. })));
-            assert!(s.peer.is_none() && s.session_id.is_none() && s.secret.is_none());
-        }
-        assert_eq!(o.stun, a.stun);
-        assert_eq!((o.bind, a.bind), (Bind::Auto(47101), Bind::Auto(47102)));
-        assert_ne!(o.code_dir, a.code_dir, "置き場が同じ");
-        for d in [&o.code_dir, &a.code_dir] {
-            let d = d.as_deref().unwrap();
-            assert!(
-                d != "code_a" && d != "code_b",
-                "loopback の見本と置き場が同じ: {d}"
-            );
-        }
-        assert!(o.role_nonce.unwrap() > a.role_nonce.unwrap());
-        assert_eq!(
-            (o.latency, o.host_seat, o.check, o.after_script),
-            (a.latency, a.host_seat, a.check, a.after_script)
-        );
-    }
-
     #[test]
     fn the_shipped_ini_has_no_candidates_line() {
         let dist = include_str!("../../../scripts/dist/HiganRTool.ini");
@@ -3322,192 +3065,6 @@ mod tests {
             !dist.contains("candidates"),
             "配る ini に candidates がある"
         );
-    }
-
-    #[cfg(dev_assets)]
-    #[test]
-    fn the_lan_inis_pair_up() {
-        let o = from_text(include_str!("../../../scripts/lan_offer.ini"))
-            .unwrap()
-            .expect("始める側の見本でネットワークが開かない");
-        let a = from_text(include_str!("../../../scripts/lan_answer.ini"))
-            .unwrap()
-            .expect("返す側の見本でネットワークが開かない");
-        assert_eq!(
-            (o.code_side, a.code_side),
-            (Some(CodeSide::Offer), Some(CodeSide::Answer))
-        );
-        for s in [&o, &a] {
-            assert_eq!(s.candidates, OwnCandidates::All);
-            assert_eq!(s.scope, Scope::Lan);
-            assert_eq!(s.stun, None, "STUN を書かない（回 1 の 10049）");
-            assert!(s.peer.is_none() && s.session_id.is_none() && s.secret.is_none());
-        }
-        assert_eq!((o.bind, a.bind), (Bind::Auto(47001), Bind::Auto(47002)));
-        assert_ne!(o.code_dir, a.code_dir, "置き場が同じ");
-        for d in [&o.code_dir, &a.code_dir] {
-            let d = d.as_deref().unwrap();
-            assert!(
-                !["code_a", "code_b", "code_hairpin_a", "code_hairpin_b"].contains(&d),
-                "ほかの回の見本と置き場が同じ: {d}"
-            );
-        }
-        assert!(o.role_nonce.unwrap() > a.role_nonce.unwrap());
-        assert_eq!(
-            (o.latency, o.host_seat, o.check, o.after_script),
-            (a.latency, a.host_seat, a.check, a.after_script)
-        );
-        // 両方で自動保存を有効にする（片方だけ有効だと比べる相手が欠ける）。
-        for text in [
-            include_str!("../../../scripts/lan_offer.ini"),
-            include_str!("../../../scripts/lan_answer.ini"),
-        ] {
-            let r = higanr_core::autosave::settings_from_ini(&ini::parse(text).unwrap())
-                .unwrap()
-                .expect("LAN の見本で自動保存が入らない");
-            assert_eq!(r.split, higanr_core::vault::Split::Peer);
-        }
-    }
-
-    #[cfg(dev_assets)]
-    #[test]
-    fn the_m8_4_choose_inis_pair_up() {
-        let read = |t: &str| from_text(t).unwrap().expect("ネットワークが開かない");
-        let (ta, tb) = (
-            include_str!("../../../scripts/m8_4_choose_a.ini"),
-            include_str!("../../../scripts/m8_4_choose_b.ini"),
-        );
-        let (a, b) = (read(ta), read(tb));
-        assert_eq!(
-            (a.code_side, b.code_side),
-            (Some(CodeSide::Offer), Some(CodeSide::Answer))
-        );
-        for s in [&a, &b] {
-            assert_eq!(
-                (s.mode, s.rollback_delay, s.rollback_ahead),
-                (Mode::Rollback, 1, 8)
-            );
-            assert_eq!(s.scope, Scope::Lan);
-        }
-        assert!(a.role_nonce.unwrap() > b.role_nonce.unwrap());
-        assert_eq!((a.bind, b.bind), (Bind::Auto(47001), Bind::Auto(47002)));
-        assert_ne!(a.code_dir, b.code_dir);
-        assert_ne!(a.name, b.name);
-        assert_eq!(
-            (a.latency, a.host_seat, a.check),
-            (b.latency, b.host_seat, b.check)
-        );
-        for t in [ta, tb] {
-            let ini = ini::parse(t).unwrap();
-            assert!(
-                !ini.has_section("replay"),
-                "rollback の回に自動保存を入れた"
-            );
-        }
-    }
-
-    #[cfg(dev_assets)]
-    #[test]
-    fn the_shape_inis_pair_up() {
-        let (a_text, b_text) = (
-            include_str!("../../../scripts/shape_a.ini"),
-            include_str!("../../../scripts/shape_b.ini"),
-        );
-        let a = from_text(a_text)
-            .unwrap()
-            .expect("A の見本でネットワークが開かない");
-        let b = from_text(b_text)
-            .unwrap()
-            .expect("B の見本でネットワークが開かない");
-        let (a_bind, b_bind) = (a.bind.fixed().unwrap(), b.bind.fixed().unwrap());
-        let (a_peer, b_peer) = (a.peer.unwrap(), b.peer.unwrap());
-        assert_eq!(
-            (a_bind, b_bind),
-            (
-                "127.0.0.1:47001".parse().unwrap(),
-                "127.0.0.1:47002".parse().unwrap()
-            )
-        );
-        let all = [a_bind, b_bind, a_peer, b_peer];
-        for (i, x) in all.iter().enumerate() {
-            assert!(!all[..i].contains(x), "アドレス {x} が重なる: {all:?}");
-        }
-        for s in [&a, &b] {
-            assert_eq!(s.scope, Scope::Loopback);
-            assert!(s.extra_peers.is_empty() && s.stun.is_none() && s.code_side.is_none());
-            assert!(s.lat_plan.is_empty());
-        }
-        assert_eq!(
-            (
-                a.session_id,
-                a.secret,
-                a.latency,
-                a.host_seat,
-                a.check,
-                a.after_script
-            ),
-            (
-                b.session_id,
-                b.secret,
-                b.latency,
-                b.host_seat,
-                b.check,
-                b.after_script
-            )
-        );
-        assert!(a.secret.is_some() && a.session_id.is_some());
-        assert_eq!(a.host_seat, Seat::P1);
-        let (an, bn) = (a.role_nonce.unwrap(), b.role_nonce.unwrap());
-        assert!(an > bn, "A の nonce {an} が B の {bn} より大きくない");
-        for text in [a_text, b_text] {
-            let r = higanr_core::autosave::settings_from_ini(&ini::parse(text).unwrap())
-                .unwrap()
-                .expect("中継越しの見本で自動保存が入らない");
-            assert_eq!(r.split, higanr_core::vault::Split::Peer);
-        }
-        let relay = format!("--a {a_bind} --b {b_bind} --via-a {a_peer} --via-b {b_peer}");
-        // 実行の定義がホストのAにshape_a.ini・ゲストのBにshape_b.iniを指す（`runs_consistency`は2台の実行のiniの取り違えを見ない）。
-        for (run, ini_line) in [
-            (
-                include_str!("../../../scripts/runs/shape_1_a.run"),
-                "ini = scripts/shape_a.ini",
-            ),
-            (
-                include_str!("../../../scripts/runs/shape_1_b.run"),
-                "ini = scripts/shape_b.ini",
-            ),
-        ] {
-            assert!(
-                run.lines().any(|l| l.trim() == ini_line),
-                "回の定義に {ini_line} が無い"
-            );
-        }
-        for (name, text) in [
-            ("shape_a.ini", a_text),
-            (
-                "shape_1_a.run",
-                include_str!("../../../scripts/runs/shape_1_a.run"),
-            ),
-        ] {
-            assert!(
-                text.contains(&relay),
-                "{name} の中継の例が ini のアドレスとずれる: {relay}"
-            );
-        }
-    }
-
-    #[cfg(dev_assets)]
-    #[test]
-    fn the_two_game_scripts_pair_up() {
-        use higanr_core::input_model::keys;
-        let (host, guest) = check_two_game_pair(
-            include_str!("../../../scripts/two_01_host.txt"),
-            include_str!("../../../scripts/two_01_guest.txt"),
-            &[],
-        );
-        assert_eq!(match_tail(&host), match_tail(&guest));
-        let taps = match_tail(&host).iter().filter(|t| t.2 == keys::Z).count();
-        assert_eq!(taps, 18);
     }
 
     #[cfg(dev_assets)]
@@ -3525,7 +3082,7 @@ mod tests {
             h.iter().zip(&g).all(|(a, b)| (a.0, a.1) == (b.0, b.1)),
             "待ち・押す長さが両者で食い違う"
         );
-        // ワードの変わり目の数。wait（最低1 tick）の間はワードが0、holdの間はワード。そのため押すステップ1つにつき0→ワード→0の2回変わる。
+        // 入力ワードが変わる回数。押すステップ1つで0 → ワード → 0の2回変わる。waitの間は0（最低1 tick）、holdの間は押したワード。
         let changes = |words: &[(u32, u32, u16)]| words.iter().filter(|w| w.2 != 0).count() * 2;
         assert!(
             changes(&h) >= 50,
@@ -3551,170 +3108,6 @@ mod tests {
         // マッチの長さは約2〜3分（1Pの初期体力1のマッチが終わって終わりのメニューへ届く長さ）。
         let ticks: u32 = h.iter().map(|t| t.0 + t.1).sum();
         assert!((6000..=12000).contains(&ticks), "試合の中が {ticks} tick");
-    }
-
-    #[cfg(dev_assets)]
-    #[test]
-    fn the_third_two_game_scripts_walk_pause_title_chara_change_and_rematches() {
-        use higanr_core::input_model::keys;
-        use higanr_core::script::Step;
-        let (host, guest) = check_two_game_pair(
-            include_str!("../../../scripts/two_03_host.txt"),
-            include_str!("../../../scripts/two_03_guest.txt"),
-            &["end_down"],
-        );
-        let st = &host.steps;
-        let at = |from: usize, f: &dyn Fn(&Step) -> bool| -> usize {
-            from + st[from..]
-                .iter()
-                .position(f)
-                .unwrap_or_else(|| panic!("{from} 段階目より後に、探している段階が無い"))
-        };
-        let paused = |s: &Step| s.cond.pause == Some(true);
-        let plain = |s: &Step, k: u16| s.p1 == k && s.p2 == 0;
-        let chara = |s: &Step| s.cond.scene == Some(1) && s.cond.screen == Some(8);
-        // ① 一時停止（Esc）→「再開」（一時停止の中で下を押さずにZ）。
-        let esc1 = at(0, &|s| plain(s, keys::ESC));
-        let resume = at(esc1 + 1, &|s| paused(s) && plain(s, keys::Z));
-        assert_eq!(resume, esc1 + 1, "Esc の次が「再開」でない");
-        // ② 一時停止（Esc）→ 下 → Z（タイトルへ戻る）→ 上 → Z（確認の「はい」）→ 画面8。
-        let esc2 = at(resume + 1, &|s| plain(s, keys::ESC));
-        let down = at(esc2 + 1, &|s| paused(s) && plain(s, keys::DOWN));
-        for (i, k) in [keys::Z, keys::UP, keys::Z].iter().enumerate() {
-            let s = &st[down + 1 + i];
-            assert!(
-                paused(s) && plain(s, *k),
-                "下の次から Z → 上 → Z でない（{i}）"
-            );
-        }
-        let chara2 = at(down + 4, &chara);
-        let m2 = at(chara2, &|s| s.note == "match2_start");
-        // マッチの終わりの2つのステップの形。`i`番目のステップが押すステップで、その前のステップが「押さずに印を待つ」（menuflag=1・上限が長い）。
-        // `i`番目のステップもmenuflag=1でwaitが30 tick以上（メニューは出てから4フレーム入力を見ない）。会話を送るステップは挟まない。
-        let menu_pair = |steps: &[Step], i: usize| {
-            assert!(i > 0, "押す段階の前が無い");
-            let wait = &steps[i - 1];
-            assert_eq!(
-                wait.cond.menu_flag,
-                Some(true),
-                "{}行目: 押す段階の前が menuflag=1 でない",
-                steps[i].line
-            );
-            assert_eq!(wait.cond.scene, Some(2), "{}行目", wait.line);
-            assert!(wait.limit >= 18000, "印を待つ上限が短い");
-            assert_eq!(wait.p1 | wait.p2, 0, "印を待つ段階が押す");
-            assert_eq!(
-                steps[i].cond.menu_flag,
-                Some(true),
-                "{}行目: 押す段階が menuflag=1 でない",
-                steps[i].line
-            );
-            assert!(
-                steps[i].wait >= 30,
-                "{}行目: 押す前の待ちが 30 tick 未満",
-                steps[i].line
-            );
-        };
-        // ③ マッチ終了時のメニューの下は1つだけ（2回目の下で「リプレイを保存して終了」へ届く）。次がZ。
-        let ends: Vec<usize> = (m2..st.len())
-            .filter(|&i| st[i].p1 & keys::DOWN != 0)
-            .collect();
-        assert_eq!(ends.len(), 1, "試合 2 の後の下が 1 つでない: {ends:?}");
-        let e = ends[0];
-        assert_eq!(st[e].note, "end_down");
-        assert!(plain(&st[e + 1], keys::Z), "下の次が Z でない");
-        menu_pair(st, e);
-        assert_eq!(
-            st[e + 1].cond.menu_flag,
-            Some(true),
-            "Z が menuflag=1 でない"
-        );
-        assert!(st[e + 1].wait >= 30, "Z の前の待ちが 30 tick 未満");
-        assert!(
-            st[e..].iter().all(|s| s.p1 & (keys::UP | keys::X) == 0),
-            "試合の終わりのメニューの後に上・X を押す"
-        );
-        let chara3 = at(e + 2, &chara);
-        let m3 = at(chara3, &|s| s.note == "match3_start");
-        // ④ 再戦: 印が立っている間にZ（最初のカーソルの「再戦」）を3回。
-        let tail = &st[m3..];
-        let rematches: Vec<usize> = (0..tail.len())
-            .filter(|&i| tail[i].cond.menu_flag == Some(true) && plain(&tail[i], keys::Z))
-            .collect();
-        assert_eq!(rematches.len(), 3, "再戦の Z が {rematches:?}");
-        for &i in &rematches {
-            // 次のステップは「前のメニューの印が消えて次の試合の読み込みが済む」を待つ（同じメニューを2回数えない）。
-            let next = &tail[i + 1];
-            assert_eq!(
-                next.cond.menu_flag,
-                Some(false),
-                "再戦の次が menuflag=0 でない"
-            );
-            assert_eq!(
-                next.cond.loading,
-                Some(false),
-                "再戦の次が loading=0 でない"
-            );
-            // 再戦のZの前も ③ と同じ形（メニューを待つ上限はマッチが長引いても中止しない長さ。1マッチは約12480 tick）。
-            menu_pair(tail, i);
-        }
-        // 会話を送るステップ・会話の条件・endmenuはどの台本にも書かない（会話の間もメニューはZを受け付ける）。
-        for (name, sc) in [("ホスト", &host), ("ゲスト", &guest)] {
-            for s in &sc.steps {
-                assert!(
-                    s.cond.talk.is_none() && !s.optional && s.cond.end_menu.is_none(),
-                    "{name}: {}行目に talk / optional / endmenu の段階がある",
-                    s.line
-                );
-            }
-        }
-        // マッチの中のZは、`menuflag=1`のステップを除いて、マッチの始まり（読み込みの待ち180 tickを含む）から63秒以内の押下だけ。
-        // 最短でも2ラウンドで100秒を超えるはずなので、その押下はメニューへ届かない。これは推定。
-        // 次のマッチが始まるたび（`menuflag=0`のステップ）に数え直す。
-        let mut since_start = 0u32;
-        for s in tail {
-            if s.cond.menu_flag == Some(false) || s.note == "match3_start" {
-                since_start = 0;
-            }
-            since_start += s.wait + s.hold;
-            if s.p1 == keys::Z && s.cond.menu_flag != Some(true) {
-                assert!(
-                    since_start <= 3600 + 180,
-                    "{}行目: メニューに届きうる Z（マッチの始まりから {since_start} tick）",
-                    s.line
-                );
-            }
-        }
-        let g = &guest.steps;
-        let g8 = g.iter().filter(|s| chara(s) && s.p2 != 0).count();
-        assert_eq!(g8, 3, "ゲストの画面 8 の段階が {g8} 個");
-        // ゲストもホストと同じ3回、印が立つのを条件で待つ（固定の待ちではホストのマッチの長さに追い付けない）。押さない。
-        let g_menus: Vec<&Step> = g
-            .iter()
-            .filter(|s| s.cond.menu_flag == Some(true))
-            .collect();
-        assert_eq!(
-            g_menus.len(),
-            3,
-            "ゲストの menuflag=1 の段階が {}個",
-            g_menus.len()
-        );
-        assert!(
-            g_menus.iter().all(|s| s.p1 | s.p2 == 0 && s.limit >= 18000),
-            "ゲストの印を待つ段階が押す・上限が短い"
-        );
-        let g_last = g.last().unwrap();
-        let h_last = host.steps.last().unwrap();
-        assert!(
-            g_last.cond == Default::default() && g_last.wait > h_last.wait,
-            "ゲストの最後の待ちがホストより短い（先に BYE(終了) を出す）"
-        );
-        let first_match = g.iter().position(|s| s.note == "match_start").unwrap();
-        for s in &g[first_match..] {
-            if !chara(s) && !s.note.starts_with("char_2p") {
-                assert_eq!(s.p1 | s.p2, 0, "ゲストが試合の中で押す（{}行目）", s.line);
-            }
-        }
     }
 
     #[cfg(dev_assets)]
@@ -3781,57 +3174,6 @@ mod tests {
         (host, guest)
     }
 
-    #[cfg(dev_assets)]
-    #[test]
-    fn the_m2_5_human_ini_is_the_m2_sample_and_can_keep_the_net() {
-        let text = include_str!("../../../scripts/m2_05_human.ini");
-        let s = from_text(text)
-            .unwrap()
-            .expect("見本でネットワークが開かない");
-        let base = from_text(include_str!("../../../scripts/m2_netplay.ini"))
-            .unwrap()
-            .unwrap();
-        assert_eq!(s, base);
-        assert_eq!(s.after_script, AfterScript::Bye);
-        let keep = from_text(&text.replace("; after_script = keep", "after_script = keep"))
-            .unwrap()
-            .unwrap();
-        assert_eq!(keep.after_script, AfterScript::Keep);
-    }
-
-    #[cfg(dev_assets)]
-    #[test]
-    fn the_m2_4_host_ini_is_the_m2_sample_plus_a_latency_plan() {
-        let s = from_text(include_str!("../../../scripts/m2_04_host.ini"))
-            .unwrap()
-            .expect("見本でネットワークが開かない");
-        let base = from_text(include_str!("../../../scripts/m2_netplay.ini"))
-            .unwrap()
-            .unwrap();
-        assert_eq!(
-            NetSettings {
-                lat_plan: LatPlan::default(),
-                ..s.clone()
-            },
-            base
-        );
-        let plan: Vec<(u64, u8)> = (0..s.lat_plan.len())
-            .filter_map(|i| s.lat_plan.get(i))
-            .collect();
-        assert!(plan.len() >= 4, "{plan:?}");
-        let mut d = s.latency;
-        let (mut up, mut down) = (0, 0);
-        for &(_, n) in &plan {
-            if n > d {
-                up += 1;
-            } else {
-                down += 1;
-            }
-            d = n;
-        }
-        assert!(up > 0 && down > 0, "{plan:?}");
-    }
-
     #[test]
     fn the_dist_ini_and_its_code_side_forms_are_readable() {
         // 取り出しの設定でCRLFになりうるので行の区切りを揃えてから書き換える。
@@ -3853,8 +3195,7 @@ mod tests {
             ClipboardKind::System,
             "配る ini は本物のクリップボード"
         );
-        // ルームサーバー: CloudflareのサブドメインをTLS（https → wss・443）で。
-        // ルーム名は書かない（2人が同じ名を書いた見本を配布すると知らない人どうしが同じルームに入る）。空の行に名を書いた形は読める。
+        // 接続先はhttpsなのでwssの443になる。ルーム名は空にして配布する。名前を書いて配布すると知らない人どうしが同じルームに入る。
         assert_eq!(
             s.room_server,
             Some(Base {
@@ -3864,7 +3205,7 @@ mod tests {
             })
         );
         assert_eq!(s.room, None, "配る ini にルーム名を書かない");
-        // 配布用のiniは観戦を受け付ける（ルームで会ったマッチのホストが配信する側になる）。置き場（code_dir）は書かない（この形では断る）。
+        // 配布用のiniは観戦者へ配信する。`code_dir`は書くと断られる。
         assert!(
             s.spectate.as_ref().is_some_and(|sp| sp.code_dir.is_none()),
             "配る ini で観戦を受け付けない: {:?}",
@@ -3879,17 +3220,9 @@ mod tests {
             !named.text().contains("合成の部屋"),
             "設定の行にルーム名が出た"
         );
-        // ディレイは`delay = auto`の1行（古いキーは書かない）。前に配布した形（`latency = 2`）に戻しても節は断らない。
+        // ディレイは`delay = auto`の1行だけ。
         assert_eq!(delays(&s), (1, true, 2, true));
-        assert!(s.old_keys.is_empty(), "{:?}", s.old_keys);
         assert_eq!(dist.matches("\ndelay = auto\n").count(), 1);
-        let old_form = from_text(&dist.replace("\ndelay = auto\n", "\nlatency = 2\n"))
-            .unwrap()
-            .expect("前に配った形でネットワークが開かない");
-        assert_eq!(
-            (delays(&old_form), old_form.old_keys),
-            ((1, true, 2, true), vec!["latency"])
-        );
         assert!(dist.contains("\ncode_side = game\n"), "code_side の行");
         let answer_form = dist.replace("\ncode_side = game\n", "\ncode_side = answer\n");
         let a = from_text(&answer_form)
@@ -4001,7 +3334,7 @@ mod tests {
             same.ini_notes = vec![];
             assert_eq!(same, shipped, "{to}: 配る値に戻る");
         }
-        // 開発の形は書かないときの値（loopback・問い合わせない・ルームサーバー無し）。
+        // 開発の形は書かないときの値（loopback・問い合わせない・ルームサーバーなし）。
         let dev = "[netplay]\nenable = 1\nbind = 127.0.0.1:0\npeer = 127.0.0.1:7002\nsession = 1\n";
         let s = from_text(&format!("{dev}scope = x\nstun = x\nroom_server = x\n"))
             .unwrap()
@@ -4138,8 +3471,7 @@ mod tests {
         }
         let empty = read("room_server =\nroom =\n").unwrap().unwrap();
         assert_eq!((empty.room_server, empty.room), (None, None));
-        // ルーム名は文字の決まりの外（`/`）でも読むときには断らない（入力の初期値にすぎず、決まりの外なら`room_input::initial`が黙って空にする）。
-        // 設定の行と {:?} に名は出ない。
+        // ルーム名に使えない文字（`/`）があっても読むときには断らない。ルーム名はログの行にも{:?}にも出ない。
         let s = read("room_server = https://rooms.example.dev\nroom = 合成/部屋XYZ\n")
             .unwrap()
             .unwrap();
@@ -4286,7 +3618,7 @@ mod tests {
                 ..SpectateSettings::default()
             })
         );
-        // 知らないキーと読めないenableはその行だけ捨てる。code_dirの空は従来どおり断る。
+        // 知らないキーと読めない`enable`はその行だけを捨てる。`code_dir`が空なら全体を断る。
         let typo = from_text(&format!("{OK}[spectate]\nenable = 1\nenabel = 1\n"))
             .unwrap()
             .unwrap();
@@ -4306,7 +3638,6 @@ mod tests {
         assert_eq!(from_text(off).unwrap(), None);
     }
 
-    /// `[spectate] ff_fps`は観戦者の側の設定で`enable`に関わらず読む。既定は480。範囲は120〜6000。範囲の外・数でない値は注を残して既定にする。
     #[test]
     fn ff_fps_reads_120_to_6000_with_or_without_enable_and_falls_back_on_bad_values() {
         assert_eq!(FF_FPS_DEFAULT, 480);
@@ -4373,7 +3704,6 @@ mod tests {
         }
     }
 
-    /// 開発用の`[spectate] fake_uplink`（B/s）は観戦のホスト（`[spectate]`の`enable = 1`）の設定として読む。0・数でない値は注を残して無いものとして扱う。
     #[test]
     fn fake_uplink_is_a_host_side_dev_key_that_reads_a_positive_number_and_ignores_bad_values() {
         let up = |text: &str| {

@@ -1,18 +1,17 @@
-//! 台本のマッチの状態の操作（無敵・ライフ・ゲージ）をゲームのメモリへ書く判断（pure。unsafe無し）。
-//! 書く地点は入力の地点（`script_win::tick_inner`の終わり。Playerの更新 —— 優先度15・16 —— より前）。
-//! 「いつ効くか」は`higanr_core::script::Engine`（`inv` / `take_pending`）が決める。
+//! 台本の無敵・ライフ・ゲージをゲームのPlayerへ書く。検査用。台本がなければ何も書かない。
+//! 書く時点は入力の地点（Playerの更新より前）。
+//! - 無敵: `+0x1B78`（float）と`+0x1B7C`（int）。残りのtick数。毎tick両方に2を書く。intだけではゲームがfloatから作り直す
+//! - ライフ: `+0xA8`（u32、0〜10）。1回だけ書く
+//! - ゲージ: `+0x30388`（float、0〜400）。1回だけ書く
 //!
-//! - 無敵の側のPlayerに`+0x1B78 = 2.0f`と`+0x1B7C = 2`の両方を書く（intだけでは毎tick floatから作り直される）。
-//!   1回だけの値（ライフ・ゲージ）は書き込み可能な側にだけ書いて取り出す。書き込めない側は`Engine`が次のtickへ持ち越す。
-//! - 書くのはPlayerへのポインタが0でなく、読み込み中でもないtickだけ（読み込みのスレッドがPlayerを作り直している間は書かない）。
-//!   書く前にPlayerの署名（ライフ`+0xA8`が0〜`LIFE_MAX`・ゲージ`+0x30388`が0〜`GAUGE_MAX`の有限のfloat）を見る。合わなければ何も書かずに記録する（解放されたPlayerや読み違えたアドレスを書き換えないため）。
-//! - 台本が終わった・止まったら書かない（無敵は値が2なので次のtickの減算で自然に切れる）。ネットワーク（lockstep）の実行と巻き戻しの実験の実行では書かずに断る（`Refuse`）。一度断ったらその実行の間は断り続ける（ネットワークが途中で止まっても書き始めない）。
+//! 書かない条件:
+//! - Playerへのポインタが0か読み込み中。Playerを作り直している途中なため
+//! - 今のメモリのライフかゲージが範囲の外。そこはもうPlayerではないとみなし、別のデータを壊さないため
+//! - ネットワークの実行。自分のゲームだけが変わって相手とずれるため。途中でネットワークが止まっても書かない
 //!
-//! ゲームのメモリは`StateMem`を通して読み書きする（本物は`script_win::RealTickIo`）。Playerはヒープなので、自分のプロセスへの`ReadProcessMemory` / `WriteProcessMemory`を使い、例外を出さずに読み書きする。
-//! ゲームのスレッドで走るので、確保・ファイル・ロック待ち・`unwrap`を使わない。
-//! 記録は決まった大きさのアトミック変数の表（`StateLog`）に書き、読み取りのスレッドが文にする（`StateLog::text`）。
-//! 遅延の増分: 台本が状態の操作を使わないtickは`Engine`の値を2つ見るだけ。使うtickは`ReadProcessMemory`最大6回（側ごとにポインタ・ライフ・ゲージ）・`WriteProcessMemory`最大8回（数µs〜十数µsの見込み。測っていない）。検査のツールなので製品の実行（台本なし）は0。
-//! 仕組みはthpracの花映塚対応の無敵（被弾処理の呼び出しを飛ばす書き換え）を参考に値の書き込みに変えた（コードはコピーしていない）。
+//! 書けなかったライフとゲージは次のtickへ持ち越す。ネットワークの実行と、台本が終わるか中断した後は捨てる。
+//! Playerはヒープにある。無効なアドレスでも例外を出さない`ReadProcessMemory`と`WriteProcessMemory`を使う。
+//! ゲームのスレッドで走るので確保・ファイル・ロック待ち・`unwrap`は使わない。記録は`StateLog`に残して読み取りのスレッドで文にする。
 #![forbid(unsafe_code)]
 
 use core::sync::atomic::{AtomicU32, Ordering};
@@ -24,7 +23,7 @@ use crate::th09_addr::{
     PLAYER_INV_TIMER_F, PLAYER_INV_TIMER_I, PLAYER_LIFE,
 };
 
-// 台本が受け付ける範囲（core）とゲームの範囲（th09_addr）が食い違えばビルドが通らない（coreは花映塚のアドレスを知らないので同じ数を持つ）。
+// 台本が受け付ける範囲（core）とゲームの範囲（`th09_addr`）が食い違えばビルドを止める。coreは花映塚のアドレスを知らないので同じ数を別に持つ。
 const _: () = assert!(
     LIFE_SET_MIN == LIFE_MIN as u32
         && LIFE_SET_MAX == LIFE_MAX as u32
@@ -33,80 +32,82 @@ const _: () = assert!(
 
 pub const PLAYER_SLOTS: [u32; 2] = [P1_PLAYER_PTR, P2_PLAYER_PTR];
 
-/// ゲームのメモリの読み書き（本物は`script_win::RealTickIo`。検査では偽物）。どれも確保しない・パニックしない。
+/// ゲームのメモリの読み書き。本物は`script_win::RealTickIo`。ゲームのスレッドで呼ぶのでどれも確保せずパニックもしない。
 pub trait StateMem {
     /// 読み込み中かどうか（`[0x4A7EB4]`が0でない）。
     fn loading(&mut self) -> bool;
     /// 例外を出さない読み方で4バイト読む。読めなければ`None`。
     fn read_u32(&mut self, addr: u32) -> Option<u32>;
-    /// 例外を出さない書き方で4バイト書く（リトルエンディアン）。書けなければfalse。
+    /// 例外を出さない書き方で4バイト書く（リトルエンディアン）。戻り値: 書けたかどうか
     fn write_u32(&mut self, addr: u32, v: u32) -> bool;
 }
 
-/// 書かずに断る実行（`apply`の`refuse`。値は記録のワードにそのまま書き込む）。
+/// 書かずに断る理由。値は記録にそのまま書く。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Refuse {
-    /// ネットワーク（lockstep）が動いている。書くのは自分のゲームのメモリだけなので、本物2台では片方だけの状態が変わって次のCHECKで列がずれる。
-    /// peer_simが相手のネットワークの実行も断る。
+    /// ネットワーク（lockstep）が動いている。自分のゲームのメモリにしか書けないので相手とずれて次のCHECKで値が合わなくなる。
+    /// 相手が本物の花映塚でもpeer_sim（検査用の偽の対戦相手）でも書かない。
     Net = 1,
-    /// 巻き戻しの実験が有効（期間の中で書いた1回だけの値は、進め直し（台本を進めない）で書き直されず偽の食い違いになる）。
-    Rollback = 2,
 }
 
 impl Refuse {
     fn text(code: u32) -> &'static str {
         match code {
             1 => "ネットワーク（lockstep）の実行。書けば自分のゲームだけが変わり、2 台の列がずれる",
-            2 => {
-                "巻き戻しの実験（E1-2）の実行。期間の中の書き込みは進め直しで再現されず、偽の食い違いになる"
-            }
             _ => "（知らない理由）",
         }
     }
 }
 
-/// 記録の件数の上限（それより先は数えるだけ）。
+/// 記録を残す件数の上限。越えた分は数えるだけ。
 pub const LOG_EVENTS: usize = 64;
 
-// 記録の種類（`StateLog`のワード1の下位8ビット）。
+// 記録の種類（ワード1の下位8 bit）と、値（ワード2）の意味。
+// - `EV_INV`: 無敵にするサイドが変わった。値はbit0 = 1P、bit1 = 2P
+// - `EV_INV_WRITTEN`: 無敵を初めて書けた。値は書いた値
+// - `EV_LIFE`・`EV_GAUGE`: ライフかゲージを書いたか、書こうとして失敗した。値は書く値
+// - `EV_DROP_LIFE`・`EV_DROP_GAUGE`: 書けないまま台本が終わったので捨てた。値は捨てた値
 const EV_INV: u32 = 1;
 const EV_INV_WRITTEN: u32 = 2;
 const EV_LIFE: u32 = 3;
 const EV_GAUGE: u32 = 4;
 const EV_DROP_LIFE: u32 = 5;
 const EV_DROP_GAUGE: u32 = 6;
-/// 断った（値は`Refuse`の番号）。その実行で1回だけ記録する。
+/// 断った。値は`Refuse`の番号。1回の実行で1回だけ記録する。
 const EV_REFUSED: u32 = 7;
-/// 断ったので捨てた1回だけの値。
+/// 断ったのでライフかゲージを捨てた。値は捨てた値。
 const EV_REFUSED_LIFE: u32 = 8;
 const EV_REFUSED_GAUGE: u32 = 9;
-/// 署名が合わなかった（側ごとに最初の1回だけ記録する）。値はライフのワード・ゲージのfloatのビット・読めなかったアドレスのどれか。
+/// 署名（`player_signature_ok`）が合わなかった。サイドごとに最初の1回だけ記録する。
+/// 値は`LIFE`ならライフ、`GAUGE`ならゲージのfloatのビット、`READ`なら読めなかったアドレス。
 const EV_SIG_LIFE: u32 = 10;
 const EV_SIG_GAUGE: u32 = 11;
 const EV_SIG_READ: u32 = 12;
 
-/// 書いた記録（ゲームのスレッドだけが書き、読み取りのスレッドが`text`で読む）。
-/// 1件は3ワード（tickの番号・種類 | 側 << 8 | 書けた << 16・値）。
-/// 書き手は件数をReleaseで進める。読み手はAcquireで読んでから中身を読む。
+/// 台本の操作の記録。ゲームのスレッドだけが書き、読み取りのスレッドが`text`で文にする。
+/// 1件は3ワード: tickの番号、種類 | サイド << 8 | 書けたかどうか << 16、値
+/// 書き手は中身を書いた後に件数を`Release`で進める。読み手は件数を`Acquire`で読んでから中身を読む。
 pub struct StateLog {
     events: [[AtomicU32; 3]; LOG_EVENTS],
     n: AtomicU32,
+    /// 前のtickに無敵にしていたサイド（bit0 = 1P、bit1 = 2P）。変わったときだけ記録するため。
     last_inv: AtomicU32,
-    /// 無敵が有効になってからまだ1回も書けていない側のビット（最初に書けたtickを記録する）。
+    /// 無敵にしてからまだ1回も書けていないサイド（bit0 = 1P、bit1 = 2P）。最初に書けたtickを記録するため。
     inv_first: AtomicU32,
-    /// 側ごと: 無敵を書いたtick / Playerが無い・読み込み中で書かなかったtick / 書き込みに失敗したtick /
-    /// 1回だけの値を持ち越したtick。
+    // サイドごとに数えたtickの数。
+    // `inv_written`: 無敵を書いた / `inv_skipped`: Playerがないか読み込み中で無敵を書かなかった / `inv_failed`: 無敵の書き込みに失敗した
+    // `carried`: ライフかゲージを次のtickへ持ち越した / `sig_bad`: 署名が合わなかった
     inv_written: [AtomicU32; 2],
     inv_skipped: [AtomicU32; 2],
     inv_failed: [AtomicU32; 2],
     carried: [AtomicU32; 2],
     sig_bad: [AtomicU32; 2],
-    /// 署名が合わなかったことを記録した側のビット（側ごとに最初の1回だけ記録する）。
+    /// 署名が合わなかったことをもう記録したサイド（bit0 = 1P、bit1 = 2P）。
     sig_logged: AtomicU32,
-    /// 断った理由（`Refuse`の番号。0 = 断っていない）。一度立てたら`reset`まで戻さない。
+    /// 断った理由（`Refuse`の番号）。0 = 断っていない。一度断ったら`reset`まで0に戻さない。
     refused: AtomicU32,
     refused_logged: AtomicU32,
-    /// 状態の操作を使う段階が来たのに断って書かなかったtick。
+    /// 台本が無敵・ライフ・ゲージを書こうとしたのに断ったtickの数。
     refused_ticks: AtomicU32,
 }
 
@@ -184,7 +185,7 @@ impl StateLog {
         self.n.load(Ordering::Acquire)
     }
 
-    /// 記録`i`件目（tick, 種類, 側, 書けた, 値）。検査と`text`が使う。
+    /// `i`件目の記録。中身は（tick, 種類, サイド, 書けたかどうか, 値）。
     fn event(&self, i: usize) -> Option<(u32, u32, usize, bool, u32)> {
         let e = self.events.get(i)?;
         let w1 = e[1].load(Ordering::Relaxed);
@@ -197,7 +198,7 @@ impl StateLog {
         ))
     }
 
-    /// ログの文（読み取りのスレッド）。何も起きていなければ1行。
+    /// 本ログの文。読み取りのスレッドで呼ぶ。何も起きていなければ1行。
     pub fn text(&self) -> String {
         let n = self.count();
         let side = |s: usize| if s == 0 { "1P" } else { "2P" };
@@ -321,6 +322,7 @@ impl Default for StateLog {
 
 pub static STATE_LOG: StateLog = StateLog::new();
 
+/// まだ書いていないライフとゲージを捨て、捨てたことを記録する。
 fn drop_pending(engine: &mut Engine, log: &StateLog, k: u32, life_kind: u32, gauge_kind: u32) {
     let d = engine.discard_pending();
     for side in 0..2 {
@@ -333,8 +335,10 @@ fn drop_pending(engine: &mut Engine, log: &StateLog, k: u32, life_kind: u32, gau
     }
 }
 
-/// Player `p`の署名（ライフ・ゲージがゲームの取りうる範囲の中かどうか）。合わなければ側ごとに最初の1回だけ記録してfalse。
-/// ゲージの範囲0〜400の根拠: 溜める関数の頭打ち400.0と、ゲームが書く定数0 / 100.0（`0x0041CABF` `0x0041E522` `0x0041EF72`）/ 1.0（減らす関数`0x0041F310`の下限`0x0041F32B`）。外れても「書かない」側に倒れるだけ。
+/// `p`が本当にPlayerを指しているかどうか。ライフとゲージの値がゲームの取りうる範囲にあるか（署名）で見分ける。
+/// 合わなければサイドごとに最初の1回だけ記録する。
+/// ゲージの範囲0〜400の根拠: 溜める関数は400.0で止める。ゲームが直接書く定数は0 / 100.0（`0x0041CABF`・`0x0041E522`・`0x0041EF72`）と、減らす関数`0x0041F310`の下限の1.0（`0x0041F32B`）。
+/// この範囲が間違っていても書かなくなるだけ。
 fn player_signature_ok(
     mem: &mut dyn StateMem,
     p: u32,
@@ -347,9 +351,9 @@ fn player_signature_ok(
     let bad = match (mem.read_u32(life_at), mem.read_u32(gauge_at)) {
         (None, _) => Some((EV_SIG_READ, life_at)),
         (_, None) => Some((EV_SIG_READ, gauge_at)),
-        // ライフは0〜10（0は負けた後）。書く値の範囲`LIFE_MIN`〜 とは別に、読む側は0を許す。
+        // ライフは0〜10。負けた後は0になるので書く値の下限`LIFE_MIN`と違って0も認める。
         (Some(life), _) if life > u32::from(LIFE_MAX) => Some((EV_SIG_LIFE, life)),
-        // ゲージは有限の0〜400（NaNは範囲の比較で外れる）。
+        // ゲージは0〜400。NaNと無限大は範囲の比較で外れる。
         (_, Some(g)) if !(0.0..=GAUGE_MAX as f32).contains(&f32::from_bits(g)) => {
             Some((EV_SIG_GAUGE, g))
         }
@@ -368,10 +372,9 @@ fn player_signature_ok(
     false
 }
 
-/// 1 tickぶん（入力の地点で台本を進めた後に毎tick呼ぶ）。
-/// `slots`はPlayerへのポインタのフィールド（1P, 2P）。
-/// `k`は入口のtickの番号（記録に残す）。
-/// `refuse`はこのtickに断る理由（ネットワーク・巻き戻しの実験が動いていれば`Some`）。
+/// 台本の操作を1 tick分書く。入力の地点で台本を進めた後に毎tick呼ぶ。
+/// `slots`: Playerへのポインタが入っているアドレス（1P, 2P） / `k`: 記録に残すtickの番号
+/// `refuse`: このtickに断る理由。ネットワークが動いていれば`Some`
 pub fn apply(
     engine: &mut Engine,
     mem: &mut dyn StateMem,
@@ -380,7 +383,7 @@ pub fn apply(
     log: &StateLog,
     refuse: Option<Refuse>,
 ) {
-    // 断る理由は状態の操作を使う段階が来る前でも覚えておく（ネットワークが途中で止まってもその実行では書き始めない）。
+    // 断る理由は台本がまだ何も書こうとしていないtickでも覚える。ネットワークが途中で止まってもこの実行では書き始めないため。
     if let Some(r) = refuse {
         let _ = log
             .refused
@@ -407,7 +410,7 @@ pub fn apply(
     }
     let refused = log.refused.load(Ordering::Relaxed);
     if refused != 0 {
-        // 断る実行: ゲームのメモリは読みも書きもしない。1回だけの値はこの実行では書けないので捨てる。
+        // 断った実行ではゲームのメモリを読みも書きもしない。ライフとゲージはこの実行ではもう書けないので捨てる。
         if log.refused_logged.swap(1, Ordering::Relaxed) == 0 {
             log.push(k, EV_REFUSED, 0, false, refused);
         }
@@ -415,7 +418,7 @@ pub fn apply(
         drop_pending(engine, log, k, EV_REFUSED_LIFE, EV_REFUSED_GAUGE);
         return;
     }
-    // 書き込み可能な側のPlayer（読み込み中ならどちらも書かない。要らない側は読まない）。署名が合わない側も書かない。
+    // 書いてよいPlayerを集める。読み込み中ならどちらも書かない。書くもののないサイドは読まない。署名が合わないサイドも書かない。
     let loading = mem.loading();
     let mut players = [None; 2];
     let mut sig_bad = [false; 2];
@@ -444,7 +447,7 @@ pub fn apply(
             }
             continue;
         };
-        // floatとintの両方（intだけでは毎tickの減算`0x0042F490`がfloatから作り直す）。
+        // intだけを書いても毎tickの減算`0x0042F490`がfloatから作り直すので両方に書く。
         let f = mem.write_u32(
             p.wrapping_add(PLAYER_INV_TIMER_F),
             (INV_TIMER_VALUE as f32).to_bits(),
@@ -474,12 +477,10 @@ pub fn apply(
             continue;
         };
         if let Some(v) = s.life[side] {
-            // ライフは4バイトのint。
             let ok = mem.write_u32(p.wrapping_add(PLAYER_LIFE), u32::from(v));
             log.push(k, EV_LIFE, side, ok, u32::from(v));
         }
         if let Some(v) = s.gauge[side] {
-            // ゲージは4バイトのfloat。
             let ok = mem.write_u32(p.wrapping_add(PLAYER_GAUGE), f32::from(v).to_bits());
             log.push(k, EV_GAUGE, side, ok, u32::from(v));
         }
@@ -507,8 +508,8 @@ pub(crate) mod tests {
     }
 
     impl FakeMem {
-        /// ポインタのフィールドに`p1` / `p2`を書き込む。
-        /// 偽のPlayer `P1` / `P2`の署名のフィールドには範囲の中の値を書き込む（サイドごとに違う値。境目の0と400.0も書き込む）。
+        /// `p1`・`p2`をPlayerへのポインタとして置く。
+        /// 偽のPlayer `P1`・`P2`のライフとゲージはサイドごとに違う範囲内の値にする。境目の0と400.0も使う。
         fn with_players(p1: u32, p2: u32) -> Self {
             let mut m = FakeMem::default();
             m.mem.insert(SLOTS[0], p1);
@@ -711,7 +712,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn net_and_rollback_runs_refuse_and_stay_refused() {
+    fn net_runs_refuse_and_stay_refused() {
         const SCRIPT: &str = "wait=1 inv=p1 life2=3\nwait=3\n";
         let log = StateLog::new();
         let mut e = Engine::new(parse(SCRIPT).unwrap());
@@ -721,31 +722,26 @@ pub(crate) mod tests {
         want.push((P2 + PLAYER_LIFE, 3));
         assert_eq!(m.writes, want);
 
-        for (r, why) in [
-            (Refuse::Net, "ネットワーク（lockstep）の実行"),
-            (Refuse::Rollback, "巻き戻しの実験（E1-2）の実行"),
-        ] {
-            let log = StateLog::new();
-            let mut e = Engine::new(parse(SCRIPT).unwrap());
-            let mut m = FakeMem::with_players(P1, P2);
-            tick_refusing(&mut e, &mut m, 0, &log, Some(r));
-            for k in 1..3 {
-                tick_refusing(&mut e, &mut m, k, &log, None);
-            }
-            assert_eq!((m.reads, m.writes.len()), (0, 0), "{r:?}");
-            assert!(e.pending().is_empty(), "{r:?}: 1 回だけの値が残った");
-            assert_eq!(log.refused_ticks.load(Ordering::Relaxed), 3, "{r:?}");
-            let text = log.text();
-            assert!(
-                text.contains(&format!("tick 0: 状態の操作を書かずに断った（{why}")),
-                "{text}"
-            );
-            assert!(
-                text.contains("tick 0: 2P のライフ 3 を、断ったので書かずに捨てた"),
-                "{text}"
-            );
-            assert_eq!(text.matches("書かずに断った").count(), 1, "{text}");
+        let log = StateLog::new();
+        let mut e = Engine::new(parse(SCRIPT).unwrap());
+        let mut m = FakeMem::with_players(P1, P2);
+        tick_refusing(&mut e, &mut m, 0, &log, Some(Refuse::Net));
+        for k in 1..3 {
+            tick_refusing(&mut e, &mut m, k, &log, None);
         }
+        assert_eq!((m.reads, m.writes.len()), (0, 0));
+        assert!(e.pending().is_empty(), "1 回だけの値が残った");
+        assert_eq!(log.refused_ticks.load(Ordering::Relaxed), 3);
+        let text = log.text();
+        assert!(
+            text.contains("tick 0: 状態の操作を書かずに断った（ネットワーク（lockstep）の実行"),
+            "{text}"
+        );
+        assert!(
+            text.contains("tick 0: 2P のライフ 3 を、断ったので書かずに捨てた"),
+            "{text}"
+        );
+        assert_eq!(text.matches("書かずに断った").count(), 1, "{text}");
     }
 
     #[test]

@@ -1,11 +1,11 @@
-//! ログに書く前の行から個人を特定できる文字を伏せる。
+//! ログに書く前の行から個人を特定できる文字を隠す。
+//! - ユーザー名: ドライブ直下の`Users`の次のフォルダの名前
+//! - ゲームとDLLのフォルダ: `Scrub::dir`で登録したパスを短い呼び名に替える
+//! - IPアドレス: 「外」「家の中」などの種類に替える。ポートはNATの状態を読むのに要るので残す
+//! - 接続コードの形の長い文字の並び: base64urlの文字が`LONG_TOKEN_MIN`文字以上続くもの
 //!
-//! - ユーザーのフォルダ（ドライブ直下の`Users`）の下の名前
-//! - ゲームとDLLのフォルダ（`Scrub::dir`）
-//! - IPアドレス（種類 + ポートにする。ポートはNATの状態を読むために残す）
-//! - 接続コードの形の長い文字の並び（base64url。`LONG_TOKEN_MIN`文字以上）
-//!
-//! 書き込み側で個別に気を付けてもOSのエラーの文などに混ざる分は防げない。そのためログを書く出口の最後でまとめて通す。
+//! ログを書く所で1つずつ気を付けてもOSのエラーの文などに混ざった分は防げない。
+//! そのためログの出口（`ScrubWrite`）で全部の行にかける。
 
 #![forbid(unsafe_code)]
 
@@ -14,7 +14,7 @@ use std::net::{IpAddr, Ipv6Addr};
 
 use crate::guard::{self, Scope};
 
-/// アドレスの種類の呼び名（試験のまとめと同じ言い方）。
+/// アドレスの代わりに書く種類の名前。試験のまとめと同じ言い方にする。
 pub fn ip_kind(ip: IpAddr) -> &'static str {
     match guard::reach(ip) {
         Some(Scope::Loopback) => "同じ PC の中",
@@ -26,7 +26,8 @@ pub fn ip_kind(ip: IpAddr) -> &'static str {
 
 pub const USER_LABEL: &str = "<user>";
 
-/// 語の文字。ASCIIだけ（日本語の文は語の切れ目なしにアドレスやパスへ続くので、かな・漢字の直後でもアドレスとして読む）。
+/// 単語の文字かどうか。ASCIIだけを数える。
+/// 日本語の文は空白を入れずにアドレスやパスへ続く。そのためかなや漢字の直後も単語の切れ目とみなす。
 fn is_word(c: char) -> bool {
     c.is_ascii_alphanumeric() || c == '_'
 }
@@ -35,14 +36,15 @@ fn is_sep(c: char) -> bool {
     c == '\\' || c == '/'
 }
 
-/// `Users\<名前>`の名前を伏せる。名前は区切り（`\`か`/`）まで。区切りが無いときは最初の空白まで。
+/// `Users\<名前>`の名前を`<user>`に替える。
+/// 名前は次の`\`か`/`まで（空白を含んでよい）。`\`も`/`も続かなければ最初の空白まで。
 pub fn hide_user(s: &str) -> String {
     let chars: Vec<char> = s.chars().collect();
     let key: Vec<char> = "users".chars().collect();
     let mut out = String::with_capacity(s.len());
     let mut i = 0;
     while i < chars.len() {
-        // ドライブ直下の`Users`に限る（別の語の途中の`users\`を伏せない）。
+        // ドライブ直下の`Users`だけを対象にする。ほかのフォルダの中の`users\`は隠さない。
         let at_key = i >= 3
             && is_sep(chars[i - 1])
             && chars[i - 2] == ':'
@@ -71,7 +73,7 @@ pub fn hide_user(s: &str) -> String {
         while end < chars.len() && !stop(chars[end]) {
             end += 1;
         }
-        // 区切りが続かない（文の途中で終わる）ときは名前に空白を含めず最初の空白まで。
+        // 後に`\`も`/`も続かないのはパスが文の途中で終わるとき。続きの文まで隠さないよう最初の空白で止める。
         if !(end < chars.len() && is_sep(chars[end])) {
             end = name_start;
             while end < chars.len() && !stop(chars[end]) && !chars[end].is_whitespace() {
@@ -87,11 +89,11 @@ pub fn hide_user(s: &str) -> String {
     out
 }
 
-/// 伏せ始める長さ。接続コードの最短（`code::MIN_CODE_CHARS` = 返す側60文字）より少し短い3文字下から。
+/// 隠す長さの下限。いちばん短い接続コード（`code::MIN_CODE_CHARS` = 返答コードの60文字）より3文字短くする。
 pub const LONG_TOKEN_MIN: usize = crate::code::MIN_CODE_CHARS - 3;
 pub const LONG_TOKEN_LABEL: &str = "<長い文字の並び>";
 
-/// base64urlの文字（英数字・`-`・`_`）が`LONG_TOKEN_MIN`文字以上続く並びを伏せる（接続コードを誤って書いたときの備え）。
+/// base64urlの文字（英数字・`-`・`_`）が`LONG_TOKEN_MIN`文字以上続く所を隠す。接続コードを誤ってログに書いたときの備え。
 pub fn hide_long_tokens(s: &str) -> String {
     let is_b64 = |c: char| c.is_ascii_alphanumeric() || c == '-' || c == '_';
     let mut out = String::with_capacity(s.len());
@@ -137,7 +139,7 @@ fn parse_v4(run: &[char]) -> Option<(usize, std::net::Ipv4Addr)> {
     Some((text.chars().count(), ip))
 }
 
-/// 直後の`:ポート`（1〜5桁）の長さ（`:`を含む）。
+/// `rest`の先頭の`:ポート`（1〜5桁）の文字数。`:`も数える。ポートでなければ0。
 fn port_len(rest: &[char]) -> usize {
     if rest.first() != Some(&':') {
         return 0;
@@ -150,14 +152,14 @@ fn port_len(rest: &[char]) -> usize {
     }
 }
 
-/// IPアドレス（v4・v6）を「種類 + ポート」に替える。
+/// IPアドレス（IPv4とIPv6）を種類の名前に替える。後の`:ポート`は残す。
 pub fn hide_addrs(s: &str) -> String {
     let chars: Vec<char> = s.chars().collect();
     let mut out = String::with_capacity(s.len());
     let mut i = 0;
     while i < chars.len() {
         let c = chars[i];
-        // 語の途中・`1.2.3.4.5`のような長い数の途中からはアドレスと読まない。
+        // 単語の途中や、`1.2.3.4.5`のような長い数の途中からはアドレスとして読まない。
         let prev_word = i > 0
             && (is_word(chars[i - 1])
                 || (chars[i - 1] == '.' && i >= 2 && chars[i - 2].is_ascii_digit()));
@@ -217,7 +219,7 @@ pub fn hide_addrs(s: &str) -> String {
     out
 }
 
-/// フォルダの接頭を置き換える表。大文字・小文字はASCIIだけ区別しない。
+/// ログの行に当てる置き換え。`dirs`はフォルダのパスと代わりに書く名前。パスの比較ではASCIIの大文字と小文字を区別しない。
 #[derive(Debug, Clone, Default)]
 pub struct Scrub {
     dirs: Vec<(Vec<char>, String)>,
@@ -228,7 +230,7 @@ impl Scrub {
         Self::default()
     }
 
-    /// `path`で始まる文字を`label`に替える（`\`と`/`の両方の綴りで）。空のパスは足さない。
+    /// `path`のフォルダを`label`に替えるよう登録する。`\`と`/`のどちらの書き方でも替える。空のパスは登録しない。
     pub fn dir(mut self, path: &str, label: &str) -> Self {
         let p = path.trim_end_matches(['\\', '/']);
         if p.is_empty() {
@@ -240,7 +242,7 @@ impl Scrub {
                 self.dirs.push((key, label.to_string()));
             }
         }
-        // 長い方を先に当てる（ゲームのフォルダがDLLのフォルダの親のとき、子が先に当たるように）。
+        // 長いパスから先に当てる。DLLのフォルダがゲームのフォルダの中にあるとき、親だけが替わって子の名前が残らないようにする。
         self.dirs.sort_by_key(|(k, _)| std::cmp::Reverse(k.len()));
         self
     }
@@ -275,12 +277,14 @@ impl Scrub {
         out
     }
 
+    /// 1行に全部の置き換えを当てる。
     pub fn line(&self, s: &str) -> String {
         hide_long_tokens(&hide_addrs(&hide_user(&self.replace_dirs(s))))
     }
 }
 
-/// 1行ずつ`Scrub`を通して`inner`へ書く。改行が来るまで溜める（`writeln!`が1行を何度かに分けて書くため）。
+/// 1行ずつ`Scrub`を通して`inner`へ書く。
+/// `writeln!`は1行を何度かに分けて書くことがあるので改行が来るまで`pending`にためる。
 pub struct ScrubWrite<W: Write> {
     inner: W,
     scrub: Scrub,
@@ -307,7 +311,7 @@ impl<W: Write> ScrubWrite<W> {
             }
             let mut text = self.scrub.line(&String::from_utf8_lossy(&line));
             text.push_str(if cr { "\r\n" } else { "\n" });
-            // 1行を1回の書き込みにする（書き込み中のファイルをローダーが読んでも行の途中で切れにくい）。
+            // 1行を1回で書く。書き込み中のファイルをローダーが読んでも行の途中で切れにくい。
             self.inner.write_all(text.as_bytes())?;
         }
         Ok(())
@@ -329,7 +333,7 @@ impl<W: Write> Write for ScrubWrite<W> {
 impl<W: Write> Drop for ScrubWrite<W> {
     fn drop(&mut self) {
         if !self.pending.is_empty() {
-            // 次の起動の区切りの行がこの行の続きにならないよう改行で終える。
+            // 改行で終える。次の起動の区切りの行がこの行の続きになるのを防ぐ。
             let mut text = self.scrub.line(&String::from_utf8_lossy(&self.pending));
             text.push('\n');
             let _ = self.inner.write_all(text.as_bytes());
@@ -341,7 +345,8 @@ impl<W: Write> Drop for ScrubWrite<W> {
 mod tests {
     use super::*;
 
-    /// 見本のパスは組み立てる（公開用の走査がユーザーのフォルダの形を拾う）。`~`を`Users`にする。`~l`を`users`にする。
+    /// 見本のパスを作る。`~`を`Users`、`~l`を`users`に替える。
+    /// ソースにそのまま書くと公開前の検査がユーザーのフォルダのパスとして検出する。
     fn u(s: &str) -> String {
         s.replace("~l", "users").replace('~', "Users")
     }
@@ -361,7 +366,7 @@ mod tests {
             u("C:/~/<user>/AppData/a")
         );
         assert_eq!(hide_user(&u(r"\\?\C:\~\alice\a")), u(r"\\?\C:\~\<user>\a"));
-        // 文の途中で終わる名前は最初の空白まで。
+        // パスが文の途中で終わるときは最初の空白まで隠す。
         assert_eq!(
             hide_user(&u(r"C:\~\alice を開けない")),
             u(r"C:\~\<user> を開けない")
@@ -393,7 +398,7 @@ mod tests {
         assert_eq!(hide_addrs("0.0.0.0:1"), "使えないアドレス:1");
     }
 
-    /// 日本語の文は空白なしで続くので、かな・漢字の直後でも伏せる。
+    /// 日本語の文は空白を入れずに続く。かなや漢字の直後でも隠す。
     #[test]
     fn an_address_or_folder_right_after_japanese_text_is_hidden() {
         assert_eq!(hide_addrs("候補198.51.100.9:40000へ"), "候補外:40000へ");
@@ -401,7 +406,7 @@ mod tests {
         assert_eq!(hide_addrs("受信ソケット192.168.0.5"), "受信ソケット家の中");
         let s = Scrub::new().dir("C:/G/th09", "<ゲーム>");
         assert_eq!(s.line("のC:/G/th09を開けない"), "の<ゲーム>を開けない");
-        // 英数字が続くなら別のフォルダ・語のまま。
+        // 英数字が続くときは別のフォルダや単語なので替えない。
         assert_eq!(s.line("C:/G/th09b"), "C:/G/th09b");
         assert_eq!(hide_addrs("v198.51.100.9"), "v198.51.100.9");
     }
@@ -436,14 +441,14 @@ mod tests {
     fn the_hiding_length_stays_below_the_shortest_connection_code() {
         const {
             assert!(LONG_TOKEN_MIN < crate::code::MIN_CODE_CHARS);
-            // ファイル名などの普通の語を伏せない長さ。
+            // ファイル名などの普通の文字を隠さない長さ。
             assert!(LONG_TOKEN_MIN > 50);
         }
     }
 
     #[test]
     fn a_connection_code_shaped_run_is_hidden_and_ordinary_text_is_not() {
-        // 候補2つ・名前 "ab" の始める側のコード（golden）。
+        // 候補2つ・名前"ab"の対戦コード（golden）。
         let code = "BQAAAAABRDMiEQDSSWsAAAAAAmFiAAECAwQFBgcICQoLDA0ODwIBBH8AAAGZtwQGIAENuAAAAAAAAAAAAAAAAVgb7NLang";
         assert_eq!(
             hide_long_tokens(&format!("コード {code} を書いた")),
@@ -498,7 +503,7 @@ mod tests {
         );
     }
 
-    /// 本文と改行を別の書き込みにすると、書き込み中のファイルを読む側が行の途中で切れた形を見うる。
+    /// 本文と改行を別々に書くと、書き込み中のファイルを読む側が行の途中で切れた文を読むことがある。
     #[test]
     fn writer_hands_each_line_to_the_inner_writer_in_one_write() {
         struct Calls(Vec<Vec<u8>>);

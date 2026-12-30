@@ -1,4 +1,4 @@
-//! Windows専用の部分: 起動の入口・ウィンドウ・標準のダイアログ。
+//! Windowsだけの部分。引数を読み、ウィンドウを開くか`--batch`を実行する。ファイルを選ぶ標準のダイアログもこの下にある。
 
 mod dialogs;
 mod ui;
@@ -13,14 +13,18 @@ use windows_sys::Win32::Globalization::GetUserDefaultUILanguage;
 use windows_sys::Win32::UI::WindowsAndMessaging::{MB_ICONERROR, MB_OK, MessageBoxW};
 
 fn os_lang() -> Lang {
-    // SAFETY: 引数の無い読み取りだけの関数。
+    // SAFETY: 引数のない読み取りだけの関数。
     Lang::from_langid(unsafe { GetUserDefaultUILanguage() })
 }
 
+/// Win32へ渡す終端0つきのUTF-16。
+fn wide_nul(s: &str) -> Vec<u16> {
+    s.encode_utf16().chain(std::iter::once(0)).collect()
+}
+
 fn message_box(text: &str, caption: &str) {
-    let t: Vec<u16> = text.encode_utf16().chain(std::iter::once(0)).collect();
-    let c: Vec<u16> = caption.encode_utf16().chain(std::iter::once(0)).collect();
-    // SAFETY: 2つの文字列とも終端0つきで呼びの間生きている。親のウィンドウは無し（null）。
+    let (t, c) = (wide_nul(text), wide_nul(caption));
+    // SAFETY: 2つの文字列とも終端0つきで呼びの間生きている。親のウィンドウはなし（null）。
     unsafe {
         MessageBoxW(
             std::ptr::null_mut(),
@@ -32,7 +36,7 @@ fn message_box(text: &str, caption: &str) {
 }
 
 fn write_log(path: &Path, text: &str) {
-    // ウィンドウを出さない実行なので書き込めなくても終了コードだけは正しく返す。
+    // `--batch`にはウィンドウがなく失敗を知らせる先がない。書けなくても終了コードは正しく返す。
     let _ = std::fs::write(path, text);
 }
 

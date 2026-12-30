@@ -1,10 +1,16 @@
-//! `HiganRTool.exe --selftest` —— 本物のWin32の経路で後始末の行1・2・8・9を通す。
+//! 自己検査（`HiganRTool.exe --selftest`）。起動とDLLの注入の手順（`launch.rs`）を本物のWin32で通す。
+//! `cargo test`は偽物のWin32で手順を見る。ここではOSが実際にそのとおりに動くかを見る。
 //!
-//! **花映塚は起動しない。** ターゲットはこのローダー自身（`--selftest-target`）。
-//! 偽物の検査（`launch.rs`）は手順を見る。ここでは「OSが本当にそう振る舞うか」を見る。
-//! 見るのは次の内容: CREATE_SUSPENDEDの子にリモートスレッドでLoadLibraryWが効く・読み込めないDLLで0が返る・再開した子の中にDLLが居る。
-//! 行9は環境変数が子に届くことと、鮮度のガード（`freshness.rs`）の判定も見る。
-//! 一時フォルダに読み込めないDLLを作るだけ。起動したターゲットはどの結果でも必ず終わらせる。ゲームのフォルダには何も書かない。
+//! 花映塚は起動しない。代わりにこのローダー自身を`--selftest-target`で起動して注入の相手（ターゲット）にする。
+//! 調べるもの（行の番号は`launch.rs`の手順）:
+//! - 行1: DLLがない → 何も起動しない
+//! - 行2: exeが花映塚ではない → 何も起動しない
+//! - 行8: 読み込めないDLL → `LoadLibraryW`が0を返す。ターゲットを再開せずに終了させる
+//! - 行9: 本物のDLL → 再開したターゲットの中にDLLがある。渡した環境変数と親の環境も届いている
+//! - 鮮度のガード（`freshness.rs`）の判定
+//!
+//! 作るファイルは一時フォルダの中の読み込めないDLLだけ。ゲームのフォルダには何も書かない。
+//! 起動したターゲットはどの結果でも必ず終わらせる。
 
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -20,15 +26,16 @@ use crate::win::{WaitResult, Win32};
 /// 再開したターゲットが自分で終わるのを待つ上限（普段は1秒もかからない）。
 const TARGET_EXIT_WAIT_MS: u32 = 10_000;
 
-/// ターゲットが「DLLが自分の中に居た」ときの終了コード。
+/// ターゲットの終了コード。DLLが自分の中にあり環境も届いた。
 pub const TARGET_OK: i32 = 0;
+/// DLLが自分の中にない。
 pub const TARGET_MISSING: i32 = 3;
-/// DLLは居たが、渡した環境の変数が届いていない・値が違う。
+/// DLLはあるが渡した環境変数が届いていないか値が違う。
 pub const TARGET_ENV_MISSING: i32 = 4;
-/// 親の環境（`SystemRoot`）が継がれていない（ブロックが親の環境を捨てた）。
+/// 渡した環境変数は届いたが親の環境変数（`SystemRoot`）がない。環境ブロックを作るときに親の環境を捨てている。
 pub const TARGET_PARENT_ENV_LOST: i32 = 5;
 
-/// 行9でターゲットの環境に追加する変数（`--ini` / `--script`と同じ`env_block`の経路）。
+/// 行9でターゲットの環境に足す変数。`--ini`・`--script`と同じ`env_block`の経路を通る。
 const SELFTEST_ENV: &str = "HIGANRTOOL_SELFTEST_ENV";
 const SELFTEST_ENV_VALUE: &str = "row9 ツール";
 
@@ -163,7 +170,7 @@ fn run_inner(dll: Option<PathBuf>) -> Result<i32, String> {
     let tmp = TempDir::create()?;
     let missing_dll = tmp.0.join("missing.dll");
     let bad_dll = tmp.0.join("not_loadable.dll");
-    // coreの読み取りは通る（行1で弾かれない）が、Windowsのローダーが読み込めない合成のPE。
+    // `pe::parse`は通るので行1では断られないがWindowsは読み込めないPE。
     std::fs::write(&bad_dll, synth::pe32(0, 0x200, &[0xC3]))
         .map_err(|e| format!("{}: {e}", bad_dll.display()))?;
 
@@ -172,7 +179,7 @@ fn run_inner(dll: Option<PathBuf>) -> Result<i32, String> {
     println!("  DLL（行 9）: {}", good_dll.display());
     println!("  一時フォルダ: {}", tmp.0.display());
 
-    // 行9（`keep`）だけターゲットの環境に変数を追加する（行1・2・8は親の環境を継ぐ経路。両方を通す）。
+    // 環境変数を足すのは行9（`keep`）だけ。ほかの行は親の環境をそのまま継がせる。これで両方の経路を通る。
     fn make_req<'a>(me: &Path, dll: &Path, ident: Ident<'a>, keep: bool) -> LaunchRequest<'a> {
         LaunchRequest {
             game: me.to_path_buf(),
@@ -186,11 +193,11 @@ fn run_inner(dll: Option<PathBuf>) -> Result<i32, String> {
             ident,
             keep_process_handle: keep,
             patches: Vec::new(),
-            // 行9だけ前面にしない起動の仕方（STARTF_USESHOWWINDOWつきのSTARTUPINFOWを受け付けることを通す）。
+            // 前面に出さない起動も行9だけ。`STARTF_USESHOWWINDOW`を立てた`STARTUPINFOW`をOSが受け付けるかを見る。
             no_activate: keep,
         }
     }
-    // 親の環境に同じ名前が既にあると行9の「届いた」が継いだだけで通ってしまう。先に断る。
+    // 親の環境に同じ名前の変数があると渡した変数が届かなくても行9が通ってしまうので先に断る。
     if std::env::var_os(SELFTEST_ENV).is_some() {
         return Err(format!(
             "この自己検査の環境に {SELFTEST_ENV} が既にある（行 9 の環境の確かめができない）"
@@ -202,7 +209,7 @@ fn run_inner(dll: Option<PathBuf>) -> Result<i32, String> {
         total: 0,
     };
 
-    // 鮮度のガードを実機の起動と同じ入力で回す。断る判定はNG（`--game`の起動も断られるため）。
+    // 実際の起動と同じ入力で鮮度のガードを調べる。ここで断られるなら`--game`の起動も断られるのでNGにする。
     report.check(
         "鮮度のガード（build.bat の後の build\\bin は断らない）",
         match crate::freshness::check(&me, &good_dll) {
@@ -221,7 +228,7 @@ fn run_inner(dll: Option<PathBuf>) -> Result<i32, String> {
         },
     );
 
-    // ターゲットの判定の否定側: DLLを読み込んでいないこのプロセスで終了コード0が恒真でないことをチェックする。
+    // DLLを読み込んでいないこのプロセスを判定させる。「ある」と答えるなら判定がいつも通っていて行9の結果に意味がない。
     report.check(
         "ターゲットの判定（否定側）",
         match target(&good_dll) {
@@ -232,7 +239,7 @@ fn run_inner(dll: Option<PathBuf>) -> Result<i32, String> {
         },
     );
 
-    // 行1: DLLが無い → 何も起動しない。
+    // 行1: DLLがない → 何も起動しない。
     {
         let mut t = Traced::new(RealWin32);
         let r = launch::launch(&mut t, &req(&missing_dll, ident, false));
@@ -252,7 +259,7 @@ fn run_inner(dll: Option<PathBuf>) -> Result<i32, String> {
         );
     }
 
-    // 行2（追加）: 花映塚の同定の値で自分を見る → 合わないので何も起動しない。
+    // 行2: 花映塚の同定の値でこのexeを調べる → 合わないので何も起動しない。
     {
         let mut t = Traced::new(RealWin32);
         let r = launch::launch(&mut t, &req(&good_dll, pe::TH09_V150A, false));
@@ -297,7 +304,7 @@ fn run_inner(dll: Option<PathBuf>) -> Result<i32, String> {
         );
     }
 
-    // 行9: 本物のDLL → 注入して再開。ターゲットは自分の中にDLLが居ることをチェックして0で終わる。
+    // 行9: 本物のDLL → 注入して再開する。ターゲットは自分の中にDLLがあることと環境が届いたことを調べて終了コード0で終わる。
     {
         let mut t = Traced::new(RealWin32);
         let r = launch::launch(&mut t, &req(&good_dll, ident, true));
@@ -356,6 +363,7 @@ fn run_inner(dll: Option<PathBuf>) -> Result<i32, String> {
     Ok(if report.passed == report.total { 0 } else { 1 })
 }
 
+/// `--selftest-target`で起動されたターゲットの処理。自分の中に`dll`があるかと環境が届いたかを調べて終了コードを返す。
 pub fn target(dll: &Path) -> i32 {
     target_verdict(
         real::module_loaded(dll),
@@ -364,8 +372,6 @@ pub fn target(dll: &Path) -> i32 {
     )
 }
 
-/// ターゲットの判定（pure）。DLLが居ない → `TARGET_MISSING`、渡した変数が無い・違う → `TARGET_ENV_MISSING`、
-/// 親の環境が無い → `TARGET_PARENT_ENV_LOST`。
 fn target_verdict(loaded: bool, env: Option<&std::ffi::OsStr>, system_root: bool) -> i32 {
     if !loaded {
         TARGET_MISSING

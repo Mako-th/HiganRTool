@@ -1,20 +1,22 @@
-//! サイド（1P / 2P）の希望からホストのサイド（AGREEのhost_seat）を決める決まり（pure。確保しない）。
+//! ホストのサイド（1P / 2P。AGREEのhost_seat）を両者の希望から決める。
+//! 希望（1P / 2P / おまかせ）は「妖怪 対 妖怪」の画面で各自があらかじめ選んでおく。
 //!
-//! - 各自が「妖怪 対 妖怪」の画面（ゲーム内のメニュー）であらかじめ希望（1P / 2P / おまかせ）を選んでおく。
-//! - 片方がおまかせなら相手の希望を優先する。希望がぶつかったとき・両方おまかせのときはランダムに決める（先着では決めない）。
-//! - 乱数の答えは「先にいた人のサイド」に使う。
-//!   先にいた人とは、ルームでは先に入った人（始める側`CodeSide::Offer`。ランダムマッチは待ち列に先に入った人）のこと。
-//!   クリップボードでは「接続コードを作る」を選んだ人のこと。
-//!   各自がHELLOの`arrival`で名乗る（`wire::Arrival`）。
-//! - 名乗らない経路（iniの`peer`・ローダーのウィンドウ・peer_sim）はホストの希望（iniの`host_seat`）が必ず通る（`Config::host_seat`。台本を使う実行でサイドを決め打ちにするため）。
-//! - 両方おまかせ（`coin`）は両者のrole_nonce（HELLOで交換したu64の乱数）の排他的論理和の立っているビット数の偶奇で決める。
-//!   接続する前に両方のnonceを持っているので追加の通信は要らない（遅延の増分0）。
-//!   ゲストはAGREEのhost_seatを同じ式で検証できる（`handshake.rs`の`Counters::agree_bad_seat`）。
+//! 決め方:
+//! - 希望が違う: 両方の希望を通す。片方がおまかせなら相手の希望に合わせる
+//! - 同じサイドを希望した、または両方おまかせ: 乱数で決める（`coin`）。先着では決めない
+//!
+//! 乱数で決めるのは「先にいた人のサイド」。先にいたかどうかは各自がHELLOの`arrival`（`wire::Arrival`）で伝える。
+//! - ルーム: 先に入った人（始める側`CodeSide::Offer`）。ランダムマッチでは待ち列に先に入った人
+//! - クリップボード: 「接続コードを作る」を選んだ人
+//! - iniの`peer`・ローダーのウィンドウ・peer_sim: 伝えない。このときはホストの希望（iniの`host_seat`）が必ず通る。台本を使う実行でサイドを決め打ちにするため（`Config::host_seat`）
+//!
+//! 乱数には接続の前に交換したrole_nonceを使うので追加の通信は要らない（遅延の増分0）。
+//! AGREEを受けた側も同じ式で計算してhost_seatを検証する（`handshake.rs`の`Counters::agree_bad_seat`）。
 #![forbid(unsafe_code)]
 
 use crate::wire::{Arrival, Seat, SeatWish};
 
-/// 片方の希望とルームに先にいたかの名乗り（HELLOの +44・+45）。
+/// サイドの希望と先にいたかどうか（HELLOの +44・+45）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SeatAsk {
     pub wish: SeatWish,
@@ -22,7 +24,7 @@ pub struct SeatAsk {
 }
 
 impl SeatAsk {
-    /// 名乗らない経路の形: iniの`host_seat`を希望にし、先かどうかは名乗らない。
+    /// 先にいたかどうかを伝えない経路の値。iniの`host_seat`を希望にする。
     pub const fn plain(host_seat: Seat) -> SeatAsk {
         SeatAsk {
             wish: match host_seat {
@@ -34,14 +36,8 @@ impl SeatAsk {
     }
 }
 
-pub const fn other(s: Seat) -> Seat {
-    match s {
-        Seat::P1 => Seat::P2,
-        Seat::P2 => Seat::P1,
-    }
-}
-
-/// 両方おまかせのときに先にいた人が座るサイド。引数の順に依らない（排他的論理和）。
+/// 乱数で決めるときの先にいた人のサイド。
+/// 両者のrole_nonceの排他的論理和で立っているビットの数が偶数なら1P、奇数なら2P。引数の順を入れ替えても同じ答えになる。
 pub const fn coin(nonce_a: u64, nonce_b: u64) -> Seat {
     if (nonce_a ^ nonce_b).count_ones().is_multiple_of(2) {
         Seat::P1
@@ -50,11 +46,8 @@ pub const fn coin(nonce_a: u64, nonce_b: u64) -> Seat {
     }
 }
 
-/// 先にいた人のサイド。`first`は先にいた人の希望。`second`は後から来た人の希望。`coin`は乱数で決めるときの答え。
-///
-/// - 希望がぶつかったら`coin`。
-/// - 先にいた人が1P / 2Pを望めば、それが通る。
-/// - 先にいた人がおまかせなら後から来た人の希望の逆。後から来た人もおまかせなら`coin`。
+/// 先にいた人のサイド。`first`は先にいた人の希望、`second`は後から来た人の希望、`coin`は乱数の答え。
+/// 先にいた人がおまかせで後から来た人が1P / 2Pを望んだときは後から来た人の希望の逆になる。
 pub const fn first_seat(first: SeatWish, second: SeatWish, coin: Seat) -> Seat {
     match (first, second) {
         (SeatWish::P1, SeatWish::P1) | (SeatWish::P2, SeatWish::P2) => coin,
@@ -66,12 +59,13 @@ pub const fn first_seat(first: SeatWish, second: SeatWish, coin: Seat) -> Seat {
     }
 }
 
-/// ホストが先にいた人かどうか。名乗りが揃ってゲストが先のときだけ偽。名乗らない・食い違うときは真（ホストを先と見る）。
+/// ホストが先にいた人かどうか。
+/// falseになるのは、ホストが「後から来た」ゲストが「先にいた」と伝えたときだけ。伝えていないときと食い違うときはホストを先とみなす。
 pub const fn host_is_first(host: Arrival, guest: Arrival) -> bool {
     !matches!((host, guest), (Arrival::Second, Arrival::First))
 }
 
-/// ホストのサイド。ホストがAGREEを作るときもゲストが検証するときもこれを使う。`host_nonce` / `guest_nonce`は両者のrole_nonce。
+/// ホストのサイド。AGREEを送る側が計算し、受けた側も同じ計算で検証する。`host_nonce` / `guest_nonce`は両者のrole_nonce。
 pub const fn host_seat(host: SeatAsk, guest: SeatAsk, host_nonce: u64, guest_nonce: u64) -> Seat {
     let both_any = coin(host_nonce, guest_nonce);
     if matches!(
@@ -87,7 +81,7 @@ pub const fn host_seat(host: SeatAsk, guest: SeatAsk, host_nonce: u64, guest_non
     if host_is_first(host.arrival, guest.arrival) {
         first_seat(host.wish, guest.wish, both_any)
     } else {
-        other(first_seat(guest.wish, host.wish, both_any))
+        first_seat(guest.wish, host.wish, both_any).other()
     }
 }
 
@@ -143,7 +137,7 @@ mod tests {
     fn a_specific_wish_is_never_lost_to_an_any() {
         for (first, second, _) in TABLE {
             let s1 = first_seat(first, second, Seat::P1);
-            let s2 = other(s1);
+            let s2 = s1.other();
             match (first, second) {
                 (SeatWish::Any, SeatWish::Any) => {}
                 (SeatWish::Any, w) => assert_eq!(Some(s2), wish_seat(w), "{first:?} × {second:?}"),
@@ -206,7 +200,7 @@ mod tests {
             };
             assert_eq!(
                 host_seat(h, g, hn, gn),
-                other(want_first),
+                want_first.other(),
                 "ゲストが先 {first:?} × {second:?}"
             );
         }

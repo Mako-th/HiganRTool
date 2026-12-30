@@ -213,10 +213,11 @@ fn the_lower_item_wins_save_and_quit_goes_at_once_and_a_confirmed_seat_can_pick_
         r.step(0, 0, true);
     }
     assert_eq!(r.closed.map(|c| c.1), Some(SAVE_ITEM));
-    // 確定の後に動かすと途中に戻る。相手が確定しても決まらない。確定し直せば決まる。
+    // 確定を取り消して動かすと、相手が確定しても決まらない。確定し直せば決まる。
     let mut r = Rig::ready();
     r.tap(0, Z);
     assert_eq!(r.pick.confirmed[0], Some(REMATCH_ITEM));
+    r.tap(0, X);
     r.tap(0, DOWN);
     assert_eq!(r.pick.confirmed[0], None);
     r.tap(1, DOWN);
@@ -231,6 +232,72 @@ fn the_lower_item_wins_save_and_quit_goes_at_once_and_a_confirmed_seat_can_pick_
         r.step(0, 0, true);
     }
     assert_eq!(r.closed.map(|c| c.1), Some(CHARA_ITEM));
+}
+
+#[test]
+fn cancel_takes_back_a_confirm_keeps_the_cursor_and_does_nothing_otherwise() {
+    let mut r = Rig::ready();
+    // 確定していないサイドのXと相手のXは何も変えない。
+    r.tap(0, DOWN);
+    let before = (r.pick.cursor, r.pick.confirmed);
+    let out = r.step(X, X, true);
+    assert_eq!((r.pick.cursor, r.pick.confirmed), before);
+    assert_eq!((out.cursor_se, out.cancel_se), (0, 0));
+    r.step(0, 0, true);
+    r.tap(0, Z);
+    r.tap(1, X);
+    assert_eq!(r.pick.confirmed, [Some(CHARA_ITEM), None]);
+    // Escでは取り消さない。
+    r.tap(0, ESC);
+    assert_eq!(r.pick.confirmed[0], Some(CHARA_ITEM));
+    let out = r.step(X, 0, true);
+    assert_eq!((out.cursor_se, out.cancel_se), (0, 1));
+    assert_eq!(out.show.marks[0], Mark::Picking(CHARA_ITEM));
+    assert_eq!(r.pick.confirmed, [None; 2]);
+    assert_eq!(r.pick.cursor[0], CHARA_ITEM, "カーソルは確定した項目に残る");
+    // 取り消した後は相手が確定しても決まらない。動かして確定し直せる。
+    r.step(0, 0, true);
+    r.tap(1, Z);
+    assert_eq!(r.pick.decided, None);
+    r.tap(0, UP);
+    r.tap(0, Z);
+    assert_eq!(r.pick.decided, Some(REMATCH_ITEM));
+    // 決まった後は取り消せない。
+    r.tap(0, X);
+    assert_eq!(r.pick.decided, Some(REMATCH_ITEM));
+    // 決定と同時なら確定のまま。
+    let mut r = Rig::ready();
+    r.tap(0, Z);
+    r.step(X | Z, 0, true);
+    assert_eq!(r.pick.confirmed[0], Some(REMATCH_ITEM));
+}
+
+#[test]
+fn up_and_down_do_nothing_while_confirmed() {
+    for item in [REMATCH_ITEM, CHARA_ITEM] {
+        for key in [UP, DOWN, UP | DOWN] {
+            let mut r = Rig::ready();
+            for _ in 0..item {
+                r.tap(0, DOWN);
+            }
+            r.tap(0, Z);
+            let out = r.step(key, 0, true);
+            let ctx = format!("項目 {item}・キー {key:#x}");
+            assert_eq!(r.pick.confirmed[0], Some(item), "{ctx}");
+            assert_eq!(r.pick.cursor[0], item, "{ctx}");
+            assert_eq!(out.show.marks[0], Mark::Confirmed(item), "{ctx}");
+            assert_eq!(out.sounds().count(), 0, "{ctx}: 音が鳴った");
+            // キャンセルと同じtickに押した上下も効かない。取り消した次からは動く。
+            r.step(0, 0, true);
+            let out = r.step(X | key, 0, true);
+            assert_eq!(r.pick.confirmed[0], None, "{ctx}");
+            assert_eq!(r.pick.cursor[0], item, "{ctx}");
+            assert_eq!((out.cursor_se, out.cancel_se), (0, 1), "{ctx}");
+            r.step(0, 0, true);
+            r.tap(0, DOWN);
+            assert_eq!(r.pick.cursor[0], item + 1, "{ctx}");
+        }
+    }
 }
 
 #[test]
@@ -429,10 +496,13 @@ fn a_confirm_sounds_decide_taking_it_back_sounds_cancel_and_the_deciding_confirm
     r.step(0, 0, true);
     assert_eq!(
         se(&r.step(DOWN, 0, true)),
-        (0, 0, 1),
-        "とりやめはカーソルの音の代わり"
+        (0, 0, 0),
+        "確定している間の上下は鳴らさない"
     );
     r.step(0, 0, true);
+    assert_eq!(se(&r.step(X, 0, true)), (0, 0, 1), "取り消し");
+    r.step(0, 0, true);
+    r.tap(0, DOWN);
     assert_eq!(
         se(&r.step(UP, 0, true)),
         (1, 0, 0),
@@ -452,7 +522,7 @@ fn a_confirm_sounds_decide_taking_it_back_sounds_cancel_and_the_deciding_confirm
     let mut r = Rig::ready();
     r.step(0, Z, true);
     r.step(0, 0, true);
-    let out = r.step(Z, DOWN, true);
+    let out = r.step(Z, X, true);
     assert_eq!(out.decided, None);
     assert_eq!(se(&out), (0, 1, 1));
     assert_eq!(

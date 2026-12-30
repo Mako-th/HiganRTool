@@ -1,7 +1,15 @@
-//! ネットの選択で、選択の画面のゲームの状態から次を決める（pure。unsafe無し）。
-//! 「自分の押下」「届いた押下をこのtickに渡せるか」「押下を渡すtickのfeedとカーソル」。
-//! 押下の結果のモデルとvalueの詰め方は`higanr_core::menu_model`。ゲームのメモリの読み書きは呼び出し側が行う。
-//! ここはゲームのスレッドで走るので、メモリ確保とパニックしうる添字を使わない（添字はいつも`& 15`か`get`）。
+//! ネット対戦の選択画面（難易度・キャラ・マップ）で、自分のゲームに渡す入力とカーソルを決める。
+//! 決定とキャンセルはホストが順番を決めてSTEPで送り、両者のゲームに同じ順で渡す（`higanr_core::menu_model`）。
+//! ゲームは演出中の押下を無視するので読めるときにだけ渡す。決定は渡す直前にカーソルを合わせる。
+//!
+//! - 自分が押したキーを押下にする: `local_press`・`repress`
+//! - 届いた押下を今渡せるかを調べる: `reads_step`
+//! - 押下を渡すtickの入力ワードとカーソル: `apply_plan`・`align_plan`
+//! - キャラ選択の相手のカーソル: `peer_word`・`peer_sync`
+//! - ランダムのマップを具体的なマップにする: `pick_any_map`・`reroll_map`
+//!
+//! ゲームのメモリは呼び出し側が読み書きする。
+//! ゲームのスレッドで走るのでメモリの確保とパニックしうる添字を使わない。添字は`& 15`などで範囲に収めるか`get`で読む。
 #![forbid(unsafe_code)]
 
 use higanr_core::input_model::keys;
@@ -16,24 +24,24 @@ use higanr_core::wire::{CURSOR_NONE, Seat, Step, StepKind};
 
 use crate::th09_addr::{MENU_CHARA_CURSOR, MENU_CURSOR};
 
-/// 入力の地点で読んだ選択の画面（今の場面が1で次の要求が2でないときだけ読む）。
+/// 入力の地点で読んだ選択画面の状態。今の場面がメニュー（1）で次の場面の要求がマッチ（2）でないときだけ読む。Mは`[0x4AC8C0]`のMainMenu。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct MenuView {
-    /// `[M+0x1B228]`。
+    /// 画面の番号（`[M+0x1B228]`）。7 = 難易度、8 = キャラ、16 = マップ。
     pub screen: u32,
-    /// `[M+0x28]`（1のときだけ押下を読む）。
+    /// 画面の中の段階（`[M+0x28]`）。0 = 画面に入る演出中、1 = 操作できる。1のときだけゲームが押下を読む。
     pub sub: u32,
-    /// `[M+0x1B238]`（0でなければハンドラが走らない）。
+    /// 画面の切り替え中かどうか（`[M+0x1B238]`）。0以外の間はゲームが画面の処理をしない。
     pub trans: u32,
-    /// `[M+0x00]`（難易度・マップのカーソル）。
+    /// 難易度とマップのカーソル（`[M+0x00]`）。マップでは`map_list`の中の位置。
     pub cursor: u32,
-    /// `[M+0x10]` / `[M+0x14]`（キャラのカーソル。1P・2P）。
+    /// キャラ選択のカーソル（0〜15）。1P = `[M+0x10]`、2P = `[M+0x14]`。
     pub chara_cursor: [u32; 2],
-    /// `[M+0x18]` / `[M+0x1C]`（サイドの決定済みフラグ。1P・2P）。
+    /// キャラを決定したかどうか（0 = 選択中、1 = 決定済み）。1P = `[M+0x18]`、2P = `[M+0x1C]`。
     pub decided: [u32; 2],
-    /// `[0x4A7EA4]`（0 = 人間 対 人間のキャラ選択）。
+    /// Matchの種類（`[0x4A7EA4]`）。0 = 人間 対 人間。
     pub select_kind: u32,
-    /// マップの一覧`0x4AC8C4`。
+    /// マップの一覧（`0x4AC8C4`）。0〜13 = マップ、14 = 2人のキャラのどちらかのマップ、15 = 解放済みからランダム、0xFF = 空き。
     pub map_list: [u8; 16],
 }
 
@@ -44,23 +52,22 @@ pub fn seat_index(s: Seat) -> usize {
     }
 }
 
-/// ネットの選択をする画面かどうか（人間 対 人間のMatchの7・8・16）。
+/// ネット対戦で同期する選択画面にいるかどうか（人間 対 人間の難易度・キャラ・マップ）。
 pub fn in_selection(v: &MenuView) -> bool {
     is_human_selection(v.screen, v.select_kind)
 }
 
-/// このtickのハンドラが押下を読む状態かどうか（`+0x28 == 1`かつ`+0x1B238 == 0`）。
+/// このtickにゲームが押下を読むかどうか。
 pub fn accepting(v: &MenuView) -> bool {
     in_selection(v) && reads_presses(v.sub, v.trans)
 }
 
-/// このtickに渡したらゲームがその押下を処理するかどうか。キャラ選択の決定は、そのサイドが決定済みでないときだけ処理される。
-/// 難易度でキャンセルを押したときの`[[0x4B42D0]+0xA8] == 0`は見ない（普段は0の見込み）。
+/// この押下を今渡したらゲームが処理するかどうか。キャラの決定は、そのサイドが決定済みならゲームが無視する。
+/// 難易度のキャンセルでは、ゲームは`[[0x4B42D0]+0xA8] == 0`（内蔵のネット対戦でない）も条件にする。普段は0の見込みなのでここでは見ない。
 pub fn reads(v: &MenuView, kind: StepKind, value: u8) -> bool {
     if kind == StepKind::Format {
-        // 形式の切り替えはゲームへ何も渡さないので、ゲームが押下を読む状態を待たない。
-        // 待つと、入る演出の間に届いた切り替えが持ち越されて、最初のINPUTより前に揃える順がずれうる。
-        // 選択の画面にいればよい。
+        // 同期方式の切り替えはゲームに何も渡さないので選択画面にいれば処理できる。
+        // 画面に入る演出が終わるのを待つと切り替えが後のtickにずれ、最初のINPUTより前に両者の順番を揃えられないことがある。
         return in_selection(v);
     }
     if !accepting(v) {
@@ -73,16 +80,15 @@ pub fn reads(v: &MenuView, kind: StepKind, value: u8) -> bool {
     true
 }
 
-/// 届いた押下（対戦のホストでは受け取ったゲストの要求。対戦のゲストでは届いたSTEP）を、このtickに渡せるかどうか。
-/// 押下の画面が今の画面と同じで、ゲームがその押下を処理する状態のときだけ渡せる。
-/// 画面を持たない押下（screen 0。peer_simのv0）は渡さない。
+/// 届いた押下をこのtickに渡せるかどうか。ホストではゲストの要求（STEP_REQ）、ゲストではホストのSTEPを調べる。
+/// 押下の画面が今の画面と同じで、ゲームがその押下を処理するときだけ渡せる。
+/// 画面の番号が0の押下（peer_simのv0が送る）は渡さない。
 pub fn reads_step(v: &MenuView, st: &Step) -> bool {
     st.screen != 0 && u32::from(st.screen) == v.screen && reads(v, st.kind, st.value)
 }
 
-/// マップの一覧でカーソルが指す値（0〜15）。
-/// 空き枠（0xFF）で決定するとゲームは −1を書く（`0x004264BF`のmovsbl）ので、14（−1の項目）に数える。
-/// カーソルが一覧の外ならNone。
+/// マップの画面でカーソルが指している一覧の値（0〜15）。
+/// 空き（0xFF）は14とみなす。空きで決定するとゲームは −1をマップの番号に書き（`0x004264BF`の`movsbl`）、14で決定したときと同じになるため。
 fn map_item_at_cursor(v: &MenuView) -> Option<u8> {
     let item = v.map_list.get((v.cursor & 15) as usize).copied()?;
     Some(if item == MAP_LIST_EMPTY {
@@ -92,8 +98,7 @@ fn map_item_at_cursor(v: &MenuView) -> Option<u8> {
     })
 }
 
-/// 対戦のホスト用。今の画面で、ゲストのカーソルをホストの値へ合わせるための押下を返す（valueは`menu_model::uses_align`の注）。
-/// 合わせを使う画面（難易度・マップ）でなければNone。
+/// ホスト用。ゲストのカーソルを自分のカーソルに合わせる押下を作る。使うのは難易度とマップだけで、ほかの画面ではNone。`value`の意味は`menu_model::uses_align`にある。
 pub fn align_press(v: &MenuView) -> Option<Press> {
     let screen = u8::try_from(v.screen).ok()?;
     let value = match screen {
@@ -108,14 +113,14 @@ pub fn align_press(v: &MenuView) -> Option<Press> {
     })
 }
 
-/// ホストが合わせをこのtickに出してよいかどうか。次の条件が両方揃ったときだけ出してよい。
-/// - ゲームがカーソルを初期化し終えた後（`+0x28 == 1`）。8 → 7の遷移では入る処理が次のtickに走るので、遷移した直後のカーソルは前の画面の値のまま。
-/// - 自分の入力ワードに方向・Ctrl・Shiftが立っていない。押し続けが合わせをまたぐと、ゲスト側でその方向が「押した瞬間」として1回余計に数えられ、カーソルが1つずれる。
+/// ホストが合わせの押下を今のtickに出してよいかどうか。次の2つが揃うまで待つ。
+/// - ゲームがカーソルの初期化を終えている。キャラ選択から難易度へ戻るときは初期化が次のtickになるので、戻った直後のカーソルは前の画面の値のまま
+/// - 自分が方向・Ctrl・Shiftを押していない。押したまま合わせると、ゲストのゲームで合わせの次のtickが「押した瞬間」になってカーソルが1つ余計に動く
 pub fn can_align_now(v: &MenuView, local: u16) -> bool {
     accepting(v) && local & APPLY_CLEAR_BITS == 0
 }
 
-/// 自分の押下（`pressed`は押した瞬間。`held`は押している間）。ゲームがこのtickに処理する押下だけを押下として返す。
+/// 自分が押したキーから押下を作る。ゲームがこのtickに処理しない押下ならNone。`held`は押しているキー、`pressed`はこのtickに押したキー、`seat`は自分のサイド。
 pub fn local_press(v: &MenuView, held: u16, pressed: u16, seat: usize) -> Option<Press> {
     let kind = press_kind(pressed)?;
     let screen = u8::try_from(v.screen).ok()?;
@@ -128,7 +133,7 @@ pub fn local_press(v: &MenuView, held: u16, pressed: u16, seat: usize) -> Option
                 chara_value(seat, held & keys::SHIFT != 0, (cursor & 15) as u8)
             }
             StepKind::Cancel => chara_value(seat, false, 0),
-            // 人の押下は決定かキャンセルだけ（合わせはホストの役が作る。形式の切り替えはTabで、ゲームの入力ワードではない）。
+            // 合わせはホストのプログラムが作り、同期方式の切り替えはTabで作る。どちらもゲームのキーからは作らない。
             StepKind::Align | StepKind::Format => return None,
         },
         _ => return None,
@@ -140,9 +145,9 @@ pub fn local_press(v: &MenuView, held: u16, pressed: u16, seat: usize) -> Option
     })
 }
 
-/// 押し直す押下を、いまの画面から作り直す。
-/// valueはカーソルの値なので押した後に合わせでカーソルが動いていたら、古い値のままでは画面に見えているカーソルと違う値で決定してしまう。
-/// 作れなければ元のまま。キャラの決定は元のShiftを残す。
+/// 通らなかった押下をもう一度出すときに今の画面から作り直す。
+/// 押した後に合わせでカーソルが動いていると、古い`value`のままでは画面に見えている項目と違うものを決定してしまう。
+/// 今の画面で作れなければ元の押下を返す。キャラの決定では押したときのShiftを引き継ぐ。
 pub fn repress(v: &MenuView, p: Press, seat: usize) -> Press {
     let bit = press_bit(p.kind);
     let shift =
@@ -153,16 +158,18 @@ pub fn repress(v: &MenuView, p: Press, seat: usize) -> Press {
         .unwrap_or(p)
 }
 
+/// 押下を渡すtickにゲームへ書くもの。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ApplyPlan {
-    /// feedの前にMainMenuのフィールド（オフセット, 値）へ書くカーソル。
+    /// カーソルを合わせるときのMainMenuのオフセットと値。入力ワードを渡す前に書く。
     pub cursor: Option<(u32, u32)>,
+    /// 順に1P・2P・両方の合成の入力ワード。
     pub words: [u16; 3],
-    /// キャラ選択の決定で、カーソルを書いた後に立ち絵を追わせるサイドとカーソル。難易度・マップの画面とキャンセルでは`None`。
+    /// キャラの決定でカーソルを書いたときに立ち絵も切り替えるサイドとカーソル。ほかはNone。
     pub portrait: Option<(usize, u32)>,
 }
 
-/// 押下のワード（決定はZ。キャンセルはX）。合わせは画面を移る押下ではないので押さない。
+/// 押下としてゲームに渡すキー。決定はZ、キャンセルはX。合わせと同期方式の切り替えはゲームのキーを押さない。
 fn press_bit(kind: StepKind) -> u16 {
     match kind {
         StepKind::Decide => keys::Z,
@@ -171,23 +178,22 @@ fn press_bit(kind: StepKind) -> u16 {
     }
 }
 
-/// いつものtickの3本（自分のサイドに自分のワード・相手のサイドに相手のワード・合成にOR）。画面を移るビットは両方のワードから落とす。
+/// 押下のないtickの入力ワード。順に1P・2P・両方の合成。決定とキャンセルのキーは両サイドから除く。押下はSTEPで決まったtickにだけ渡すため。
 pub fn normal_words(my_seat: Seat, local: u16, remote: u16) -> [u16; 3] {
     let (p1, p2) = by_seat(my_seat, local & !TRANSITION_BITS, remote & !TRANSITION_BITS);
     [p1, p2, p1 | p2]
 }
 
-/// 押下を渡すtickのfeedとカーソル。
-/// 押したサイドのワードに方向・Ctrl・Shiftが立っていると決定の前にカーソルが動くので落とす。
-/// 決定のときだけカーソルを合わせる。難易度でキャンセルを押したときも合わせないのは、ゲームがキャンセルでもカーソルをth09.cfgの難易度`[0x4B3538]`へコピーするので、相手の値を自分の設定に残さないため。
+/// 押下を渡すtickの入力ワードとカーソルを決める。
+/// ゲームはカーソルの移動を決定より先に処理する。合わせたカーソルが動かないように方向・Ctrl・Shiftを除く（キャラ選択では押したサイドだけ）。
+/// カーソルを合わせるのは決定のときだけ。難易度の画面ではキャンセルでもゲームがカーソルをth09.cfgの難易度（`[0x4B3538]`）へコピーするので、合わせると相手の値が自分の設定に残る。
 pub fn apply_plan(v: &MenuView, st: &Step, my_seat: Seat, local: u16, remote: u16) -> ApplyPlan {
     if st.kind == StepKind::Align {
-        // 合わせは`align_plan`。ここへ来たらホストと同じ扱い（ゲストへ書かない）にしておく。
+        // 合わせは呼び出し側が`align_plan`で処理する。ここに来たらカーソルを書かない側（ホスト）として扱う。
         return align_plan(v, st, my_seat, local, remote, false);
     }
     if st.kind == StepKind::Format {
-        // 形式の切り替えでは押下もカーソルも渡さない（valueは形式・D・autoのフラグ）。
-        // ワードはいつものtickと同じで、stepの番号だけが進む。
+        // 同期方式の切り替えはゲームに何も渡さない。入力ワードは押下のないtickと同じ。
         return ApplyPlan {
             cursor: None,
             words: normal_words(my_seat, local, remote),
@@ -201,7 +207,7 @@ pub fn apply_plan(v: &MenuView, st: &Step, my_seat: Seat, local: u16, remote: u1
     let mut portrait = None;
     match st.screen {
         SCREEN_DIFFICULTY | SCREEN_MAP => {
-            // 7・16は合成`[2]`だけを読む。3本とも方向・Ctrl・Shiftを落とし、合成に押下を渡す。
+            // 難易度とマップの画面でゲームが読むのは合成のワード`[2]`だけなので押下もそこに入れる。
             for x in &mut w {
                 *x &= !APPLY_CLEAR_BITS;
             }
@@ -210,7 +216,7 @@ pub fn apply_plan(v: &MenuView, st: &Step, my_seat: Seat, local: u16, remote: u1
                 cursor = if st.screen == SCREEN_DIFFICULTY {
                     Some((MENU_CURSOR, u32::from(st.value & 3)))
                 } else {
-                    // 一覧の値から添字を探す（添字は解放状況で両者ごとに違う）。見つからなければ合わせない（SELECTが揃える）。
+                    // 一覧の中の位置は解放状況によって両者で違うので値から探す。自分の一覧になければ合わせない。マップの番号は後でSELECTが揃える。
                     v.map_list
                         .iter()
                         .position(|&x| x == st.value)
@@ -241,10 +247,11 @@ pub fn apply_plan(v: &MenuView, st: &Step, my_seat: Seat, local: u16, remote: u1
     }
 }
 
-/// 合わせを渡すtickのfeedとカーソル。
-/// **ゲスト**はカーソルをホストの値へ書き（マップは自分の一覧から値の添字を探し、無ければ書かない）、3本とも方向・Ctrl・Shiftを落とす（書いた値をこのtickに動かさない）。
-/// **ホスト**は自分の値なので何も書かず、ワードもそのまま（`is_guest`が偽）。
-/// キャラ選択の合わせは無い（届いても書かない。呼び出し側は書けなかった数に数える）。
+/// 合わせを渡すtickの入力ワードとカーソルを決める。
+/// - ゲスト: カーソルをホストの値にする。書いたカーソルがこのtickに動かないように3本とも方向・Ctrl・Shiftを除く
+/// - ホスト: 自分の値なので何も書かない。入力ワードも押下のないtickと同じ
+///
+/// マップの値が自分の一覧になければカーソルは書かない。キャラ選択には合わせがないので届いても書かない。書けなかった数は呼び出し側が数える。
 pub fn align_plan(
     v: &MenuView,
     st: &Step,
@@ -280,7 +287,7 @@ pub fn align_plan(
     plan
 }
 
-/// キャラ選択のtickに、相手のサイドへfeedする相手の入力ワード（`menu_model::peer_chara_word`。カーソルは位置で書く）。ほかの画面はそのまま。
+/// 相手のサイドに渡す入力ワード。キャラ選択では相手のカーソルを位置で書くので、カーソルを動かすキーを除く（`menu_model::peer_chara_word`）。ほかの画面ではそのまま。
 pub fn peer_word(screen: u32, remote: u16) -> u16 {
     if screen == u32::from(SCREEN_CHARA) {
         peer_chara_word(remote)
@@ -289,7 +296,7 @@ pub fn peer_word(screen: u32, remote: u16) -> u16 {
     }
 }
 
-/// 自分のMENUに載せる自分の画面と自分のサイドのキャラのカーソル（キャラ選択の外は`CURSOR_NONE`）。
+/// 自分のMENUに載せる画面の番号とキャラのカーソル。キャラ選択でなければカーソルは`CURSOR_NONE`。
 pub fn own_cursor(v: &MenuView, seat: usize) -> (u8, u8) {
     let screen = u8::try_from(v.screen).unwrap_or(0);
     let cursor = match v.chara_cursor.get(seat) {
@@ -299,20 +306,20 @@ pub fn own_cursor(v: &MenuView, seat: usize) -> (u8, u8) {
     (screen, cursor)
 }
 
-/// 相手のサイドの位置の書き込み（`peer_sync`）。
+/// キャラ選択で相手のサイドのカーソルを書くときの内容（`peer_sync`）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PeerSync {
-    /// 書くMainMenuのフィールド（オフセット, 値）。
+    /// MainMenuのオフセットと値。
     pub cursor: (u32, u32),
-    /// 立ち絵を追わせるサイドとカーソル。
+    /// 立ち絵も切り替えるサイドとカーソル。
     pub portrait: (usize, u32),
-    /// カーソルの音を鳴らす（相手のカーソルの移動。ランダム・入ったときの最初の位置では鳴らさない）。
+    /// カーソルの音を鳴らすかどうか。相手がカーソルを動かしたときに鳴らす。「ランダム」と、画面に入って最初の位置では鳴らさない。
     pub sound: bool,
 }
 
-/// キャラ選択で、このtickに相手のサイドのカーソルを相手の位置へ書くかどうか。押下を渡さないtickだけ、呼び出し側が見る。
-/// ゲームが押下を読む状態で、相手のサイドが決定済みでない（決定済みのサイドのカーソルはゲームも動かさない）ときだけ見る。位置が同じなら書かない。
-/// `take`は相手の位置を取る。取ると`moved`が消えるので、見る条件が揃ったときだけ呼ぶ。
+/// キャラ選択で相手のサイドのカーソルを相手の位置に合わせる。書かなくてよければNone。押下を渡さないtickにだけ呼ぶ。
+/// 決定済みのサイドはゲームもカーソルを動かさないので書かない。位置が同じときも書かない。
+/// `take`は相手の位置を取り出す。取り出すと`moved`がfalseに戻って音が鳴らなくなるので、書ける状態のときだけ呼ぶ。
 pub fn peer_sync(
     v: &MenuView,
     my: usize,
@@ -340,9 +347,9 @@ pub fn peer_sync(
     })
 }
 
-/// マップ −2（解放済みから1つ）を、ホストが具体の値に置き換える（ゲームの乱数は使わない）。
-/// 一覧の中の0〜13の値（手元で解放済みのマップ）から`seed % 件数`番目を選ぶ。1つも無ければ −1。
-/// 返すのはSELECTのマップのフィールド（i8の下位バイト）。
+/// 「解放済みからランダム」（−2）を選んだときにホストがマップを決める。ゲームの乱数を使わずに`seed`から選ぶ。
+/// 選ぶのは一覧にある0〜13、つまりホストが解放済みのマップ。1つもなければ −1。
+/// 戻り値はSELECTのマップのフィールドの値（i8を1バイトにしたもの）。
 pub fn pick_any_map(list: &[u8; 16], seed: u16) -> u8 {
     let n = list.iter().filter(|&&x| x <= 13).count();
     if n == 0 {
@@ -358,13 +365,14 @@ pub fn pick_any_map(list: &[u8; 16], seed: u16) -> u8 {
 /// マップの数（0〜13）。
 const MAP_COUNT: u16 = 14;
 
-/// マップの画面で「解放済みから1つ」（−2）を決定した押下かどうか。
+/// マップの画面で「解放済みからランダム」（−2）を決定した押下かどうか。
 pub fn decides_random_any(st: &Step) -> bool {
     st.kind == StepKind::Decide && st.screen == SCREEN_MAP && st.value & 0x0F == MAP_ITEM_RANDOM_ANY
 }
 
-/// 再戦のたびにマップを選び直す（ゲームは −2のまま再戦すると乱数で選び直すが、ツールは具体の値を書いているので選び直されない）。
-/// 再戦の切替のtickの乱数の状態は両者と観戦者で同じなので、取り交わさずに同じ値になる。解放状況は見ず全部のマップから選ぶ。
+/// 再戦のたびにマップを選び直す。`rng`は再戦へ切り替わるtickのゲームの乱数の状態。
+/// ゲームは −2のままなら再戦のたびに選び直すが、このツールは具体的なマップを書いているので自分で選び直す。
+/// この乱数は両者と観戦者で同じなので、値をやり取りしなくても同じマップになる。解放状況は見ずに全部のマップから選ぶ。
 pub fn reroll_map(rng: u16) -> u8 {
     (rng % MAP_COUNT) as u8
 }
@@ -679,7 +687,7 @@ mod tests {
         })
     }
 
-    /// 見ない条件のとき相手の位置を取ると`moved`が消えて音が鳴らないことも見る。
+    /// 書けない状態のときに相手の位置を取り出さないことも見る。取り出すと`moved`がfalseに戻って音が鳴らなくなる。
     #[test]
     fn peer_sync_writes_the_other_seat_only_when_it_may_move() {
         let v = view(8);

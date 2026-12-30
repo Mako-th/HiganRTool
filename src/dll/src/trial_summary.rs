@@ -1,13 +1,19 @@
-//! 試験のまとめ（pure。unsafe無し）。
-//! 試験のあと本ログだけを読んで「どこが上手くいき、どこが上手くいかなかったか」が分かるようにする。
-//! 項目ごとに 〇（うまくいった）/ ×（うまくいかなかった）/ －（試していない・まだ分からない）の印と、次にすることが分かる短い理由を1行ずつ出す。
+//! 試験のまとめ。接続・同期・自動保存などの14項目についてうまくいったかどうかを本ログに1行ずつ書く。
+//! 本ログだけを読んでどこで失敗したかと次に何をすればよいかが分かるようにするため。
 //!
-//! 集めた値`Facts`（読み取りのスレッドが作る。ゲームのスレッドには何も足さない）から判断`judge`が14項目の`Item`を作り、`render`が本ログの節にする。
-//! 見つけた値だけを使う。値が無ければ －（0件・100%を「うまくいった」と読まない）。
+//! 項目の印:
+//! - 〇: うまくいった
+//! - ×: うまくいかなかった
+//! - －: 試していない、またはまだ分からない。値がないときもこれにする。0件や100%を成功と読み違えないため
 //!
-//! 書き出す時期は`observe::run_len`（1秒ごとに印の並びが変わったときと60秒ごとの「途中経過」）と`session::run`の最後（節の名前は「==== 試験のまとめ ====」）。
-//! ゲームを閉じて終えるとプロセスごと消えて終わりの節が書かれないことがあるので途中経過も残す。
-//! 配布バージョン（feature `dist`）でも出る。文言は配布バージョンの走査の語（`tools/make_dist.py`の`INTERNAL_WORDS`）を使わない。
+//! 手順:
+//! 1. 読み取りのスレッドが値を`Facts`に集める。ゲームのスレッドには処理を足さない
+//! 2. `judge`が項目ごとの印と文（`Item`）を決める
+//! 3. `render`が本ログの節にする
+//!
+//! 最後のまとめは`session::run`が書く。ゲームを閉じるとプロセスごと消えて書かれないことがあるので計測の間も`observe::run_len`が途中経過を書く。
+//! 途中経過を書くのは、詳細なログでは印が変わったときと60秒ごと、簡潔なログでは印が変わったときだけ（`render_changes`）。
+//! 配布バージョン（feature `dist`）でも出るので開発の中だけで使う語を文に入れない。
 #![forbid(unsafe_code)]
 
 use std::net::{IpAddr, SocketAddr};
@@ -17,7 +23,11 @@ use higanr_core::net_menu::other_version_text;
 use higanr_core::wire::{Check, PROTO_VER};
 
 use crate::net_config::CodeSide;
-use crate::net_watch::NetSnapshot;
+use crate::net_watch::{
+    END_BAD_SELECT, END_CLOSED, END_DEAD, END_DESYNC, END_GATE_PEER_LEFT, END_GATE_TIMED_OUT,
+    END_MENU_STUCK, END_NO_LINK, END_OTHER_BUILD, END_OTHER_VERSION, END_PEER_BYE,
+    END_PEER_NO_GATE, NetSnapshot,
+};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Mark {
@@ -64,15 +74,18 @@ pub enum Wrote {
 pub enum PaceKind {
     #[default]
     NotTried,
+    /// フックを入れられなかった。ゲーム自身の待ちのまま動く。
     Nothing,
+    /// ゲーム自身の待ちのまま時刻の記録だけをする。
     Stamps,
+    /// このツールがフレームの先頭で待つ。
     Paced,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct Pacing {
     pub kind: PaceKind,
-    /// ini（か既定）が求めた形と実際に使う形（始まりを用意できなければgameになる）。
+    /// iniか既定が求めた待ち方と実際に使う待ち方。先頭の待ちを用意できなければ`used`はgameになる。
     pub requested: Option<&'static str>,
     pub used: Option<&'static str>,
 }
@@ -98,10 +111,11 @@ pub enum Setup {
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct GameFacts {
     pub ident: IdentState,
-    /// 地点の照合まで進んだか・数・一致しなかった地点の名前。
+    /// フック地点の照合まで進んだかどうか。
     pub sites_checked: bool,
     pub sites_total: usize,
     pub sites_matched: usize,
+    /// 期待したバイト列と一致しなかった地点の名前。
     pub sites_bad: Vec<&'static str>,
     pub input_hook: Wrote,
     pub draw_hook: Wrote,
@@ -139,11 +153,11 @@ pub enum Refusal {
     WrongKind,
     NoRoute,
     Internal,
-    /// 相手のコードのバージョンが違う（`theirs`はコードのバージョン。自分のバージョンは`PROTO_VER`）。
+    /// 相手のコードのバージョンが自分（`PROTO_VER`）と違う。`theirs`は相手の値。
     OtherVersion {
         theirs: u8,
     },
-    /// 相手のコードのビルド番号が違う（`theirs`はコードの値。自分は`update::wire_build()`）。
+    /// 相手のコードのビルド番号が自分（`update::wire_build()`）と違う。`theirs`は相手の値。
     OtherBuild {
         theirs: u32,
     },
@@ -183,18 +197,19 @@ impl Refusal {
     }
 }
 
-/// ゲーム内のメニューで相手を探すために選んだ項目（名前の原本は`net_menu`。本ログの文字は`link_log::route_name`）。
+/// ゲーム内のメニューで相手を探すために選んだ項目。本ログに書く名前は`link_log::route_name`。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Route {
     Random,
     Room,
-    /// 「対戦コード作成」（始める側）。
+    /// 「対戦コード作成」。始める側。
     Create,
-    /// 「対戦コード入力」（返答する側）。
+    /// 「対戦コード入力」。返答する側。
     Paste,
     Lan,
 }
 
+/// 接続コードの受け渡しの記録。時刻（`*_at`）は監視の処理を作ってからの秒数。
 #[derive(Debug, Clone, PartialEq)]
 pub struct CodeFacts {
     pub side: CodeSide,
@@ -205,13 +220,14 @@ pub struct CodeFacts {
     pub connected_at: Option<f32>,
     pub ended_unconnected: bool,
     pub gave_up: bool,
-    /// ゲーム内のメニューの実行で選んだ項目と選んだ時刻（`peer_read_at`と同じ。監視の処理を作ってからの秒）。何も選ばなかった実行（観戦だけの起動を含む）はNone。
+    /// ゲーム内のメニューで選んだ項目と選んだ時刻。何も選ばなければ`None`（観戦だけの起動も）。
     pub route: Option<Route>,
     pub chosen_at: Option<f32>,
-    /// ランダムマッチで待ち列からペアになった時刻と、自分が待ち列に先に入ったかどうか。
+    /// ランダムマッチの待ち列で相手とペアになった時刻と自分が先に待ち列に入ったかどうか。
     pub paired_at: Option<f32>,
     pub queue_first: Option<bool>,
-    /// 相手のコードを読んでセッションの設定を組み込んだときの自分の側（始める側 / 返答する側）と、接続したときの対戦のホストかどうか。
+    /// `placed_side`: 相手のコードを読んでセッションを組み込んだときの自分の側
+    /// `host`: 接続したときに自分が対戦のホストだったかどうか
     pub placed_side: Option<CodeSide>,
     pub host: Option<bool>,
 }
@@ -241,16 +257,19 @@ impl CodeFacts {
 pub struct ReplayFacts {
     pub attempts: u32,
     pub saved: u32,
-    /// 保存関数を呼ばなかった（書き込みが足りない見込み）・呼んだがファイルが0バイト・印を足せなかった・保存先の準備ができなかった。
+    /// ゲームが確保するメモリが足りない見込みなので保存関数を呼ばなかった回数。
     pub not_called: u32,
+    /// 保存関数を呼んだがファイルが0バイトのままだった回数。
     pub empty_file: u32,
+    /// 保存したリプレイにこのツールの印を足せなかった回数。
     pub mark_failed: u32,
+    /// 保存先の準備ができなかった回数。2秒ごとに試し直すので失敗が続く間は増え続ける。
     pub prep_failed: u32,
     pub panicked: bool,
 }
 
 impl ReplayFacts {
-    /// うまくいかなかった回数。保存先の準備の失敗はあとで1本でも保存できていれば持ち直したので数えない（2秒ごとに試し直すので続く間は増え続ける）。
+    /// うまくいかなかった回数。1本でも保存できていれば保存先の準備の失敗は数えない。試し直して準備できたと分かるため。
     fn failures(&self) -> u32 {
         let prep = if self.saved == 0 { self.prep_failed } else { 0 };
         self.not_called + self.empty_file + self.mark_failed + prep
@@ -275,23 +294,26 @@ impl ReplayFacts {
     }
 }
 
-/// 読み取りのスレッドがゲームの中の静的な値から取得する値（ネットワークを開いたときのこと・接続コードの状態・パニック・自動保存）。
+/// 読み取りのスレッドがDLLの静的変数から集める値。
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct HostFacts {
     pub open: Option<OpenInfo>,
     pub code: Option<CodeFacts>,
     pub net_panicked: bool,
     pub replay: ReplayFacts,
-    /// ゲーム内のメニューの実行（`code_side = game`）でネットワークを開く要求が来たかどうか（メニューが無い実行は`NotMenu`）。
+    /// ゲーム内のメニューを使う実行（`code_side = game`）でネットワークを開く要求が来たかどうか。
     pub menu: MenuNet,
 }
 
-/// ゲーム内のメニューで実行したときのネットワークの開き方の段階。メニューは最初の「作る」「貼る」までネットワークを開かないので、その前に終わった実行は「ネットワークを使う設定だが、まだ開いていない」。
+/// ゲーム内のメニューからネットワークを開く要求の状態。相手を探す項目を選ぶまでは開かないので「設定は有効だがまだ開いていない」実行がある。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum MenuNet {
+    /// メニューを使わない実行。
     #[default]
     NotMenu,
+    /// まだ要求が来ていない。
     NotAsked,
+    /// 要求が来た。
     Asked,
 }
 
@@ -314,7 +336,7 @@ fn menu_unopened(f: &Facts) -> bool {
     f.host.menu == MenuNet::NotAsked && f.host.open.is_none()
 }
 
-/// ネットワークを開く要求（`UiOut::open_net`）を出す項目。名前の原本は`net_menu`。LANと観戦はこの要求を出さない。
+/// メニューからネットワークを開かなかったときの文。並べるのはネットワークを開く要求（`UiOut::open_net`）を出す項目だけ。LANと観戦はこの要求を出さない。
 fn menu_not_opened() -> String {
     use higanr_core::net_menu::{T_CREATE, T_PASTE, T_RANDOM, T_ROOM};
     format!(
@@ -323,7 +345,7 @@ fn menu_not_opened() -> String {
     )
 }
 
-/// ネットワークの数の項目の先頭のチェック: ネットワークを使わない実行・メニューでネットワークを開かなかった実行は理由つきの － を返す。
+/// ネットワークの値を取り出す。ネットワークを使わない実行とメニューで開かなかった実行では理由を書いた － の項目を`Err`で返す。
 fn net_or_skip(f: &Facts, name: &'static str) -> Result<NetSnapshot, Item> {
     if menu_unopened(f) {
         return Err(skip(name, menu_not_opened()));
@@ -337,7 +359,7 @@ fn addr_kind(a: SocketAddr) -> &'static str {
     higanr_core::log_scrub::ip_kind(a.ip())
 }
 
-/// 受信ソケットのアドレスの呼び名。VPNの範囲のネットワークの中のアドレスはインターネットのアドレスと見分けて「VPN」と書く。
+/// 受信ソケットのアドレスの種類の名前。VPNのアドレスは値だけではインターネットのアドレスと見分けられないので`scope`も見る。
 fn local_kind(local: SocketAddr, scope: Scope) -> &'static str {
     match (scope, local.ip()) {
         (Scope::LanVpn(net), IpAddr::V4(ip)) if net.contains_host(ip) => "VPN",
@@ -345,7 +367,7 @@ fn local_kind(local: SocketAddr, scope: Scope) -> &'static str {
     }
 }
 
-/// 経路の呼び名。`vpn`はVPNの範囲で開いた実行（その範囲の外側のアドレスはVPNのネットワークの中の1台だけ）。
+/// 接続した経路の名前。`vpn`はVPNの範囲で開いたかどうか。そのときの外側のアドレスは同じVPNのネットワークの中の相手を指す。
 fn path_kind(k: u32, vpn: bool) -> &'static str {
     match k {
         1 => "同じ PC の中",
@@ -361,7 +383,7 @@ fn secs(ms: u32) -> String {
     format!("{:.1}", f64::from(ms) / 1000.0)
 }
 
-/// ズレの行の末尾の案内。詳細なログには使ったフレームのCSVがあるので見比べる。簡潔なログには無いので詳細で再現するよう案内する。
+/// 同期ズレの行の終わりに付ける案内。フレームごとのCSVは詳細なログにしかないので簡潔なログでは詳細にして再現してもらう。
 pub fn compare_frames_hint() -> &'static str {
     if crate::log_mode::detail() {
         "_net_frames.csv.gz の同じ seg・frame の前後を、両者のファイルで見比べる"
@@ -394,7 +416,7 @@ pub fn check_diff(a: &Check, b: &Check) -> Vec<&'static str> {
     v
 }
 
-/// ズレの時点の両者のCHECKを1つの文に（本ログの「ネットワーク:」の行とまとめの「同期」の行が使う）。
+/// 同期ズレを見つけたときの両者のCHECKを1つの文にする。本ログの「ネットワーク:」の行とまとめの「同期」の行で使う。
 pub fn desync_text(local: &Check, remote: &Check) -> String {
     let diff = check_diff(local, remote);
     format!(
@@ -411,7 +433,7 @@ pub fn desync_text(local: &Check, remote: &Check) -> String {
 
 const FRAME_US: u64 = 16_667;
 
-/// 片道（RTTの半分）がdelayフレーム分の時間を超えるかどうか。超えると相手の入力ワードが使う時刻までに届かず、自分のゲームが毎フレーム待つはず。
+/// 片道の時間（RTTの半分）がディレイのフレーム数の時間を超えるかどうか。超えると相手の入力が使う時刻に間に合わず毎フレーム待つはず。
 pub fn rtt_exceeds_delay(rtt_ms: u32, delay: u32) -> bool {
     delay > 0 && u64::from(rtt_ms) * 1_000 / 2 > u64::from(delay) * FRAME_US
 }
@@ -442,7 +464,7 @@ pub(crate) const N_STUN: &str = "STUN の答え";
 pub(crate) const N_CODE: &str = "接続コードの受け渡し";
 pub(crate) const N_LINK: &str = "接続できたか";
 pub(crate) const N_SELECT: &str = "ネットの選択";
-pub(crate) const N_MATCH: &str = "試合";
+pub(crate) const N_MATCH: &str = "マッチ";
 pub(crate) const N_SYNC: &str = "同期";
 pub(crate) const N_RTT: &str = "RTT";
 pub(crate) const N_END: &str = "終わりの理由";
@@ -481,7 +503,7 @@ fn hooks(g: &GameFacts) -> Item {
         return bad(
             N_HOOK,
             format!(
-                "照合が合わなかった地点: {}（{} 地点のうち {} 地点が一致）。何も書き換えていない。ほかの道具（vpatch など）が同じ所を書き換えていないか確かめる",
+                "照合が合わなかった地点: {}（{} 地点のうち {} 地点が一致）。何も書き換えていない。ほかのツールが同じ所を書き換えていないか確かめる",
                 g.sites_bad.join("・"),
                 g.sites_total,
                 g.sites_matched
@@ -492,7 +514,7 @@ fn hooks(g: &GameFacts) -> Item {
         (Wrote::Written, Wrote::Refused, _) => bad(
             N_HOOK,
             format!(
-                "{} 地点が全部一致し、入力のフックは書いたが、試合の開始のフックを書けなかったので対戦の通信は開かない（本ログの「フックの設置:」の行）",
+                "{} 地点が全部一致し、入力のフックは書いたが、マッチの開始のフックを書けなかったので対戦の通信は開かない（本ログの「フックの設置:」の行）",
                 g.sites_total
             ),
         ),
@@ -627,7 +649,7 @@ fn stun(f: &Facts) -> Item {
             N_STUN,
             "使っていない（ini に stun の指定が無い。同じ家の中の相手だけなら要らない）",
         ),
-        // 外側のポートが受信ソケットと同じか・待つ間の聞き直しの数（アドレス・ポートの値は書かない）。診断が無い実行は1句のまま。
+        // 外側のポートが受信ソケットと同じかどうかとSTUNに問い合わせ直した回数を付ける。アドレスとポートの値は書かない。
         Some(Stun::Seen) => {
             let tail = f
                 .net
@@ -662,7 +684,7 @@ fn code(f: &Facts) -> Item {
     let Some(c) = &f.host.code else {
         return skip(N_CODE, "接続コードを使わない設定");
     };
-    // ゲーム内のメニューの実行で相手を探す項目が未選択（観戦だけの起動など）。コードを使っていないので貼られない・終わったとは言わない。
+    // メニューで相手を探す項目を選んでいない（観戦だけの起動など）。コードを使っていないので「貼られない」とは書かない。
     if c.side == CodeSide::Game && c.route.is_none() {
         return skip(
             N_CODE,
@@ -680,7 +702,7 @@ fn code(f: &Facts) -> Item {
         }
         .to_string()
     });
-    // ランダムマッチとルームマッチは人がコードを見ない（サーバーを通して自動で受け渡す）ので「貼る・読む」と言わない。
+    // ランダムマッチとルームマッチはサーバーがコードを受け渡し、人はコードを見ない。「貼る」「読む」とは書かない。
     let by_server = matches!(c.route, Some(Route::Random | Route::Room));
     if let Some(t) = c.peer_read_at {
         let again = match (c.refused, c.last_refusal) {
@@ -720,7 +742,7 @@ fn code(f: &Facts) -> Item {
             format!("{side}。{what}（{} 回）: {}", c.refused, r.text()),
         );
     }
-    // 次にすること: ゲーム内のメニューは起動し直さずにメニューから接続し直せる。ローダーのウィンドウから起動した場合は起動し直す。
+    // 次にすること。ゲーム内のメニューなら起動し直さずに接続し直せる。
     let again = match c.route {
         Some(r) if c.side == CodeSide::Game => format!(
             "「妖怪 対 妖怪」からメニューを開き、「{}」を選び直す",
@@ -754,19 +776,21 @@ fn code(f: &Facts) -> Item {
 }
 
 fn link_failure(s: &NetSnapshot) -> String {
-    if s.end == crate::net_watch::END_OTHER_VERSION {
+    if s.end == END_OTHER_VERSION {
         return other_version_text(PROTO_VER, u8::try_from(s.end_detail).unwrap_or(u8::MAX));
     }
-    if s.end == crate::net_watch::END_OTHER_BUILD {
+    if s.end == END_OTHER_BUILD {
         return higanr_core::net_menu::other_build_text(
             higanr_core::update::wire_build(),
             s.end_detail,
         );
     }
     let why = match (s.end, s.end_detail) {
-        (1, 0) => "相手の HELLO が自分と同じ役の値だった（自分の受信ソケットへ送り返している）",
-        (1, 1) => "10 秒のあいだ相手から 1 通も届かなかった",
-        (1, 2) => "相手から届いたが、10 秒で接続できなかった",
+        (END_NO_LINK, 0) => {
+            "相手の HELLO が自分と同じ役の値だった（自分の受信ソケットへ送り返している）"
+        }
+        (END_NO_LINK, 1) => "10 秒のあいだ相手から 1 通も届かなかった",
+        (END_NO_LINK, 2) => "相手から届いたが、10 秒で接続できなかった",
         _ => "接続前に終わった",
     };
     let hint = if s.recv_in == 0 {
@@ -794,9 +818,8 @@ fn link(f: &Facts) -> Item {
         Ok(s) => s,
         Err(item) => return item,
     };
-    // 接続できなかった理由を読むための診断（送ったHELLOの数・候補の数・コードの外側のアドレスの古さ・聞き直し）。
-    // セッションを作った後だけ付ける。
-    // 作る前は数が全部0になり、0件だったのか測っていないのか見分けられないため。
+    // 接続できない理由を調べるための数（送ったHELLO・候補・外側のアドレスの古さ・問い合わせ直し）。
+    // セッションを作る前は全部0になり0件なのか測っていないのか見分けられないので付けない。
     let diag = if s.has_link_box() {
         format!("。{}", s.diag_text())
     } else {
@@ -843,9 +866,10 @@ fn link(f: &Facts) -> Item {
     skip(N_LINK, format!("まだ接続していない{diag}"))
 }
 
-/// 選択が揃ったときのホストの値との食い違いの数。
-/// マップ・難易度は食い違えばホストの値を採って続く（`selection::Agreed`）。オプションのダイジェストは記録だけ。
-/// 揃った回数が数えられていない（最後の1回の印だけある）ときはその1回の印から言う。
+/// 両者の選択が揃ったときにホストの値と食い違った回数の文。
+/// マップと難易度は食い違ってもホストの値を使って続く（`selection::Agreed`）。オプションのダイジェストは記録するだけ。
+/// 揃った回数が0でも最後の1回の印（`agreed_mismatch`）があれば1回として数える。
+/// 印のビット: bit0 = マップ、bit1 = 難易度、bit2 = オプションのダイジェスト
 fn select_diff_text(s: &NetSnapshot) -> String {
     let last = s.agreed_mismatch.unwrap_or(0);
     let bit = |b: u8| u32::from(last & b != 0);
@@ -885,7 +909,7 @@ fn select(f: &Facts) -> Item {
         return skip(N_SELECT, format!("接続していないので試していない（{pre}）"));
     }
     match s.end {
-        7 => {
+        END_MENU_STUCK => {
             return bad(
                 N_SELECT,
                 format!(
@@ -894,7 +918,7 @@ fn select(f: &Facts) -> Item {
                 ),
             );
         }
-        6 => {
+        END_BAD_SELECT => {
             return bad(
                 N_SELECT,
                 format!("相手の SELECT の値が範囲の外だった（値 {}）", s.end_detail),
@@ -902,7 +926,7 @@ fn select(f: &Facts) -> Item {
         }
         _ => {}
     }
-    // 食い違いは × にしない。マップ・難易度はホストの値を採って続く作り（`selection::Agreed`）なのでここで返すと後ろの判定が隠れる。
+    // マップと難易度の食い違いは × にしない。ホストの値を使って続くのでここで返すと下の判定が隠れる。
     if s.menu_align_miss > 0 || s.menu_lost > 0 {
         return bad(
             N_SELECT,
@@ -912,7 +936,7 @@ fn select(f: &Facts) -> Item {
             ),
         );
     }
-    // 押下が入った・SELECTが両者で揃った（揃った値がある）のどちらかなら選択は通っている（選択の画面を持たない偽のゲームは押下が0のままSELECTだけが揃う）。
+    // どちらかがあれば選択は通っている。選択の画面を持たない偽のゲームでは押下が0のままSELECTだけが揃う。
     if s.menu_applied > 0 || s.agreed_mismatch.is_some() {
         return ok(
             N_SELECT,
@@ -944,7 +968,7 @@ fn game_match(f: &Facts) -> Item {
     }
     if s.segs_started > 0 {
         let base = format!(
-            "始まった試合 {}、使ったフレーム {}、stall {}（最長の連続 {}）、CHECK の一致 {} 回",
+            "始まったマッチ {}、使ったフレーム {}、stall {}（最長の連続 {}）、CHECK の一致 {} 回",
             s.segs_started, s.played, s.stalls, s.max_stall_run, s.check_matches
         );
         if s.charge_write_failures > 0 {
@@ -961,10 +985,10 @@ fn game_match(f: &Facts) -> Item {
     if s.link_ended() {
         return bad(
             N_MATCH,
-            "試合が始まらないままネットワークが終わった（終わりの理由は下の行）",
+            "マッチが始まらないままネットワークが終わった（終わりの理由は下の行）",
         );
     }
-    skip(N_MATCH, "まだ試合が始まっていない")
+    skip(N_MATCH, "まだマッチが始まっていない")
 }
 
 fn sync(f: &Facts) -> Item {
@@ -972,7 +996,7 @@ fn sync(f: &Facts) -> Item {
         Ok(s) => s,
         Err(item) => return item,
     };
-    // マッチの最中のズレはマッチを止める（`NetPlay::stop_flags`）。始まりの「ズレ（試合を止めた）」で止めたかどうかを先に言う。
+    // マッチの途中でズレるとマッチを止める（`NetPlay::stop_flags`のbit0）。止めたかどうかを文の始めに書く。
     let stopped = s.stop & 1 != 0;
     if let Some((local, remote)) = s.desync {
         return bad(
@@ -980,7 +1004,7 @@ fn sync(f: &Facts) -> Item {
             format!(
                 "{}CHECK がずれた（seg {} frame {}）。{}。{}",
                 if stopped {
-                    "ズレ（試合を止めた）。"
+                    "ズレ（マッチを止めた）。"
                 } else {
                     ""
                 },
@@ -995,13 +1019,13 @@ fn sync(f: &Facts) -> Item {
         return bad(
             N_SYNC,
             format!(
-                "ズレ（試合を止めた）。相手が CHECK のズレを見つけて知らせてきた（両者の CHECK の値は相手のログにある）。{}",
+                "ズレ（マッチを止めた）。相手が CHECK のズレを見つけて知らせてきた（両者の CHECK の値は相手のログにある）。{}",
                 compare_frames_hint()
             ),
         );
     }
     if !s.connected || s.segs_started == 0 {
-        return skip(N_SYNC, "試合がまだ始まっていないので比べていない");
+        return skip(N_SYNC, "マッチがまだ始まっていないので比べていない");
     }
     if s.check_matches > 0 {
         return ok(
@@ -1024,7 +1048,7 @@ fn rtt(f: &Facts) -> Item {
         Err(item) => return item,
     };
     match s.rtt_ms {
-        // rollbackは待たずに予測する。RTTの大きさだけでは × にせず、片道がDを超えるときは理由を添えて － にする。
+        // rollbackは相手の入力を待たずに予測するのでRTTが大きくても × にはしない。片道がディレイを超えるときは理由を書いて － にする。
         Some(ms) if s.rollback && rtt_exceeds_delay(ms, s.delay) => skip(
             N_RTT,
             format!(
@@ -1063,13 +1087,13 @@ fn ending(f: &Facts) -> Item {
     end_item(N_END, s.end, s.end_detail)
 }
 
-/// 終わりの種類（`NetSnapshot::end`）とその中身`d`の印と文。試合の終わりの行（`match_events`）が同じ文を使う。
+/// ネットワークの終わりの種類`end`（`NetSnapshot::end`）と詳細`d`を印と文にする。マッチの終わりの行（`match_events`）も使う。
 pub fn end_item(name: &'static str, end: u32, d: u32) -> Item {
     match end {
         0 => skip(name, "ネットワークはまだ終わっていない"),
-        1 => bad(name, "接続できなかった（理由は「接続できたか」の行）"),
-        2 => match d {
-            1 => ok(name, "相手が試合を終えた（相手からの BYE・終了）"),
+        END_NO_LINK => bad(name, "接続できなかった（理由は「接続できたか」の行）"),
+        END_PEER_BYE => match d {
+            1 => ok(name, "相手がマッチを終えた（相手からの BYE・終了）"),
             2 => bad(
                 name,
                 "相手が切断した（相手からの BYE・切断。相手のログを見る）",
@@ -1084,46 +1108,46 @@ pub fn end_item(name: &'static str, end: u32, d: u32) -> Item {
             ),
             _ => bad(name, format!("相手から BYE を受けた（理由の番号 {d}）")),
         },
-        3 => bad(
+        END_DEAD => bad(
             name,
             "相手が黙った（一定時間、相手から何も届かなかった。相手が閉じた・回線が切れた・ファイアウォール。相手のログを見る）",
         ),
-        4 => bad(
+        END_DESYNC => bad(
             name,
             format!("CHECK のズレ（frame {d}）。詳しくは「同期」の行"),
         ),
-        5 => match d {
+        END_CLOSED => match d {
             1 => ok(name, "自分から終えた"),
             _ => bad(name, format!("自分から中止した（理由の番号 {d}）")),
         },
-        6 => bad(
+        END_BAD_SELECT => bad(
             name,
             "相手の SELECT が範囲の外だった。詳しくは「ネットの選択」の行",
         ),
-        7 => bad(
+        END_MENU_STUCK => bad(
             name,
             "押下を持ち越しすぎて画面が分かれた。詳しくは「ネットの選択」の行",
         ),
-        // ツールの不具合ではない（どちらかが「妖怪 対 妖怪」を選ばなかった）ので × にしない。
-        8 => skip(
+        // ツールの不具合ではないので × にしない。どちらかが「妖怪 対 妖怪」を選ばなかっただけ。
+        END_GATE_TIMED_OUT => skip(
             name,
             "接続したが、対戦が成立しないまま時間切れで閉じた（どちらかが「妖怪 対 妖怪」を選ばなかった）",
         ),
-        // 8と同じくツールの不具合ではない（相手の使い方・バージョンの違い）。
-        9 => skip(
+        // これもツールの不具合ではない。相手の使い方かバージョンの違い。
+        END_PEER_NO_GATE => skip(
             name,
             "接続したが、相手の HiganRTool が古いか、相手がゲーム内のメニューから接続していないので閉じた（相手の READY が来ないまま選択の通信が来た）",
         ),
-        10 => skip(
+        END_GATE_PEER_LEFT => skip(
             name,
             "接続したが、対戦が成立しないまま相手が閉じた（相手の時間切れか、相手が抜けた。相手のログを見る）",
         ),
-        // 相手のHiganRToolのバージョンが違う（`net_watch::END_OTHER_VERSION`）。ツールの使い方で直る（同じzipを使う）がマッチはできなかった。
-        11 => bad(
+        // 2人が同じzipを使えば直るが対戦はできなかったので × にする。
+        END_OTHER_VERSION => bad(
             name,
             other_version_text(PROTO_VER, u8::try_from(d).unwrap_or(u8::MAX)),
         ),
-        12 => bad(
+        END_OTHER_BUILD => bad(
             name,
             higanr_core::net_menu::other_build_text(higanr_core::update::wire_build(), d),
         ),
@@ -1160,7 +1184,7 @@ fn autosave(f: &Facts) -> Item {
             }
             skip(
                 N_SAVE,
-                format!("試合の終わりをまだ見ていない（試みた {} 回）", r.attempts),
+                format!("マッチの終わりをまだ見ていない（試みた {} 回）", r.attempts),
             )
         }
     }
@@ -1217,9 +1241,8 @@ pub fn marks(items: &[Item]) -> Vec<Mark> {
     items.iter().map(|i| i.mark).collect()
 }
 
-/// RTT以外の印の並び（変わったときだけ途中経過を書くための比較用）。
-/// rollbackのRTTは片道がDの時間をまたぐたびに 〇 ⇄ － と揺れる。変化の大半を占めるので比較から外す。
-/// 外す項目は名前（`N_RTT`）で決める。
+/// RTT以外の項目の印。途中経過を書くかどうかを前の印と比べて決めるために使う。
+/// rollbackのRTTは片道がディレイの時間をまたぐたびに 〇 と － を行き来する。含めると途中経過の大半がその変化になる。
 pub fn marks_without_rtt(items: &[Item]) -> Vec<Mark> {
     items
         .iter()
@@ -1228,8 +1251,8 @@ pub fn marks_without_rtt(items: &[Item]) -> Vec<Mark> {
         .collect()
 }
 
-/// 簡潔なログの途中経過: 前に書いた項目から印が変わった項目だけ。`prev`が無い（最初の）ときは 〇 と × の項目（－ は書かない）。
-/// RTTは 〇 と － の間を行き来するので見ない（`marks_without_rtt`と同じ）。
+/// 簡潔なログの途中経過。`prev`から印が変わった項目だけを書く。`prev`がない最初の1回は － 以外の項目を書く。
+/// RTTは書かない（理由は`marks_without_rtt`と同じ）。
 pub fn render_changes(k: u32, items: &[Item], prev: Option<&[Item]>) -> String {
     let mut out = format!("==== 状態の変化（{k} 秒の時点） ====\n");
     for (i, it) in items.iter().enumerate() {
@@ -1259,7 +1282,7 @@ pub fn render(f: &Facts) -> String {
     out
 }
 
-/// 検査用: 設置が全部うまくいき、ネットワークと自動保存を有効にした実行の設置までの材料。
+/// 検査用。フックの設置が全部うまくいき、ネットワークと自動保存も有効な実行の値。
 #[cfg(test)]
 pub(crate) fn installed_game_facts() -> GameFacts {
     GameFacts {
@@ -1882,7 +1905,7 @@ mod tests {
         assert_eq!(mark_of(&f, N_MATCH), Mark::Ok);
         let t = text_of(&f, N_MATCH);
         assert!(
-            t.contains("始まった試合 2")
+            t.contains("始まったマッチ 2")
                 && t.contains("使ったフレーム 3600")
                 && t.contains("stall 4（最長の連続 2）")
                 && t.contains("CHECK の一致 12 回"),
@@ -1922,15 +1945,15 @@ mod tests {
         net_mut(&mut f).end = 4;
         net_mut(&mut f).end_detail = 300;
         assert_eq!(mark_of(&f, N_SYNC), Mark::Bad);
-        assert!(!text_of(&f, N_SYNC).contains("試合を止めた"));
+        assert!(!text_of(&f, N_SYNC).contains("マッチを止めた"));
         net_mut(&mut f).stop = 1;
-        assert!(text_of(&f, N_SYNC).starts_with("ズレ（試合を止めた）。CHECK がずれた"));
+        assert!(text_of(&f, N_SYNC).starts_with("ズレ（マッチを止めた）。CHECK がずれた"));
         let mut peer = good();
         net_mut(&mut peer).stop = 1 | 4;
         net_mut(&mut peer).end = 2;
         net_mut(&mut peer).end_detail = 3;
         assert_eq!(mark_of(&peer, N_SYNC), Mark::Bad);
-        assert!(text_of(&peer, N_SYNC).starts_with("ズレ（試合を止めた）。相手が"));
+        assert!(text_of(&peer, N_SYNC).starts_with("ズレ（マッチを止めた）。相手が"));
         let t = text_of(&f, N_SYNC);
         for want in [
             "seg 1 frame 300",
@@ -2048,6 +2071,22 @@ mod tests {
         }
         f.net = None;
         assert_eq!(mark_of(&f, N_END), Mark::Skip);
+    }
+
+    #[test]
+    fn each_end_number_names_its_own_reason() {
+        for (end, want) in [
+            (1, "接続できなかった"),
+            (2, "相手から BYE を受けた"),
+            (3, "相手が黙った"),
+            (4, "CHECK のズレ"),
+            (5, "自分から中止した"),
+            (6, "SELECT が範囲の外"),
+            (7, "押下を持ち越しすぎて"),
+        ] {
+            let t = end_item(N_END, end, 9).text;
+            assert!(t.contains(want), "{end}: {t}");
+        }
     }
 
     #[test]
@@ -2220,9 +2259,8 @@ mod tests {
         assert_eq!(mark_of(&f, N_CODE), Mark::Ok);
     }
 
-    /// 「接続できなかった」実行の節の全文を見本として固定する。
-    /// 実行の内容: 家の中の相手・STUNは答えた・相手のコードは読めた。ただし相手から10秒1通も届かず3回作り直して終わった。
-    /// 文言を変えたらここも直す。
+    /// 接続できなかった実行のまとめの全文を固定する。
+    /// 相手は家の中にいてSTUNの答えも相手のコードもあるが、相手から10秒間1通も届かず、3回作り直して終わった。
     #[test]
     fn a_link_that_never_came_up_reads_top_to_bottom() {
         let mut f = good();
@@ -2253,11 +2291,11 @@ mod tests {
 〇 接続コードの受け渡し: 返す側。相手のコードを読めた（開いてから 41.8 秒）
 × 接続できたか: 接続できずに終わった: 10 秒のあいだ相手から 1 通も届かなかった。作り直し 3 回、受信ソケットに届いた 0 通（候補に無い送り元 0 通 / タグの誤り 0 通 / 別のセッション 0 通）。相手から 1 通も届いていない。相手のコードのアドレスが合っているか、相手が起動しているか、ファイアウォールとルーターを確かめる
 － ネットの選択: 接続していないので試していない（接続前に落とした決定 0 回）
-－ 試合: 接続していないので試していない
-－ 同期: 試合がまだ始まっていないので比べていない
+－ マッチ: 接続していないので試していない
+－ 同期: マッチがまだ始まっていないので比べていない
 － RTT: 接続していない
 × 終わりの理由: 接続できなかった（理由は「接続できたか」の行）
-－ 自動保存: 試合の終わりをまだ見ていない（試みた 0 回）
+－ 自動保存: マッチの終わりをまだ見ていない（試みた 0 回）
 〇 パニック: 受けていない
 ";
         assert_eq!(render(&f), want);

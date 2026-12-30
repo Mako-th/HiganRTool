@@ -1,11 +1,18 @@
-//! 対戦の形（rollbackかdelay方式か・rollbackの入力の遅れD）を接続コードのウィンドウで選ぶための決まり。
+//! 同期方式（rollbackかdelay方式か）とディレイの指定の読み方。iniの`mode`・`delay`と、接続コードのウィンドウでの選択を扱う。
+//! ローダーのウィンドウは打たれた文字を読んで`mode.txt`に書き、DLLの監視の処理がそれを読む。
+//! 読み方が両者で違うとウィンドウの表示と実際の同期方式が食い違う。DLLのクレートはローダーから参照できないのでcoreに置く。
 //!
-//! ウィンドウ（ローダー）は打たれた文字を読んで`mode.txt`を書き、dllの監視の処理がそれを読む。
-//! 文字の読み方・ファイルの形・iniの`mode` / `delay`の読み方は両者で同じでなければならない（食い違うとウィンドウは「delay 方式」と言うのにdllはrollbackを名乗る）。
-//! dllのクレートはローダーから参照できないのでcoreに定義する。
-//! Win32にもゲームのメモリにも触らない。
-//! - 選べるもの（`Pick`）: 打つ文字は`0`〜`8`（rollbackの入力の遅れDのフレーム数。範囲は`delay_pick::bounds`）と`delay`（delay方式）だけ。前後の空白は落とす。`delay`は大文字・小文字を問わない。数字は全角（`０`〜`８`）も受ける。`9`（`delay_pick::AUTO`）はウィンドウの選択ではない。接続コードは100文字を越えるbase64urlなのでこれらの文字と一致しえない。
-//! - 受け渡しのファイル`mode.txt`（`code_files::MODE_FILE`）は`pid = <対象のゲームのプロセス番号>`と`pick = <選択>`の2行（書式はiniと同じ。`ini::parse`）。dllは自分の番号と一致するときだけ使う（置き場`code\`は実行をまたいで残る。前の実行の選択を今の実行が黙って使わないため）。
+//! ウィンドウで打てる文字（`Pick`）:
+//! - `0`〜`8`（全角も可）: rollback。数は入力のディレイのフレーム数
+//! - `delay`（大文字も可）: delay方式
+//!
+//! 前後の空白は無視する。キーでautoを表す`9`はここでは選べない。接続コードはずっと長いのでこれらの文字と一致しない。
+//!
+//! `mode.txt`（`code_files::MODE_FILE`）の中身。書式はiniと同じ:
+//! - `pid = <対象のゲームのプロセス番号>`
+//! - `pick = <選択の文字>`
+//!
+//! 置き場の`code\`は実行が終わっても残る。前の実行の選択を使わないようDLLは`pid`が自分の番号と同じときだけ使う。
 
 #![forbid(unsafe_code)]
 
@@ -14,27 +21,27 @@ use crate::ini::{self, Ini};
 use crate::rollback;
 use crate::wire::Mode;
 
-/// 望むモードの既定（iniの`mode`）。オフにするなら`mode = delay`。
+/// iniに`mode`を書いていないときの方式。
 pub const DEFAULT_MODE: Mode = Mode::Rollback;
 
-/// 選べるDの上限。マッチ中のCtrl＋数字・ウィンドウで打つ文字・ホストがゲストの要求を詰める範囲の上限（取得先は`delay_pick::bounds`）。
-/// リング（128枠）はマッチ中の`apply − F`が R + D ≤ 24 で余る。
-/// 要求の期間（INPUT 1通のワードは最大32）は D = 8 で往復400 msまで。
+/// 選べるディレイの上限。Ctrl+数字・ウィンドウ・ゲストの要求のどれもこの値まで（範囲は`delay_pick::bounds`から取る）。
+/// - 入力ワードのリング（128枠）: rollbackで先に持つのは R + ディレイ ≤ 24 フレームなので余る
+/// - INPUT: 1通に載るのは相手が受け取っていない32ワードまで。ディレイ8なら往復400 msまで足りる
 pub const MAX_PICK_DELAY: u8 = 8;
 
-/// iniの遅延のキー。メニューの「ディレイ」は1つなのでrollbackのDとdelay方式の希望latencyの両方をこの1つから作る。
+/// iniのディレイのキー。メニューの「ディレイ」は1つなのでrollbackでもdelay方式でもこの値を使う。
 pub const DELAY_KEY: &str = "delay";
 
-/// iniの`mode`と`delay`から決まるこの実行の既定の形。
+/// iniの`mode`と`delay`から決まる同期方式とディレイ。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Shape {
     pub mode: Mode,
-    /// rollbackのときのD（`delay = auto`なら既定値`rollback::DEFAULT_DELAY`。autoかは`ini_delay`で見る）。
+    /// rollbackのディレイ。`delay = auto`なら`rollback::DEFAULT_DELAY`が入る。autoかどうかは`ini_delay`で調べる。
     pub delay: u8,
 }
 
-/// iniの`delay`の値`v`（書いていなければ`None`）を読む。書かなければauto。
-/// 受け付けるのは`auto`（大文字・小文字を問わない）か、10進か`0x`の16進の0〜`MAX_PICK_DELAY`。それ以外は断る。
+/// iniの`delay`の値を読む。書いていなければ（`None`）auto。
+/// 使える値は`auto`（大文字も可）と0〜`MAX_PICK_DELAY`。数は10進か`0x`で始まる16進。ほかは理由をつけて断る。
 pub fn ini_delay(v: Option<&str>) -> Result<DelayChoice, String> {
     let Some(v) = v else {
         return Ok(DelayChoice::Auto);
@@ -51,7 +58,7 @@ pub fn ini_delay(v: Option<&str>) -> Result<DelayChoice, String> {
     }
 }
 
-/// 10進か`0x`の16進（dllの`net_config::num`と同じ形）。
+/// 10進か`0x`で始まる16進の数を読む。DLLの`net_config::num`と同じ形を受け付ける。
 fn num(s: &str, key: &str) -> Result<u64, String> {
     let r = match s.strip_prefix("0x").or_else(|| s.strip_prefix("0X")) {
         Some(h) => u64::from_str_radix(h, 16),
@@ -60,7 +67,7 @@ fn num(s: &str, key: &str) -> Result<u64, String> {
     r.map_err(|_| format!("{key} の値 {s:?} が数値として読み取り不能"))
 }
 
-/// iniの`mode`と`delay`を読む。`get`はキー → 値。値の誤りは理由つきで断る。
+/// iniの`mode`と`delay`を読む。`get`はキーから値を引く関数。使えない値は理由をつけて断る。
 pub fn ini_shape<'a>(get: impl Fn(&str) -> Option<&'a str>) -> Result<Shape, String> {
     let mode = match get("mode") {
         None => DEFAULT_MODE,
@@ -79,21 +86,22 @@ pub fn ini_shape<'a>(get: impl Fn(&str) -> Option<&'a str>) -> Result<Shape, Str
     Ok(Shape { mode, delay })
 }
 
-/// iniの本文の`[section]`から`ini_shape`。読めないiniはNone。
+/// iniの本文`text`の`[section]`から同期方式とディレイを読む。iniとして読めなければ`None`。
 pub fn ini_shape_of_text(text: &str, section: &str) -> Option<Result<Shape, String>> {
     let ini: Ini = ini::parse(text).ok()?;
     Some(ini_shape(|k| ini.get(section, k)))
 }
 
+/// 接続コードのウィンドウでの選択。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Pick {
-    /// rollback。D（0〜`MAX_PICK_DELAY`）。
+    /// rollback。数はディレイ（0〜`MAX_PICK_DELAY`）。
     Rollback(u8),
     Delay,
 }
 
 impl Pick {
-    /// ウィンドウに打たれた文字（`choose`・ファイルの`pick`の値も）。読めなければNone（接続コードとして扱う側へ戻る）。
+    /// ウィンドウに打たれた文字か`mode.txt`の`pick`の値を読む。選択の文字でなければ`None`。ウィンドウではその文字を接続コードとして扱う。
     pub fn parse(s: &str) -> Option<Pick> {
         let t = s.trim().trim_start_matches('\u{FEFF}').trim();
         if t.eq_ignore_ascii_case("delay") {
@@ -104,7 +112,7 @@ impl Pick {
         if rest.is_some() {
             return None;
         }
-        // ASCIIの0〜9と全角の ０〜９。範囲の外（autoの9を含む）は選択ではない。
+        // 半角の0〜9と全角の０〜９。autoの9は下の範囲の比較で断る。
         let d = match c {
             '0'..='9' => c as u8 - b'0',
             '\u{FF10}'..='\u{FF19}' => (c as u32 - 0xFF10) as u8,
@@ -113,7 +121,7 @@ impl Pick {
         (d <= crate::delay_pick::bounds(Mode::Rollback).1).then_some(Pick::Rollback(d))
     }
 
-    /// `parse`が読めるASCIIの文字（ファイルとrunに書く形）。
+    /// ファイルに書く文字。`parse`で読み戻せる。
     pub fn token(self) -> String {
         match self {
             Pick::Rollback(d) => d.to_string(),
@@ -122,6 +130,7 @@ impl Pick {
     }
 }
 
+/// `mode.txt`の中身を作る。
 pub fn render(pid: u32, pick: Pick) -> String {
     format!(
         "; 接続コードのウィンドウで選んだ対戦の形。pid は対象のゲームのプロセス番号（別の実行の残りを使わないため）\r\npid = {pid}\r\npick = {}\r\n",
@@ -129,16 +138,18 @@ pub fn render(pid: u32, pick: Pick) -> String {
     )
 }
 
+/// `mode.txt`を読んだ結果。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FileRead {
-    /// 自分の実行の選択。
+    /// 自分の実行に向けた選択。
     Mine(Pick),
-    /// 別の実行のもの（前の実行の残り。使わない）。
+    /// 別の実行に向けた選択（前の実行の残りなど）。使わない。
     OtherRun { pid: u32 },
-    /// 読めない（形が違う・文字が足りない・UTF-8でない）。使わない。
+    /// 読めない（形が違う・行が足りない・UTF-8でない）。使わない。
     Unreadable,
 }
 
+/// `mode.txt`の中身を読む。`my_pid`は自分のプロセス番号。
 pub fn read_for(bytes: &[u8], my_pid: u32) -> FileRead {
     let Ok(text) = std::str::from_utf8(bytes) else {
         return FileRead::Unreadable;
@@ -238,7 +249,7 @@ mod tests {
             assert_eq!(Pick::parse(c), None, "{c}");
             assert!(c.chars().count() >= code::MIN_CODE_CHARS, "{c}");
         }
-        // 選択の文字（最長は`delay`の5文字）はどの接続コードよりもずっと短い。
+        // 選択の文字は最長でも`delay`の5文字。どの接続コードよりもずっと短い。
         assert!(code::MIN_CODE_CHARS > "delay".len() * 8);
     }
 
@@ -305,19 +316,6 @@ mod tests {
                 mode: Mode::Rollback,
                 delay: 1
             })
-        );
-        // 古いキーは読まない（Dは`delay`だけから。書いていなければautoの数）。
-        assert_eq!(
-            shape("[netplay]\nrollback_delay = 5\nlatency = 6\n")
-                .unwrap()
-                .delay,
-            1
-        );
-        assert_eq!(
-            shape("[netplay]\nrollback_delay = 5\ndelay = 3\n")
-                .unwrap()
-                .delay,
-            3
         );
         for (t, key) in [
             ("mode = Rollback", "mode"),

@@ -1,6 +1,6 @@
-//! 観戦のリングバッファへの積みの組み上がりの検査（pure）。
-//! 選択の画面を持つ偽のゲーム2つを、本物の入力の地点の判断（`NetPlay`）と仮のネットワーク（`FakeNet`）で接続する。
-//! ホスト（A）に観戦のリングバッファを付けて、リングバッファへ書かれた記録がゲームが使った語・入った押下・SELECTの結果と食い違わないかを見る（`menu_tests::both_sides_walk_the_same_screens`と同じ実行）。
+//! 観戦のリングバッファに積む記録の検査。
+//! 選択の画面を持つ偽のゲーム2つを仮のネットワーク（`FakeNet`）で対戦させ、ホスト（A）に観戦のリングバッファを付ける。
+//! 積まれた記録が、ゲームが使った入力ワード・入った押下・SELECTの結果と同じかを見る。
 use std::sync::Arc;
 
 use higanr_core::wire::{Record, Seat};
@@ -18,7 +18,7 @@ fn games() -> (MenuGame, MenuGame) {
     b.chara_cursor = [5, 10];
     a.max_matches = 2;
     b.max_matches = 2;
-    // マッチの中の語を0にしない（1Pと2Pの語が同じ0だとサイドの入れ違いが見えない）。両者で違う種にする。
+    // マッチの中のワードを0にしない。1Pと2Pが同じ0だとサイドの入れ違いに気づけないため。両者で違うシードにする。
     a.match_words = Some(0xA1);
     b.match_words = Some(0xB2);
     (a, b)
@@ -368,7 +368,7 @@ fn the_host_pushes_stats_once_a_second_only_inside_a_match() {
             "{ctx}: ping が 1 度も測れていない（値の欄が空振り）"
         );
 
-        // マッチの外には積まない: 各StatsはそのマッチのSELECT（1P → 2P）の後ろ・次のSegの前（マッチの語の並びの中）にだけある。
+        // マッチの外には積まない。各Statsの場所は、そのマッチのSELECT（1P → 2P）の後ろで次のSegの前だけ。
         let mut selects_in_seg = 0;
         let mut in_stats = 0;
         for rec in &recs {

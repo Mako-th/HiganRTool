@@ -1,7 +1,15 @@
-//! 本物のWin32（`windows-sys`）。ローダーのunsafeは`folder_dialog.rs`とここにだけある。
-//! 判断はしない（手順は`launch.rs`。ここに書くと偽物の検査が本物の経路を見なくなる）。
+//! ローダーが使うWindowsのAPIの本物の呼び出し。
+//! - `RealWin32`: ゲームの起動とDLLの注入
+//! - `RealSingle`: 多重起動の確認
+//! - `RealProbe`: DLLのimportがこのPCで解決できるかの確認
+//! - `install_exception_filter`: 未処理の例外が起きた場所を1行残す
+//! - ほか: クリップボード・時刻・Windowsのバージョンと言語・コンソール
+//!
+//! ローダーのunsafeはここと`folder_dialog.rs`にだけ書く。
+//! 手順の判断はここに書かず`launch.rs`や`single.rs`に置く。検査はこのファイルを偽物に差し替えるのでここに書いた判断は検査されない。
 
-// stdのProcessPrngの遅延読み込みが失敗したときのフック（build.rsの /DELAYLOADと対）。
+// 標準ライブラリが乱数に使う`ProcessPrng`は遅延読み込みにしてある（`build.rs`の`/DELAYLOAD`）。その読み込みに失敗したときのフック。
+// この関数がない古いWineでは普通のimportだとローダーが起動できないため。
 higanr_prng_shim::install_delay_load_hook!();
 
 use core::ffi::c_void;
@@ -14,7 +22,6 @@ use std::ptr;
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 
-use windows_sys::Wdk::Storage::FileSystem::NtQueryVirtualMemory;
 use windows_sys::Win32::Foundation::{
     CloseHandle, FreeLibrary, GetLastError, HANDLE, HMODULE, SYSTEMTIME, WAIT_FAILED,
     WAIT_OBJECT_0, WAIT_TIMEOUT,
@@ -32,17 +39,16 @@ use windows_sys::Win32::System::LibraryLoader::{
     GetModuleHandleW, GetProcAddress, LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW,
 };
 use windows_sys::Win32::System::Memory::{
-    MEM_COMMIT, MEM_IMAGE, MEM_RELEASE, MEM_RESERVE, MEMORY_BASIC_INFORMATION,
-    PAGE_EXECUTE_READWRITE, PAGE_PROTECTION_FLAGS, PAGE_READWRITE, VirtualAllocEx, VirtualFreeEx,
-    VirtualProtectEx, VirtualQuery,
+    MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_EXECUTE_READWRITE, PAGE_PROTECTION_FLAGS,
+    PAGE_READWRITE, VirtualAllocEx, VirtualFreeEx, VirtualProtectEx,
 };
 use windows_sys::Win32::System::SystemInformation::GetLocalTime;
 #[cfg(not(feature = "dist"))]
 use windows_sys::Win32::System::Threading::GetExitCodeProcess;
 use windows_sys::Win32::System::Threading::{
     CREATE_SUSPENDED, CREATE_UNICODE_ENVIRONMENT, CreateProcessW, CreateRemoteThread,
-    GetCurrentProcess, GetExitCodeThread, PROCESS_INFORMATION, ResumeThread, STARTF_USESHOWWINDOW,
-    STARTUPINFOW, TerminateProcess, WaitForSingleObject,
+    GetExitCodeThread, PROCESS_INFORMATION, ResumeThread, STARTF_USESHOWWINDOW, STARTUPINFOW,
+    TerminateProcess, WaitForSingleObject,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::SW_SHOWNOACTIVATE;
 
@@ -52,13 +58,14 @@ use crate::win::{ErrorCode, Handle, ProcessInfo, Remote, Spawn, WaitResult, Win3
 use higanr_core::code_files::CF_UNICODETEXT;
 use higanr_core::exception_names::ACCESS_VIOLATION;
 use higanr_core::lang::Lang;
+use higanr_module_at::module_at;
 
 use crate::ui_lang::by_lang;
 
 const ERROR_INVALID_PARAMETER: ErrorCode = 87;
 
 fn last_error() -> ErrorCode {
-    // SAFETY: 引数の無い読み取りだけの関数で、どのスレッドから呼んでもよい。
+    // SAFETY: 引数のない読み取りだけの関数で、どのスレッドから呼んでもよい。
     unsafe { GetLastError() }
 }
 
@@ -76,7 +83,8 @@ fn wide_nul(s: &OsStr) -> Option<Vec<u16>> {
     Some(v)
 }
 
-/// 引数をCランタイムが読み戻せる形に包む（両端を`"`で囲み、閉じの`"`直前の`\`を倍にする）。`"`を含む引数は断る。
+/// 引数を`"`で囲んで`out`に足す。Cランタイムが元の引数に戻せるように末尾の`\`は2倍にする。
+/// `"`か0を含む引数は断る（None）。
 fn push_quoted(out: &mut Vec<u16>, arg: &OsStr) -> Option<()> {
     let w: Vec<u16> = arg.encode_wide().collect();
     if w.contains(&0) || w.contains(&(b'"' as u16)) {
@@ -90,10 +98,10 @@ fn push_quoted(out: &mut Vec<u16>, arg: &OsStr) -> Option<()> {
     Some(())
 }
 
-/// 子に渡すコマンドライン。
-/// 引数が無ければNone（`lpCommandLine`をNULLにするとWindowsが実行ファイルのパスを引用符なしでそのまま使う）。
-/// vpatchと同じ形にする。Discordは花映塚をコマンドラインの文字列で見分ける。そのためvpatchで登録したDiscordの項目がそのまま当たる。
-/// 花映塚はコマンドラインの中身を使わない（vpatchの起動で遊べている）。
+/// 子に渡すコマンドライン。引数がなければNone（`lpCommandLine`をNULLにする）。
+/// NULLならWindowsは実行ファイルのパスを引用符なしで渡す。
+/// Discordはコマンドラインの文字列で花映塚を見分ける。引用符なしで起動するほかのツールを使ってDiscordに登録した項目にも一致させるため。
+/// 花映塚はコマンドラインの中身を使わない。
 pub fn command_line_or_null(spawn: &Spawn) -> Result<Option<Vec<u16>>, ()> {
     if spawn.args.is_empty() {
         return Ok(None);
@@ -112,9 +120,9 @@ pub fn command_line(spawn: &Spawn) -> Option<Vec<u16>> {
     Some(out)
 }
 
-/// `no_activate`なら子の最初の`ShowWindow`の`nCmdShow`を`SW_SHOWNOACTIVATE`にする。
-/// 前面のアプリの子孫として起動したプロセスの最初のウィンドウにはWindowsが前面を渡す。
-/// そのため起動した花映塚が約1.4秒後に前面を取ってキー入力を奪った（実測）。
+/// 子の起動の指定。`no_activate`なら最初のウィンドウを前面に出さない（最初の`ShowWindow`の`nCmdShow`が`SW_SHOWNOACTIVATE`になる）。
+/// 前面のアプリの子孫として起動したプロセスの最初のウィンドウにはWindowsが前面を渡す。そのままだと花映塚が作業中のアプリからキー入力を奪う。
+/// 花映塚が起動の直後に自分で前面を取ることまでは防げない。
 pub fn startup_info(no_activate: bool) -> STARTUPINFOW {
     let mut si = STARTUPINFOW {
         cb: size_of::<STARTUPINFOW>() as u32,
@@ -153,7 +161,7 @@ impl Win32 for RealWin32 {
         let app = wide_nul(spawn.exe.as_os_str()).ok_or(ERROR_INVALID_PARAMETER)?;
         let mut cmd = command_line_or_null(spawn).map_err(|()| ERROR_INVALID_PARAMETER)?;
         let cwd = wide_nul(spawn.cwd.as_os_str()).ok_or(ERROR_INVALID_PARAMETER)?;
-        // 足す変数が無ければ親の環境を継がせる（NULL）。有れば親の環境に重ねたブロックを渡す。
+        // 足す変数がなければNULLを渡して親の環境を継がせる。あれば親の環境に重ねたブロックを渡す。
         let env_block = if spawn.env.is_empty() {
             None
         } else {
@@ -410,7 +418,7 @@ impl Win32 for RealWin32 {
 
 #[cfg(not(feature = "dist"))]
 impl RealWin32 {
-    /// 自己検査がターゲットの終了コードを読むためだけに使う（`Win32`トレイトには追加しない）。
+    /// 自己検査がターゲットの終了コードを読む。起動の手順では使わないので`Win32`トレイトには入れない。
     pub fn process_exit_code(&mut self, process: Handle) -> Result<u32, ErrorCode> {
         let mut code = 0u32;
         // SAFETY: `process`は閉じていないプロセスのハンドル。`code`は呼び出しの間生きている。
@@ -422,7 +430,8 @@ impl RealWin32 {
     }
 }
 
-/// 自己検査だけ: 読み込めないDLLを読ませたときOSのエラーのウィンドウで止まらないようにする。子プロセスにも引き継がれる。本番では呼ばない。
+/// 自己検査用。読み込めないDLLを読ませたときにOSのエラーのウィンドウで止まらないようにする。
+/// 設定は子プロセスにも引き継がれる。本番では呼ばない。
 #[cfg(not(feature = "dist"))]
 pub fn quiet_error_mode() {
     // SAFETY: 自分のプロセスの設定を1つ変えるだけ。戻り値（前の設定）は使わない。
@@ -431,7 +440,8 @@ pub fn quiet_error_mode() {
     }
 }
 
-/// コンソールウィンドウに付いているプロセスの数。ショートカット起動なら1、コマンドプロンプトや検査のツールからなら2以上。取れなければNone。
+/// コンソールウィンドウを使っているプロセスの数。取れなければNone。
+/// 1 = ショートカットなどから起動してこのexeだけ、2以上 = コマンドプロンプトや検査のツールから起動した
 pub fn console_process_count() -> Option<u32> {
     use windows_sys::Win32::System::Console::GetConsoleProcessList;
     let mut ids = [0u32; 4];
@@ -440,7 +450,7 @@ pub fn console_process_count() -> Option<u32> {
     (n != 0).then_some(n)
 }
 
-/// 多重起動の確認（`single`）の本物。プロセスの一覧と他のプロセスのパスを読むだけで、何も書かない。
+/// 多重起動の確認（`single`）で使う本物。ほかのプロセスについては一覧とパスを読むだけ。
 pub struct RealSingle;
 
 impl crate::single::Host for RealSingle {
@@ -560,7 +570,7 @@ impl crate::single::Host for RealSingle {
 
 /// OSのUIの言語（`GetUserDefaultUILanguage`。LANGID）。画面の言語の既定に使う。
 pub fn user_ui_langid() -> u16 {
-    // SAFETY: 引数の無い読み取りだけの関数で、どのスレッドから呼んでもよい。
+    // SAFETY: 引数のない読み取りだけの関数で、どのスレッドから呼んでもよい。
     unsafe { windows_sys::Win32::Globalization::GetUserDefaultUILanguage() }
 }
 
@@ -572,10 +582,11 @@ fn api_error(name: &str, code: ErrorCode, lang: Lang) -> String {
 const CLIPBOARD_TRIES: u32 = 5;
 const CLIPBOARD_GAP_MS: u64 = 20;
 
-/// `text`をクリップボードへコピーする。検査からは呼ばない（使っている人のクリップボードを書き換えるため。`code_relay::Host`の偽物で差し替える）。
+/// `text`をクリップボードへコピーする。失敗したら理由を返す。
+/// 使っている人のクリップボードを書き換えるので検査からは呼ばない（`code_relay::Host`の偽物に差し替える）。
 ///
-/// クリップボードを開くウィンドウはNULL。文書は「EmptyClipboardすると持ち主がNULLになりSetClipboardDataが失敗する」と書くが実物では検証していない。
-/// 失敗したら理由を返す。
+/// クリップボードはNULLのウィンドウで開く。
+/// Windowsの文書には「EmptyClipboardすると持ち主がNULLになりSetClipboardDataが失敗する」とあるが実物では検証していない。
 pub fn set_clipboard_text(text: &str, lang: Lang) -> Result<(), String> {
     use windows_sys::Win32::Foundation::GlobalFree;
     use windows_sys::Win32::System::DataExchange::{
@@ -671,7 +682,7 @@ pub fn local_stamp() -> LocalStamp {
     }
 }
 
-/// `RtlGetVersion`のOSVERSIONINFOW。`GetVersionExW`はマニフェストが無いと6.2以降を偽るので使わない。
+/// `RtlGetVersion`のOSVERSIONINFOW。`GetVersionExW`はマニフェストに対応を書いていないとWindows 8.1以降でも6.2を返すので使わない。
 #[repr(C)]
 struct OsVersionInfo {
     size: u32,
@@ -715,25 +726,15 @@ pub fn os_version() -> String {
     format!("{}.{}.{}", info.major, info.minor, info.build)
 }
 
-/// Wine / Protonの上かどうか（DLLの`win::wine_version`と同じ判定: `ntdll`が`wine_get_version`を出している）。名前を取得するだけで呼ばない。
-pub fn is_wine() -> bool {
-    let Some(name) = wide_nul(OsStr::new("ntdll.dll")) else {
-        return false;
-    };
-    // SAFETY: `name`は終端0つきで生きている。ntdll.dllは全プロセスに載っているので参照を増やさない関数で足りる。
-    let ntdll = unsafe { GetModuleHandleW(name.as_ptr()) };
-    if ntdll.is_null() {
-        return false;
-    }
-    // SAFETY: `ntdll`は有効なHMODULE、名前は終端0つきのASCII。無ければNoneが返るだけ。
-    unsafe { GetProcAddress(ntdll, c"wine_get_version".as_ptr().cast()) }.is_some()
-}
+/// Wine / Protonの上かどうか（DLLの`win::wine_version`と同じ判定）。
+pub use higanr_prng_shim::is_wine;
 
 const ERROR_MOD_NOT_FOUND: ErrorCode = 126;
 
-/// このプロセスに実際にDLLを読んでimportの引き当てをチェックする本物。読んだDLLは覚えておき、最後に手放す。
+/// importの関数がこのPCにあるかを調べる本物。DLLをこのプロセスに実際に読み込んで関数を探す。読み込んだDLLは最後に解放する。
 #[derive(Default)]
 pub struct RealProbe {
+    /// DLLの名前（小文字）ごとに、読み込んだアドレスか失敗のコードを持つ。同じDLLは1回だけ読み込む。
     loaded: HashMap<String, Result<usize, ErrorCode>>,
 }
 
@@ -793,17 +794,17 @@ impl Drop for RealProbe {
 
 // ---- 未処理の例外 ----
 
-/// 書いた後はOSの普通の異常終了の扱い（報告のウィンドウ・イベントログ）に任せる。
+/// 本番が`install_exception_filter`に渡す値。1行書いた後はOSの普通の異常終了の扱い（報告のウィンドウ・イベントログ）に任せる。
 pub const EXCEPTION_PASS_ON: i32 = EXCEPTION_CONTINUE_SEARCH;
 
 static EXCEPTION_FILE: OnceLock<File> = OnceLock::new();
 static EXCEPTION_VERDICT: AtomicI32 = AtomicI32::new(EXCEPTION_CONTINUE_SEARCH);
 static FILTER_INSTALLED: AtomicBool = AtomicBool::new(false);
 
-/// 未処理の例外（アクセス違反など）の場所を1行書くフィルターを登録する。
-/// 書いた後は`verdict`を返す（本番は`EXCEPTION_CONTINUE_SEARCH`: 普通の異常終了の扱いを変えない）。
-/// 書き先は`attach_exception_file`で渡されるまで標準エラー（ログのファイルをゲームのフォルダの外と判定する前に作らないため）。
-/// 登録は最初の1回だけ。
+/// 未処理の例外（アクセス違反など）が起きた場所を1行書くフィルターを登録する。登録するのは最初の1回だけ。
+/// `verdict`: 書いた後にOSへ返す値。本番は`EXCEPTION_PASS_ON`
+///
+/// `attach_exception_file`を呼ぶまでは標準エラーに書く。ゲームのフォルダの外だと分かるまでログのファイルを作らないため。
 pub fn install_exception_filter(verdict: i32) {
     EXCEPTION_VERDICT.store(verdict, Ordering::Relaxed);
     if FILTER_INSTALLED.swap(true, Ordering::AcqRel) {
@@ -830,7 +831,7 @@ unsafe extern "system" fn exception_filter(info: *const EXCEPTION_POINTERS) -> i
 }
 
 /// 例外のコード・アドレス・モジュール+RVAを1行書く。
-/// 壊れたプロセスの中で走るので確保せずスタックの固定長の領域だけを使う。
+/// 壊れたプロセスの中で走るのでメモリを確保しない。使うのはスタックの固定長の領域だけ。
 ///
 /// # Safety
 /// `info`はnullか、`ExceptionRecord`がnullか有効な`EXCEPTION_RECORD`を指す`EXCEPTION_POINTERS`。
@@ -845,8 +846,8 @@ unsafe fn write_exception(mut file: impl std::io::Write, info: *const EXCEPTION_
     };
     let address = rec.ExceptionAddress as usize;
     let code = rec.ExceptionCode as u32;
-    let mut name = [0u8; MODULE_NAME_MAX];
-    let (len, rva) = module_of(address, &mut name);
+    let mut name = [0u8; 260];
+    let module = module_at(address, &mut name);
     let access = (code == ACCESS_VIOLATION && rec.NumberParameters >= 2)
         .then(|| (rec.ExceptionInformation[0], rec.ExceptionInformation[1]));
     let mut line = StackBuf::<512>::new();
@@ -855,101 +856,19 @@ unsafe fn write_exception(mut file: impl std::io::Write, info: *const EXCEPTION_
         &ExceptionFacts {
             code,
             address,
-            module: &name[..len],
-            rva,
+            module: module.map(|m| (m.name, m.rva)),
             access,
         },
     );
     let _ = file.write_all(line.as_bytes());
 }
 
-const MODULE_NAME_MAX: usize = 260;
-
-/// `NtQueryVirtualMemory`の`MemoryMappedFilenameInformation`の出力。先頭がUNICODE_STRINGで、文字列はその直後に続く。
-#[repr(C)]
-struct SectionName {
-    length: u16,
-    maximum_length: u16,
-    buffer: *mut u16,
-    path: [u16; MODULE_NAME_MAX + 40],
-}
-
-/// `MEMORY_INFORMATION_CLASS::MemoryMappedFilenameInformation`（winternl.h / ntifs.hの列挙の3番目）。
-const MEMORY_MAPPED_FILENAME_INFORMATION: i32 = 2;
-
-/// `addr`を含むイメージのファイル名（フォルダを除く。ASCII以外は`?`）を`name`に書き込み、（長さ, アドレスのRVA）を返す。
-/// イメージの外なら（0, 0）。名前だけ取得できなければ`?` 1文字。
-/// 確保せず、`GetModuleFileNameW`（ローダーロックを取りうる）も使わない。
-/// 先頭は`VirtualQuery`の`AllocationBase`。名前は`NtQueryVirtualMemory`が返すマッピングのパス（DLLの`crash_win`と同じ取得方法）。
-fn module_of(addr: usize, name: &mut [u8; MODULE_NAME_MAX]) -> (usize, u32) {
-    let mut info = MEMORY_BASIC_INFORMATION::default();
-    // SAFETY: アドレスの領域を調べるだけ（`addr`を読み書きしない）。`info`は書き込み可能なMEMORY_BASIC_INFORMATIONで、その大きさを渡す。
-    let got = unsafe {
-        VirtualQuery(
-            addr as *const c_void,
-            &mut info,
-            size_of::<MEMORY_BASIC_INFORMATION>(),
-        )
-    };
-    if got == 0 || info.Type != MEM_IMAGE || info.AllocationBase.is_null() {
-        return (0, 0);
-    }
-    let rva = addr.wrapping_sub(info.AllocationBase as usize) as u32;
-    let mut section = SectionName {
-        length: 0,
-        maximum_length: 0,
-        buffer: ptr::null_mut(),
-        path: [0; MODULE_NAME_MAX + 40],
-    };
-    // SAFETY: 自分のプロセス（疑似ハンドル）の`addr`のマッピングのパスを`section`に書かせるだけ。渡す大きさは`section`の大きさそのもの。
-    let status = unsafe {
-        NtQueryVirtualMemory(
-            GetCurrentProcess(),
-            addr as *const c_void,
-            MEMORY_MAPPED_FILENAME_INFORMATION,
-            (&mut section as *mut SectionName).cast(),
-            size_of::<SectionName>(),
-            ptr::null_mut(),
-        )
-    };
-    let chars = usize::from(section.length) / 2;
-    let len = if status >= 0 {
-        ascii_file_name(section.path.get(..chars).unwrap_or(&[]), name)
-    } else {
-        0
-    };
-    (unknown_if_empty(len, name), rva)
-}
-
-/// 名前が取得できなかった（長さ0）ときは`?` 1文字にする。モジュールの場所は分かっているのでRVAは残す。
-fn unknown_if_empty(len: usize, name: &mut [u8]) -> usize {
-    if len > 0 {
-        return len;
-    }
-    name[0] = b'?';
-    1
-}
-
-/// パスの最後の部分を`out`に書き込んだ長さ（ASCII以外は`?`。入りきらない分は切る）。
-fn ascii_file_name(wide: &[u16], out: &mut [u8]) -> usize {
-    let start = wide
-        .iter()
-        .rposition(|&c| c == u16::from(b'\\') || c == u16::from(b'/'))
-        .map_or(0, |i| i + 1);
-    let mut len = 0;
-    for (dst, &c) in out.iter_mut().zip(&wide[start..]) {
-        *dst = if c < 0x80 { c as u8 } else { b'?' };
-        len += 1;
-    }
-    len
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_dir::temp_dir;
     use std::ffi::OsString;
     use std::path::PathBuf;
-    use windows_sys::Win32::System::Threading::GetCurrentThreadId;
 
     fn spawn(exe: &str, args: &[&str]) -> Spawn {
         Spawn {
@@ -1060,9 +979,8 @@ mod tests {
         assert!(report.unchecked.is_empty(), "{:?}", report.unchecked);
     }
 
-    // ビルドしたDLLのimportがこのマシンで全部解決できること。
-    // DLLの場所は環境変数HIGANR_IMPORT_CHECK_DLL（無ければbuild\binのHiganRTool.dll）。
-    // build.batの後に`--ignored`で走らせる。
+    // ビルドしたDLLのimportがこのPCで全部解決できるかどうか。`build.bat`の後に`--ignored`で走らせる。
+    // DLLの場所は環境変数`HIGANR_IMPORT_CHECK_DLL`。なければ`build\bin`の`HiganRTool.dll`。
     #[test]
     #[ignore = "組み上がった DLL を読むので、build.bat の後に --ignored で走らせる"]
     fn every_import_of_the_built_dll_is_found_here() {
@@ -1083,63 +1001,10 @@ mod tests {
         assert!(report.unchecked.is_empty(), "{:?}", report.unchecked);
     }
 
-    // イメージの外（スタック・小さい値）を取得できたことにすると落ちる。
-    #[test]
-    fn module_of_names_the_exe_and_the_offset_inside_it() {
-        let mut name = [0u8; MODULE_NAME_MAX];
-        let at = local_stamp as *const () as usize;
-        let (len, rva) = module_of(at, &mut name);
-        let me = std::env::current_exe().unwrap();
-        let want = me.file_name().unwrap().to_string_lossy().into_owned();
-        assert_eq!(String::from_utf8_lossy(&name[..len]), want);
-        // SAFETY: 引数NULLは自分のexeの読み込み先頭を返すだけ。
-        let base = unsafe { GetModuleHandleW(ptr::null()) } as usize;
-        assert_eq!(rva as usize, at - base);
-
-        let sys = GetCurrentThreadId as *const () as usize;
-        let mut name = [0u8; MODULE_NAME_MAX];
-        let (len, rva) = module_of(sys, &mut name);
-        let shown = String::from_utf8_lossy(&name[..len]).to_ascii_lowercase();
-        assert!(shown.ends_with(".dll"), "{shown}");
-        assert!(rva > 0, "RVA が 0");
-
-        let on_stack = 0u32;
-        let mut name = [0u8; MODULE_NAME_MAX];
-        assert_eq!(
-            module_of(&on_stack as *const u32 as usize, &mut name),
-            (0, 0)
-        );
-        assert_eq!(module_of(0x10, &mut name), (0, 0));
-    }
-
-    #[test]
-    fn ascii_file_name_keeps_the_last_part_and_masks_the_rest() {
-        let w = |s: &str| s.encode_utf16().collect::<Vec<u16>>();
-        let mut out = [0u8; 8];
-        let n = ascii_file_name(&w("\\Device\\HarddiskVolume3\\x\\a.dll"), &mut out);
-        assert_eq!(&out[..n], b"a.dll");
-        let n = ascii_file_name(&w("C:/dir/b.exe"), &mut out);
-        assert_eq!(&out[..n], b"b.exe");
-        let n = ascii_file_name(&w("d\\あ1.dll"), &mut out);
-        assert_eq!(&out[..n], b"?1.dll");
-        let n = ascii_file_name(&w("d\\0123456789.dll"), &mut out);
-        assert_eq!(&out[..n], b"01234567", "入りきらない分を切る");
-        let n = ascii_file_name(&w("dir\\"), &mut out);
-        assert_eq!(n, 0);
-        let n = unknown_if_empty(n, &mut out);
-        assert_eq!(&out[..n], b"?");
-        out[..3].copy_from_slice(b"a.b");
-        assert_eq!(unknown_if_empty(3, &mut out), 3);
-        assert_eq!(&out[..3], b"a.b");
-    }
-
     #[test]
     fn write_exception_writes_one_line_with_module_and_rva() {
         use windows_sys::Win32::System::Diagnostics::Debug::EXCEPTION_RECORD;
-        let dir =
-            std::env::temp_dir().join(format!("HiganRTool_loader_exc_{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
+        let dir = temp_dir("exc");
         let path = dir.join("e.log");
         let file = File::create(&path).unwrap();
         let mut rec = EXCEPTION_RECORD {
@@ -1202,9 +1067,7 @@ mod tests {
 
     #[test]
     fn the_exception_filter_logs_a_real_access_violation() {
-        let dir = std::env::temp_dir().join(format!("HiganRTool_loader_av_{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
+        let dir = temp_dir("av");
         let log = dir.join("crash.log");
         let out = std::process::Command::new(std::env::current_exe().unwrap())
             .args([
@@ -1238,12 +1101,7 @@ mod tests {
 
     #[test]
     fn without_a_log_file_the_filter_writes_to_the_screen_only() {
-        let dir = std::env::temp_dir().join(format!(
-            "HiganRTool_loader_av_screen_{}",
-            std::process::id()
-        ));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
+        let dir = temp_dir("av_screen");
         let out = std::process::Command::new(std::env::current_exe().unwrap())
             .current_dir(&dir)
             .args([

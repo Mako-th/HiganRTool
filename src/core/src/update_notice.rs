@@ -1,16 +1,19 @@
-//! 遊んでいる間の「新しいバージョンの知らせ」の判断（pure）。
-//! いつ目録を取りに行くか・取れた目録が今より新しいか・画面に出すバージョンの読みを持つ。
-//! 通信とスレッドはdllの`update_check`、署名と目録の読みは`update`にある。
-//! 確認してよいかどうかはローダーが決める（開発用の引数・iniの`update_check = 0`など）。
-//! 決めた結果は環境変数`NOTICE_ENV`でゲームへ渡す。
-//! dllはそれが`1`で`BUILD_NUMBER`が0でないときだけ確認する。
+//! 遊んでいる間に新しいバージョンが出たことを知らせるための判断。
+//! - いつ目録を取りに行くか（[`Poll`]）
+//! - 取った目録が今のビルドより新しいか（[`judge`]）
+//! - 画面に出すバージョンの読み取り（[`Version`]）と、結果のスレッド間の受け渡し（[`Found`]）
+//!
+//! 通信とスレッドはDLLの`update_check`、目録の署名の検証と読み取りは`update`にある。
+//!
+//! 確認してよいかどうかはローダーが決め、環境変数[`NOTICE_ENV`]でゲームへ渡す。開発用の引数やiniの`update_check = 0`などがあれば許さない。
+//! DLLは許されていてもビルド番号が0（開発用）なら確認しない。
 #![forbid(unsafe_code)]
 
 use std::ffi::OsStr;
 
 use crate::update::{self, ManifestError};
 
-/// ローダーがdllへ新しいバージョンの知らせを許すかどうかを渡す環境変数（`1`で許す。無い・それ以外は許さない）。
+/// 新しいバージョンの知らせを許すかどうかをローダーがDLLへ渡す環境変数の名前。`1` = 許す。ほかの値とないときは許さない。
 pub const NOTICE_ENV: &str = "HIGANRTOOL_UPDATE_NOTICE";
 
 /// `NOTICE_ENV`の値が「許す」かどうか。
@@ -18,14 +21,14 @@ pub fn allowed_by_env(value: Option<&OsStr>) -> bool {
     value == Some(OsStr::new("1"))
 }
 
-/// 「妖怪 対 妖怪」の決定でメニューが開いたとき・接続が成立したときの、前の確認からの最短の間隔（秒）。開き直しのたびに取りに行かない。
+/// ネット対戦のメニューが開いたときと接続が成立したときに前の確認から空ける時間（秒）。メニューを開き直すたびに取りに行かないようにする。
 pub const MENU_INTERVAL_SECS: u64 = 10 * 60;
-/// マッチ終了時のメニューが出たときの、前の確認からの最短の間隔（秒）。
+/// マッチ終了時のメニューが出たときに前の確認から空ける時間（秒）。
 pub const END_MENU_INTERVAL_SECS: u64 = 30 * 60;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Trigger {
-    /// ネット対戦のメニューが開いた。
+    /// 「妖怪 対 妖怪」を決定してネット対戦のメニューが開いた。
     MenuOpened,
     /// 接続が成立した。
     Connected,
@@ -42,7 +45,7 @@ impl Trigger {
     }
 }
 
-/// 取りに行くかの判断（ゲームのスレッドが持つ。確保しない）。
+/// 目録を取りに行くかどうかの判断。ゲームのスレッドで使うのでメモリを確保しない。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Poll {
     enabled: bool,
@@ -61,17 +64,18 @@ impl Poll {
         }
     }
 
-    /// 新しいバージョンが見つかった。以後は取りに行かない。
+    /// 新しいバージョンが見つかったら呼ぶ。以後は取りに行かない。
     pub fn mark_found(&mut self) {
         self.found = true;
     }
 
-    /// まだ取りに行きうるかどうか（取りに行かない状態ならきっかけの検出も要らない）。
+    /// この先取りに行くことがあるかどうか。falseならきっかけを調べる必要もない。
     pub fn active(&self) -> bool {
         self.enabled && !self.found
     }
 
-    /// 取りに行く要求を出すならtrue（出した時刻を覚える）。時計が巻き戻っても止まり続けないよう間隔は差の大きさで見る。
+    /// 今取りに行くかどうか。trueを返すときは`now`（UNIX秒）を前の確認の時刻として覚える。
+    /// 前の確認からの間隔は差の絶対値で見る。PCの時計が戻されても確認が止まり続けないようにするため。
     pub fn due(&mut self, trigger: Trigger, now: u64) -> bool {
         if !self.active() {
             return false;
@@ -91,7 +95,7 @@ pub enum Skip {
     DevBuild,
 }
 
-/// 確認してよいかどうか。ローダーの許し（`NOTICE_ENV`）を通った後のdll側の歯止め。
+/// このビルドで確認してよいかどうか。ローダーの許可（`NOTICE_ENV`）を通った後にDLLの側でも調べる。
 pub fn gate(build_number: u32) -> Result<(), Skip> {
     if build_number == 0 {
         return Err(Skip::DevBuild);
@@ -99,7 +103,8 @@ pub fn gate(build_number: u32) -> Result<(), Skip> {
     Ok(())
 }
 
-/// 目録の`display`を読んだmajor.minor.patch（各0〜1023。全部0は読めない扱い）。
+/// 目録の`display`から読んだバージョン。major・minor・patchを10 bitずつ1ワードに詰める（各0〜1023）。
+/// 全部0は受け渡しで「読めなかった」の意味に使うのでバージョンとしては認めない。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Version(u32);
 
@@ -123,7 +128,7 @@ impl Version {
         )
     }
 
-    /// `v1.2.3`か`1.2.3`。余分な文字（`-2`など）・先頭の0・数が3つでない形は読めない。
+    /// `v1.2.3`か`1.2.3`の形だけを読む。余分な文字（`-2`など）・先頭の0・数が3つでない形は`None`。
     pub fn parse(display: &str) -> Option<Version> {
         let body = display.strip_prefix('v').unwrap_or(display);
         let mut it = body.split('.');
@@ -143,19 +148,19 @@ fn part(s: &str) -> Option<u32> {
     canonical.then(|| s.parse().ok()).flatten()
 }
 
-/// 見つかった新しいバージョン。スレッドの間は`to_raw`の1ワードで渡す。
+/// 確認の結果。スレッド間では`to_raw`の1ワードで渡す。
+/// 0 = 見つかっていない。bit31が1 = 見つかった（下位30 bitはバージョン。0なら読めなかった）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum Found {
     #[default]
     None,
-    /// バージョンが読めなければ`None`（バージョン無しの文を出す）。
+    /// 見つかった。`display`からバージョンが読めなければ`None`（バージョンなしの文を出す）。
     Newer(Option<Version>),
 }
 
 const FOUND_BIT: u32 = 1 << 31;
 
 impl Found {
-    /// 0は見つかっていない。
     pub fn to_raw(self) -> u32 {
         match self {
             Found::None => 0,
@@ -179,8 +184,8 @@ impl Found {
     }
 }
 
-/// ネットから取った目録を検証して今のビルド`current`より新しければ`Some`。署名が合わない・形が違うのは`Err`。
-/// 同じか古いバージョンは`None`（署名つきでも使わない）。
+/// ネットから取った目録を検証し、今のビルド`current`より新しければ`Some`を返す。同じか古ければ`None`。
+/// 署名が合わない目録と形の違う目録は`Err`。
 pub fn judge(
     bytes: &[u8],
     public_key: &[u8; 32],
@@ -315,7 +320,7 @@ mod tests {
         }
         assert_eq!(Found::None.to_raw(), 0);
         assert_ne!(Found::Newer(None).to_raw(), 0, "見つかったがバージョン無し");
-        // 範囲の外のワード（書き手の誤り）はバージョン無しとして読む。
+        // 範囲の外のワード（書き手の誤り）はバージョンなしとして読む。
         assert_eq!(Found::from_raw(FOUND_BIT | (1 << 30)), Found::Newer(None));
     }
 

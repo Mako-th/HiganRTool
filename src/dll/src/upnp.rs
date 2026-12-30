@@ -1,20 +1,25 @@
-//! UPnP（IGD）でソケットのUDPポートの割り当てを家のルーターに頼む（dllの側。文面の読み書きは`higanr_core::upnp`）。
+//! UPnP（IGD）で家のルーターに頼み、対戦のソケットのUDPポートを外から届くようにする。要求と返事の文面の読み書きは`higanr_core::upnp`。
 //!
-//! ネットワークを開くとき別のスレッド（`Handle::spawn`）でSSDPの探索 → 機器の記述 → AddPortMappingの順に問い合わせる。
-//! 割り当てた外側のポートは自分の候補に載せる（`NetSettings::candidates_for_upnp`）。
-//! 開く側は上限の時間（`OPEN_BUDGET`）だけ待ち、過ぎたら「使用不可」として進む。遅れて割り当てられても誰も使わないので自分で消す。
-//! 割り当ては期限つき（`LEASE_SECS`）。スレッドは期限の半分ごとに頼み直し、止められたらDeletePortMappingで消す。
-//! プロセスごと落ちても期限で消える。
-//! 期限つきを725（期限なししか受けない）で断られたら期限なし（リース0）で1回だけ頼み直す。
-//! 期限なしは頼み直さない。プロセスが落ちると残るので説明（`MAPPING_DESCRIPTION`）を印にして次の起動が引き継ぐ。
-//! 足す前にGetSpecificPortMappingEntryで同じ外側のポートの割り当てを取得する。
-//! このPC・このソケット向けで期限なしかつ説明が印でない（手で開けた形）なら足さず、頼み直しも削除もしない。
-//! 期限つき、または期限なしで説明が印のものは前の起動の消し残りと見て自分のものにする。
-//! 期限つきは足し直して期限を延ばす。どちらも閉じるとき消す。
-//! 足した後にルーターの外側のアドレスを取得してSTUNで見えたアドレスと突き合わせるのは開く側（`net_udp::nat_settle`）。
+//! 専用のスレッド（`Handle::spawn`）の流れ:
+//! 1. SSDPでルーターを探し、機器の記述からWANの接続のサービスを選ぶ（`find_service`）
+//! 2. 外側のポートに今ある割り当てを調べ（GetSpecificPortMappingEntry）、空いていれば足す（AddPortMapping）。ルーターの外側のアドレスも聞く（`establish`）
+//! 3. 期限の半分ごとに頼み直す
+//! 4. 止められたら割り当てを消す（DeletePortMapping）
 //!
-//! 通信はLANの中だけ（SSDPはマルチキャストTTL 2。HTTPの宛先はLANのアドレスに限る。`higanr_core::upnp::Url`）。ゲームのスレッドでは呼ばない（ブロッキングI/O）。
-//! 本ログに出すのは結果とポートだけ。ルーターのアドレスは書かない。
+//! ネットワークを開く側は`OPEN_BUDGET`だけ待ち、過ぎたら使えないものとして進む。その後に割り当てられても誰も使わないのでスレッドが消す。
+//! 間に合ったら、2で聞いたアドレスをSTUNで見えたアドレスと比べ（`net_udp::nat_settle`）、外側のポートを自分の候補に載せる（`NetSettings::candidates_for_upnp`）。
+//!
+//! 割り当ての期限:
+//! - 期限つき（`LEASE_SECS`）で頼む。プロセスが落ちて消せなくても期限で消える
+//! - 期限なししか受けないルーター（エラー725）には期限なし（リース0）で1回だけ頼み直す。落ちると残るので次の起動が説明（`MAPPING_DESCRIPTION`）で見分けて引き継ぐ
+//!
+//! このPCのこのソケットに向けた割り当てがもうあるとき:
+//! - 期限なしで説明が違う: 手で開けたものとみなす。足さず、頼み直さず、消さない
+//! - 期限なしで説明が同じ: 前の起動の消し残りとみなす。そのまま使い、閉じるときに消す
+//! - 期限つき: 前の起動の消し残りとみなす。足し直して期限を延ばし、閉じるときに消す
+//!
+//! 通信はLANの中だけ（SSDPはTTL 2のマルチキャスト。HTTPの宛先はLANのアドレスに限る。`higanr_core::upnp::Url`）。
+//! ブロッキングI/Oなのでゲームのスレッドからは呼ばない。本ログには結果とポートだけを書き、ルーターのアドレスは書かない。
 #![forbid(unsafe_code)]
 
 use std::io::{ErrorKind, Read, Write};
@@ -33,30 +38,30 @@ use higanr_core::upnp::{
 
 use crate::net_win;
 
-/// 割り当ての期限（秒）。消し忘れ（プロセスの異常終了）でもこの時間で消える。
+/// 割り当ての期限（秒）。異常終了で消せなくてもこの時間で消える。
 pub const LEASE_SECS: u32 = 3600;
 /// 頼み直す間隔。期限の半分。
 pub const RENEW_EVERY: Duration = Duration::from_secs(1800);
-/// 頼み直しに失敗したとき次に頼み直すまでの間隔。通常の間隔のままだと次は期限ちょうどになる。
+/// 頼み直しに失敗したときに次に頼み直すまでの間隔。`RENEW_EVERY`のままだと次が期限ちょうどになる。
 pub const RETRY_AFTER_FAIL: Duration = Duration::from_secs(60);
 /// ネットワークを開く側が割り当てを待つ上限。
 pub const OPEN_BUDGET: Duration = Duration::from_secs(2);
 /// SSDPの返事を待つ上限。
 const DISCOVER_BUDGET: Duration = Duration::from_millis(1200);
-/// HTTP 1往復の上限（LANの機器なので短い）。
+/// HTTPの接続・送信・受信それぞれの待ちの上限。相手はLANの機器なので短くする。
 const HTTP_TIMEOUT: Duration = Duration::from_secs(1);
-/// 外側のポートが他の割り当てと重なったとき頼み直す別のポートの数。
+/// 外側のポートがほかの割り当てと重なったときに試す別のポートの数。
 pub const ALT_PORTS: usize = 3;
 
-/// 通信の差し替え口。本物はstdのUDP / TCP（`NetWire`）、検査は偽のルーター。
+/// ルーターとの通信。本物は`NetWire`（stdのUDPとTCP）、検査では偽のルーターに替える。
 pub trait Wire: Send {
-    /// M-SEARCHを`local`のソケットから出し、返事のあった機器の記述のURLを返す（最初の返事で返してよい）。返事が無ければ空。
+    /// `local`のソケットからM-SEARCHを送り、返事のあった機器の記述のURLを返す。最初の返事で戻ってよい。返事がなければ空。
     fn discover(
         &mut self,
         local: std::net::Ipv4Addr,
         budget: Duration,
     ) -> Result<Vec<Url>, UpnpError>;
-    /// HTTPの1往復。`request`を`to`へ送り、返事を読む。
+    /// HTTPの1往復。`request`を`to`へ送って返事を読む。
     fn exchange(
         &mut self,
         to: &Url,
@@ -71,9 +76,9 @@ fn io_err(e: std::io::Error) -> UpnpError {
 
 pub struct NetWire;
 
-/// SSDPが答えなかったソケットの記録（0は無し）。
-/// 接続し直すたびに答えない機器を探索の上限まで待たないための、プロセスの中の記憶。
-/// ソケットのアドレスごとに覚えるので別のネットワークへ移れば探し直す。エラーと拒否は覚えない。
+/// SSDPの探索に返事がなかったソケットのアドレス。0 = まだない。
+/// 接続し直すたびに探索の上限まで待たないよう、同じアドレスからは探し直さない。
+/// 別のネットワークへ移るとアドレスが変わるので探し直す。通信のエラーは覚えない。
 struct SsdpMemo(AtomicU32);
 
 static SSDP_SILENT: SsdpMemo = SsdpMemo(AtomicU32::new(0));
@@ -97,7 +102,7 @@ impl SsdpMemo {
 }
 
 impl NetWire {
-    /// `dest`へM-SEARCHを出し、返事を待つ。本番の`dest`はSSDPのマルチキャスト（検査はloopbackの偽の機器）。
+    /// `dest`へM-SEARCHを送って返事を待つ。本番の`dest`はSSDPのマルチキャスト、検査ではloopbackの偽の機器。
     fn search(
         local: Ipv4Addr,
         budget: Duration,
@@ -112,7 +117,7 @@ impl NetWire {
         let mut sent = 0u32;
         let mut buf = [0u8; 2048];
         while start.elapsed() < budget {
-            // 取りこぼしに備えて0 msと500 msの2回送る。
+            // 失われることがあるので0 msと500 msの2回送る。
             if sent < 2 && start.elapsed() >= Duration::from_millis(500) * sent {
                 for t in proto::SEARCH_TARGETS {
                     let _ = sock.send_to(&proto::search_request(t), dest);
@@ -121,7 +126,7 @@ impl NetWire {
             }
             match sock.recv_from(&mut buf) {
                 Ok((n, from)) => {
-                    // 送信元とLOCATIONのアドレスが違う返事は別の機器へ誘導する形なので使わない。
+                    // 送信元とLOCATIONのアドレスが違う返事は使わない。別の機器へ誘導されるおそれがある。
                     if let Ok(url) =
                         proto::parse_search_reply_from(buf.get(..n).unwrap_or(&[]), from.ip())
                     {
@@ -174,7 +179,7 @@ impl Wire for NetWire {
                         return Err(UpnpError::Malformed("返事が大きすぎる"));
                     }
                 }
-                // 接続を閉じない機器でも読み取れたところまでで解析する（Content-Lengthが足りていなければ解析でエラーにする）。
+                // 接続を閉じない機器もあるので時間切れでも読めた分で解析する。Content-Lengthに足りなければ解析がエラーを返す。
                 Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {
                     if buf.is_empty() {
                         return Err(io_err(e));
@@ -191,46 +196,46 @@ impl Wire for NetWire {
     }
 }
 
-/// 一連の問い合わせの結果。
+/// 割り当てを頼んだ結果。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Outcome {
-    /// SSDPに答える機器が無い（UPnPがオフ・対応していない・経路が違う）。
+    /// SSDPに返事がない（UPnPがオフ・対応していない・経路が違う）。
     NoAnswer,
-    /// 答えたが、WANの接続のサービスが読めない。
+    /// 返事はあったが、機器の記述からWANの接続のサービスを読めない。
     NoService(UpnpError),
-    /// 割り当てを断られた（errorCodeつき）。
+    /// ルーターが割り当てを断った。
     Refused(UpnpError),
     /// 通信のエラー。
     Failed(UpnpError),
-    /// 待つ上限を過ぎた（開く側が諦めた）。
+    /// 開く側が待つ上限を過ぎた。
     TimedOut,
     Mapped {
         external: u16,
-        /// ルーターが答えた外側のアドレス。取得できなければNone（STUNのアドレスとの突き合わせができない）。
+        /// ルーターが答えた外側のアドレス。`None`ならSTUNのアドレスと比べられない。
         outer_ip: Option<Ipv4Addr>,
     },
 }
 
-/// 持っている割り当ての期限の形。
+/// 割り当ての期限の種類。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum Lease {
     /// 期限つき。期限の半分ごとに頼み直す。
     #[default]
     Timed,
-    /// 期限つきを725で断られ、期限なしで頼み直した。頼み直しは要らない。
+    /// 期限なし。期限つきを725で断られて頼み直したもの。延ばす必要はない。
     Permanent,
-    /// 前の起動が作った期限なしの割り当て（説明が印）を引き継いだ。頼み直しは要らない。
+    /// 期限なし。前の起動が残した割り当てを引き継いだもの。延ばす必要はない。
     Inherited,
 }
 
-/// 割り当てが済んだ状態（頼み直しと削除に要る）。
+/// 済んだ割り当て。頼み直しと削除に使う。
 #[derive(Debug, Clone)]
 pub struct Established {
     pub service: Service,
     pub external: u16,
     pub outer_ip: Option<Ipv4Addr>,
     pub lease: Lease,
-    /// 足す前からこのPC・このソケット向けの期限なしの割り当てがあった（手で開けた形）。足していないので頼み直しも削除もしない。
+    /// 手で開けたとみなす割り当てがもうあったかどうか。trueなら足していないので頼み直しも削除もしない。
     pub already_open: bool,
 }
 
@@ -247,7 +252,7 @@ fn add_mapping(
     proto::soap_result(&resp).map(|_| ())
 }
 
-/// `lease`で頼み、725なら期限なしで1回だけ頼み直す。
+/// `lease`秒の期限で頼む。725で断られたら期限なしで1回だけ頼み直す。
 fn add_mapping_or_permanent(
     w: &mut dyn Wire,
     svc: &Service,
@@ -286,15 +291,15 @@ pub fn get_external_ip(w: &mut dyn Wire, svc: &Service) -> Result<Ipv4Addr, Upnp
     proto::parse_external_ip(proto::soap_result(&resp)?)
 }
 
-/// `external`に既にある割り当ての見立て。
+/// 外側のポートに今ある割り当ての種類。
 enum Existing {
-    /// 無い（足してよい）。
+    /// ない。足してよい。
     Free,
-    /// このPC・このソケット向けの有効なもので、期限なしで説明が印でない（手で開けた形）。
+    /// このPCのこのソケット向けで期限がなく説明が違う。手で開けたものとみなす。
     Ours,
-    /// このPC・このソケット向けの有効なもので、期限なしで説明が印（前の起動の消し残り）。
+    /// このPCのこのソケット向けで期限がなく説明が同じ。前の起動の消し残りとみなす。
     Leftover,
-    /// ほかの機器・ほかのポート向け（読めない答えも安全側でこちら）。
+    /// ほかの機器かほかのポート向け。返事を読めないときも上書きしないようこれにする。
     Other,
 }
 
@@ -309,20 +314,20 @@ fn existing_mapping(
             let mine = e.internal_port == local.port()
                 && e.internal_client.trim() == local.ip().to_string();
             Ok(match (mine, e.enabled) {
-                // 期限つきは前の起動が消し損ねたもの。足し直して延ばす。
-                // 期限が読めない答えは0になり触らない側に倒れる。
+                // 期限つきは前の起動の消し残りなので下の`Free`にして足し直す。
+                // 期限を読めない返事は0になるので期限なしの扱いになる。
                 (true, true)
                     if e.lease_secs == 0 && e.description.trim() == MAPPING_DESCRIPTION =>
                 {
                     Existing::Leftover
                 }
                 (true, true) if e.lease_secs == 0 => Existing::Ours,
-                // 自分向けの無効な割り当ては、足して上書きしてよい。
+                // 自分向けだが無効になっているものは足して上書きしてよい。
                 (true, _) => Existing::Free,
                 (false, _) => Existing::Other,
             })
         }
-        // 無いときの答え（714が普通。機器により違う）。足す側が重なりを断ればそこで分かる。
+        // 割り当てがないときの返事（ふつうは714。機器によって違う）。別の理由だったとしても重なっていれば足すときに断られる。
         Err(UpnpError::Fault { .. }) => Ok(Existing::Free),
         Err(e @ UpnpError::Io(_)) => Err(e),
         Err(_) => Ok(Existing::Other),
@@ -335,7 +340,7 @@ pub fn delete_mapping(w: &mut dyn Wire, svc: &Service, external: u16) -> Result<
     proto::soap_result(&resp).map(|_| ())
 }
 
-/// 機器を探し、機器の記述からWANのサービスを選ぶ。
+/// ルーターを探し、機器の記述からWANの接続のサービスを選ぶ。
 pub fn find_service(
     w: &mut dyn Wire,
     local: std::net::Ipv4Addr,
@@ -369,9 +374,9 @@ pub fn find_service(
     Err(Outcome::NoService(why))
 }
 
-/// 機器を探し、`ports`の順に割り当てる（重なり718かほかの機器向けの割り当てがあるときだけ次のポート）。
-/// `ports`の先頭は内側と同じポート。
-/// 足した後にルーターの外側のアドレスを取得する（取得できなくても割り当ては成り立つ。判定は呼び出し側）。
+/// ルーターを探し、`ports`を先頭から順に試して割り当てる。先頭は内側と同じポート。
+/// 次のポートへ進むのは、ほかの割り当てと重なったとき（718）とほかの機器向けの割り当てがあるときだけ。
+/// 外側のアドレスを聞けなくても割り当ては済んだものとして返す。使うかどうかは呼び出し側が決める。
 pub fn establish(
     w: &mut dyn Wire,
     local: SocketAddrV4,
@@ -386,7 +391,7 @@ pub fn establish(
             Ok(Existing::Ours) => (true, false),
             Ok(Existing::Leftover) => (false, true),
             Ok(Existing::Other) => {
-                // 重なりと同じ扱い（機器は718で断るはずのもの）。
+                // 重なりと同じ扱いにして次のポートを試す。足そうとしても718で断られるはず。
                 last = Outcome::Refused(UpnpError::Fault {
                     status: 500,
                     code: Some(FAULT_CONFLICT),
@@ -433,20 +438,26 @@ pub enum Release {
     NotYet,
     /// DeletePortMappingが通った。
     Done,
-    /// 機器に割り当てが無かった（714。期限で消えたか、ほかが消した）。
+    /// ルーターに割り当てがもうなかった（714）。期限で消えたかほかの誰かが消した。
     Gone,
     Failed,
-    /// 足したものでない（もとからあった割り当て）ので消さなかった。
+    /// もとからあった割り当てなので消さなかった。
     Kept,
 }
 
 impl Release {
-    fn text(self) -> &'static str {
+    /// `lease`は割り当ての期限の種類。期限なしの割り当ては消せなければ残り、次に起動したときに引き継ぐ（`Existing::Leftover`）。
+    fn text(self, lease: Lease) -> &'static str {
         match self {
             Release::NotYet => "まだ",
             Release::Done => "割り当てを消した",
             Release::Gone => "割り当てはもう無かった",
-            Release::Failed => "消せなかった（期限で消える）",
+            Release::Failed => match lease {
+                Lease::Timed => "消せなかった（期限で消える）",
+                Lease::Permanent | Lease::Inherited => {
+                    "消せなかった（期限なし。次の起動で引き継ぐ）"
+                }
+            },
             Release::Kept => "もとからあった割り当てなので消さない",
         }
     }
@@ -463,31 +474,33 @@ pub enum State {
     Refused,
     Failed,
     TimedOut,
+    /// 問い合わせの途中で止めた。
+    Stopped,
     Mapped,
-    /// 割り当てたがルーターの外側のアドレスがSTUNで見えたアドレスと違う（または世界に通じない）ので使わない。
+    /// 割り当てたが使わない。ルーターの外側のアドレスがSTUNで見えたアドレスと違うか、インターネットから届かないアドレスだった。
     OuterBehind,
-    /// 割り当てたが外側のアドレスを突き合わせられない（ルーターが答えない・STUNのIPv4のアドレスが無い）ので使わない。
+    /// 割り当てたが使わない。ルーターが外側のアドレスを答えないかSTUNのIPv4のアドレスがなく、比べられなかった。
     OuterUnchecked,
-    /// 割り当てたが自分の候補の並びに足せないので使わない。
+    /// 割り当てたが使わない。自分の候補に空きがなかった。
     NoRoom,
-    /// 割り当てたが中継する観戦者の中継の配信側を作れなかったので使わない。
+    /// 割り当てたが使わない。中継する観戦者が中継の配信側を作れなかった。
     NoRelay,
 }
 
-/// 本ログ・診断に出す数（アドレスは持たない）。
+/// 本ログと診断に出す値。アドレスは持たない。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct Stats {
     pub state: State,
     pub external_port: u16,
-    /// 断られたときのHTTPの状態とerrorCode（無ければ0）。
+    /// 断られたときのHTTPのステータスとerrorCode。なければ0。
     pub http_status: u16,
     pub fault_code: u32,
-    /// 頼み始めてから結果が出るまで（ms）。
+    /// 頼み始めてから結果が出るまでの時間（ms）。
     pub took_ms: u32,
     pub renewed: u32,
     pub renew_failed: u32,
     pub release: Release,
-    /// 足す前から同じ割り当てがあった（足していない）。
+    /// `Established::already_open`と同じ。
     pub already_open: bool,
     pub lease: Lease,
 }
@@ -513,11 +526,15 @@ impl Stats {
                 "UPnP: {} 秒の上限内に終わらなかったので使わない",
                 OPEN_BUDGET.as_secs()
             ),
+            State::Stopped => format!(
+                "UPnP: 問い合わせの途中で止めたので使わない（後始末: {}）",
+                self.release.text(self.lease)
+            ),
             State::Mapped if self.already_open => format!(
                 "UPnP: 外側のポート {} はもう開いている（{} ms。足していない・頼み直さない・後始末: {}）",
                 self.external_port,
                 self.took_ms,
-                self.release.text()
+                self.release.text(self.lease)
             ),
             State::Mapped => format!(
                 "UPnP: 外側のポート {} を割り当てた（{} ms。{}・後始末: {}）",
@@ -531,23 +548,23 @@ impl Stats {
                     Lease::Permanent => "期限なしで頼み直した".to_string(),
                     Lease::Inherited => "前の起動の期限なしの割り当てを引き継いだ".to_string(),
                 },
-                self.release.text()
+                self.release.text(self.lease)
             ),
             State::OuterBehind => format!(
                 "UPnP: 使えない（ルーターの外側のアドレスが STUN で見えたアドレスと違うか、世界に通じないアドレス＝二重 NAT の見込み。割り当ては取り下げた・後始末: {}）",
-                self.release.text()
+                self.release.text(self.lease)
             ),
             State::OuterUnchecked => format!(
                 "UPnP: 使えない（ルーターの外側のアドレスを STUN のアドレスと突き合わせられない。割り当ては取り下げた・後始末: {}）",
-                self.release.text()
+                self.release.text(self.lease)
             ),
             State::NoRoom => format!(
                 "UPnP: 使用不能（アドレス候補の空きなし。割り当てを取り下げ。後始末: {}）",
-                self.release.text()
+                self.release.text(self.lease)
             ),
             State::NoRelay => format!(
                 "UPnP: 不使用（中継の配信側なし。割り当てを取り下げ。後始末: {}）",
-                self.release.text()
+                self.release.text(self.lease)
             ),
         }
     }
@@ -589,7 +606,7 @@ struct Inner {
     outcome: Option<Outcome>,
     stats: Stats,
     stop: bool,
-    /// 開く側が待つのをやめた。後から割り当てられても使われないのでその場で消す。
+    /// 開く側が待つのをやめたかどうか。trueなら後から割り当てられても使わないのですぐ消す。
     abandoned: bool,
 }
 
@@ -604,10 +621,10 @@ impl Shared {
     }
 }
 
-/// 結果を待たずに覗いたもの。
+/// `Handle::peek`で見た途中の結果。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Peek {
-    /// まだ出ていない（ロックを取れなかったときも）。
+    /// まだ出ていない。ロックを取れなかったときもこれを返す。
     Pending,
     Mapped {
         external: u16,
@@ -617,7 +634,7 @@ pub enum Peek {
     NotMapped,
 }
 
-/// 別のスレッドで割り当てを頼んで持ち続け、止められたら消すハンドル。
+/// 割り当てを頼むスレッドのハンドル。スレッドは止められるまで割り当てを保ち、止められたら消す。
 pub struct Handle {
     shared: Arc<Shared>,
     join: Mutex<Option<JoinHandle<()>>>,
@@ -625,8 +642,8 @@ pub struct Handle {
 }
 
 impl Handle {
-    /// 頼み始める。`ports`の先頭が内側と同じポートで重なったときは順に別のポートを使う。
-    /// `renew`ごとに頼み直す（失敗したら`RETRY_AFTER_FAIL`後に頼み直す）。
+    /// スレッドを作って頼み始める。`ports`の先頭は内側と同じポートにする。残りは重なったときに順に試す。
+    /// `renew`ごとに頼み直す。頼み直しに失敗したら`RETRY_AFTER_FAIL`後にまた頼む。
     pub fn spawn(
         wire: Box<dyn Wire>,
         local: SocketAddrV4,
@@ -637,7 +654,7 @@ impl Handle {
         Self::spawn_with_retry(wire, local, ports, lease_secs, renew, RETRY_AFTER_FAIL)
     }
 
-    /// `spawn`の中身（頼み直しの失敗後の間隔を渡す。検査は短くする）。
+    /// `spawn`の本体。`retry`は頼み直しに失敗した後の間隔。検査では短くする。
     pub fn spawn_with_retry(
         wire: Box<dyn Wire>,
         local: SocketAddrV4,
@@ -664,7 +681,7 @@ impl Handle {
             std::thread::Builder::new()
                 .name("higanr-upnp".into())
                 .spawn(move || {
-                    // パニックは受けて外へ出さない（スレッドの入口）。受けたら失敗として待つ側を起こす。
+                    // スレッドの入口なのでパニックを外へ出さない。パニックしたら失敗の結果を入れて待つ側を起こす。
                     let r = catch_unwind(AssertUnwindSafe(|| {
                         let plan = Plan {
                             local,
@@ -692,7 +709,7 @@ impl Handle {
         })
     }
 
-    /// 頼み始めてから`total`経つまで結果を待つ。出なければ待つのをやめて`TimedOut`を返す（後から割り当てられたら自分で消す）。
+    /// 頼み始めてから`total`が経つまで結果を待つ。出なければ待つのをやめて`TimedOut`を返す。その後に割り当てられたらスレッドが消す。
     pub fn wait_until(&self, total: Duration) -> Outcome {
         let left = total.saturating_sub(self.started.elapsed());
         let g = self.shared.lock();
@@ -709,8 +726,8 @@ impl Handle {
         Outcome::TimedOut
     }
 
-    /// 結果を待たずに覗く（受信スレッドの周回から呼ぶ。ロックを待たない）。
-    /// `wait_until`と違って諦めの印を立てないので、遅れて出た割り当ても残る。
+    /// 今の結果を待たずに見る。受信スレッドが繰り返し呼ぶのでロックも待たない。
+    /// `wait_until`と違って待つのをやめたことにはしないので遅れて割り当てられても消えない。
     pub fn peek(&self) -> Peek {
         let g = match self.shared.m.try_lock() {
             Ok(g) => g,
@@ -731,8 +748,8 @@ impl Handle {
         self.shared.lock().stats
     }
 
-    /// 割り当てられたが使わない扱いにする（理由は`why`）。待たずにスレッドへ消すよう知らせる。
-    /// 消すのはスレッドで、消し終わるのは`stop`で待ったとき。
+    /// 割り当てを使わないことにし、スレッドに消すよう知らせる。`why`は使わない理由。
+    /// 消し終わるのは待たない。待つなら`stop`を呼ぶ。
     pub fn discard(&self, why: State) {
         {
             let mut g = self.shared.lock();
@@ -742,7 +759,7 @@ impl Handle {
         self.shared.cv.notify_all();
     }
 
-    /// 止めて待つ（割り当てを消す往復が終わるまで。機器の応答が無くても`HTTP_TIMEOUT`の数倍で戻る）。何度呼んでもよい。
+    /// スレッドを止め、割り当てを消し終わるまで待つ。ルーターが答えなくても`HTTP_TIMEOUT`の数倍で戻る。何度呼んでもよい。
     pub fn stop(&self) {
         {
             let mut g = self.shared.lock();
@@ -770,7 +787,7 @@ fn release_of(r: Result<(), UpnpError>) -> Release {
     }
 }
 
-/// 頼み続けるときの取り決め。
+/// スレッドに渡す設定。
 struct Plan {
     local: SocketAddrV4,
     lease: u32,
@@ -779,7 +796,7 @@ struct Plan {
     retry: Duration,
 }
 
-/// 次に頼み直すまでの間隔。失敗の後は通常の間隔より短くする（通常の間隔だと次は期限ちょうどになる）。
+/// 次に頼み直すまでの間隔。失敗の後は短くする。`renew`のままだと次が期限ちょうどになる。
 fn next_wait(renew: Duration, retry: Duration, last_ok: bool) -> Duration {
     if last_ok { renew } else { renew.min(retry) }
 }
@@ -803,7 +820,7 @@ fn worker(mut w: Box<dyn Wire>, shared: &Shared, ports: &[u16], plan: &Plan, sta
             return;
         }
     };
-    // 消すのは自分が足したものだけ。
+    // 手で開けた割り当ては消さない。
     let finish = |w: &mut dyn Wire| {
         if est.already_open {
             Release::Kept
@@ -813,11 +830,15 @@ fn worker(mut w: Box<dyn Wire>, shared: &Shared, ports: &[u16], plan: &Plan, sta
     };
     let mut g = shared.lock();
     if g.abandoned || g.stop {
-        // 開く側が待つのをやめた（または止める印が立った）。割り当てを使わないのでその場で消す。
+        // 開く側が待つのをやめたか止められた。使われないのですぐ消す。
         drop(g);
         let r = finish(&mut *w);
         let mut g = shared.lock();
         g.stats = stats_of(&Outcome::TimedOut, started.elapsed());
+        if !g.abandoned {
+            g.stats.state = State::Stopped;
+        }
+        g.stats.lease = est.lease;
         g.stats.release = r;
         shared.cv.notify_all();
         return;
@@ -859,7 +880,7 @@ fn worker(mut w: Box<dyn Wire>, shared: &Shared, ports: &[u16], plan: &Plan, sta
     shared.lock().stats.release = r;
 }
 
-/// ソケットのアドレスがUPnPを頼む対象かどうか。家の中のIPv4のアドレス（private / link-local）だけ。
+/// UPnPを頼めるソケットのアドレス。家の中のIPv4（privateとlink-local）でなければ`None`。
 pub fn lan_source(local: SocketAddr) -> Option<SocketAddrV4> {
     match local {
         SocketAddr::V4(a) if guard::is_lan_v4(*a.ip()) => Some(a),
@@ -867,12 +888,12 @@ pub fn lan_source(local: SocketAddr) -> Option<SocketAddrV4> {
     }
 }
 
-/// 外側のポートの並びを`seed`から作る。先頭は内側のポートと同じで、重なったときの別のポートは動的ポートの範囲から選ぶ。
+/// 試す外側のポートの並びを`seed`から作る。先頭は内側のポート。続きは動的ポートの範囲（49152〜65535）から選ぶ。
 pub fn port_order(internal: u16, seed: [u8; 2 * ALT_PORTS]) -> Vec<u16> {
     let mut v = vec![internal];
     for pair in seed.as_chunks::<2>().0 {
         let raw = u16::from_le_bytes(*pair);
-        // 49152〜65535（16384個）。
+        // 動的ポートは16384個。
         let p = 49_152 + raw % 16_384;
         if !v.contains(&p) {
             v.push(p);
@@ -949,7 +970,7 @@ mod tests {
         }
     }
 
-    /// 偽のルーター。要求の文面を読んで状態を替え、返答を返す（こちらが作った文面をそのまま読むので、書き方に誤りがあれば検査が失敗する）。
+    /// 偽のルーター。要求の文面を読んで状態を変え、返事を返す。文面の書き方に誤りがあれば検査が失敗する。
     struct FakeWire(Arc<Mutex<Router>>);
 
     impl Wire for FakeWire {
@@ -1477,10 +1498,31 @@ mod tests {
             assert_eq!(g.adds, g.deletes, "足したものは消した");
             assert_eq!(g.deletes, 1);
         }
-        // 止められた後に使える割り当てとして知らせない。
-        assert_eq!(h.stats().state, State::TimedOut);
+        // 止められた後に使える割り当てとして知らせない。待つ上限を過ぎたとも書かない。
+        assert_eq!(h.stats().state, State::Stopped);
         assert_eq!(h.stats().release, Release::Done);
+        let t = h.stats().text();
+        assert!(
+            t.contains(&format!("後始末: {}", Release::Done.text(Lease::Timed))),
+            "{t}"
+        );
         assert_eq!(h.wait_until(Duration::ZERO), Outcome::TimedOut);
+    }
+
+    /// 期限なしの割り当ては消せないと残るので、途中で止めたときも期限の種類を記録する。
+    #[test]
+    fn stopping_during_the_query_keeps_the_kind_of_lease() {
+        let r = router();
+        {
+            let mut g = r.lock().unwrap();
+            g.delay = Duration::from_millis(40);
+            g.only_permanent = true;
+        }
+        let h = handle(&r, RENEW_EVERY);
+        std::thread::sleep(Duration::from_millis(10));
+        h.stop();
+        let s = h.stats();
+        assert_eq!((s.state, s.lease), (State::Stopped, Lease::Permanent));
     }
 
     #[test]
@@ -1686,7 +1728,7 @@ mod tests {
         assert!(run(a, Err(UpnpError::Io("bind".into()))).is_err());
         // 答えがあれば覚えない。
         assert_eq!(run(a, Ok(vec![url()])).unwrap().len(), 1);
-        // 答えが無かったソケットは次から探さない。
+        // 答えがなかったソケットは次から探さない。
         assert!(run(a, Ok(Vec::new())).unwrap().is_empty());
         assert!(run(a, Ok(vec![url()])).unwrap().is_empty());
         // 別のソケット（別のネットワーク）では探す。
@@ -1721,9 +1763,9 @@ mod tests {
         let found = NetWire::search(local, Duration::from_millis(400), dest).unwrap();
         j.join().unwrap();
         assert!(found.is_empty(), "別の機器を指す返事を使った: {found:?}");
-        // 同じなら使う。
+        // 同じなら使う。返事が来たらすぐ返る。
         let (dest, j) = ssdp_responder("http://127.0.0.1:5000/d.xml");
-        let found = NetWire::search(local, Duration::from_millis(400), dest).unwrap();
+        let found = NetWire::search(local, Duration::from_secs(5), dest).unwrap();
         j.join().unwrap();
         assert_eq!(found.len(), 1);
         assert_eq!(found[0].host, local);
@@ -1772,6 +1814,24 @@ mod tests {
     }
 
     #[test]
+    fn a_failed_release_says_it_expires_only_when_the_lease_is_timed() {
+        let text = |lease| {
+            Stats {
+                state: State::Mapped,
+                release: Release::Failed,
+                lease,
+                ..Stats::default()
+            }
+            .text()
+        };
+        assert!(text(Lease::Timed).contains("期限で消える"));
+        for lease in [Lease::Permanent, Lease::Inherited] {
+            let t = text(lease);
+            assert!(!t.contains("期限で消える") && t.contains("引き継ぐ"), "{t}");
+        }
+    }
+
+    #[test]
     fn every_state_has_its_own_text_without_an_address() {
         let states = [
             State::NotTried,
@@ -1781,6 +1841,7 @@ mod tests {
             State::Refused,
             State::Failed,
             State::TimedOut,
+            State::Stopped,
             State::Mapped,
             State::OuterBehind,
             State::OuterUnchecked,
@@ -1949,7 +2010,7 @@ mod tests {
 
     #[test]
     fn a_real_tcp_round_trip_maps_checks_and_deletes() {
-        // 往復: 記述1・先に確認1（無い）・追加1・外側のアドレス1・確認1・削除1・確認1（消えている）。
+        // 往復: 記述1・先に確認1（ない）・追加1・外側のアドレス1・確認1・削除1・確認1（消えている）。
         let (base, server) = serve_igd(7);
         let mut w = LoopWire { base };
         let local = SocketAddrV4::new(Ipv4Addr::LOCALHOST, 47001);
@@ -1993,14 +2054,13 @@ mod tests {
 
     // ---- 本物のルーター（手で回す。ルーターの設定を一時的に変える）----
 
-    /// 本物のルーターの検査を回す許可の環境変数。値が`1`のときだけ回す。
+    /// 本物のルーターの検査を許可する環境変数。値が`1`のときだけ動かす。
     const REAL_ROUTER_ENV: &str = "HIGANR_REAL_ROUTER";
 
-    /// 本物のルーターで 追加 → 確認 → 削除 → 確認 を1回ずつ行う。
-    /// 外のインターネットへは何も送らない（SSDPはLAN、HTTPはルーターのLAN側）。
-    /// 割り当ては期限60秒なので、消し損ねても1分で消える。
-    /// 回し方: `HIGANR_REAL_ROUTER=1 cargo test -p higanrtool_dll real_router_round_trip -- --ignored --nocapture`
-    /// 許可が無ければ何もせずに戻る（全件の`--ignored`に混ざってもルーターの設定を変えない）。
+    /// 本物のルーターで 追加 → 確認 → 削除 → 確認 を1回ずつする。インターネットへは何も送らない（SSDPはLAN、HTTPはルーターのLAN側）。
+    /// 割り当ての期限は60秒なので消し損ねても1分で消える。
+    /// 実行のしかた: `HIGANR_REAL_ROUTER=1 cargo test -p higanrtool_dll real_router_round_trip -- --ignored --nocapture`
+    /// 環境変数がなければ何もしない。全部の`--ignored`と一緒に動かされてもルーターの設定を変えないため。
     #[test]
     #[ignore = "本物のルーターの設定を一時的に変える。手で回す"]
     fn real_router_round_trip() {
@@ -2008,7 +2068,7 @@ mod tests {
         real_router_run(opt_in.as_deref(), &mut NetWire);
     }
 
-    /// 許可があれば本物のルーターの検査を回してtrue、無ければネットワークへ触らずfalse。
+    /// 許可があれば本物のルーターの検査を動かす。戻り値: 動かしたかどうか。falseならネットワークに触っていない。
     fn real_router_run(opt_in: Option<&str>, w: &mut dyn Wire) -> bool {
         const TEST_PORT: u16 = 47_999;
         const LEASE: u32 = 60;
@@ -2035,7 +2095,7 @@ mod tests {
             t.elapsed().as_millis(),
             svc.service_type
         );
-        // 最後に消すのでもとからある割り当てには触らない。
+        // もとからある割り当てがあればここで止める。続けると最後に消してしまう。
         assert!(
             get_mapping(w, &svc, TEST_PORT).is_err(),
             "検査用のポートに割り当てが既にある。触らずに止める"

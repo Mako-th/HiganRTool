@@ -71,8 +71,8 @@ body:
     attributes:
       label: 一緒に使っているツール・パッチ / Other tools and patches
       description: |
-        言語パッチ（thcrapなど。使っているパッチの名前も）・vpatch・thprac・録画や配信のソフトなど。無ければ「なし」と書いてください。
-        Language patches (e.g. thcrap, with the names of the patches), vpatch, thprac, recording or streaming software, etc. Write "none" if there are none.
+        言語パッチ（thcrapなど。使っているパッチの名前も）・フレームのペースやウィンドウを変えるツール・thprac・録画や配信のソフトなど。無ければ「なし」と書いてください。
+        Language patches (e.g. thcrap, with the names of the patches), tools that change the frame timing or the window, thprac, recording or streaming software, etc. Write "none" if there are none.
     validations:
       required: true
   - type: input

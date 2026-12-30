@@ -1,15 +1,16 @@
-//! 設定ファイル`HiganRTool.ini`の読み方。節（`[名前]`）と`キー = 値`の行だけを読む。意味は読む側が決める。
+//! 設定ファイル`HiganRTool.ini`を読む。カテゴリ（`[名前]`）と`キー = 値`の行に分けるだけ。値の意味は使う側が決める。
 //!
-//! - 行ごとに前後の空白を落とす。空の行・`;`か`#`で始まる行・先頭のBOMは読まない。
-//! - `[名前]`で節を始める。最初の節より前の`キー = 値`は名前の無い節（`""`）に入る。
-//! - 節の名前とキーはASCIIの大文字・小文字を区別しない（小文字にして持つ）。値の後ろの「空白 + `;`」から行末までは注（`a;b`の`;`は値の一部）。
-//! - 同じ節に同じキーが2回、`=`の無い行、閉じない`[`は誤り。`parse`は最初の誤りで断る。`parse_lenient`は誤りの行だけ読み飛ばす。
+//! - 行の前後の空白・空の行・`;`か`#`で始まる行・先頭のBOMは無視する
+//! - 最初のカテゴリより前の`キー = 値`は名前が空（`""`）のカテゴリに入る
+//! - カテゴリの名前とキーはASCIIの大文字と小文字を区別しない。小文字にして持つ
+//! - 値の後ろの「空白 + `;`」から行末まではコメント。前に空白のない`;`（`a;b`）は値の一部
+//! - 誤りになるのは同じカテゴリに同じキーが2回・`=`のない行・空のキー・閉じない`[`。`parse`は最初の誤りで断る。`parse_lenient`は誤りの行だけ読み飛ばす
 #![forbid(unsafe_code)]
 
 use std::fmt;
 
-/// ローダー（`--ini`）が子の環境ブロックにだけ設定する。DLLは在ればそのパスを読み、無ければDLLのフォルダのiniを読む。
-/// 同じPCで2つのゲームを起動するときiniを別々に持たせるため。
+/// 読むiniのパスを入れる環境変数。ローダーが`--ini`のときに起動するゲームの環境にだけ設定する。
+/// DLLはこれがあればそのパスを、なければDLLのフォルダのiniを読む。同じPCで2つのゲームを起動するときに別々のiniを使うため。
 pub const PATH_ENV: &str = "HIGANRTOOL_INI";
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -29,7 +30,7 @@ struct Entry {
 /// 読めなかった理由（行の番号は1から）。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum IniError {
-    /// `=`の無い行。
+    /// `=`のない行。
     NoEquals { line: usize },
     /// `[`で始まり`]`で終わらない行、か名前が空。
     BadSection { line: usize },
@@ -104,12 +105,12 @@ impl Ini {
         self.sections.contains(&s)
     }
 
-    /// ヘッダのある節の名前（小文字。初めて現れた順）。ヘッダより前の名前の無い節（`""`）は含まない。
+    /// カテゴリの名前（小文字。初めて現れた順）。最初のカテゴリより前の`""`は含まない。
     pub fn sections(&self) -> &[String] {
         &self.sections
     }
 
-    /// キーとそれを書いた行の番号（書いた順）。知らないキーを読む側が断るのに使う。
+    /// キーとそれを書いた行の番号（書いた順）。使う側が知らないキーを断るのに使う。
     pub fn keys(&self, section: &str) -> Vec<(&str, usize)> {
         let s = section.to_ascii_lowercase();
         self.entries
@@ -120,7 +121,7 @@ impl Ini {
     }
 }
 
-/// 値の後ろの注（空白 + `;` から行末まで）を落とす。
+/// 値の後ろのコメント（空白 + `;` から行末まで）を除く。
 pub fn strip_comment(v: &str) -> &str {
     let mut prev_space = true;
     for (i, c) in v.char_indices() {
@@ -132,7 +133,67 @@ pub fn strip_comment(v: &str) -> &str {
     v
 }
 
-/// 読み飛ばした行とその時いた節。
+/// 1行の種類。iniを書き換える側（`ini_edit`・`ini_upgrade`）も同じ分け方を使う。
+pub(crate) enum LineKind<'a> {
+    /// 空の行かコメントの行。
+    Blank,
+    /// 正しい`[名前]`の行。名前は小文字。
+    Header(String),
+    /// `[`で始まるが閉じないか名前が空の行。
+    BadHeader,
+    /// `キー = 値`。キーは小文字。値は`=`より後ろそのまま。
+    Key(String, &'a str),
+    NoEquals,
+    EmptyKey,
+}
+
+pub(crate) fn classify(line: &str) -> LineKind<'_> {
+    let t = line.trim();
+    if t.is_empty() || t.starts_with(';') || t.starts_with('#') {
+        return LineKind::Blank;
+    }
+    if t.starts_with('[') {
+        return header_name(t).map_or(LineKind::BadHeader, LineKind::Header);
+    }
+    let Some((_, value)) = t.split_once('=') else {
+        return LineKind::NoEquals;
+    };
+    key_of(t).map_or(LineKind::EmptyKey, |k| LineKind::Key(k, value))
+}
+
+/// `[名前]`の名前（小文字）。形が違うか名前が空なら`None`。`t`は前後の空白を除いた行。
+pub(crate) fn header_name(t: &str) -> Option<String> {
+    t.strip_prefix('[')?
+        .strip_suffix(']')
+        .map(str::trim)
+        .filter(|n| !n.is_empty())
+        .map(str::to_ascii_lowercase)
+}
+
+/// 最初の`=`より前のキー（小文字）。`=`がないかキーが空なら`None`。
+pub(crate) fn key_of(t: &str) -> Option<String> {
+    let (k, _) = t.split_once('=')?;
+    let k = k.trim();
+    (!k.is_empty()).then(|| k.to_ascii_lowercase())
+}
+
+/// 書き足してよいカテゴリとキーの名前の形かどうか。
+pub(crate) fn name_ok(s: &str) -> bool {
+    !s.is_empty()
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+}
+
+/// 最初の改行の形。改行がなければCRLF。
+pub(crate) fn eol_of(text: &[u8]) -> &'static str {
+    match text.iter().position(|&b| b == b'\n') {
+        Some(i) if i > 0 && text[i - 1] == b'\r' => "\r\n",
+        Some(_) => "\n",
+        None => "\r\n",
+    }
+}
+
+/// 読み飛ばした行とその行があったカテゴリ。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Skipped {
     pub error: IniError,
@@ -144,11 +205,11 @@ pub struct Skipped {
 pub struct Lenient {
     pub ini: Ini,
     pub skipped: Vec<Skipped>,
-    /// 読まなかった行の番号（昇順）。`skipped`の行と、読めない`[`のヘッダの下で次のヘッダまでの行。
+    /// 使わなかった行の番号（昇順）。`skipped`の行のほかに、読めない`[`の行から次の`[名前]`までの行も入る。
     pub dropped: Vec<usize>,
 }
 
-/// 誤りの行だけ読み飛ばして読む。読めないヘッダの下の行は前の節に追加せず次のヘッダまで捨てる。
+/// 誤りの行だけ読み飛ばして読む。読めない`[`の下の行は前のカテゴリに混ざらないように次の`[名前]`まで捨てる。
 pub fn parse_lenient(text: &str) -> Lenient {
     let body = text.strip_prefix('\u{FEFF}').unwrap_or(text);
     let mut out = Lenient::default();
@@ -156,40 +217,35 @@ pub fn parse_lenient(text: &str) -> Lenient {
     let mut lost = false;
     for (i, raw) in body.lines().enumerate() {
         let line = i + 1;
-        let t = raw.trim();
-        if t.is_empty() || t.starts_with(';') || t.starts_with('#') {
-            continue;
-        }
-        if let Some(rest) = t.strip_prefix('[') {
-            let name = rest
-                .strip_suffix(']')
-                .map(str::trim)
-                .filter(|n| !n.is_empty());
-            if let Some(n) = name {
+        let (key, v) = match classify(raw) {
+            LineKind::Blank => continue,
+            LineKind::Header(name) => {
                 lost = false;
-                section = n.to_ascii_lowercase();
+                section = name;
                 if !out.ini.sections.contains(&section) {
                     out.ini.sections.push(section.clone());
                 }
-            } else {
+                continue;
+            }
+            LineKind::BadHeader => {
                 lost = true;
                 out.skip(&section, IniError::BadSection { line });
+                continue;
             }
-            continue;
-        }
-        if lost {
-            out.dropped.push(line);
-            continue;
-        }
-        let Some((k, v)) = t.split_once('=') else {
-            out.skip(&section, IniError::NoEquals { line });
-            continue;
+            _ if lost => {
+                out.dropped.push(line);
+                continue;
+            }
+            LineKind::NoEquals => {
+                out.skip(&section, IniError::NoEquals { line });
+                continue;
+            }
+            LineKind::EmptyKey => {
+                out.skip(&section, IniError::EmptyKey { line });
+                continue;
+            }
+            LineKind::Key(key, v) => (key, v),
         };
-        let key = k.trim().to_ascii_lowercase();
-        if key.is_empty() {
-            out.skip(&section, IniError::EmptyKey { line });
-            continue;
-        }
         let first = out
             .ini
             .entries

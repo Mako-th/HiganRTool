@@ -1,5 +1,5 @@
-//! 試合中の1件を載せるスレッド（`lobby_post.rs`）の検査。偽のルームサーバー（loopback）と本物のWinHTTPで実時間に回すものは`#[ignore]`。
-//! 外へは接続しない（`127.0.0.1`と`Proxy::Direct`）。名前・ルーム名は合成の値だけ。
+//! 試合中の1件を載せるスレッドの検査。偽のルームサーバー（loopback）と本物のWinHTTPで実時間に動かすものは`#[ignore]`。
+//! 外へは接続しない（`127.0.0.1`と`Proxy::Direct`）。名前とルーム名は合成の値だけ。
 use super::*;
 
 use higanr_core::lobby::{LobbyEvent, LobbyRoom};
@@ -10,6 +10,7 @@ use higanr_core::wire::Mode;
 use crate::net_room::fake::FakeServer;
 use crate::net_room::{Base, LobbyConn};
 use crate::room_win::{Proxy, Timeouts};
+use crate::spectate_offer::relist_delay;
 
 const BUILD: u32 = 13;
 
@@ -27,7 +28,7 @@ fn opts(base: &str) -> RoomOptions {
     }
 }
 
-/// 一覧へ`create`して待機中の1件として載り、割り当てのルーム名を返す（作った人の代わり。接続は持ち続ける）。
+/// 一覧へ`create`を送って待機中の1件として載り、割り当てのルーム名を返す。ルームを作った人の代わりで、接続は持ち続ける。
 fn create(srv: &FakeServer, name: &str) -> (LobbyConn, LobbyRoom) {
     let mut c =
         LobbyConn::start_lobby(&opts(&srv.base()), BUILD, &RoomName::parse(name).unwrap()).unwrap();
@@ -182,12 +183,12 @@ fn a_busy_list_is_relisted_after_the_delay_instead_of_given_up() {
         std::thread::sleep(Duration::from_millis(10));
     }
     assert!(!shared.counts().gave_up, "見る接続の上限で載せ直しをやめた");
-    assert!(r.conn.is_none());
-    let retry = r.retry_at_ms;
+    assert!(r.relist.conn.is_none());
+    let retry = r.relist.retry_at_ms;
     assert_eq!(retry, relist_delay(1));
     *srv.knobs.forced.lock().unwrap() = None;
     r.step(retry - 1);
-    assert!(r.conn.is_none(), "間隔を空けずに載せ直した");
+    assert!(r.relist.conn.is_none(), "間隔を空けずに載せ直した");
     let t0 = Instant::now();
     while shared.counts().listed == 0 {
         r.step(retry);

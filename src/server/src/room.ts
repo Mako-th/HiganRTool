@@ -1,12 +1,18 @@
-// ルーム1つ = Durable Object 1つ（ルーム名からidFromName）。1ルーム2人（始める側host・入る側guest）。
+// 1つのルーム。ルーム名ごとにDurable Object（名前ごとに1つだけ動くサーバー側のオブジェクト）を1つ使う。
+// 入れるのは2人まで。先に入った人がhost、後から入った人がguest。
 //
-// 状態はWebSocketのattachmentにだけ保存する（ストレージにもインスタンスの変数にも保存しない）。
-// Hibernationで眠ると変数は消えるがattachmentは残る。
-// 接続コード（認証用の秘密の乱数を含む）もWebSocketが閉じれば消える。ストレージに書くのは期限のアラームだけ。
-// ログ（console）には何も書かない（コードも利用者の打ったルーム名もチケットも出さない）。
-// 対戦のルームで最初に2人が揃ったとき、hostへはmatchedに、guestへはpeerにホスト枠のチケット（ticket.ts）を載せる。観戦用のルーム（w.…）のホスト枠はチケットで決める。
-// 対戦のルームは成立の後も2人を残してルーム名を使用中にする（3人目は409 room_in_use）。
-// 生存確認（ping）が古い接続はアラームで閉じる（HELD_STALE_MS）。
+// 対戦のルームの流れ:
+// 1. hostが接続コードを送る（offer）
+// 2. guestが揃ったらguestへhostのコードを渡し（peer）、hostへ相手が来たことを知らせる（matched）
+// 3. guestが返答コードを送る（answer）。それをhostへ渡したら成立
+// 4. 成立の後も2人の接続を残してルーム名を使用中にする。3人目は断る
+//
+// 観戦用のルーム（名前が`w.`で始まる）では、対戦の2人のうち観戦者へ配信する側がhost、観戦者がguestになる。
+// hostになれるのはチケット（ticket.ts）を持つ人だけ。どちらが配信してもよいように、対戦の2人が揃ったときに両方へ渡す。
+//
+// 状態はWebSocketのattachmentにだけ持つ。Durable Objectは暇になると眠り、変数は消えるがattachmentは残る。
+// 接続コードは認証用の秘密を含むのでストレージには書かない。書くのは期限のアラームだけ。
+// ログ（console）にはコードもルーム名もチケットも出さない。
 
 import { DurableObject } from "cloudflare:workers";
 import {
@@ -53,7 +59,7 @@ interface Att {
   refused?: boolean;
   /** 観戦用のルームか（`w.`の名）。refuseは観戦用のルームのhostだけが送れる。 */
   watch?: boolean;
-  /** 対戦のルームだけ: この接続が打った名から導いた観戦用のルーム名（チケットに署名する名）。SEAT_KEYが無ければ持たない。 */
+  /** 対戦のルームだけ: この接続が打った名から導いた観戦用のルーム名（チケットに署名する名）。SEAT_KEYがなければ持たない。 */
   wname?: string;
   /** 対戦のルームのhostだけ: 最初に揃ったときに発行したチケットのUNIX秒（入れ替わったguestにも同じ発行のチケットを渡す）。 */
   issued?: number;
@@ -68,35 +74,36 @@ const OPEN = 1;
 export class Room extends DurableObject<Env> {
   constructor(ctx: DurableObjectState, env: Env) {
     super(ctx, env);
-    // 生存のチェックはDurable Objectを起動せずに返す（起動していた時間だけ課金されるため）。
+    // pingには自動で返答する。Durable Objectが動いた時間だけ課金されるので、pingのたびに動かさないため。
     ctx.setWebSocketAutoResponse(new WebSocketRequestResponsePair(PING_TEXT, PONG_TEXT));
   }
 
   async fetch(req: Request): Promise<Response> {
     const now = Date.now();
-    // アラームが遅れていても期限の過ぎたルームと生存確認（ping）の途絶えた成立後の部屋には人を入れない（先に後始末して新しいルームとして始める）。
+    // アラームは遅れることがあるので、期限の過ぎた接続とpingの途絶えた接続を先に閉じてから人を入れる。
     this.expireIfDue(now);
     this.closeStaleHeld(now);
 
     const url = new URL(req.url);
     const cid = parseClientId(url.searchParams.get(CLIENT_ID_PARAM));
-    // 観戦用のルームのホスト枠を取れるのは、そのルーム名について正しく期限内のチケットを持つ接続だけ。
-    // ホスト枠の判断（liveの確認から受け入れまで）にawaitを挟まないよう、チケットの検証と観戦用の名の計算は先に済ませる。
+    // 観戦用のルームならチケットを検証する。誤ったチケットはここで断る。
+    // 今いる人を調べてから受け入れるまでの間にawaitがあると別の人が割り込みうる。awaitが要る計算はここで済ませる。
     const watch = isWatchRoomPath(url.pathname);
     const key = await seatKey(this.env.SEAT_KEY);
     let ticket: TicketVerdict = { kind: "none" };
     let wname: string | undefined;
     if (watch) {
-      // 入口が名を検証した後なのでnullにはならないはず。
+      // 入口で名前を検証済みなのでnullにはならないはず。
       const name = normalizedRoomNameOfPath(url.pathname) ?? "";
       ticket = await judgeTicket(key, name, url.searchParams.get(TICKET_PARAM), toSecs(now));
       if (ticket.kind === "bad") return Response.json({ error: "bad_ticket" }, { status: 400 });
     } else if (key !== null) {
-      // チケットはこの接続が打った名（dllのspectate_ofと同じ導き方）の観戦用のルームに効く。同じルームの2人でも全角・半角が違えば別の名になる。
+      // チケットは観戦用のルーム名に対して発行する。その名前は打ったルーム名から作る。
+      // 全角で打つか半角で打つかで違う名前になるので接続ごとに作る。
       wname = await spectateRoomName(decodedRoomNameOfPath(url.pathname) ?? "");
     }
     const fresh = ticket.kind === "valid" ? ticket.issued : null;
-    // 同じ利用者の入り直し: 届かなかった前の入室が残っていても3人目にしない（クライアントは届く前に失敗扱いにして入り直す）。
+    // 同じ人が入り直したら前の接続を閉じる。閉じないと入り直した人が3人目に数えられることがある。
     if (cid !== null) await this.dropStale(cid);
 
     const live = this.live();
@@ -104,7 +111,7 @@ export class Room extends DurableObject<Env> {
     let role: Role;
     let deadline: number;
     if (watch && seated !== undefined && fresh !== null && fresh > (att(seated).seat ?? -1)) {
-      // より新しい対戦のチケット: 前のhost（先回りした古いチケットのホスト枠）を閉じてホスト枠を渡す。前のhostのコードを受けた観戦者も閉じる。
+      // より新しいチケットの人が来たのでhostを入れ替える。前のhostと、そのコードを受けた観戦者を閉じる。
       for (const w of live) closeWith(w, Close.PeerLeft, true);
       role = "host";
       deadline = now + roomTtlForPath(url.pathname);
@@ -116,7 +123,7 @@ export class Room extends DurableObject<Env> {
       role = "guest";
       deadline = att(live[0]).deadline;
     } else {
-      // 3人目（成立の前も後も）。WebSocketを張らずに断る（張ってから断るとその分だけ起動している時間が延びる）。
+      // 3人目は断る。WebSocketをつなぐ前に断ると課金される時間が短い。
       return Response.json({ error: watch ? RoomRefusal.Full : RoomRefusal.InUse }, { status: 409 });
     }
 
@@ -139,7 +146,7 @@ export class Room extends DurableObject<Env> {
     server.serializeAttachment(a);
     send(server, { t: "room", role, expires_at: toSecs(deadline) });
     if (role === "guest" && att(live[0]).refused === true) {
-      // 観戦を断っているhostのルームへ入った。コードは渡さず断りの印つきで閉じる。hostは残す（failはhostを閉じない）。
+      // 観戦を断っているhostのルーム。guestにはコードを渡さずに閉じる。hostは残す。
       await this.fail(server, Close.Refused);
       return new Response(null, { status: 101, webSocket: client });
     }
@@ -152,7 +159,7 @@ export class Room extends DurableObject<Env> {
     const a = att(ws);
     if (a.done) return;
     if (a.held !== undefined) {
-      // 成立の後はping（自動応答なので、ここへは来ない）だけを送る約束。ほかの文は誤りとして閉じる（相手もafterLeaveで閉じる）。
+      // 成立の後に送ってよいのはpingだけ。pingは自動で返答するのでここへは来ない。ほかが来たら2人とも閉じる。
       await this.fail(ws, Close.BadMessage);
       return;
     }
@@ -162,8 +169,8 @@ export class Room extends DurableObject<Env> {
       return;
     }
     if (p.kind === "offer") {
-      // offerはhostが1回だけ。guestのコードのタグはhostのコードから作る鍵で付くので、先にhostのコードが要る。
-      // 断ったhostはofferを出さない（断りとofferが両方来るとguestの入り方が決まらないため）。
+      // offerはhostが1回だけ送る。guestの返答コードはhostのコードから作る鍵を使うのでofferが先に要る。
+      // 観戦を断ったhostはofferを送れない。
       if (a.role !== "host" || a.code !== null || a.refused === true) {
         await this.fail(ws, Close.BadMessage);
         return;
@@ -175,14 +182,14 @@ export class Room extends DurableObject<Env> {
       return;
     }
     if (p.kind === "refuse") {
-      // 観戦の断りは観戦用のルームのhostがofferの前に1回だけ。対戦のルーム・offerの後・guestからは誤り。
+      // refuseは「観戦を断る」。観戦用のルームのhostがofferの前に1回だけ送れる。
       if (a.role !== "host" || a.watch !== true || a.code !== null || a.refused === true) {
         await this.fail(ws, Close.BadMessage);
         return;
       }
       a.refused = true;
       ws.serializeAttachment(a);
-      // 待っているguestはコードを受けないまま断る。hostは閉じない（ルームの期限まで来るguestを断り続ける）。
+      // 待っているguestを閉じる。hostは残して、期限まで後から来るguestも断る。
       for (const w of this.live()) {
         if (att(w).role === "guest") closeWith(w, Close.Refused, true);
       }
@@ -195,7 +202,7 @@ export class Room extends DurableObject<Env> {
     }
     const host = this.live().find((w) => att(w).role === "host");
     if (host === undefined) {
-      // hostが切れるとguestも閉じる（onGone）ので、ここへは来ないはず。来たら相手がいないと答える。
+      // hostが抜けるとguestも閉じるのでここへは来ないはず。
       await this.fail(ws, Close.PeerLeft);
       return;
     }
@@ -206,7 +213,7 @@ export class Room extends DurableObject<Env> {
       await this.ctx.storage.deleteAlarm();
       return;
     }
-    // 対戦のルーム: 2人を残してルーム名を使用中にする（同じ名で後から別のペアが成立して、観戦用のルームのホスト枠を取り合わないため）。
+    // 対戦のルームは2人を残す。空けると同じルーム名で別の2人が成立し、観戦用のルームのhostを取り合うことになる。
     const at = Date.now();
     for (const w of [host, ws]) {
       const x = att(w);
@@ -224,12 +231,11 @@ export class Room extends DurableObject<Env> {
     await this.gone(ws);
   }
 
-  /** ルームの期限が過ぎていれば全員を閉じ、まだなら掛け直す（前のルームの古いアラーム）。成立後の部屋は生存確認（ping）を調べる。 */
+  /** 期限の過ぎた接続とpingの途絶えた接続を閉じ、次のアラームを掛ける。前にいた人の古いアラームで起きたときは期限前なので誰も閉じない。 */
   async alarm(): Promise<void> {
     const now = Date.now();
     this.expireIfDue(now);
     this.closeStaleHeld(now);
-    // 誰も残っていなければ消し、残っていれば（観戦用のルームのhostなど）次の期限へ掛け直す。
     await this.scheduleAlarm();
   }
 
@@ -245,8 +251,8 @@ export class Room extends DurableObject<Env> {
     const h = att(host);
     const g = att(guest);
     if (h.code === null || g.gotPeer) return;
-    // 揃ってからはanswerの期限で縛る（ルームの期限より早ければ）。対戦のルームは両者に同じ値を持たせる。
-    // guestが入れ替わった2度目はhostにmatchedをもう1度送ると順番違いで落とされるので、期限もhostのまま延ばさない。
+    // 2人が揃ったら期限をanswerの期限まで縮める（ルームの期限の方が早ければそのまま）。対戦のルームでは2人とも同じ期限にする。
+    // guestが入れ替わって2度目に揃ったときはhostにmatchedを送らず期限も延ばさない。hostのクライアントは2度目のmatchedを順番の誤りとして扱うため。
     const first = h.matched !== true;
     if (first) {
       h.deadline = Math.min(h.deadline, now + ANSWER_TTL_MS);
@@ -254,11 +260,11 @@ export class Room extends DurableObject<Env> {
       if (h.watch !== true) h.issued = toSecs(now);
       host.serializeAttachment(h);
     }
-    // 観戦用のルームは観戦者ごとに短い期限で縛る（過ぎた観戦者だけを閉じ、hostは次の観戦者を待つ。expireIfDue）。
+    // 観戦用のルームでは観戦者ごとに短い期限を付ける。過ぎたら観戦者だけを閉じ、hostは次の観戦者を待つ（expireIfDue）。
     g.deadline = h.watch === true ? Math.min(h.deadline, now + WATCH_ANSWER_TTL_MS) : h.deadline;
     g.gotPeer = true;
     guest.serializeAttachment(g);
-    // チケットのMACは状態を書き終えてから作る（作る間に次のイベントが来ても同じ成立を2度数えない）。
+    // チケットを作る間（await）に次のイベントが来ても同じ成立を2度処理しないよう状態を先に書いておく。
     const code = h.code;
     const deadline = h.deadline;
     const [gt, ht] = await Promise.all([this.ticketOf(g, h.issued), first ? this.ticketOf(h, h.issued) : undefined]);
@@ -266,7 +272,7 @@ export class Room extends DurableObject<Env> {
     if (first) send(host, ht === undefined ? { t: "matched", expires_at: toSecs(deadline) } : { t: "matched", expires_at: toSecs(deadline), ticket: ht });
   }
 
-  /** aの接続へ渡すチケット（発行issued）。観戦用のルーム・SEAT_KEYが無い・名を持たない古いattachmentでは作らない。 */
+  /** 接続aへ渡すチケット。issuedは発行の時刻（UNIX秒）。観戦用のルーム・SEAT_KEYがないとき・wnameのない古いattachmentでは作らない。 */
   private async ticketOf(a: Att, issued: number | undefined): Promise<string | undefined> {
     if (a.wname === undefined || issued === undefined) return undefined;
     const key = await seatKey(this.env.SEAT_KEY);
@@ -274,26 +280,27 @@ export class Room extends DurableObject<Env> {
   }
 
   /**
-   * 同じcidの古い接続を静かに閉じる。guestならhostはそのまま待つ（同じ利用者なのでhostのコードを知っても害は無い）。
-   * hostならそのhostのコードはもう使えないのでguestも閉じる。
+   * 同じ人（cid）の前の接続を閉じる。
+   * - hostだったとき: そのコードはもう使えないのでguestも閉じる
+   * - 成立の前のguestだったとき: hostはそのまま待つ。同じ人なのでhostのコードを知っていても害はない
+   * - 成立の後: 相手も閉じてルームを空ける。1人だけ残るとルーム名が使用中のままになる
    */
   private async dropStale(cid: string): Promise<void> {
     for (const w of this.live()) {
       const a = att(w);
       if (a.cid !== cid) continue;
       closeWith(w, Close.Done, false);
-      // 成立の後の接続なら相手も閉じて部屋を空ける（使用中の部屋を1人で残さない）。
       if (a.role === "host" || a.held !== undefined) await this.afterLeave(w);
     }
   }
 
-  /** 成立の後の接続はルームの期限で閉じない（生存確認（ping）はcloseStaleHeldが調べる）。 */
+  /** 期限の過ぎた接続を閉じる。成立の後の接続は対象にしない（closeStaleHeldがpingで調べる）。 */
   private expireIfDue(now: number): void {
     const live = this.live().filter((w) => att(w).held === undefined);
     if (live.length === 0) return;
     const host = live.find((w) => att(w).role === "host");
     if (host !== undefined && att(host).watch === true && now < att(host).deadline) {
-      // 観戦用のルーム: answerの期限を過ぎた観戦者だけを閉じ、hostは残す（次の観戦者へ同じコードを渡す）。
+      // 観戦用のルームでhostの期限がまだなら期限の過ぎた観戦者だけを閉じる。hostは残し、次の観戦者へ同じコードを渡す。
       for (const w of live) {
         if (w !== host && now >= att(w).deadline) closeWith(w, Close.Expired, true);
       }
@@ -305,8 +312,8 @@ export class Room extends DurableObject<Env> {
   }
 
   /**
-   * 成立の後の部屋で生存確認（ping）がHELD_STALE_MSより古い接続を閉じる。1人でも閉じたら成立の後のもう1人も閉じて部屋を空ける。
-   * 生存確認（ping）の時刻は自動応答の時刻（Durable Objectを起動せずに残る）。まだ1度も無ければ成立の時刻から数える。
+   * 成立の後の接続のうち、最後のpingがHELD_STALE_MSより古いものを閉じる。1人でも閉じたらもう1人も閉じてルームを空ける。
+   * pingの時刻は自動応答の記録で見る（Durable Objectを起動しなくても残る）。まだ1度もなければ成立の時刻から数える。
    */
   private closeStaleHeld(now: number): void {
     const held = this.live().filter((w) => att(w).held !== undefined);
@@ -326,7 +333,7 @@ export class Room extends DurableObject<Env> {
     return last;
   }
 
-  /** 書き込めなくても入室は失敗にしない（無料枠の使い切りなど）。期限は次の入室のexpireIfDueか掛け直されたアラームで後始末される。 */
+  /** 次に期限が来る時刻にアラームを掛ける。失敗しても（無料枠の使い切りなど）入室は断らない。期限の過ぎた接続は次の入室か次のアラームで閉じる。 */
   private async scheduleAlarm(): Promise<void> {
     try {
       const live = this.live();
@@ -334,11 +341,11 @@ export class Room extends DurableObject<Env> {
         await this.ctx.storage.deleteAlarm();
         return;
       }
-      // 成立の後の接続は期限を持たないのでHELD_SWEEP_MSごとに生存確認（ping）を調べに起きる。
+      // 成立の後の接続には期限がないのでHELD_SWEEP_MSごとに起きてpingを調べる。
       const sweep = Date.now() + HELD_SWEEP_MS;
       await this.ctx.storage.setAlarm(Math.min(...live.map((w) => att(w).held === undefined ? att(w).deadline : sweep)));
     } catch {
-      // 受け付けたソケットを占有者のまま500で捨てるより、期限が遅れる方を取る。
+      // ここで例外を出すと受け付けたWebSocketがルームに残ったまま500を返すことになる。期限が遅れる方がよい。
     }
   }
 
@@ -349,11 +356,11 @@ export class Room extends DurableObject<Env> {
 
   private async gone(ws: WebSocket): Promise<void> {
     const a = att(ws);
-    if (a.done) return; // こちらから閉じたもの（後始末は済み）。
+    if (a.done) return; // こちらから閉じた接続は後始末が済んでいる。
     a.done = true;
     trySerialize(ws, a);
     try {
-      // 閉じる返事を返す（互換日付によっては自動で返らないため。二重でも害は無い）。
+      // 互換日付によってはcloseの返事が自動で送られないので自分で返す。二重になっても害はない。
       ws.close(1000, "bye");
     } catch {
     }
@@ -361,11 +368,13 @@ export class Room extends DurableObject<Env> {
   }
 
   /**
-   * 1人が抜けた後。hostが抜けたらguestも閉じる。
-   * 対戦のルームでguestが抜けたとき、hostのコードを渡した後ならhostも閉じる（抜けた人がそのコードの秘密の乱数を知っているので、次のguestに同じコードを渡さない）。渡す前ならhostは待つ。
-   * 成立の後にどちらかが抜けたらもう1人も閉じて部屋を空ける（ルーム名の使用中を解く）。
-   * 観戦用のルームではguestが抜けてもhostを閉じない。
-   * 観戦用のコードはどの観戦者にも同じ秘密の乱数を渡すものなので、答えずに抜けた観戦者がいても次の観戦者へ同じコードを渡してよい（配布する側を入り直させない）。
+   * 1人が抜けた後の処理。次のときは残った人も閉じる:
+   * - hostが抜けた
+   * - 対戦のルームでhostのコードを受けたguestが抜けた。抜けた人がコードの中の秘密の乱数を知っているので同じコードを次のguestに渡さない
+   * - 成立の後にどちらかが抜けた。ルーム名の使用中を解く
+   *
+   * 対戦のルームでコードを受ける前のguestが抜けたときはhostを残す。
+   * 観戦用のルームでも成立の前にguestが抜けたときはhostを残す。観戦用のコードは元からどの観戦者にも同じものを渡すので配信する側を入り直させなくてよい。
    */
   private async afterLeave(ws: WebSocket): Promise<void> {
     const a = att(ws);
@@ -386,7 +395,7 @@ function trySerialize(ws: WebSocket, a: Att): void {
   try {
     ws.serializeAttachment(a);
   } catch {
-    // 閉じたWebSocketには書き込めないことがある。doneはlive()のreadyStateでも落ちる。
+    // 閉じたWebSocketには書けないことがある。その接続はlive()がreadyStateで除く。
   }
 }
 

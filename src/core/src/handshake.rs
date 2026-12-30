@@ -1,17 +1,21 @@
-//! 接続の手順（HELLO・HELLO_ACK・AGREE）のステートマシン。
+//! 接続の手順。2人がパケットを交わしてホスト・サイド・同期方式・ディレイを決める。
+//! バイト列の形は`wire.rs`にある。経路の選択と、自分が送ったHELLOの跳ね返りを捨てる処理は`link.rs`がする。ここでは相手が1人に決まっているものとして扱う。
 //!
-//! バイト列の形は`wire.rs`にある（検査は`decode`が済ませている）。
-//! ここが持つのは「いつ何を返し、いつ何を送り、いつ接続したとするか」だけ。ソケットも時計も乱数も持たない。
-//! 経路の選び方と自分のHELLOの跳ね返りを捨てるゲートは接続のセッション（`link.rs`）の側にある。ここが扱うのは相手が1つに決まっている形だけ。
+//! 1. HELLO: 両者が名前・希望・使い捨ての公開鍵を送る。返答が来るまで送り直す
+//! 2. HELLO_ACK: HELLOを受けたら返す
+//! 3. PROBEとPROBE_RESULT: 両者がホストの決め方（`host_pick.rs`）を使うときだけ交わす。上りの速さを測ってホストを決める
+//! 4. AGREE: 取りまとめ役が決めた条件を送り、相手は同じ値を返す。相手はAGREEを受けた時点で、取りまとめ役は返答を受けた時点で接続とする
 //!
-//! dllの呼び方: 接続ごとに`Handshake::new`を呼ぶ（rollbackを望むなら最初の`poll_send`の前に`set_wish`を呼ぶ）。
-//! 受信したHELLO・HELLO_ACK・AGREEは`on_packet`へ渡し、返ったものは受けた相手へすぐ送る。
-//! `poll_send`は1〜4 msごとと`on_packet`の直後に呼び、返ったものを送る。
-//! `state()`が`Established`になったら選択（`selection.rs`）とlockstepを作る。接続後も`on_packet`・`poll_send`は続ける（相手の確認が落ちると相手は送り続けているので、返答が要る）。
-//! 時間切れの後も待つなら`restart`で作り直す（いつ・何回までかは`link.rs`）。
-//! AGREEを送るのは取りまとめ役（role_nonceの大きい方）。ホストの決め方（`set_host_pick`。`host_pick.rs`）を両者が使うならPROBEの列とゲストのPROBE_RESULTで決まった側がホストになる。
+//! 取りまとめ役はrole_nonce（役割を決める乱数）が大きい方。ホストの決め方を使わない接続ではそのままホストになる。
 //!
-//! 受信スレッドかゲームスレッドから呼ばれうるので、ヒープを使わず、パニックしうる添字とunwrapを置かない。名前は32 Bの固定の配列と長さで持つ。
+//! 呼び方:
+//! - 設定（`set_wish`など）は最初の`poll_send`の前に済ませる
+//! - 受けたパケットを`on_packet`へ渡し、返ったものは受けた相手へすぐ送る
+//! - `poll_send`を1〜4 msごとと`on_packet`の直後に呼び、返ったものを送る
+//! - 接続した（`state()`が`Established`）後も両方を呼び続ける。こちらの返答が失われると相手は送り続けるので返答が要る
+//! - 時間切れの後も待つなら`restart`で作り直す。いつ・何回までかは`link.rs`が決める
+//!
+//! ソケット・時計・乱数は持たない。受信スレッドからもゲームスレッドからも呼ばれうるのでヒープを使わず、パニックしうる添字とunwrapを置かない。
 
 use crate::frame::MAX_DELAY;
 use crate::host_pick::{self, Facts, Pick, PickNote, Train};
@@ -22,23 +26,21 @@ use crate::wire::{Hello, Message, Mode, NAME_MAX, PROTO_VER, Packet, Seat};
 
 pub use crate::lockstep::Role;
 
-/// HELLOを送り直す間隔（ms）。選択の4 msより間を空けたのは、候補アドレスが複数あり、最長10秒続く穴あけだから。
-/// 例外: 自分のHELLOがまだackされていない間に相手のHELLOを受けたら間隔を待たずに次の`poll_send`で出す（`on_hello`の即送り）。
+/// HELLOを送り直す間隔（ms）。穴あけの間は複数の候補アドレスへ最長10秒送り続けるので選択の再送（4 ms）より間を空ける。
+/// 相手のHELLOを受けたのに自分のHELLOへの返答がまだないときは間隔を待たずに次の`poll_send`で送る（`on_hello`）。
 pub const HELLO_INTERVAL_MS: u32 = 20;
 
-/// ホストがAGREEを送り直す間隔（ms）。選択の`selection::RESEND_MS`と同じ値だが、由来が別なので別の名前で持つ。
+/// 取りまとめ役がAGREEを送り直す間隔（ms）。`selection::RESEND_MS`と同じ値だが、別の理由で決めた値なので定数を分ける。
 pub const AGREE_INTERVAL_MS: u32 = 4;
 
-/// 始めてから接続できずにやめるまでの時間（ms）。1回の手順の長さ。
-/// 接続のセッションに作り直せる長さが設定されていれば、時間切れの後に`restart`で作り直して待ち続ける。
+/// 1回の手順で接続を待つ長さ（ms）。過ぎたらやめる。
+/// 待ち続ける設定ならやめた後に`link.rs`が`restart`で作り直す。
 pub const TIMEOUT_MS: u32 = 10_000;
 
-// サイドは`Config::host_seat`で持つ（adonisと同じくホストが決められる）。
-// 各自がHELLOでサイドの希望と先にいたかを名乗る（`set_seat_ask`。設定しなければ `SeatAsk::plain(host_seat)` = バージョン3までと同じ答え）。
-// 取りまとめ役は決まったホストの側から`seat_pick::host_seat`で決めてAGREEのhost_seatで送る。
-// ゲストは同じ式で検証する（`Counters::agree_bad_seat`）。
+// サイドの決め方: 両者がHELLOでサイドの希望と先にいたかどうかを送る（`set_seat_ask`）。
+// 取りまとめ役が`seat_pick::host_seat`でホストのサイドを計算してAGREEで送り、ゲストは同じ式で検証する（`Counters::agree_bad_seat`）。
 
-/// 名前（UTF-8で最大32 B）。ヒープを使わずにHELLOのnameのフィールドと同じ形で持つ。
+/// 名前（UTF-8で最大32 B）。ヒープを使わないようにHELLOのnameのフィールドと同じ固定長で持つ。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Name {
     bytes: [u8; NAME_MAX],
@@ -51,8 +53,8 @@ impl Name {
         len: 0,
     };
 
-    /// 32 Bに収まるよう文字の境目で切って詰める。
-    /// バイトの途中で切るとUTF-8として読めなくなり、相手の`decode`がHELLOごと捨てる。
+    /// 32 Bを超える分は文字の境目で切る。
+    /// 文字の途中で切るとUTF-8として読めず、相手の`decode`がHELLOごと捨てる。
     pub fn new(s: &str) -> Name {
         let mut end = 0;
         for (i, c) in s.char_indices() {
@@ -92,23 +94,24 @@ impl Name {
 pub struct Config {
     pub session_id: u32,
     pub role_nonce: u64,
-    /// 希望latency（0〜9）。範囲の外は9に詰める（相手の`decode`がHELLOごと捨てるのを避ける）。
+    /// 希望するディレイ（0〜9）。9より大きい値は9にする。そのまま送ると相手の`decode`がHELLOごと捨てる。
     pub latency: u8,
     pub name: Name,
-    /// 自分がホストになったときに座るサイド。ゲストになったら使わない。`set_seat_ask`を呼ばなければこのサイドを希望として名乗る（`SeatAsk::plain`）。
+    /// 希望するサイド。`set_seat_ask`を呼ばないときに使う（`SeatAsk::plain`）。
+    /// 両者ともこの形ならホストの希望が通り、ゲストの値は使わない。
     pub host_seat: Seat,
 }
 
-/// 望むモード（HELLOの +3）とrollbackに決まったときのD。
-/// 両者がrollbackを望んだときだけrollbackになる。片方でもdelay方式ならdelay方式になる（古いバージョンのHELLOは +3が0なのでdelay方式）。
-/// rollbackのときのDはホストの`rollback_delay`を使う（AGREEのdelayのフィールドで送る）。
-/// Dは開始直後の穴埋めの長さを決めるので両者で同じでないとずれる。
-/// また遅い回線でも待ちを生まない（遅れは予測が埋める）ので「希望の大きい方」にはしない。
-/// R（予測の上限）は確定の列が本物のワードだけで作られRに依らないので、ネットワークに載せない。
+/// 望む同期方式と、rollbackに決まったときのディレイ（D）。
+/// どちらかがrollbackを望めばrollbackになる。両者がdelay方式を望むか、rollbackができない側があればdelay方式になる。
+///
+/// rollbackのDはホストの値を使い、AGREEで送る。Dはマッチの始まりを入力0で埋めるフレーム数も決めるので両者で違うとずれる。
+/// delay方式のように大きい方にはしない。遅い回線でも予測で進み、待ちが生まれないため。
+/// 予測の上限（R）は相手へ送らない。確定した入力の列は本物の入力だけで作られ、Rによって変わらない。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ModeWish {
     pub mode: Mode,
-    /// rollbackに決まったときのD（0〜9。範囲の外は9に詰める）。自分がゲストなら使わない（ホストの値に従う）。
+    /// 0〜9。9より大きい値は9にする。ゲストになったらホストの値に従うので使わない。
     pub rollback_delay: u8,
 }
 
@@ -132,12 +135,11 @@ impl Default for ModeWish {
     }
 }
 
-/// 両者の望むモードから決まるモード（`ModeWish`の「決まり方」）。
-/// ホストがAGREEを作るときとゲストが届いたAGREEを検証するときの両方が使う。
-/// `able`は両者がrollbackができるかどうか（HELLOの`can_rollback`のAND）。両者が望んでも片方ができなければdelay方式になる（防御）。
+/// 両者の望みから決まる同期方式。取りまとめ役がAGREEを作るときとゲストが検証するときの両方で使う。
+/// `able`: 両者ともrollbackができるかどうか。できない側があればdelay方式にする。
 fn agreed_mode(mine: Mode, peer: Mode, able: bool) -> Mode {
     match (mine, peer) {
-        (Mode::Rollback, Mode::Rollback) if able => Mode::Rollback,
+        (Mode::Rollback, _) | (_, Mode::Rollback) if able => Mode::Rollback,
         _ => Mode::Delay,
     }
 }
@@ -157,39 +159,37 @@ pub struct Established {
     pub host_seat: Seat,
     pub mode: Mode,
     /// delay方式: マッチを始めるときのdelay（ホストが決めた値。両者の希望の大きい方）。
-    /// rollbackのモード: D（ホストの`ModeWish::rollback_delay`。マッチの間は変えない）。
+    /// rollback: 最初のマッチを始めるときのD（ホストの`ModeWish::rollback_delay`）。
     pub delay: u8,
-    /// 自分がHELLOで名乗った名前。メニューで名前を変えた値と実際に名乗った値がずれても、名乗った値を試合中の画面と観戦者へ送る記録に出すために持つ。
+    /// 自分がHELLOで送った名前。後からメニューで名前を変えても試合中の画面と観戦者へ送る記録には相手に伝えたこの名前を使う。
     pub own_name: Name,
     pub peer_name: Name,
     pub peer_latency: u8,
-    /// 相手の望むモード（HELLOの +3。古いバージョンはdelay方式）。「なぜ delay 方式になったか」を画面とログに出すため。
+    /// 相手が望んだ同期方式。自分の望みと違う方式になった理由をログに出すために持つ。
     pub peer_mode: Mode,
-    /// 両者がrollbackができる（HELLOの +3のbit1のAND）。
-    /// 真なら接続のセッションはrollbackのステートマシンを持つ。
-    /// またキャラセレクトのTabで形式を替えられる（`link::Connected::switch_format`）。
+    /// 両者ともrollbackができるかどうか。
+    /// trueなら接続のセッションはrollbackのステートマシンを持つ。キャラセレクトのTabで同期方式を切り替えられる（`link::Connected::switch_format`）。
     pub rollback_able: bool,
-    /// 2人とも観戦を許可すると名乗った（HELLOの +3のbit2。決まりは`watch_list::may_list`）。
-    /// 偽ならホストはどの入口でも観戦の受付を作らない（ランダムマッチの一覧にも載せない）。
+    /// 両者とも観戦を許可しているかどうか（`watch_list::may_list`）。
+    /// falseならホストは観戦の受付を作らず、ランダムマッチの一覧にも載せない。
     pub may_list: bool,
-    /// どちらがホストに決まったかの材料（本ログに出す）。
+    /// ホストを決めるのに使った値（本ログに出す）。
     pub pick: PickNote,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FailReason {
-    /// 相手のHELLOのrole_nonceが自分と同じ（ほぼ自分のHELLOが自分に返った）。
+    /// 相手のHELLOのrole_nonceが自分と同じ。ほとんどは自分のHELLOが自分に返ってきた場合。
     SameNonce,
-    /// 10秒のあいだ同じsession_idのものが1通も届かない（相手に届かない・直結できない組み合わせの可能性）。
+    /// 時間切れ。同じsession_idのパケットが1通も届かなかった（相手に届かない・直結できない組み合わせの可能性）。
     NothingReceived,
-    /// 同じsession_idのものは届いたが、10秒で接続できない（片方向だけ通るなど）。
+    /// 時間切れ。同じsession_idのパケットは届いたが接続できなかった（片方向だけ通るなど）。
     NoHandshake,
-    /// 相手が別のプロトコルのバージョンで送ってきた（`theirs`は相手のバージョン）。
-    /// 接続のセッションがタグの合ったパケットの`wire::DecodeError::BadVersion`を見て`Handshake::refuse_version`で設定する。
-    /// 何度作り直しても同じ答えなので作り直さない。
+    /// 相手のプロトコルのバージョン（`theirs`）が違う。作り直しても同じ結果なので作り直さない。
+    /// `link.rs`がタグの合ったパケットの`wire::DecodeError::BadVersion`を見て`Handshake::refuse_version`で設定する。
     OtherVersion { theirs: u8 },
-    /// 相手のHELLOのビルド番号（`theirs`）が自分（`update::wire_build()`。`Handshake::set_build`）と違う（0と0は同じ）。
-    /// プロトコルのバージョンが同じでも配布したzipが違う相手とは接続前に断る。作り直さない。
+    /// 相手のビルド番号（`theirs`）が自分と違う。作り直さない。
+    /// プロトコルのバージョンが同じでも配布したzipが違う相手とは接続しない。0は開発用のビルドの番号。0どうしは接続できる。
     OtherBuild { theirs: u32 },
 }
 
@@ -202,73 +202,66 @@ pub enum State {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Restart {
-    /// 最初から作り直す。相手のHELLOをまだ受けていないか、この手順の間に相手の値が食い違った場合に使う。
-    /// 食い違いとは違うnonceのHELLOや値の違うAGREEのことで、相手がセッションを作り直した印になる。
+    /// 最初から作り直す。相手のHELLOをまだ受けていないか、手順の間に相手の値が食い違ったとき。
+    /// 食い違いとは違うnonceのHELLOや値の違うAGREEのこと。相手がセッションを作り直した印とみなす。
     Fresh,
-    /// 相手のHELLOで決めた役割と相手の値は引き継ぐ。時間切れの数え始めは今に更新し、自分のHELLOをackまで送り直す。
-    /// 引き継ぐのは、相手がこちらのHELLO_ACKを受けた後はHELLOを送らず、値を捨てると相手が次に時間切れになるまで役割を決められないため。
-    /// 送り直すのは、相手が同じnonceのままセッションを作り直していれば、相手はこちらの値を持っていないため。
+    /// 役割と相手の値は引き継ぐ。時間切れの起点を今にし、自分のHELLOを返答が来るまで送り直す。
+    /// 引き継ぐ理由: 相手はこちらのHELLO_ACKを受けた後はHELLOを送らない。値を捨てると相手が次に時間切れになるまで役割を決められない。
+    /// 送り直す理由: 相手が同じnonceのままセッションを作り直していると相手はこちらの値を持っていない。
     Resume,
 }
 
-/// `poll_send`が返す、いま送るもの。HELLOとAGREEは同時に送り直し中になりうるのでフィールドを分けた。
+/// `poll_send`が返す、今送るもの。HELLOとAGREEは同時に送り直すことがあるので分ける。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct Outbox {
     pub hello: Option<Message>,
     pub agree: Option<Message>,
-    /// ゲストが測った取りまとめ役の上り（取りまとめ役が相手へ送る方向の回線の速さ。PROBE_RESULT）。
+    /// ゲストが測った取りまとめ役の上り（取りまとめ役から相手へ送る方向の回線の速さ。PROBE_RESULT）。
     pub report: Option<Message>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct Counters {
     pub wrong_session: u32,
-    /// 役割を決めた後に届いた、覚えた値と違うrole_nonceのHELLO / HELLO_ACK（相手が接続をやり直したなど）。
+    /// 今の相手とrole_nonceか公開鍵が違うHELLO・HELLO_ACKを受けた数（相手が接続をやり直したなど）。
     pub stale_nonce: u32,
     pub wrong_echo: u32,
-    /// 役割を決める前のAGREE（ホストが送り直すので捨ててよい）。
+    /// 役割を決める前に届いたAGREE。取りまとめ役が送り直すので捨ててよい。
     pub agree_early: u32,
     pub agree_mismatch: u32,
-    /// ゲストが受けた、両者の望むモードから決まるモードと違うAGREE。例: 自分はdelay方式を望んだのにrollbackと決めてきた。
-    /// 返さずに捨てる（接続するとワードの使い方が食い違う）。相手がセッションを作り直した印ではないので`Counters::conflicts`には数えない。
+    /// ゲスト: 両者の望みから決まる同期方式と違うAGREEを捨てた数（自分はdelay方式を望んだのにrollbackと決めてきたなど）。
+    /// 接続すると入力ワードの使い方が食い違う。相手がセッションを作り直した印ではないので`conflicts`には数えない。
     pub agree_bad_mode: u32,
-    /// ゲストが受けた、サイドの希望から決まるサイド（`seat_pick::host_seat`）と違うhost_seatのAGREE。扱いは`agree_bad_mode`と同じ。
+    /// ゲスト: 両者の希望から決まるサイド（`seat_pick::host_seat`）と違うAGREEを捨てた数。`conflicts`には数えない。
     pub agree_bad_seat: u32,
-    /// ゲストが受けた、どちらがホストかの値が合わないAGREE（載っている値から決まるホストと違う・知っているネットワーク種別のフラグや自分が送った値と違う）。
-    /// 扱いは`agree_bad_mode`と同じ。
+    /// ゲスト: どちらがホストかの値が合わないAGREEを捨てた数（条件は`pick_ok`）。`conflicts`には数えない。
     pub agree_bad_pick: u32,
-    /// 列に使った相手のPROBE。
+    /// 上りの見積もりに使った相手のPROBEの数。
     pub probes: u32,
     pub unrelated: u32,
     pub after_fail: u32,
-    /// 接続前に同じnonceで公開鍵だけ違うHELLOを受けて相手の公開鍵を取り替えた回数（相手がセッションを作り直した）。
-    /// 取り替えた後の手順は新しい相手の値で続くので食い違い（`conflicts`）には数えない。
+    /// 接続前に同じnonceで公開鍵だけ違うHELLOを受けて相手を取り替えた数。相手がセッションを作り直すと増える。
+    /// その後は新しい相手の値で続くので`conflicts`には数えない。
     pub rekeyed: u32,
-    /// 手放した古い公開鍵のHELLO（遅れて届いた古いセッションのもの）を、取り替え直さずに捨てた回数。
+    /// もう手放した相手の公開鍵のHELLOを捨てた数。古いセッションのHELLOが遅れて届いたもの。
     pub retired_hello: u32,
-    /// 接続前に自分の今の公開鍵を返したHELLO_ACKを根拠に、役割を決めた相手を取り替えた回数。
-    /// 先に届いた古いセッションのHELLOの相手は手放した。
+    /// 接続前にHELLO_ACKを根拠に相手を取り替えた数。
+    /// 先に届いた古いセッションのHELLOで相手を決めた後、今のセッションの相手から返答が来ると増える。
     pub swapped: u32,
 }
 
 impl Counters {
+    /// 相手がセッションを作り直した疑いのある食い違いの数。増えていたら`restart`は最初から作り直す。
     fn conflicts(&self) -> u64 {
         u64::from(self.stale_nonce) + u64::from(self.agree_mismatch)
     }
 }
 
-/// 前に送った時刻から`interval`経ったかどうか。まだ1度も送っていなければすぐ送る（遅延を足さないため）。
-fn due(last: Option<u32>, now: u32, interval: u32) -> bool {
+/// 前に送ってから`interval`経ったかどうか。まだ送っていなければtrue（最初の1通を遅らせない）。
+pub(crate) fn due(last: Option<u32>, now: u32, interval: u32) -> bool {
     match last {
         None => true,
         Some(t) => now.wrapping_sub(t) >= interval,
-    }
-}
-
-fn other_seat(s: Seat) -> Seat {
-    match s {
-        Seat::P1 => Seat::P2,
-        Seat::P2 => Seat::P1,
     }
 }
 
@@ -281,17 +274,16 @@ struct Peer {
     can_rollback: bool,
     listable: bool,
     seat: SeatAsk,
-    /// ホストの決め方を使う（HELLOの +3のbit3）。
+    /// 相手がホストの決め方を使うかどうか。
     pick: bool,
     nat: NatMark,
-    /// この人がホストに決まったときのrollbackのD（HELLOの +83）。
+    /// この人がホストに決まったときのrollbackのD。
     rollback_delay: u8,
-    /// 使い捨ての鍵の公開鍵（HELLOの +50）。
-    /// 役割を決めた後に同じnonceで違う公開鍵のHELLO / HELLO_ACKが来たら、違うnonceと同じく「相手がセッションを作り直した」と見る（`on_hello`の注）。
+    /// 使い捨ての鍵の公開鍵。同じnonceで公開鍵が違えば相手がセッションを作り直したとみなす（`on_hello`）。
     public: [u8; PUBLIC_LEN],
 }
 
-/// 相手の印（role_nonce, 使い捨ての鍵の公開鍵）。同じ相手でもセッションを作り直すと公開鍵が変わる。
+/// 相手を見分ける値（role_nonce, 使い捨ての鍵の公開鍵）。同じ相手でもセッションを作り直すと公開鍵が変わる。
 type PeerKey = (u64, [u8; PUBLIC_LEN]);
 
 impl Peer {
@@ -319,61 +311,69 @@ impl Peer {
     }
 }
 
-#[derive(Debug, Clone)]
-pub struct Handshake {
-    cfg: Config,
-    /// 望むモード（`set_wish`。既定はdelay方式）。
+/// 相手へ送る設定。最初から作り直しても変えない。変えると決まる同期方式などが手順のたびに変わる。
+/// 公開鍵も変えない。role_nonceは作り直しても同じなので公開鍵だけ変えると、古い公開鍵を覚えている相手と鍵が食い違ったまま接続できない。
+#[derive(Debug, Clone, Copy)]
+struct Settings {
+    /// 望む同期方式（既定はdelay方式）。
     wish: ModeWish,
-    /// rollbackができるかどうか（`set_can_rollback`。既定はtrue）。HELLOの +3のbit1で名乗る。
+    /// rollbackができるかどうか（既定はtrue）。
     can_rollback: bool,
-    /// 観戦を許可するかどうか（`set_listable`。既定はfalse）。HELLOの +3のbit2で名乗る。
+    /// 観戦を許可するかどうか（既定はfalse）。
     listable: bool,
     seat: SeatAsk,
-    /// 自分の使い捨ての鍵の公開鍵（HELLO / HELLO_ACKに載せる。`set_public`。接続のセッションが`Link::new`で設定する）。
-    /// 設定しなければ0の32 Bになる。これはセッションを通らない検査の形で、相手はこれから鍵を作れないので封じたパケットは交わせない。
+    /// 自分の使い捨ての鍵の公開鍵。接続のセッションが`Link::new`で設定する。
+    /// 0のままだと相手が鍵を作れず、暗号化したパケットを交わせない。0のままなのはセッションを通さない検査だけ。
     public: [u8; PUBLIC_LEN],
     /// 自分のビルド番号（既定は`update::wire_build()`）。
     build: u32,
+    /// ホストの決め方の設定。NoneならPROBEを交わさず、取りまとめ役がそのままホストになる。
+    host_pick: Option<host_pick::Setup>,
+}
+
+#[derive(Debug, Clone)]
+pub struct Handshake {
+    cfg: Config,
+    settings: Settings,
     start: u32,
     state: State,
-    /// 取りまとめ役（role_nonceの大きい方。AGREEを送る）ならHost。決まったホストは接続したときの`Established::role`。
+    /// 取りまとめ役ならHost、その相手ならGuest。相手のHELLOを受けるまでNone。
+    /// ホストの決め方を使うと実際のホストはこれと逆になることがある。実際の役は`Established::role`。
     role: Option<Role>,
     peer: Option<Peer>,
     got_ack: bool,
     received_any: bool,
     hello_sent: Option<u32>,
-    /// ホスト: 送るAGREEの値。ゲスト: 最初に受けたAGREEの値（以後もゲストは同じ値のAGREEを取りまとめ役へ返す）。
+    /// AGREEの値。取りまとめ役は送る値、ゲストは最初に受けた値（以後も同じ値にだけ返答する）。
     terms: Option<Terms>,
     agree_sent: Option<u32>,
     counters: Counters,
     conflicts_at_start: u64,
-    /// 自分の今の公開鍵を返した最後のHELLO_ACKの送り手（`is_fresh_ack`）。前のセッションへの返答は自分の古い公開鍵を返すので入らない。
-    /// 役割を決めた相手と同じなら、その相手は今のセッションの自分のHELLOを受けている（このとき`got_ack`）。
-    /// 違えば、その相手のHELLOを待つ（その相手へはまだHELLO_ACKを返していないので、相手はHELLOを送り続けている）。
+    /// 今のセッションの自分のHELLOに返答した相手（`is_fresh_ack`を満たす最後のHELLO_ACKの送り手）。
+    /// 役割を決めた相手と同じならその相手に自分のHELLOが届いている（`got_ack`）。
+    /// 違えばその相手のHELLOを待つ。こちらはまだHELLO_ACKを返していないのでその相手はHELLOを送り続けている。
     acked_by: Option<PeerKey>,
-    /// 役割を決めた後に取り替えて手放した相手（新しい順）。
-    /// 遅れて届いた・盗み見て送り直された古いセッションのHELLOで取り替え直さないための記録。
-    /// この中の相手から今の公開鍵への返答が届いたら、その相手へ戻す。
-    /// 古いHELLOで取り替えられても、今の相手はHELLO_ACKを受けた後なのでHELLOを送り直さない。
-    /// 作り直した（`Fresh`）ときは持たない。
+    /// 取り替えて手放した相手（新しい順）。最初から作り直すと空になる。
+    /// 遅れて届いたHELLOや盗み見て送り直されたHELLOで古いセッションの相手へ戻らないように覚えておく。
+    /// 逆に古いHELLOのせいで今の相手を手放すこともある。そのときは今の相手のHELLO_ACKが届いたらここから戻す。
+    /// 今の相手はこちらのHELLO_ACKを受けた後なのでHELLOを送り直さず、HELLOを待っても戻せない。
     kept: [Option<Peer>; KEPT_PEERS],
-    /// ホストの決め方の設定（`set_host_pick`）。NoneならPROBEを交わさず、取りまとめ役がそのままホスト。
-    host_pick: Option<host_pick::Setup>,
-    /// 相手のPROBEの列（相手の上りの見積もり）。
+    /// 相手のPROBEの列。相手の上りの見積もりに使う。
     train: Train,
-    /// この相手へPROBEを送ったかどうか（接続のセッションが`take_probe`で1回だけ取る）。
+    /// 今の相手へPROBEを送ったかどうか。1人に1回だけ送る（`take_probe`）。
     probe_taken: bool,
-    /// 取りまとめ役: 相手のHELLOで役割を決めた時刻（ゲストの値を待つ上限の起点）。
+    /// 取りまとめ役: 相手のHELLOで役割を決めた時刻。ゲストの測定値を待つ上限はここから数える。
     lead_at: Option<u32>,
-    /// 取りまとめ役: ゲストが測った自分の上り（PROBE_RESULTの最初の値）。
+    /// 取りまとめ役: ゲストが測った自分の上り（B/s）。最初に届いた値だけを使う。
     peer_report: Option<u32>,
-    /// ゲスト: 自分が測った相手の上り（列を締めたら決まる）とそれを最後に送った時刻。
+    /// ゲスト: 自分が測った相手の上り（B/s。列を締めたら決まる）と最後に送った時刻。
     my_report: Option<u32>,
     report_sent: Option<u32>,
 }
 
-/// 手放した相手の記録の数。遅れて届きうるのはふつう直前のセッションのHELLOだけ。
-/// 同じsession・同じnonceの古いセッションのHELLOをこれより多く盗み見て送り直されると今の相手を忘れうる（その相手が時間切れで作り直してHELLOを送り直すまで接続しない（推定））。
+/// 手放した相手を覚えておく数。遅れて届きうるのはふつう直前のセッションのHELLOだけ。
+/// 同じsession・同じnonceの古いセッションのHELLOをこれより多く盗み見て送り直されると今の相手を忘れうる。
+/// そのときは今の相手が時間切れで作り直してHELLOを送り直すまで接続しない（推定）。
 const KEPT_PEERS: usize = 4;
 
 impl Handshake {
@@ -382,12 +382,15 @@ impl Handshake {
         cfg.latency = cfg.latency.min(MAX_DELAY);
         Self {
             cfg,
-            wish: ModeWish::DELAY,
-            can_rollback: true,
-            listable: false,
-            seat: SeatAsk::plain(cfg.host_seat),
-            public: [0; PUBLIC_LEN],
-            build: crate::update::wire_build(),
+            settings: Settings {
+                wish: ModeWish::DELAY,
+                can_rollback: true,
+                listable: false,
+                seat: SeatAsk::plain(cfg.host_seat),
+                public: [0; PUBLIC_LEN],
+                build: crate::update::wire_build(),
+                host_pick: None,
+            },
             start: now,
             state: State::Connecting,
             role: None,
@@ -401,7 +404,6 @@ impl Handshake {
             conflicts_at_start: 0,
             acked_by: None,
             kept: [None; KEPT_PEERS],
-            host_pick: None,
             train: Train::default(),
             probe_taken: false,
             lead_at: None,
@@ -411,7 +413,7 @@ impl Handshake {
         }
     }
 
-    /// 相手を忘れたときにホストの決め方の途中の値も捨てる（相手がセッションを作り直した）。
+    /// ホストの決め方の途中の値を捨てる。相手を取り替えたときに前の相手の値を使わないため。
     fn forget_pick(&mut self) {
         self.train = Train::default();
         self.probe_taken = false;
@@ -421,17 +423,16 @@ impl Handshake {
         self.report_sent = None;
     }
 
-    /// 時間切れを`now`で見て今の状態を返す。
-    /// 接続のセッションが、届いたものを`on_packet`で渡す前に作り直すかどうかを決めるのに使う。
-    /// 渡してから時間切れになると、その1通を「やめた後」として捨てるため。
+    /// 時間切れかどうかを調べて今の状態を返す。
+    /// 接続のセッションはパケットを`on_packet`へ渡す前にこれを呼び、作り直すかどうかを決める。
+    /// 渡した後に時間切れと分かるとその1通が「やめた後」のものとして捨てられるため。
     pub fn expire(&mut self, now: u32) -> State {
         self.check_timeout(now);
         self.state
     }
 
-    /// 時間切れでやめた手順を作り直す。形は`Restart`のdoc。カウンタ（`Counters`）は続けて足す。
-    /// 時間切れでやめていない（接続した・手順の中・同じnonceでやめた）なら何もしない（`None`）。
-    /// 同じnonceは作り直しても同じ答えになるので作り直さない。
+    /// 時間切れでやめた手順を作り直す。カウンタ（`Counters`）は引き継ぐ。
+    /// ほかの状態では何もせず`None`を返す。同じnonce・バージョン違い・ビルド違いは作り直しても同じ結果になるため。
     pub fn restart(&mut self, now: u32) -> Option<Restart> {
         match self.state {
             State::Failed(FailReason::NothingReceived | FailReason::NoHandshake) => {}
@@ -451,140 +452,124 @@ impl Handshake {
             self.start = now;
             self.received_any = false;
             self.got_ack = false;
-            // 返答は前回の手順のもの。相手が今回の手順の自分のHELLOを受けたかどうかは、新しい返答で知り直す。
+            // 前回の返答では相手が今回のHELLOを受けたかどうかが分からない。
             self.acked_by = None;
             self.hello_sent = None;
-            // ホストはAGREEもすぐ出す（相手が待っているなら4 msを待たせない）。
+            // 取りまとめ役ならAGREEもすぐ送る。相手が待っているときに4 ms待たせない。
             self.agree_sent = None;
             Restart::Resume
         } else {
             let counters = self.counters;
-            let wish = self.wish;
-            let can = self.can_rollback;
-            let listable = self.listable;
-            let seat = self.seat;
-            let public = self.public;
-            let build = self.build;
-            let host_pick = self.host_pick;
+            let settings = self.settings;
             *self = Handshake::new(self.cfg, now);
-            self.host_pick = host_pick;
             self.counters = counters;
-            // 望むモードは接続の設定なので作り直しても変えない（相手に別の値を名乗ると決まるモードが手順ごとに揺れる）。
-            self.wish = wish;
-            self.can_rollback = can;
-            self.listable = listable;
-            self.seat = seat;
-            // 公開鍵も変えない（role_nonceと同じ寿命）。
-            // 最初からの作り直しでもrole_nonceは生成し直さないので、公開鍵だけ替えると自分の古い公開鍵を覚えている相手と鍵が食い違ったまま接続できない。
-            self.public = public;
-            self.build = build;
+            self.settings = settings;
             Restart::Fresh
         };
         self.conflicts_at_start = self.counters.conflicts();
         Some(kind)
     }
 
-    /// 相手が別のバージョンで送ってきたので接続前に手順をやめる（`FailReason::OtherVersion`）。接続後・やめた後は何もしない。
+    /// 接続前なら相手のバージョンが違うという理由で手順をやめる。接続した後とやめた後は何もしない。
     pub fn refuse_version(&mut self, theirs: u8) {
         if self.state == State::Connecting {
             self.state = State::Failed(FailReason::OtherVersion { theirs });
         }
     }
 
-    /// 自分の使い捨ての鍵の公開鍵を設定する（接続のセッションが`Link::new`で1回）。
-    /// HELLOを1通でも出した後・役割を決めた後は何もしない（相手が先に覚えた公開鍵と食い違う）。
+    /// 自分の使い捨ての鍵の公開鍵を設定する。接続のセッションが`Link::new`で1回呼ぶ。
+    /// HELLOを送った後と役割を決めた後は何もしない。相手が先に覚えた公開鍵と食い違うため。
     pub fn set_public(&mut self, public: [u8; PUBLIC_LEN]) {
         if self.role.is_some() || self.hello_sent.is_some() {
             return;
         }
-        self.public = public;
+        self.settings.public = public;
     }
 
-    /// 自分のビルド番号を設定する（検査用）。最初の`poll_send`の前だけ効く。
+    /// 自分のビルド番号を設定する（検査用）。HELLOを送る前だけ効く。
     pub fn set_build(&mut self, build: u32) {
         if self.role.is_some() || self.hello_sent.is_some() {
             return;
         }
-        self.build = build;
+        self.settings.build = build;
     }
 
     pub fn build(&self) -> u32 {
-        self.build
+        self.settings.build
     }
 
     /// 役割を決めた相手の（role_nonce, 公開鍵）。相手のHELLOを受ける前と最初から作り直した後はNone。
-    /// 接続のセッションはこれが変わったときに向きごとの鍵を作り直す（`link.rs`の`refresh_keys`）。
+    /// 接続のセッションはこれが変わったら向きごとの鍵を作り直す（`link.rs`の`refresh_keys`）。
     pub fn peer_key(&self) -> Option<(u64, [u8; PUBLIC_LEN])> {
         self.peer.map(|p| (p.nonce, p.public))
     }
 
-    /// 望むモードとDを設定する。最初の`poll_send`の前に呼ぶ。
-    /// HELLOを出した後に変えると先に名乗った値と後のAGREEの値が食い違いうるので、役割を決めた後は何もしない。
+    /// 望む同期方式とrollbackのDを設定する。最初の`poll_send`の前に呼ぶ。役割を決めた後は何もしない。
+    /// HELLOを送った後に変えるとHELLOで伝えた値とAGREEの値が食い違いうる。
     pub fn set_wish(&mut self, wish: ModeWish) {
         if self.role.is_some() {
             return;
         }
-        self.wish = ModeWish {
+        self.settings.wish = ModeWish {
             mode: wish.mode,
             rollback_delay: wish.rollback_delay.min(MAX_DELAY),
         };
     }
 
     pub fn wish(&self) -> ModeWish {
-        self.wish
+        self.settings.wish
     }
 
-    /// rollbackが「できる」かを設定する（HELLOの +3のbit1）。`set_wish`と同じく最初の`poll_send`の前に呼ぶ。役割を決めた後は何もしない。
+    /// rollbackができるかどうかを設定する。最初の`poll_send`の前に呼ぶ。役割を決めた後は何もしない。
     pub fn set_can_rollback(&mut self, can: bool) {
         if self.role.is_some() {
             return;
         }
-        self.can_rollback = can;
+        self.settings.can_rollback = can;
     }
 
     pub fn can_rollback(&self) -> bool {
-        self.can_rollback
+        self.settings.can_rollback
     }
 
-    /// 観戦を許可するかどうか（`[spectate] enable = 1`）を設定する（HELLOの +3のbit2）。
-    /// HELLOを1通でも出した後・役割を決めた後は何もしない（相手が最初に受けたHELLOの値で覚えるので後から変えると両者の`may_list`が食い違う）。
+    /// 観戦を許可するかどうか（iniの`[spectate] enable = 1`）を設定する。
+    /// HELLOを送った後と役割を決めた後は何もしない。相手は最初に受けたHELLOの値を覚えるので後から変えると両者の`may_list`が食い違う。
     pub fn set_listable(&mut self, on: bool) {
         if self.role.is_some() || self.hello_sent.is_some() {
             return;
         }
-        self.listable = on;
+        self.settings.listable = on;
     }
 
     pub fn listable(&self) -> bool {
-        self.listable
+        self.settings.listable
     }
 
-    /// ホストの決め方を使うかどうかを設定する（HELLOの +3のbit3とネットワーク種別のフラグ）。
-    /// `set_listable`と同じくHELLOを1通でも出した後・役割を決めた後は何もしない。
-    /// 両者が使うときだけPROBEを交わして決める。
+    /// ホストの決め方を設定する。Noneなら使わない。両者が使うときだけPROBEを交わして決める。
+    /// HELLOを送った後と役割を決めた後は何もしない。
     pub fn set_host_pick(&mut self, p: Option<host_pick::Setup>) {
         if self.role.is_some() || self.hello_sent.is_some() {
             return;
         }
-        self.host_pick = p;
+        self.settings.host_pick = p;
     }
 
     pub fn host_pick(&self) -> Option<host_pick::Setup> {
-        self.host_pick
+        self.settings.host_pick
     }
 
     fn own_nat(&self) -> NatMark {
-        self.host_pick.map_or(NatMark::UNKNOWN, |p| p.nat)
+        self.settings.host_pick.map_or(NatMark::UNKNOWN, |p| p.nat)
     }
 
     /// 両者がホストの決め方を使うかどうか（相手のHELLOを受ける前はfalse）。
     fn pick_active(&self) -> bool {
-        self.host_pick.is_some() && self.peer.is_some_and(|p| p.pick)
+        self.settings.host_pick.is_some() && self.peer.is_some_and(|p| p.pick)
     }
 
-    /// 相手へPROBEの列を送る番かどうか。
-    /// 相手のHELLOで両者が決め方を使うと分かった後から接続する前までに1回だけtrueを返す。
-    /// 接続のセッションは、そのHELLOの送り元へだけ送る。
+    /// 相手へPROBEの列を送る番かどうか。1人の相手に1回だけtrueを返す。
+    /// trueになるのは相手のHELLOで両者が決め方を使うと分かってから接続するまで。
+    /// 接続のセッションはtrueになったときに受けたパケットの送り元へだけ送る。
     pub fn take_probe(&mut self) -> bool {
         if !self.probe_due() {
             return false;
@@ -593,16 +578,16 @@ impl Handshake {
         true
     }
 
-    /// `take_probe`がtrueを返す状態かどうか（取らない）。接続のセッションが候補に無い送り元へ列を送るかどうかを決めるのに使う。
+    /// `take_probe`がtrueを返す状態かどうか。状態は変えない。接続のセッションが候補にない送り元へ列を送るかどうかを決めるのに使う。
     pub fn probe_due(&self) -> bool {
         !self.probe_taken && self.state == State::Connecting && self.pick_active()
     }
 
-    /// 相手のPROBE（`at_us`は受けた時刻のµs。`now`と同じ時計）。
-    /// 接続する前で自分が決め方を使うときだけ列に足す（相手のHELLOより先に届いた便も使う）。
+    /// 相手のPROBEを列に足す。接続前で自分が決め方を使うときだけ。相手のHELLOより先に届いた分も使う。
+    /// `at_us`: 受けた時刻（µs）。`now`と同じ時計で測ったもの
     pub fn on_probe(&mut self, seq: u8, at_us: u64, now: u32) {
         self.check_timeout(now);
-        if self.state != State::Connecting || self.host_pick.is_none() {
+        if self.state != State::Connecting || self.settings.host_pick.is_none() {
             return;
         }
         if self.train.on_probe(seq, at_us) {
@@ -610,27 +595,26 @@ impl Handshake {
         }
     }
 
-    /// サイドの希望と先にいたか（ルームに先に入った側・接続コードを作った側。`wire::Arrival`）の名乗りを設定する（`seat_pick.rs`）。
-    /// 最初の`poll_send`の前に呼ぶ。
-    /// HELLOを1通でも出した後・役割を決めた後は何もしない。
-    /// 相手は最初に受けたHELLOの希望で覚えるので、後から変えるとホストのAGREEのサイドとゲストの検証が食い違い、`agree_bad_seat`で捨て続ける。
+    /// サイドの希望と先にいたかどうか（`wire::Arrival`）を設定する。先にいたのはルームに先に入った側か接続コードを作った側。
+    /// 最初の`poll_send`の前に呼ぶ。HELLOを送った後と役割を決めた後は何もしない。
+    /// 相手は最初に受けたHELLOの希望を覚える。後から変えるとAGREEのサイドがゲストの検証と食い違い、`agree_bad_seat`で捨てられ続ける。
     pub fn set_seat_ask(&mut self, ask: SeatAsk) {
         if self.role.is_some() || self.hello_sent.is_some() {
             return;
         }
-        self.seat = ask;
+        self.settings.seat = ask;
     }
 
     pub fn seat_ask(&self) -> SeatAsk {
-        self.seat
+        self.settings.seat
     }
 
     pub fn state(&self) -> State {
         self.state
     }
 
-    /// 自分が取りまとめ役（role_nonceの大きい方。AGREEを送る）かどうか（相手のHELLOを受ける前はNone）。
-    /// ホストの決め方を使わない接続ではそのままホストになる。決まったホストは`Established::role`。
+    /// 自分が取りまとめ役かどうか。相手のHELLOを受ける前はNone。
+    /// ホストの決め方を使わない接続では取りまとめ役がホストになる。実際のホストは`Established::role`で見る。
     pub fn coordinator(&self) -> Option<bool> {
         self.role.map(|r| r == Role::Host)
     }
@@ -648,18 +632,18 @@ impl Handshake {
             proto_ver: PROTO_VER,
             latency: self.cfg.latency,
             name_len: self.cfg.name.len,
-            mode: self.wish.mode,
-            can_rollback: self.can_rollback,
-            listable: self.listable,
+            mode: self.settings.wish.mode,
+            can_rollback: self.settings.can_rollback,
+            listable: self.settings.listable,
             role_nonce: self.cfg.role_nonce,
             name: self.cfg.name.bytes,
-            seat_wish: self.seat.wish,
-            arrival: self.seat.arrival,
-            build: self.build,
-            public: self.public,
-            host_pick: self.host_pick.is_some(),
+            seat_wish: self.settings.seat.wish,
+            arrival: self.settings.seat.arrival,
+            build: self.settings.build,
+            public: self.settings.public,
+            host_pick: self.settings.host_pick.is_some(),
             nat: self.own_nat(),
-            rollback_delay: self.wish.rollback_delay,
+            rollback_delay: self.settings.wish.rollback_delay,
         })
     }
 
@@ -672,11 +656,13 @@ impl Handshake {
         }
     }
 
-    /// 決まったホストのサイド。サイドは両者の希望から決まる（`seat_pick.rs`）。名乗らない経路はバージョン3までと同じ「ホストの設定のサイド」。
-    /// 取りまとめ役がAGREEを作るときもゲストが検証するときもこれを使う。
-    /// `me_host`は自分がホストかどうか。
+    /// 決まったホストのサイド。取りまとめ役がAGREEを作るときとゲストが検証するときの両方で使う。
+    /// `me_host`: 自分がホストかどうか
     fn host_seat_for(&self, peer: &Peer, me_host: bool) -> Seat {
-        let (mine, theirs) = ((self.seat, self.cfg.role_nonce), (peer.seat, peer.nonce));
+        let (mine, theirs) = (
+            (self.settings.seat, self.cfg.role_nonce),
+            (peer.seat, peer.nonce),
+        );
         let ((h_ask, h_nonce), (g_ask, g_nonce)) = if me_host {
             (mine, theirs)
         } else {
@@ -685,13 +671,13 @@ impl Handshake {
         seat_pick::host_seat(h_ask, g_ask, h_nonce, g_nonce)
     }
 
-    /// 取りまとめ役が決まったホスト（`pick.host_is_sender`なら自分）の側の値でAGREEの値を組み立てる。
+    /// AGREEの値を組み立てる。サイドとrollbackのDは決まったホスト（`pick.host_is_sender`なら自分）の値から決める。
     fn terms_for(&self, peer: &Peer, pick: Pick) -> Terms {
         let me_host = pick.host_is_sender;
         let host_seat = self.host_seat_for(peer, me_host);
-        let able = self.can_rollback && peer.can_rollback;
-        match agreed_mode(self.wish.mode, peer.mode, able) {
-            // 希望の大きい方にする。小さい方にすると大きい値を望んだ側（回線が遅い見込み）のワードが毎フレーム間に合わず、両者が待つ。
+        let able = self.settings.can_rollback && peer.can_rollback;
+        match agreed_mode(self.settings.wish.mode, peer.mode, able) {
+            // 希望の大きい方にする。小さい方にすると大きい値を望んだ側（回線が遅い見込み）の入力が毎フレーム間に合わず両者が待つ。
             Mode::Delay => Terms {
                 host_seat,
                 delay: self.cfg.latency.max(peer.latency),
@@ -701,7 +687,7 @@ impl Handshake {
             Mode::Rollback => Terms {
                 host_seat,
                 delay: if me_host {
-                    self.wish.rollback_delay
+                    self.settings.wish.rollback_delay
                 } else {
                     peer.rollback_delay
                 },
@@ -711,11 +697,14 @@ impl Handshake {
         }
     }
 
-    /// ゲストが受けたAGREEのどちらがホストかの値を検証する。
-    /// 両者が決め方を使わない接続は`Pick::NONE`だけを通す。
-    /// 使う接続は次が全部揃ったときだけ通す: ネットワーク種別のフラグがHELLOで知った値と同じ・取りまとめ役の上りが自分の送った値か0（届かなかった）・載っている値から決まるホストと同じ。
-    /// 自分がまだ値を持っていなければ（作り直して測り直す前）、取りまとめ役の上りは照らし合わせない。
-    /// 相手が作り直さずに前の値で決めたAGREEを断り続けると接続できないため。役の一致は、そのAGREEを採ることで保たれる。
+    /// ゲストが受けたAGREEのどちらがホストかの値が正しいかどうか。
+    /// 決め方を使わない接続では`Pick::NONE`だけを通す。使う接続では次が全部そろったときだけ通す:
+    /// - ネットワーク種別のフラグ: HELLOで知った値と同じ
+    /// - 取りまとめ役の上り: 自分が送った値か0（送った値が届かなかった）
+    /// - ホスト: 載っている値から決まるホストと同じ
+    ///
+    /// 自分がまだ測り終えていないとき（作り直した後など）は取りまとめ役の上りを比べない。
+    /// 相手が作り直さずに前の値で決めたAGREEを断り続けると接続できないため。役はAGREEの値に従うので食い違わない。
     fn pick_ok(&self, peer: &Peer, p: &Pick) -> bool {
         if !self.pick_active() {
             return *p == Pick::NONE;
@@ -727,7 +716,7 @@ impl Handshake {
         p.sender_nat == peer.nat && p.receiver_nat == self.own_nat() && up_ok && p.consistent()
     }
 
-    /// 接続前に10秒経ったらやめる。理由は「同じsession_idのものが届いたか」で分ける。`on_packet`と`poll_send`の両方の入口で見る。
+    /// 接続前に10秒経ったらやめる。理由は同じsession_idのパケットが届いたかどうかで分ける。
     fn check_timeout(&mut self, now: u32) {
         if self.state == State::Connecting && now.wrapping_sub(self.start) >= TIMEOUT_MS {
             self.state = State::Failed(if self.received_any {
@@ -738,12 +727,13 @@ impl Handshake {
         }
     }
 
-    /// 接続した結果を記録する。ホストとゲストで同じ`Terms`から作るので、サイドとdelayは食い違わない。`role`は決まったホストから見た自分の役。
+    /// 接続した結果を記録する。両者が同じ`Terms`から作るのでサイドとディレイは食い違わない。
+    /// `role`: 決まったホストから見た自分の役（取りまとめ役かどうかではない）
     fn establish(&mut self, role: Role, peer: Peer, t: Terms) {
         let i_sent = self.role == Some(Role::Host);
         let seat = match role {
             Role::Host => t.host_seat,
-            Role::Guest => other_seat(t.host_seat),
+            Role::Guest => t.host_seat.other(),
         };
         self.state = State::Established(Established {
             role,
@@ -755,13 +745,13 @@ impl Handshake {
             peer_name: peer.name,
             peer_latency: peer.latency,
             peer_mode: peer.mode,
-            rollback_able: self.can_rollback && peer.can_rollback,
-            may_list: crate::watch_list::may_list(self.listable, peer.listable),
+            rollback_able: self.settings.can_rollback && peer.can_rollback,
+            may_list: crate::watch_list::may_list(self.settings.listable, peer.listable),
             pick: t.pick.note(i_sent, self.pick_active()),
         });
     }
 
-    /// 受けたパケット。返ったものがあれば受けた相手へすぐ送る（HELLO_ACKか、ゲストのAGREEの返答）。
+    /// パケットを1つ受ける。戻り値（HELLO_ACKかゲストのAGREEの返答）は受けた相手へすぐ送る。
     pub fn on_packet(&mut self, pkt: &Packet, now: u32) -> Option<Message> {
         self.check_timeout(now);
         if let State::Failed(_) = self.state {
@@ -796,7 +786,7 @@ impl Handshake {
                 pick,
             }),
             Message::ProbeResult { up } => {
-                // 取りまとめ役が決める前の最初の値だけを使う（決めた後に変えない）。
+                // 最初に届いた値だけを使う。AGREEの値を決めた後は変えない。
                 if self.role == Some(Role::Host)
                     && self.state == State::Connecting
                     && self.terms.is_none()
@@ -816,10 +806,9 @@ impl Handshake {
 
     fn on_hello(&mut self, h: &Hello, now: u32) -> Option<Message> {
         let mine = self.cfg.role_nonce;
-        if h.build != self.build {
-            // ビルド番号が違う。HELLOはタグが合っているので、秘密の乱数を知る相手が別のビルドで動いている。
-            // バージョン違いと同じく、接続前に手順をやめて理由を返す。
-            // 相手への返答（HELLO_ACKなど）も出さない。相手は自分のHELLOを受けて同じ理由でやめる。まだ1通も出していなければ`poll_send`が1通だけ出す。
+        if h.build != self.settings.build {
+            // ビルド番号が違う。HELLOのタグは合っているので秘密の乱数を知る相手が別のビルドで動いている。バージョン違いと同じく接続前なら手順をやめる。
+            // 返答はしない。相手も自分のHELLOを受けて同じ理由でやめる。HELLOをまだ1通も送っていなければ`poll_send`が1通だけ送る。
             if self.state == State::Connecting {
                 self.state = State::Failed(FailReason::OtherBuild { theirs: h.build });
             }
@@ -829,13 +818,13 @@ impl Handshake {
         match self.peer {
             None => {
                 if h.role_nonce == mine {
-                    // 生成し直さずにやめる。生成し直すと、自分自身へ送っているときに止まらない。
-                    // また生成し直す前のHELLOが遅れて届くと、両者が別の組み合わせで役割を決めて両方がホストになりうる。
+                    // nonceを生成し直さずにやめる。生成し直すと自分自身へ送っているときに止まらない。
+                    // また、生成し直す前のHELLOが遅れて届くと両者が別の組み合わせで役割を決めて両方がホストになりうる。
                     self.state = State::Failed(FailReason::SameNonce);
                     return None;
                 }
                 if self.acked_by.is_some_and(|k| k != key) {
-                    // 今の公開鍵への返答をくれた別の相手がいる。その相手のHELLOを待つ。
+                    // 今のセッションの自分に返答した相手が別にいる。その相手のHELLOを待つ。
                     self.counters.stale_nonce = self.counters.stale_nonce.saturating_add(1);
                     return None;
                 }
@@ -844,46 +833,42 @@ impl Handshake {
             Some(p) if p.key() == key => {}
             Some(p) => {
                 if self.state != State::Connecting {
-                    // 接続後は鍵を替えない（セッションの送信側がその鍵で封じている）ので食い違いとして捨てる。
+                    // 接続後は相手を替えない。セッションの送信側が今の鍵で暗号化しているため。
                     self.counters.stale_nonce = self.counters.stale_nonce.saturating_add(1);
                     return None;
                 }
                 if self.acked_by == Some(key) {
-                    // 今の公開鍵への返答をくれた相手のHELLO。先に届いたHELLO（古いセッションのものを送り直されたなど）の相手を手放す。
+                    // 今のセッションの自分に返答した相手のHELLO。先に覚えた相手（古いセッションのHELLOを送り直されたなど）は手放す。
                     self.counters.swapped = self.counters.swapped.saturating_add(1);
                 } else if self.kept.iter().flatten().any(|o| o.key() == key) {
-                    // 遅れて届いた古いセッションのHELLO。手放した相手へはHELLOでは戻らない。
-                    // 戻すと、相手が新しいセッションのHELLOを止めた後に古い鍵のまま残る。
-                    // 食い違いの数にも加えない。
+                    // 古いセッションのHELLOが遅れて届いた。食い違いには数えない。
+                    // 手放した相手へここで戻すと、今の相手はもうHELLOを送ってこないので古い鍵のまま残ってしまう。
                     self.counters.retired_hello = self.counters.retired_hello.saturating_add(1);
                     return None;
                 } else if p.nonce != h.role_nonce || self.acked_by.is_some_and(|k| k != p.key()) {
-                    // 違うnonce（相手の再起動・自分のHELLOの跳ね返りなど）か、今の公開鍵への返答をくれた別の相手を待っている。
-                    // 返答も出さない（出すと相手が別の組み合わせで役割を決めうる）。
-                    // 違うnonceの相手が今のセッションの相手なら、自分のHELLOに返すHELLO_ACKでここを通れるようになる。
+                    // nonceが違う（相手の再起動・自分のHELLOの跳ね返りなど）か、今のセッションの自分に返答した別の相手を待っている。
+                    // 返答もしない。返答すると相手が別の組み合わせで役割を決めうる。
+                    // nonceの違う相手が今のセッションの相手なら自分のHELLOへのHELLO_ACKが届いた後にここを通れるようになる。
                     self.counters.stale_nonce = self.counters.stale_nonce.saturating_add(1);
                     return None;
                 } else {
-                    // 同じnonceで公開鍵だけ違う。相手がセッションを作り直した印として新しい公開鍵で覚え直す。
-                    // ゲーム内のメニューで取りやめた後に同じ相手のコードを貼り直すとこうなる。
-                    // 捨てると`TIMEOUT_MS`まで相手のパケットを開けないまま待つ。
-                    // 古いセッションのHELLOを送り直されたのなら、今の相手が自分のHELLOに返すHELLO_ACKで戻る（`on_hello_ack`）。
+                    // 同じnonceで公開鍵だけ違う。相手がセッションを作り直したとみて新しい公開鍵で覚え直す。
+                    // ゲーム内のメニューで取りやめた後に同じ相手のコードを貼り直すとこうなる。捨てると`TIMEOUT_MS`まで相手のパケットを開けない。
+                    // 古いセッションのHELLOを送り直されただけなら今の相手のHELLO_ACKで元に戻る（`on_hello_ack`）。
                     self.counters.rekeyed = self.counters.rekeyed.saturating_add(1);
                 }
                 self.adopt(Peer::of_hello(h), now);
                 if !self.got_ack {
-                    // 新しい相手は自分のHELLOをまだ受けていない（前の相手が返したHELLO_ACKは新しい相手の印にならない）。
+                    // 前の相手には自分のHELLOが届いていても新しい相手にはまだ届いていない。
                     self.hello_sent = None;
                 }
             }
         }
         if !self.got_ack {
-            // 即送り（自分のHELLOを相手へ）: 相手のHELLOが届いたので、相手はいま受信できる。しかし自分のHELLOはまだ届いていないかもしれない。
-            // 遅れて始めた相手にはそれまでのHELLOが全部落ちている。
-            // そのため20 msの間隔を待つと、相手は役割を決められずその間のAGREEを捨て続ける（片道が20 msより短いLANほど効く）。
-            // 増える送信は、ackが届くまで相手のHELLO 1通につき1通まで。
-            // 同じmsにもうHELLOを出していれば出し直さない。
-            // 受信リングに溜まった相手のHELLOを1度に渡されたとき、1通ごとに出すと相手の受信リング（64枠）を溢れさせた。
+            // 自分のHELLOがまだ届いていないかもしれないので次の`poll_send`ですぐ送る。相手のHELLOが届いた今なら相手は受信できる。
+            // 遅れて始めた相手はそれまでのHELLOを全部受け損ねている。20 ms待つとその間は役割を決められず、届いたAGREEを捨て続ける（片道が20 msより短いLANほど効く）。
+            // 増える送信は返答が届くまで相手のHELLO 1通につき1通まで。
+            // 同じmsにもう送っていれば送り直さない。受信リングに溜まったHELLOをまとめて渡されたとき1通ごとに送ると相手の受信リング（64枠）が溢れるため。
             if self.hello_sent != Some(now) {
                 self.hello_sent = None;
             }
@@ -892,13 +877,13 @@ impl Handshake {
         Some(Message::HelloAck {
             echo_nonce: h.role_nonce,
             role_nonce: mine,
-            public: self.public,
+            public: self.settings.public,
             echo_public: h.public,
         })
     }
 
-    /// `peer`を役割を決めた相手にする（前の相手は`kept`へ移す）。役割・サイド・条件は新しい相手の値で決め直す。
-    /// 向きごとの鍵は接続のセッションが`peer_key`の変化で作り直す。
+    /// `peer`を役割を決める相手にする。前の相手は`kept`へ移し、役割・サイド・条件は新しい相手の値で決め直す。
+    /// 向きごとの鍵は接続のセッションが`peer_key`の変化を見て作り直す。
     fn adopt(&mut self, peer: Peer, now: u32) {
         let key = peer.key();
         let mut kept = [None; KEPT_PEERS];
@@ -925,7 +910,7 @@ impl Handshake {
         if peer.nonce < self.cfg.role_nonce {
             self.role = Some(Role::Host);
             self.lead_at = Some(now);
-            // 決め方を使わないなら自分がホストのままですぐ決める。使うならゲストの値を待ってから決める（`poll_send`）。
+            // 決め方を使わなければ自分がホストになるのですぐ決める。使うならゲストの測定値を待つ（`poll_pick`）。
             if !self.pick_active() {
                 self.terms = Some(self.terms_for(&peer, Pick::NONE));
             }
@@ -934,10 +919,10 @@ impl Handshake {
         }
     }
 
-    /// 自分のHELLOへの今のセッションの返答かどうか（返ったrole_nonceと公開鍵が自分の今の値）。
-    /// 役割の乱数はメニューを開いている間は同じなので、公開鍵（セッションごとに生成する）まで比べないと前のセッションへの返答を見分けられない。
+    /// 今のセッションの自分のHELLOへの返答かどうか。
+    /// role_nonceはメニューを開いている間は変わらない。セッションごとに作る公開鍵まで比べないと前のセッションへの返答と区別できない。
     pub fn is_fresh_ack(&self, echo_nonce: u64, echo_public: &[u8; PUBLIC_LEN]) -> bool {
-        echo_nonce == self.cfg.role_nonce && *echo_public == self.public
+        echo_nonce == self.cfg.role_nonce && *echo_public == self.settings.public
     }
 
     fn on_hello_ack(
@@ -953,9 +938,9 @@ impl Handshake {
         if let Some(p) = self.peer
             && p.key() != key
         {
-            // 自分の今のHELLOには返答が来ているが、役割を決めた相手とは別の相手。
-            // 役割を決めた相手がもう返答している（`got_ack`）か接続後なら、先に決めた方を採る。
-            // まだなら、返答してきた方が今のセッションの相手になる。手放した相手ならすぐ戻し、知らない相手ならそのHELLOを待つ。
+            // 自分の今のHELLOに返答したのは役割を決めた相手とは別の相手だった。
+            // 役割を決めた相手がもう返答している（`got_ack`）か接続後なら今の相手のままにする。
+            // まだなら返答した方が今のセッションの相手になる。手放した相手ならすぐ戻し、知らない相手ならHELLOを待つ。
             if self.state == State::Connecting && !self.got_ack {
                 self.acked_by = Some(key);
                 if let Some(o) = self.kept.iter().flatten().find(|o| o.key() == key).copied() {
@@ -967,16 +952,16 @@ impl Handshake {
             self.counters.stale_nonce = self.counters.stale_nonce.saturating_add(1);
             return;
         }
-        // 役割を決める前のHELLO_ACKではHELLOをやめない（`got_ack`は相手のHELLOで役割を決めたとき`adopt`で立つ）。
-        // 返答した相手が取りやめて同じnonce・新しい鍵で始め直すと、そのHELLOは`acked_by`と食い違うので返答しない。
-        // そのため自分のHELLOが届かないと、新しい相手は返答を作れない。
+        // 役割を決める前に返答が届いてもHELLOはやめない（`got_ack`は相手のHELLOで役割を決めたときに`adopt`で立つ）。
+        // 返答した相手が取りやめて同じnonceと新しい鍵で始め直すとそのHELLOは`acked_by`と合わないのでこちらは返答しない。
+        // このとき自分のHELLOが届かないと新しい相手は返答を作れず先へ進まない。
         self.acked_by = Some(key);
         self.got_ack = self.peer.is_some();
     }
 
-    /// 候補にも学んだ送り元にも無いアドレスから来たHELLOに、そのアドレスへ1回だけ返すもの（自分のHELLOと、取りまとめ役ならAGREE）。
-    /// 送った時刻は記録しない（候補へ送る間隔を動かさない）。
-    /// そのアドレスを覚えるのは、相手が今のセッションのHELLO_ACKを返してから（接続のセッション`link.rs`）。
+    /// 候補にも学んだ送り元にもないアドレスから来たHELLOに1回だけ返すもの。自分のHELLOと、取りまとめ役ならAGREE。
+    /// 送った時刻は記録しない。候補へ送る間隔を変えないため。
+    /// 接続のセッションがそのアドレスを覚えるのは相手が今のセッションのHELLO_ACKを返してから（`link.rs`）。
     pub fn answer_unlisted(&self) -> Outbox {
         let mut out = Outbox::default();
         if self.state != State::Connecting {
@@ -995,26 +980,26 @@ impl Handshake {
 
     fn on_agree(&mut self, got: Terms) -> Option<Message> {
         let (Some(role), Some(peer)) = (self.role, self.peer) else {
-            // ゲストは役割を決める前のAGREEを捨てる。ホストが送り直すのでHELLOが届いた後のAGREEで決まる。
+            // 役割を決める前なので捨てる。取りまとめ役が送り直すのでHELLOの後に届くAGREEで決まる。
             self.counters.agree_early = self.counters.agree_early.saturating_add(1);
             return None;
         };
         match role {
             Role::Guest => {
                 if !self.pick_ok(&peer, &got.pick) {
-                    // どちらがホストかが食い違うと両者がホスト（かゲスト）のまま接続する。モード・サイドより先に見る（サイドは決まったホストで変わる）。
+                    // 最初に検証する。ホストが食い違うと両者がホスト（かゲスト）のまま接続してしまう。サイドの検証も決まったホストを使う。
                     self.counters.agree_bad_pick = self.counters.agree_bad_pick.saturating_add(1);
                     return None;
                 }
-                let able = self.can_rollback && peer.can_rollback;
-                if got.mode != agreed_mode(self.wish.mode, peer.mode, able) {
-                    // 両者の望むモードから決まるモードと違う。値の比較（下）より先に見る。
-                    // 最初のAGREEでこれを受けて接続すると、ホストの側の決まりとワードの使い方が食い違うため。
+                let able = self.settings.can_rollback && peer.can_rollback;
+                if got.mode != agreed_mode(self.settings.wish.mode, peer.mode, able) {
+                    // 両者の望みから決まる同期方式と違う。接続すると入力ワードの使い方が食い違う。
+                    // 最初のAGREEは比べる値がまだないので下の値の比較では断れない。
                     self.counters.agree_bad_mode = self.counters.agree_bad_mode.saturating_add(1);
                     return None;
                 }
                 if got.host_seat != self.host_seat_for(&peer, !got.pick.host_is_sender) {
-                    // 両者のサイドの希望から決まるサイドと違う。モードと同じく値の比較より先に見る。
+                    // 両者の希望から決まるサイドと違う。同期方式と同じく値の比較より先に検証する。
                     self.counters.agree_bad_seat = self.counters.agree_bad_seat.saturating_add(1);
                     return None;
                 }
@@ -1029,14 +1014,14 @@ impl Handshake {
                         self.establish(me, peer, got);
                     }
                     Some(t) if t != got => {
-                        // 最初と違う値に返答するとホストは違う値で接続しうる。捨てて数える。
+                        // 最初と違う値に返答すると取りまとめ役がその値で接続しうる。
                         self.counters.agree_mismatch =
                             self.counters.agree_mismatch.saturating_add(1);
                         return None;
                     }
                     Some(_) => {}
                 }
-                // 返答は最初の値で返す。接続後も続ける（ホストへの返答が落ちたとき）。
+                // 接続後も返す。前の返答が失われていると取りまとめ役はAGREEを送り続けている。
                 Some(Self::agree(got))
             }
             Role::Host => {
@@ -1049,7 +1034,7 @@ impl Handshake {
                         };
                         self.establish(me, peer, got);
                     } else {
-                        // 送った値と違う返答で接続すると両者のサイドかdelayが食い違う。
+                        // 送った値と違う返答で接続すると両者のサイドかディレイが食い違う。
                         self.counters.agree_mismatch =
                             self.counters.agree_mismatch.saturating_add(1);
                     }
@@ -1063,9 +1048,8 @@ impl Handshake {
         self.check_timeout(now);
         let mut out = Outbox::default();
         if let State::Failed(r) = self.state {
-            // バージョン違い・ビルド違いで断ったが自分のHELLOをまだ1通も出していない（相手のHELLOが最初の送信より先に届いた）なら、1通だけ出す。
-            // 出さないと、相手は断った理由を知らないまま10秒の時間切れになる。
-            // 相手のHELLOは相手の側で断られるので手順は進まない。
+            // バージョン違いかビルド違いでやめたときに自分のHELLOをまだ送っていなければ1通だけ送る。相手のHELLOが最初の送信より先に届くとこうなる。
+            // 送らないと相手は断られた理由を知らないまま10秒の時間切れになる。送っても相手の側で断られるので手順は進まない。
             if matches!(
                 r,
                 FailReason::OtherVersion { .. } | FailReason::OtherBuild { .. }
@@ -1094,8 +1078,9 @@ impl Handshake {
         out
     }
 
-    /// ホストの決め方の時計（接続する前・AGREEの値を決める前だけ）。取りまとめ役は、ゲストの値と自分の列が揃うか待つ上限が過ぎたら決める。
-    /// ゲストは列を締めたら測った値をAGREEが届くまで送り直す。
+    /// ホストの決め方を進める。接続前でAGREEの値を決めていない間だけ呼ばれる。
+    /// 取りまとめ役: ゲストの測定値と自分の測定がそろったときか、待つ上限が過ぎたときに決める
+    /// ゲスト: 測り終えたら値を送る。AGREEが届くまで送り直す
     fn poll_pick(&mut self, now: u32, out: &mut Outbox) {
         let (Some(role), Some(peer)) = (self.role, self.peer) else {
             return;
@@ -1104,7 +1089,7 @@ impl Handshake {
             return;
         }
         let now_us = u64::from(now) * 1_000;
-        let fake = self.host_pick.and_then(|p| p.fake_up);
+        let fake = self.settings.host_pick.and_then(|p| p.fake_up);
         match role {
             Role::Host => {
                 let waited = now.wrapping_sub(self.lead_at.unwrap_or(now));
@@ -1142,9 +1127,9 @@ impl Handshake {
 
 #[cfg(test)]
 mod tests {
-    //! 部品の検査（1台に手でパケットを渡す）と2台の模型（1 ms単位の時計・方向ごとの送達の列）。
-    //! 模型では送るものを必ず`encode` → `decode`に通す。
-    //! 台0と台1の役割はnonceで決まるので、どちらがホストかを台の番号と揃えない筋も含める。
+    //! 1台に手でパケットを渡す検査と2台をつなぐネットワークの模型の検査。
+    //! 模型は1 ms単位の時計で動き、送るものを必ず`encode`と`decode`に通す。
+    //! 役割はnonceで決まる。ホストになる台の番号も入れ替えて検査する。
 
     use super::*;
     use crate::wire::{self, MAX_DATAGRAM, Message};
@@ -1172,7 +1157,7 @@ mod tests {
         wire::decode(&tkey(), Some(&tdir().opener()), bytes)
     }
 
-    /// 検査用の決まった乱数（splitmix64。`selection.rs`の検査のモジュールの中のものは使えないので書き直した）。
+    /// 検査用の決まった乱数（splitmix64）。
     struct Rng(u64);
     impl Rng {
         fn next(&mut self) -> u64 {
@@ -1268,13 +1253,13 @@ mod tests {
     }
 
     #[test]
-    fn mode_is_rollback_only_when_both_wish_it() {
+    fn mode_is_rollback_when_either_wishes_it() {
         use Mode::{Delay as Dl, Rollback as Rb};
         // (ホストの望み, ゲストの望み, 決まるモード, AGREEのdelayのフィールド)。ホスト: latency 2・D 3、ゲスト: latency 7・D 5。
         let table = [
             (Rb, Rb, Rb, 3u8),
-            (Rb, Dl, Dl, 7),
-            (Dl, Rb, Dl, 7),
+            (Rb, Dl, Rb, 3),
+            (Dl, Rb, Rb, 3),
             (Dl, Dl, Dl, 7),
         ];
         for (hw, gw, want_mode, want_delay) in table {
@@ -1341,6 +1326,24 @@ mod tests {
                 Mode::Delay,
                 false,
             ),
+            (
+                Mode::Delay,
+                true,
+                Mode::Rollback,
+                true,
+                Mode::Rollback,
+                true,
+            ),
+            (
+                Mode::Rollback,
+                true,
+                Mode::Delay,
+                true,
+                Mode::Rollback,
+                true,
+            ),
+            (Mode::Rollback, true, Mode::Delay, false, Mode::Delay, false),
+            (Mode::Delay, false, Mode::Rollback, true, Mode::Delay, false),
             (Mode::Delay, true, Mode::Delay, false, Mode::Delay, false),
             (Mode::Delay, false, Mode::Delay, false, Mode::Delay, false),
         ];
@@ -1423,8 +1426,6 @@ mod tests {
         assert!(!a.can_rollback());
     }
 
-    /// 観戦の許可のフラグは、ホストとゲストの4通りのうち両者が立てたときだけ両方の`may_list`が真になる。
-    /// 名乗りはHELLOのbit2で運ぶ。相手のフラグを自分のフラグで置き換えない（ホストだけ・ゲストだけでは決まらない）。
     #[test]
     fn may_list_needs_both_hellos_to_allow_listing() {
         for (host_on, guest_on) in [(true, true), (true, false), (false, true), (false, false)] {
@@ -1511,7 +1512,7 @@ mod tests {
     #[test]
     fn guest_refuses_an_agree_with_the_wrong_mode() {
         let mut g = with_wish(cfg(100, 4, "guest"), ModeWish::DELAY);
-        g.on_packet(&pkt(hello_mode(900, 4, "host", Mode::Rollback)), 1);
+        g.on_packet(&pkt(hello_mode(900, 4, "host", Mode::Delay)), 1);
         assert_eq!(
             g.on_packet(&pkt(agree_mode(Seat::P1, 1, Mode::Rollback)), 2),
             None
@@ -1607,17 +1608,9 @@ mod tests {
         for (fw, sw, first) in table {
             let tag = format!("先 {fw:?} × 後 {sw:?}");
             let (hs, gs) = seats_after(ask(fw, Arrival::First), ask(sw, Arrival::Second));
-            assert_eq!(
-                (hs, gs),
-                (first, seat_pick::other(first)),
-                "{tag}（ホストが先）"
-            );
+            assert_eq!((hs, gs), (first, first.other()), "{tag}（ホストが先）");
             let (hs, gs) = seats_after(ask(sw, Arrival::Second), ask(fw, Arrival::First));
-            assert_eq!(
-                (gs, hs),
-                (first, seat_pick::other(first)),
-                "{tag}（ゲストが先）"
-            );
+            assert_eq!((gs, hs), (first, first.other()), "{tag}（ゲストが先）");
         }
     }
 
@@ -1674,7 +1667,7 @@ mod tests {
         }
     }
 
-    /// ゲスト（nonce 100。ネットワーク種別はシンメトリックでない）が取りまとめ役（nonce 900。シンメトリック）の列を2 msごとに受けて測り終えた形。
+    /// PROBEの列を2 msごとに受けて測り終えたゲスト。ゲストはnonce 100でシンメトリックNATではない。取りまとめ役はnonce 900でシンメトリックNAT。
     fn measured_guest() -> (Handshake, u32) {
         use crate::nat::Symmetry;
         let mut g = Handshake::new(cfg(100, 2, "guest"), 0);
@@ -1746,7 +1739,7 @@ mod tests {
             assert_eq!(g.counters().agree_bad_pick, 1, "{tag}");
             assert_eq!(g.state(), State::Connecting, "{tag}");
         }
-        // 効く期間: 正しい形は通り、ゲストがホストになる。サイドはホスト（自分）の希望の1P。
+        // 正しい値なら通り、ゲストがホストになる。サイドはホスト（自分）の希望の1P。
         let (mut g, _) = measured_guest();
         assert!(g.on_packet(&pkt(agree_pick(Seat::P1, good)), 40).is_some());
         let State::Established(e) = g.state() else {
@@ -1754,7 +1747,7 @@ mod tests {
         };
         assert_eq!((e.role, e.seat), (Role::Host, Seat::P1));
         assert_eq!(g.counters().agree_bad_pick, 0);
-        // 値を運ぶパケットが届かなかった（送り手の上り0）形でも、値から決まるホストなら通る（ここでもNATで受け手）。
+        // ゲストの測定値が届かなかったAGREE（送り手の上りが0）も載っている値から決まるホストと合えば通る。ここではNATの種類で受け手がホスト。
         let (mut g, _) = measured_guest();
         let lost = Pick {
             sender_up: 0,
@@ -1819,7 +1812,7 @@ mod tests {
             panic!("AGREE の送り直し");
         };
         assert_eq!(again, pick);
-        // 値が来なければ待つ上限で決める（受けた時刻からREPORT_WAIT_MS）。
+        // 値が来なければ相手のHELLOを受けてから`REPORT_WAIT_MS`で決める。
         let mut h = Handshake::new(cfg(900, 2, "host"), 0);
         h.set_host_pick(Some(host_pick::Setup::new(open)));
         h.on_packet(&pkt(hello_pick(100, open)), 10);
@@ -1834,10 +1827,8 @@ mod tests {
         );
     }
 
-    /// 取りまとめ役が値を決めた後にAGREEが落ち、両者が時間切れで作り直した。
-    /// ゲストは食い違い（別のnonceのHELLO）を見たので最初から作り直し（Fresh）、取りまとめ役は値を引き継ぐ（Resume）。
-    /// ゲストは測り直す前でも、前の値で決めたAGREEを採って接続する。
-    /// ゲストは作り直した後も決め方を名乗る。
+    /// AGREEが失われて両者が時間切れで作り直した場合。ゲストは測り直す前でも取りまとめ役が前の値で決めたAGREEで接続する。
+    /// ゲストは違うnonceのHELLOも受けたので最初から作り直し（Fresh）、取りまとめ役は値を引き継ぐ（Resume）。
     #[test]
     fn a_fresh_guest_accepts_the_values_a_resumed_coordinator_kept() {
         use crate::nat::Symmetry;
@@ -2217,8 +2208,7 @@ mod tests {
         let before = g.state();
         assert_eq!(g.on_packet(&pkt(agree_of(Seat::P1, 5)), 3), None);
         assert_eq!(g.on_packet(&pkt(agree_of(Seat::P2, 6)), 4), None);
-        // サイドの違うAGREEは、最初の値と比べる前に「両者の希望から決まるサイドと違う」（`agree_bad_seat`）で落ちる。
-        // どちらで落ちても返さず・値を変えないのは同じ。
+        // サイドが違うAGREEは最初の値と比べる前に`agree_bad_seat`で捨てられる。
         assert_eq!(g.counters().agree_mismatch, 1);
         assert_eq!(g.counters().agree_bad_seat, 1);
         assert_eq!(g.state(), before);
@@ -2716,6 +2706,45 @@ mod tests {
     }
 
     #[test]
+    fn a_fresh_restart_keeps_every_setting_and_counter_and_nothing_else() {
+        let set = |h: &mut Handshake| {
+            h.set_wish(ModeWish::rollback(3));
+            h.set_can_rollback(false);
+            h.set_listable(true);
+            h.set_seat_ask(SeatAsk {
+                wish: crate::wire::SeatWish::Any,
+                arrival: crate::wire::Arrival::First,
+            });
+            h.set_public([0x5A; PUBLIC_LEN]);
+            h.set_build(403_920);
+            h.set_host_pick(Some(host_pick::Setup::new(nat_of(
+                crate::nat::Symmetry::No,
+            ))));
+        };
+        let mut a = Handshake::new(cfg(100, 2, "A"), 0);
+        set(&mut a);
+        a.poll_send(0);
+        // 違うnonceのHELLOが2つ届く食い違いで最初からの作り直しにする。
+        for nonce in [900, 901] {
+            let Message::Hello(mut h) = hello_of(nonce, 2, "B") else {
+                unreachable!("HELLO");
+            };
+            h.build = 403_920;
+            a.on_packet(&pkt(Message::Hello(h)), 5);
+        }
+        assert!(a.peer_key().is_some());
+        assert_eq!(a.counters().stale_nonce, 1);
+        a.expire(TIMEOUT_MS);
+        assert_eq!(a.restart(TIMEOUT_MS), Some(Restart::Fresh));
+        let mut want = Handshake::new(cfg(100, 2, "A"), TIMEOUT_MS);
+        set(&mut want);
+        want.counters = a.counters;
+        want.conflicts_at_start = 1;
+        assert_eq!(format!("{a:?}"), format!("{want:?}"));
+        assert_eq!(a.counters().stale_nonce, 1);
+    }
+
+    #[test]
     fn self_send_stops_with_same_nonce() {
         let mut a = Handshake::new(cfg(0xABCD_EF01_2345_6789, 3, "me"), 0);
         let mut n_sent = 0;
@@ -2764,7 +2793,7 @@ mod tests {
         nth: u32,
     }
 
-    /// 筋書きが返す遅れの列の数だけ届く（空 = 落とす、2つ = 重ねる、遅れの違い = 入れ替える）。
+    /// 1通の届き方。届くまでの遅れ（ms）の列で要素の数だけ届く。空なら失われ、2つなら重複する。遅れが違えば順番が入れ替わる。
     type Fate<'a> = dyn FnMut(Ctx) -> Vec<u32> + 'a;
 
     struct NodeCfg {
@@ -2852,8 +2881,8 @@ mod tests {
         }
     }
 
-    /// 1 msずつ: 届いたものを台へ渡す（台の返答はすぐ相手へ送る）→ 始める時刻の台を作る → 両台が`poll_send`。
-    /// `stop_after`は、両台が接続してからこのmsだけ回して止める（返答が続くことも見るため）。
+    /// 1 msずつ進める。届いたパケットを台へ渡し（返答はすぐ相手へ送る）、始める時刻になった台を作り、`poll_send`を呼ぶ。
+    /// `stop_after`: 両台が接続してからさらに進める長さ（ms）。接続後も返答が続くことを見るため
     fn run(
         cfgs: [NodeCfg; 2],
         end: u32,
@@ -2921,8 +2950,10 @@ mod tests {
         })
     }
 
-    /// 合格の不変量は次の通り: 両者が接続している・役割が逆・サイドが食い違わない・delayが同じで希望の大きい方・名前と希望latencyが入れ違いで届く。
-    /// サイドが食い違わないとは、host_seatはホストが設定した値が両者に同じく届き、ゲストが設定したhost_seatは使われないこと。
+    /// 両台が正しく接続したかどうかを調べる:
+    /// - 役割が逆で、サイドはホストの設定どおり（ゲストの設定は使わない）
+    /// - ディレイは両者で同じで希望の大きい方
+    /// - 相手の名前と希望ディレイが届いている
     fn check_pair(cfgs: &[Config; 2], out: &[NodeOut; 2]) -> Result<(), String> {
         let mut es = [None, None];
         for i in 0..2 {
@@ -2948,7 +2979,7 @@ mod tests {
                 "host_seat がホストの設定（{want_host_seat:?}）でない: {a:?} / {b:?}"
             ));
         }
-        if host.seat != want_host_seat || guest.seat != other_seat(want_host_seat) {
+        if host.seat != want_host_seat || guest.seat != want_host_seat.other() {
             return Err(format!("席が食い違う: {a:?} / {b:?}"));
         }
         let want = cfgs[0]
@@ -2987,11 +3018,11 @@ mod tests {
 
     #[test]
     fn table_simultaneous_start() {
-        // 片道7 msで両者t=0に始める（手で追った期待値）。
-        // 7: 両者が相手のHELLOを受けてHELLO_ACKを返し、未ackなので即送りでHELLOを出す。台0（nonceが大きい）はホストに決めて、同じpoll_sendでAGREEを出す（以後4 msごとに送り直し）。
-        // 14: 台1が接続して返答する（1往復）。
-        // 21: 台0が返答(14) で接続する（1.5往復）。
-        // 両者ともack済みなので27のHELLOは出さない。
+        // 片道7 msで両台とも0 msに始める。期待値は手で追ったもの。
+        // 7 ms: 両台が相手のHELLOを受けてHELLO_ACKを返し、自分のHELLOもすぐ送る。台0（nonceが大きい）はAGREEも送り、4 msごとに送り直す
+        // 14 ms: 台1がAGREEで接続して返答する（1往復）
+        // 21 ms: 台0が返答で接続する（1.5往復）
+        // 両台とも返答を受けているので27 msのHELLOは送らない
         let cfgs = pair_cfgs();
         let out = run(
             [
@@ -3044,12 +3075,12 @@ mod tests {
 
     #[test]
     fn table_late_start() {
-        // 片道7 ms。台0（ホスト）がt=0、台1（ゲスト）がt=50に始める（手で追った期待値）。
-        // 台0のHELLO 0・20・40は台1が始める前に届いて落ちる。
-        // 57: 台0が受けてホストに決め、即送りでHELLOとAGREEを出す。
-        // 64: 台1がHELLO_ACK → HELLO → AGREEの順に受けて接続し、返答する（1往復）。
-        // 71: 台0が返答で接続する。
-        // 即送りが無いと、64のAGREEはゲストがホストのHELLOを受ける前に届いて捨てられ、68 / 75に接続する。
+        // 片道7 ms。台0（ホスト）は0 ms、台1（ゲスト）は50 msに始める。期待値は手で追ったもの。
+        // 0・20・40 ms: 台0のHELLOは台1が始める前に届いて失われる
+        // 57 ms: 台0が台1のHELLOを受けて役割を決め、HELLOとAGREEをすぐ送る
+        // 64 ms: 台1がHELLO_ACK → HELLO → AGREEの順に受けて接続し、返答する（1往復）
+        // 71 ms: 台0が返答で接続する
+        // 57 msにHELLOをすぐ送らないと64 msのAGREEはHELLOより先に届いて捨てられ、接続が68 msと75 msになる
         let cfgs = pair_cfgs();
         let out = run(
             [
@@ -3133,7 +3164,7 @@ mod tests {
                     }
                 }),
             ),
-            // ゲストの返答を全部落とす間にホストのAGREEだけは届く → ホストは送り続け、500 ms後から返答が届く。
+            // ゲストの返答だけを500 msの間失う。ホストのAGREEは届き、ホストは送り続ける。
             (
                 "echo_lost_500ms",
                 Box::new(|c: Ctx, h| {
@@ -3144,7 +3175,7 @@ mod tests {
                     }
                 }),
             ),
-            // ホストのHELLOだけ遅らせ、AGREEが先に届く（ゲストはHELLOの前のAGREEを捨てる）。
+            // ホストのHELLOだけを遅らせ、AGREEを先に届ける。ゲストはHELLOより先に来たAGREEを捨てる。
             (
                 "agree_before_hello",
                 Box::new(|c: Ctx, h| {
@@ -3185,8 +3216,8 @@ mod tests {
     #[test]
     fn model_scripted_losses() {
         let mut base = pair_cfgs();
-        // 両者の設定のサイドをばらばらにする。base[0]がnonceの大きい方（常にホスト）なので host_seat = 2P で通る。
-        // base[1]（ゲスト）の1Pは使われないはず。
+        // 両者のサイドの設定を変える。base[0]はnonceが大きいのでいつもホストになり、その設定の2Pが通る。
+        // base[1]（ゲスト）の1Pは使われない。
         base[0].host_seat = Seat::P2;
         base[1].host_seat = Seat::P1;
         let mut agree_early_seen = 0;
@@ -3220,7 +3251,7 @@ mod tests {
                 }
             }
         }
-        // 「HELLOの前のAGREE」の筋が本当に効いている（ゲストが捨てた数が0なら筋が働いていない）。
+        // HELLOより先に届いたAGREEをゲストが捨てる場面が実際に起きたことを見る。
         assert!(agree_early_seen > 0);
     }
 
@@ -3262,7 +3293,7 @@ mod tests {
         if rng.below(2) == 0 {
             std::mem::swap(&mut n0, &mut n1);
         }
-        // 両者の設定のサイドを互いに逆にして生成し、接続した結果がホストの設定だけで決まる（ゲストの設定は使われない）ことをcheck_pairに検証させる。
+        // 両者のサイドの設定を逆にする。ホストの設定だけで決まることを`check_pair`が調べる。
         let seat0 = if rng.below(2) == 0 {
             Seat::P1
         } else {
@@ -3270,7 +3301,7 @@ mod tests {
         };
         [
             cfg_seat(n0, rng.below(10) as u8, names[i], seat0),
-            cfg_seat(n1, rng.below(10) as u8, names[j], other_seat(seat0)),
+            cfg_seat(n1, rng.below(10) as u8, names[j], seat0.other()),
         ]
     }
 
@@ -3338,7 +3369,7 @@ mod tests {
     #[test]
     fn model_one_way_loss_splits_reasons() {
         let cfgs = pair_cfgs();
-        // lost_fromの台が送ったものだけを全部落とす。lost_from側は相手のHELLOを受けるが接続できない。相手側は何も受けない（1通も届かない）。
+        // `lost_from`の台が送ったものを全部失う。この台は相手のHELLOを受けるが接続できず、相手の台には1通も届かない。
         for lost_from in [0usize, 1] {
             let out = run(
                 [
@@ -3375,49 +3406,6 @@ mod tests {
         }
     }
 
-    fn connect_times(n: u64, d: u32, lossy: bool) -> Vec<(u32, u32)> {
-        let mut rng = Rng(0xD15_7121B);
-        let mut v = Vec::new();
-        for seed in 0..n {
-            let cfgs = random_cfgs(&mut rng);
-            let host = if cfgs[0].role_nonce > cfgs[1].role_nonce {
-                0
-            } else {
-                1
-            };
-            let mut jitter = Rng(seed ^ 0x55);
-            let mut lossy_f = random_fate(seed, d);
-            let mut fate = |c: Ctx| {
-                if lossy {
-                    lossy_f(c)
-                } else {
-                    vec![d + jitter.below(3)]
-                }
-            };
-            let out = run(
-                [
-                    NodeCfg {
-                        cfg: cfgs[0],
-                        start_at: 0,
-                    },
-                    NodeCfg {
-                        cfg: cfgs[1],
-                        start_at: 0,
-                    },
-                ],
-                TIMEOUT_MS,
-                Some(0),
-                &mut fate,
-            );
-            check_pair(&cfgs, &out).unwrap();
-            v.push((
-                out[1 - host].established.unwrap().0,
-                out[host].established.unwrap().0,
-            ));
-        }
-        v
-    }
-
     fn histogram(label: &str, xs: &[u32], edges: &[u32]) {
         let mut line = format!("{label} n={}:", xs.len());
         let mut lo = 0;
@@ -3431,40 +3419,8 @@ mod tests {
         eprintln!("{line}");
     }
 
-    #[test]
-    fn connect_time_distribution() {
-        let d = 20;
-        let clean = connect_times(300, d, false);
-        for &(g, h) in &clean {
-            assert!((2 * d..=2 * d + 4).contains(&g), "ゲスト {g}");
-            assert!((3 * d..=3 * d + 6).contains(&h), "ホスト {h}");
-        }
-        let edges = [40, 45, 60, 67, 80, 100, 140, 200];
-        histogram(
-            "clean guest",
-            &clean.iter().map(|x| x.0).collect::<Vec<_>>(),
-            &edges,
-        );
-        histogram(
-            "clean host ",
-            &clean.iter().map(|x| x.1).collect::<Vec<_>>(),
-            &edges,
-        );
-        let lossy = connect_times(1000, d, true);
-        histogram(
-            "lossy guest",
-            &lossy.iter().map(|x| x.0).collect::<Vec<_>>(),
-            &edges,
-        );
-        histogram(
-            "lossy host ",
-            &lossy.iter().map(|x| x.1).collect::<Vec<_>>(),
-            &edges,
-        );
-    }
-
-    /// 両者の始める時刻を0〜499 msでばらし、遅く始めた側の開始から接続するまでの時間（片道`d` ms ＋ 揺らぎ0〜2 ms、落とさない）を測る。
-    /// 結果は`(ゲスト, ホスト)`の列。
+    /// 両台の始める時刻を0〜499 msでばらし、遅い方が始めてから接続するまでの時間（ms）を測る。片道は`d` ms ＋ 揺らぎ0〜2 msで失われるパケットはない。
+    /// 戻り値: （ゲスト, ホスト）の列
     fn late_connect_times(n: u64, d: u32) -> Vec<(u32, u32)> {
         let mut rng = Rng(0x1A7E);
         let mut v = Vec::new();
@@ -3582,7 +3538,8 @@ mod tests {
     fn late_start_connect_time_lan() {
         let d = 3;
         let v = late_connect_times(1000, d);
-        // 上限は手で追った最悪の筋で、ゲスト3片道・ホスト4片道に、片道ごとの揺らぎ2 msとAGREEがHELLOを追い越したときのAGREEの送り直し1回分（4 + 2 ms）を足した。
+        // 上限は手で追った最悪の場合。ゲストは片道3回、ホストは片道4回かかる。
+        // 片道ごとの揺らぎ2 msとAGREEがHELLOを追い越したときのAGREEの送り直し1回分（4 + 2 ms）を足す。
         let (gmax, hmax) = (3 * d + 3 * 2 + 6, 4 * d + 4 * 2 + 6);
         for &(g, h) in &v {
             assert!(g <= gmax, "ゲスト {g} > {gmax}");

@@ -1,11 +1,15 @@
-//! 観戦のホストの側のポート（`--spectate-host`）。
-//! peer_simが対戦のホストのときcoreの`SpectateHost`（記録のリングバッファ・観戦者ごとの送信ウィンドウ）を持つ。
-//! 確定した記録（SELECT・選択の押下・MENUの入力ワード・マッチの入力ワード・終わり）を積んで観戦者へ送る。
-//! dll無しに「peer_sim対peer_sim ＋ 観戦者」をloopbackで回すためのツール。
-//! 別の受信ソケットを持つ。観戦用のコードのsession・秘密の乱数は対戦のものと別に生成する（同じ値だと観戦者が対戦の鍵を作れてしまう —— `higanr_core::spectate`の`HostConfig`）。
-//! 1本のスレッドで回す（対戦の1 msの周回の中で受信・観戦者への送信・記録の積みを1回ずつ）。観戦者が遅れても黙っても対戦する2人は待たない（検査`silent_spectator_*`）。
-//! 観戦者への送信（STREAM・BYE）には`FaultConfig`を掛けられる（CLIの手段は無いので中継`--shape`を挟めばよい）。
-//! 記録を流すのはホストの役のときだけ。ゲストになった走行では何も積まず、生存確認（空のSTREAM）だけが出る（報告の`active`がfalse）。
+//! 観戦者へ配信する側（`--spectate-host`）。DLLなしで観戦をloopbackで検査するために使う。
+//! 対戦のホストになったら、確定した記録をcoreの`SpectateHost`で観戦者へ送る。
+//! ゲストになったら記録は送らず、生存確認（空のSTREAM）だけを送る。
+//!
+//! - 受信ソケットは対戦と別に持つ。観戦用のコードのsessionと秘密の乱数も対戦と別の値にする。同じ値だと観戦者が対戦の鍵を作れてしまう
+//! - 対戦の主ループと同じスレッドで動く。観戦者が遅れても応答しなくても対戦する2人は待たない
+//! - 観戦者への送信は`FaultConfig`で壊せる。コマンドの引数にはないのでコマンドでは中継`--shape`を挟む
+//!
+//! DLLと違う点:
+//! - `Check`と`Stats`を送らない
+//! - 再戦の始めに直前の選択の押下と`Select`を送り直さない
+//! - 相手が同期方式の切替を求めたとき、ホストのディレイとautoのフラグを入れず、求められた値のまま押下にする
 
 use std::io::ErrorKind;
 use std::net::{SocketAddr, UdpSocket};
@@ -20,32 +24,33 @@ use higanr_core::wire::{ByeReason, Record};
 use crate::fault::{FaultConfig, FaultCounts};
 use crate::sim::{At, SimError, Tx};
 
-/// 終わりの記録の後に観戦者が受け取り終えるのを待つ長さ（ms）。黙った観戦者に走行の終わりを引き延ばされないための上限。
+/// 終わりの記録を積んだ後、観戦者が受け取り終えるのを待つ上限（ms）。応答しない観戦者がいても実行を終えられるようにする。
 pub const DRAIN_MS: u32 = 1_000;
 
 #[derive(Debug)]
 pub struct SpectateHostOpts {
-    /// 観戦者を受けるソケット（ネットワークの範囲の中のアドレスにbindしたもの。`run_opts`が複製して使う）。
+    /// 観戦者と通信するソケット。範囲（`RunOpts::scope`）の中のアドレスにbindしたもの。`SpectateSide::open`が複製して使う。
     pub sock: UdpSocket,
-    /// 観戦用のコードのsessionと秘密（対戦のものと別の値）。
+    /// 観戦用のコードのsessionと秘密の乱数。対戦のものと別の値にする。
     pub session_id: u32,
     pub secret: Secret,
-    /// 配信する側の使い捨ての鍵の種。通常は走るたびに新しい種（`keys::fresh_seed`）を使う。
-    /// 固定の種（`keys::spectate_host_seed`）は同じ秘密の乱数・sessionで起動し直すと同じ鍵で通し番号が0から数え直しになる。そのため観戦者が式で公開鍵を作る検査の1回きりの実行だけに使う。
+    /// 配信する側の使い捨ての鍵の種。ふだんは実行ごとに新しい種（`keys::fresh_seed`）を使う。
+    /// 固定の種（`keys::spectate_host_seed`）は、観戦者がコードなしで公開鍵を計算する検査の1回きりの実行だけに使う。
+    /// 同じ秘密の乱数とsessionで起動し直すと、同じ鍵で通し番号が0から数え直しになるため。
     pub key_seed: KeySeed,
     pub fault: FaultConfig,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SpectateHostReport {
-    /// ホストの役で記録を積んだかどうか（false = ゲストになったか接続しなかった）。
+    /// ホストとして記録を積んだかどうか。ゲストになったときと接続しなかったときはfalse。
     pub active: bool,
     pub counts: HostCounts,
     pub faults: FaultCounts,
     pub tail: u32,
-    /// 終わりに残っていた観戦者の（送り元, 次に要る番号）。`tail`に届いていれば全部受け取り終えている。
+    /// 終わりに残っていた観戦者の (送信元, 次に要る記録の番号)。番号が`tail`に届いていれば全部受け取り終えている。
     pub spectators: Vec<(SocketAddr, u32)>,
-    /// 受け取り終えるのを待った長さ（ms。`DRAIN_MS`が上限）。
+    /// 観戦者が受け取り終えるのを待った長さ（ms）。
     pub drain_ms: u32,
     pub sends: u64,
     pub send_errors: u64,
@@ -60,20 +65,21 @@ pub(crate) struct SpectateSide {
     drain_ms: u32,
 }
 
-/// 走行の終わり方に対応するBYEの理由（観戦の`Record::End`）。接続する前の失敗は記録が無いのでNone。
+/// 実行の終わり方を観戦者へ送る終わりの理由（`Record::End`）にする。接続の前に失敗したときは記録がないのでNone。
 pub(crate) fn end_reason(end: &crate::sim::End) -> Option<ByeReason> {
     use crate::sim::End;
     match end {
         End::Finished { .. } | End::Deadline => Some(ByeReason::Finished),
         End::Desync { .. } => Some(ByeReason::Desync),
         End::MenuDiverged { .. } => Some(ByeReason::Cancelled),
-        End::PeerBye(_) | End::Dead => Some(ByeReason::Disconnected),
+        End::PeerBye(r) => Some(*r),
+        End::Dead => Some(ByeReason::Disconnected),
         End::HandshakeFailed(_) => None,
     }
 }
 
 impl SpectateSide {
-    /// ソケットを開く。受信ソケットがネットワークの範囲の外なら断る（ガード）。
+    /// 配信の準備をする。受信ソケットが範囲の外なら断る。
     pub(crate) fn open(o: &SpectateHostOpts, scope: Scope) -> Result<SpectateSide, SimError> {
         let local = o.sock.local_addr()?;
         guard::check_bind(local, scope, "観戦の受信ソケット").map_err(SimError::Refused)?;
@@ -84,7 +90,6 @@ impl SpectateSide {
             host: SpectateHost::new(HostConfig {
                 session_id: o.session_id,
                 secret: o.secret,
-                // 配信する側の種は呼び手が決める。
                 key_seed: o.key_seed,
             }),
             tx: Tx::new(sock, o.fault, scope),
@@ -126,7 +131,7 @@ impl SpectateSide {
                     );
                 }
                 Err(e) if e.kind() == ErrorKind::WouldBlock => break,
-                // 観戦者が先に閉じたポートへの送信の後の受信がWSAECONNRESETになる（対戦のポートと同じ）。読み飛ばす。
+                // 観戦者が閉じたポートへ送ると次の受信がWSAECONNRESETになる。読み飛ばす。
                 Err(e) if e.kind() == ErrorKind::ConnectionReset => continue,
                 Err(e) => return Err(SimError::Io(e)),
             }
@@ -147,7 +152,7 @@ impl SpectateSide {
         self.host.spectators().all(|(_, _, ack)| ack >= tail)
     }
 
-    /// 走行の終わりに、いる観戦者が受け取り終える（終わりの記録まで）のを`DRAIN_MS`まで待つ。
+    /// 残っている観戦者が終わりの記録まで受け取るのを`DRAIN_MS`まで待つ。
     pub(crate) fn drain(&mut self, t0: Instant) -> Result<(), SimError> {
         let start = Instant::now();
         while !self.all_caught_up() && start.elapsed().as_millis() < u128::from(DRAIN_MS) {
@@ -176,7 +181,6 @@ impl SpectateSide {
 
 #[cfg(test)]
 mod tests {
-    //! 実時間は0.3秒ほど（loopbackの実UDP）。
     use super::*;
     use higanr_core::auth::AuthKey;
     use higanr_core::wire::{self, MAX_DATAGRAM, Message, NAME_MAX, SpectateJoin};
@@ -236,7 +240,7 @@ mod tests {
             side.push(Record::Seg { seg: k });
         }
         let spy = UdpSocket::bind("127.0.0.1:0").unwrap();
-        // 秘密の乱数が違う（タグ違い）・sessionが違う（ヘッダのsessionが観戦用のものでない）。
+        // 秘密の乱数が違うJOINと、ヘッダのsessionが違うJOIN。
         spy.send_to(
             &join_bytes(&Secret(*b"another-secret-1"), SESSION, 7),
             host_addr,
@@ -249,7 +253,7 @@ mod tests {
         assert_eq!(got, 0, "観戦者でない者へ流した");
         assert_eq!((r.counts.bad_tag, r.counts.wrong_session), (1, 1), "{r:?}");
         assert_eq!(r.counts.joined, 0);
-        // 対照: 正しいJOINには送り始める（上の0が「ポートが壊れていた」ではないこと）。
+        // 対照: 正しいJOINには送り始める。上の0が受信ソケットの不調のせいでないことを見る。
         spy.send_to(&join_bytes(&SECRET, SESSION, 7), host_addr)
             .unwrap();
         let got = pump_and_count(&mut side, &spy, 150);
@@ -266,10 +270,9 @@ mod tests {
         );
         assert_eq!(end_reason(&End::Deadline), Some(ByeReason::Finished));
         assert_eq!(end_reason(&End::Dead), Some(ByeReason::Disconnected));
-        assert_eq!(
-            end_reason(&End::PeerBye(ByeReason::Cancelled)),
-            Some(ByeReason::Disconnected)
-        );
+        for r in [ByeReason::Cancelled, ByeReason::Desync] {
+            assert_eq!(end_reason(&End::PeerBye(r)), Some(r), "相手の理由のまま");
+        }
         assert_eq!(
             end_reason(&End::HandshakeFailed(
                 higanr_core::handshake::FailReason::NoHandshake

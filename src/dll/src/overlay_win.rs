@@ -1,23 +1,21 @@
-//! D3D8とGDIの層（unsafeはここにもある。1つずつ`// SAFETY:`）。
-//! 中身は描画の入口（`draw.rs`の`draw_entry`）が`OVERLAY_ON`を見て呼ぶ`overlay_on_draw`、文字の表、読み取りのスレッドでGDIが文字の表を描く`gdi_atlas`、本物の実装`RealOverlayHost`。
+//! 画面に文字（通信状態の行・ゲーム内のメニュー・fpsの行など）を描く。D3D8とGDIを直接呼ぶ層なのでunsafeを使う。
+//! unsafeの要らない部分は`overlay.rs`、頂点と文字の表の計算は`higanr_core::overlay`にある。
 //!
-//! - 文字の表は読み取りのスレッドがGDIで1回だけメモリの面に描く。
-//! - ゲームのスレッドは最初の1回だけD3D8のテクスチャ（`D3DPOOL_MANAGED`。デバイスのResetを越えて残る）を作ってコピーする。以後は毎フレーム頂点をスタックの固定の配列に作り、`DrawPrimitiveUP`で出す。
-//! - **ゲームの描画の状態は描く前に自分で読み（Get*）、描いた後に読んだ値へ戻す。**
-//!   ただしステージ0のテクスチャと頂点ストリーム0は読まない。
-//!   GetTexture / GetStreamSourceは参照を1つ足して返すのでReleaseが要る。
-//!   ところがd3d8.dllを差し替えるENBSeriesのDX8 to DX9 Convertorは、何も設定されていないときも中身がNULLのラッパーを返し、そのReleaseでクラッシュする。
-//!   そのためテクスチャはゲームがこの地点の直前（`0x0042DD4B`）で設定するNULLへ戻す。
-//!   頂点ストリーム0はゲームが覚えている頂点の形から戻す（`overlay::stream0_to_restore`）。
-//! - state blockは使わない。
-//!   取り込んだテクスチャと頂点バッファへの参照を持ち続けるので、ゲームがResetする（`0x0042DB88`。戻り値を見ずに毎フレームやり直す）ときに失敗させうる。
-//!   ゲームのResetはこちらの入口の後（Presentのラッパの中）で起きるのでstate blockを消す機会が無い。
-//!   ゲームは自分の描画の状態を覚えていて、同じならSetを飛ばす（頂点の形の覚え`[AnmManager+0x12886]`・霧の覚え`[Supervisor+0x794]`）。
-//!   そのため戻し漏れはゲームの絵を壊す。
-//! - デバイスは`D3DCREATE_PUREDEVICE`無しで作られているのでGet* は使える（behavior flagsは`0x40`か`0x20`。`0x0042DF04` / `0x0042DF41` / `0x0042DF7E`）。
-//!   `D3DCREATE_MULTITHREADED`も無いのでゲームのスレッド以外から呼んではならない。
-//! - `TestCooperativeLevel`がD3D_OKでない間は描かない。描けない・作れないときは描くのをやめて、理由とHRESULTを1つだけ残す。
-//!   ゲームのスレッドでは確保・ファイル・ロック待ちをしない。中は全部`catch_unwind`。
+//! 描くまでの流れ:
+//! 1. 読み取りのスレッド: 使う文字を全部並べた1枚の絵（文字の表）をGDIでメモリに描く（`gdi_atlas_with`）
+//! 2. ゲームのスレッド: 文字の表をD3D8のテクスチャへコピーする。`D3DPOOL_MANAGED`なのでデバイスのResetの後も残る
+//! 3. ゲームのスレッド: 毎フレームEndSceneの直前に`draw.rs`の`draw_entry`が`overlay_on_draw`を呼ぶ。頂点をスタックの配列に作って`DrawPrimitiveUP`で描く
+//!
+//! ゲームの描画の状態を壊さないために守ること:
+//! - 描く前に`Get*`で読み、描いた後に読んだ値へ戻す。ゲームは前に設定した値を覚えていて同じならSetを飛ばす（頂点の形式は`[AnmManager+0x12886]`、霧は`[Supervisor+0x794]`）。戻し漏れるとゲームの絵が崩れる
+//! - ステージ0のテクスチャと頂点ストリーム0は読まない。GetTextureとGetStreamSourceは参照を1つ足して返すのでReleaseが要る。d3d8.dllを差し替えるENBSeriesのDX8 to DX9 Convertorは、何も設定されていなくても中身がNULLのラッパーを返し、そのReleaseでクラッシュする
+//! - その2つは読まずに戻す。テクスチャはゲームがこの地点の直前（`0x0042DD4B`）で設定するNULLにする。頂点ストリーム0はゲームが覚えている頂点の形式から決める（`overlay::stream0_to_restore`）
+//! - state blockは使わない。テクスチャと頂点バッファへの参照を持ち続けるので、ゲームのReset（`0x0042DB88`。戻り値を見ずに毎フレームやり直す）を失敗させうる。Resetはこの入口の後（Presentのラッパの中）で起きるので先に消す機会もない
+//!
+//! スレッドと失敗:
+//! - D3D8はゲームのスレッドからだけ呼ぶ。デバイスは`D3DCREATE_MULTITHREADED`なしで作られている。`D3DCREATE_PUREDEVICE`もないので`Get*`は使える（behavior flagsは`0x40`か`0x20`。`0x0042DF04` / `0x0042DF41` / `0x0042DF7E`）
+//! - ゲームのスレッドでは確保・ファイル・ロック待ちをしない。パニックは`catch_unwind`で受ける
+//! - `TestCooperativeLevel`がD3D_OKでない間は描かない。描けない理由が見つかったら描くのをやめ、理由とHRESULTを1つだけ残す
 
 #[cfg(not(target_arch = "x86"))]
 compile_error!(
@@ -35,7 +33,7 @@ use higanr_core::overlay::{
 use higanr_core::shot::D3DFMT_A8R8G8B8;
 
 use crate::menu_save_win::TOOL_VERSION;
-use crate::net_ui::{BOARD, draw_board};
+use crate::net_ui::{BOARD, draw_board_in};
 use crate::overlay::{
     Fail, GET_RENDER_STATE, GET_TEXTURE_STAGE_STATE, GET_VERTEX_SHADER, GET_VIEWPORT, GameAddrs,
     GameFontWhy, GfGate, OverlayCounters, OverlayHost, TEXT, TEXT_UNITS, TIMINGS, TimingSnapshot,
@@ -51,8 +49,8 @@ use crate::win::{read_own_into, read_own_memory};
 
 // ---- D3D8の決まり（SDKのd3d8.h / d3d8types.hの値）----
 //
-// vtableの番号（バイト）はIDirect3DDevice8の並び（SDK）。
-// 花映塚の自分の呼び出しで要所を検証した。
+// vtableの番号は先頭からのバイト数。SDKのIDirect3DDevice8の並びから出した。
+// 次の番号は花映塚自身の呼び出しとも一致する（括弧の中は呼んでいるアドレス）。
 // - Reset `0x38`（`0x0042DB88`）
 // - Present `0x3C`
 // - GetBackBuffer `0x40`
@@ -66,8 +64,8 @@ use crate::win::{read_own_into, read_own_memory};
 // - SetVertexShader `0x130`（`0x004396E2`で`0x144`）
 // - SetStreamSource `0x14C`（`0x0043B478`: 0番・stride 0x14）
 // - SetViewport `0xA0`（`0x004013C5`ほか3か所。`this`はSupervisor `0x4B3100`、デバイスは`[this+8]`）
-// Getの側（`0xCC` `0xF8` `0x134` `0xA4`）・TestCooperativeLevel `0x0C`・テクスチャのLockRect `0x40` / UnlockRect `0x44`は、ゲームが呼ばないのでSDKの並びだけが根拠。
-// SetとGetはSDKで隣り合い、GetTextureStageStateはSetの1つ前。
+// 残り（Getの側の`0xCC` `0xF8` `0x134` `0xA4`・TestCooperativeLevel `0x0C`・テクスチャのLockRect `0x40` / UnlockRect `0x44`）はゲームが呼ばないのでSDKの並びだけが根拠。
+// SDKではSetとGetが隣り合う。ここで使うGetはSetの1つ後ろで、GetTextureStageStateだけがSetの1つ前。
 const DEV_TESTCOOPERATIVELEVEL: u32 = 0x0C;
 const DEV_CREATETEXTURE: u32 = 0x50;
 const DEV_SETVIEWPORT: u32 = 0xA0;
@@ -81,19 +79,18 @@ const DEV_DRAWPRIMITIVEUP: u32 = 0x120;
 const DEV_SETVERTEXSHADER: u32 = 0x130;
 const DEV_GETVERTEXSHADER: u32 = 0x134;
 const DEV_SETSTREAMSOURCE: u32 = 0x14C;
-/// IDirect3DTexture8のLockRect / UnlockRect。
-/// IUnknown 3・IDirect3DResource8 8・IDirect3DBaseTexture8 3・GetLevelDesc・GetSurfaceLevelの後の16番目・17番目。
+/// IDirect3DTexture8のLockRectとUnlockRect。先頭を0番として16番と17番。
+/// 前にあるのはIUnknownの3個・IDirect3DResource8の8個・IDirect3DBaseTexture8の3個・GetLevelDesc・GetSurfaceLevel。
 const TEX_LOCKRECT: u32 = 0x40;
 const TEX_UNLOCKRECT: u32 = 0x44;
-/// GetLevelDescは同じ並びの12番目（`th09_addr::TEX_GETLEVELDESC_SLOT` = 0x38。ゲーム自身が呼んでいる）。
+/// GetLevelDesc（0x38）。ゲーム自身も呼んでいる。
 const TEX_GETLEVELDESC: u32 = TEX_GETLEVELDESC_SLOT;
-/// `D3DLOCK_READONLY`（`0x10`）。ゲームのテクスチャを開くのはこのフラグだけ（読むだけ）。
+/// `D3DLOCK_READONLY`（`0x10`）。ゲームのテクスチャは読むだけなので必ずこのフラグで開く。
 const D3DLOCK_READONLY: u32 = 0x10;
-/// IUnknownのRelease（どのCOMオブジェクトも同じ番号）。
-/// 撮影のサーフェスのReleaseと同じ値なので、その定数を使う。
+/// IUnknownのRelease。どのCOMオブジェクトでも同じ番号なのでサーフェスの定数を使う。
 const COM_RELEASE: u32 = D3D8_SURF_RELEASE_SLOT;
 
-/// `D3DPOOL_MANAGED`（Resetを越えて残る。ゲームがResetの前に何も後始末しなくてよい）。
+/// `D3DPOOL_MANAGED`。デバイスのResetの後も残るのでResetの前に解放しなくてよい。
 const D3DPOOL_MANAGED: u32 = 1;
 const D3DPT_TRIANGLELIST: u32 = 4;
 
@@ -138,9 +135,8 @@ const D3DTADDRESS_CLAMP: u32 = 3;
 const D3DTEXF_NONE: u32 = 0;
 const D3DTEXF_POINT: u32 = 1;
 
-/// 描く間だけ設定するレンダーステート（番号, 値）。
-/// 深さ・ステンシル・霧・カリングを切り、α で重ねる。
-/// ゲームの値と同じものはSetしない（戻しもしない）。
+/// 描く間だけ設定するレンダーステート（番号, 値）。深さ・ステンシル・霧・カリングを切り、αで重ねる。
+/// ゲームの値と同じものは設定も復元もしない。
 const RS: [(u32, u32); 12] = [
     (D3DRS_ZENABLE, 0),
     (D3DRS_FILLMODE, D3DFILL_SOLID),
@@ -157,8 +153,8 @@ const RS: [(u32, u32); 12] = [
 ];
 
 /// 描く間だけ設定するテクスチャステージの状態（ステージ, 番号, 値）。
-/// ステージ0はテクスチャの α × 頂点の色で、点サンプリングで拾う（文字の表を1対1で貼るので補間しない）。
-/// ステージ1は切る（ゲームがステージ1を使っていてもこの描画には混ぜない）。
+/// ステージ0: テクスチャと頂点の色を掛ける。文字の表を1対1で貼るので補間しない
+/// ステージ1: 切る。ゲームが使っていても文字に混ざらないようにする
 const TSS: [(u32, u32, u32); 15] = [
     (0, D3DTSS_COLOROP, D3DTOP_MODULATE),
     (0, D3DTSS_COLORARG1, D3DTA_TEXTURE),
@@ -177,12 +173,10 @@ const TSS: [(u32, u32, u32); 15] = [
     (1, D3DTSS_ALPHAOP, D3DTOP_DISABLE),
 ];
 
-/// 文字の表の字体の候補（先に合ったものを使う。`gdi_atlas`）。
-/// ゲーム自身は `CreateFontA(2h, …, SHIFTJIS_CHARSET, ANTIALIASED_QUALITY,
-/// "ＭＳ ゴシック")`（`0x004364C0`、字体名は `0x00490F40`）。
-/// GDIが返す名前は環境で日本語と英語のどちらもあるので両方書く。
-/// 漢字とかなの幅はどれもMS Gothicと同じ。
-/// MS Gothic以外のときは英数字を`ASCII_FACES`で描き直す。
+/// 文字の表に使う日本語の字体の候補。前から試し、GDIが実際に選んだ名前と一致したものを使う（`gdi_atlas_with`）。
+/// GDIが返す名前は環境によって日本語のことも英語のこともあるので両方書く。
+/// 漢字とかなの幅はどれもMS Gothicと同じ。MS Gothic以外のときは英数字を`ASCII_FACES`で描き直す。
+/// 先頭のＭＳ ゴシックはゲームが使う字体。ゲームは`CreateFontA(2h, …, SHIFTJIS_CHARSET, ANTIALIASED_QUALITY, "ＭＳ ゴシック")`で作る（`0x004364C0`、字体名は`0x00490F40`）。
 /// Windows以外の名前はWineが選べる前提で書いた（実際に選ばれるかは未確認）。
 pub const FONT_FACES: [&str; 10] = [
     // Windowsの日本語版・日本語の追加フォントをインストールしたWindows・winetricksでインストールしたWine。
@@ -195,17 +189,17 @@ pub const FONT_FACES: [&str; 10] = [
     "Noto Sans Mono CJK JP",
     "IPAゴシック",
     "IPAGothic",
-    // MS Gothicが無い英語版などのWindows（どの言語の版にも標準で入る。等幅でない）。
+    // MS Gothicがない英語版などのWindows（どの言語のWindowsにも標準で入る。等幅ではない）。
     "Yu Gothic UI",
-    // macのWine（等幅でない）。
+    // macのWine（等幅ではない）。
     "Hiragino Sans",
     "ヒラギノ角ゴシック",
 ];
-/// 日本語の字体の半角が枠に合わないとき（`gdi_atlas_with`）に、英数字（0x20〜0x7E）を代わりに描く等幅の英字の字体（先に使えたものを使う）。
-/// ANSIの字体。大きさは`fit_ascii_face`が合わせる。
+/// 英数字（0x20〜0x7E）を日本語の字体の代わりに描く等幅の英字の字体の候補。前から試す。
+/// いつ使うかは`gdi_atlas_with`、大きさの合わせ方は`fit_ascii_face`。
 /// Windows以外の名前はWineが選べる前提で書いた（実際に選ばれるかは未確認）。
 pub const ASCII_FACES: [&str; 4] = [
-    // Windows（どの言語の版にも標準で入る。7×14に縮めても`0`と`O`・`1`と`l`が読み分けられた。見本で比べた）。
+    // Windows（どの言語のWindowsにも標準で入る）。7×14に縮めても`0`と`O`・`1`と`l`を見分けられる。
     "Consolas",
     // Linux。
     "DejaVu Sans Mono",
@@ -214,26 +208,25 @@ pub const ASCII_FACES: [&str; 4] = [
     // macのWine。
     "Menlo",
 ];
-/// ＭＳ ゴシックの大文字 'H' の墨の行（高さ14の枠の中。上端・下端。実測）。英字の字体はこの高さと下端に合わせる。
+/// ＭＳ ゴシックの大文字 'H' の線がある行（高さ14の枠の中の上端と下端。実測）。英字の字体はこの高さと下端に合わせる。
 const ASCII_CAP_ROWS: (u32, u32) = (1, 11);
-/// 半角の枠の高さ（画素。GDIの`CreateFontW`の正の高さ = 枠の高さ。全角は幅がその2枠ぶん = 高さと同じ）。
+/// 半角の枠の高さ（画素）。半角の幅はこの半分。全角の枠は半角2つぶんの幅で正方形になる。
 pub const FONT_HEIGHT: i32 = 14;
 /// 文字の表を描く倍率（この倍の大きさで描いて縮める。ゲームも2倍で描く）。
 pub const FONT_SCALE: u32 = 2;
 
 // ---- 静的変数（ゲームのスレッドと読み取りのスレッドの受け渡し）----
 
-/// 文字の描画が有効かどうか。
-/// 描画の入口のアセンブリが`cmp dword ptr [OVERLAY_ON], 0`で見て0でなければ`overlay_on_draw`を呼ぶ。
-/// 読み取りのスレッドが文字の表とアドレスを設定した後で1にする。
-/// ゲームのスレッドは描けない理由を見つけたら0にする。
+/// 文字を描くかどうか。0 = 描かない、1 = 描く。
+/// 描画の入口のアセンブリが`cmp dword ptr [OVERLAY_ON], 0`で見て、0でなければ`overlay_on_draw`を呼ぶ。
+/// 読み取りのスレッドが文字の表とアドレスを設定した後で1にする。ゲームのスレッドは描けない理由を見つけたら0にする。
 pub static OVERLAY_ON: AtomicU32 = AtomicU32::new(0);
-/// デバイスへのポインタが入っているアドレス（花映塚では`D3D8_DEVICE_PTR`）とpresent parametersのコピー（`D3D8_PRESENT_PARAMS`）。
-/// 検査では検査の静的変数のアドレス。`prepare`が読み取り可能と検証してから保存する。
+/// デバイスへのポインタが入っているアドレス（`D3D8_DEVICE_PTR`）と、present parametersのコピーのアドレス（`D3D8_PRESENT_PARAMS`。画面の幅と高さを読む）。
+/// `prepare`が読み取り可能と検証してから保存する。検査では検査用の静的変数を指す。
 static DEVICE_PTR_ADDR: AtomicU32 = AtomicU32::new(0);
 static PP_ADDR: AtomicU32 = AtomicU32::new(0);
 
-/// 文字の表（割り付けとテクスチャの画素）。`place_atlas`が確保し、プロセスが終わるまで解放しない。
+/// 文字の表（割り付けとテクスチャの画素）。最初は`place_atlas`が作り、ゲームの文字をコピーした後は更新スレッドが作り直す。どちらもプロセスが終わるまで解放しない。
 struct Atlas {
     spec: AtlasSpec,
     texels: Vec<u32>,
@@ -244,6 +237,7 @@ static ATLAS: AtomicUsize = AtomicUsize::new(0);
 static TEX: AtomicU32 = AtomicU32::new(0);
 static TEX_DEVICE: AtomicU32 = AtomicU32::new(0);
 
+// カウンタの意味は`OverlayCounters`の同じ名前のフィールドにある。
 static DRAWN: AtomicU32 = AtomicU32::new(0);
 static LOST: AtomicU32 = AtomicU32::new(0);
 static NO_DEVICE: AtomicU32 = AtomicU32::new(0);
@@ -251,70 +245,82 @@ static TORN: AtomicU32 = AtomicU32::new(0);
 static DRAW_FAILED: AtomicU32 = AtomicU32::new(0);
 static SET_FAILED: AtomicU32 = AtomicU32::new(0);
 static PANICS: AtomicU32 = AtomicU32::new(0);
+/// 描くのを止めた最初の理由（`Fail`の番号。0 = 止めていない）とそのときのHRESULT。
 static FAIL: AtomicU32 = AtomicU32::new(0);
 static FAIL_HR: AtomicU32 = AtomicU32::new(0);
 /// 止めた理由の詳細（`overlay::stop_detail`）。
-/// 続く変数はそれぞれ`FAIL` / `FAIL_HR` / `FAIL_DETAIL`が揃ったかどうかと、読み取りのスレッドが本ログへ書いたかどうか。
 static FAIL_DETAIL: AtomicU32 = AtomicU32::new(0);
+/// `FAIL`・`FAIL_HR`・`FAIL_DETAIL`を書き終えたかどうか。
 static FAIL_PUBLISHED: AtomicU32 = AtomicU32::new(0);
+/// 読み取りのスレッドが止めた理由を本ログ用に取り出したかどうか。
 static FAIL_REPORTED: AtomicU32 = AtomicU32::new(0);
 static SETUP_TICKS: AtomicU32 = AtomicU32::new(0);
 static UPDATER_STARTED: AtomicU32 = AtomicU32::new(0);
 
 // ---- ゲームの文字（ascii.anmの絵）を1回だけコピーする ----
-// 1. ゲームのスレッド（描画の入口）は、自分のテクスチャを作った後に30フレームに1回`probe_game_font`でascii.anmの読み込みをチェックする。
-//    通ったらゲームのテクスチャを`LockRect(READONLY)`で開き、英数字の絵を作業場`SCRATCH`（読み取りのスレッドが先に確保したバッファ）へARGBでコピーして閉じる（`GF_STATE` = `GF_CAPTURED`）。
-//    ゲームのメモリには1バイトも書かない。
-// 2. 文の更新スレッド（読み取りのスレッド）は、作業場から「ゲームの文字をコピーした文字の表」を作り、`ATLAS`を差し替える（`GF_STATE` = `GF_APPLIED`）。
-//    ヒープを使う仕事は全部ここでする。
-// 3. ゲームのスレッドは、`ATLAS`が変わったのを見て自分のテクスチャを作り直す（`TEX_ATLAS`）。
-//    コピーした後はゲームのテクスチャに触らない。
-/// いまの`TEX`を作った文字の表（`Atlas`のアドレス）。`ATLAS`が違う値になったら作り直す。
+// 英数字をゲームと同じ絵で描くためにゲームのテクスチャからコピーする。ゲームのメモリには書かない。コピーした後はゲームのテクスチャに触らない。
+// 1. ゲームのスレッド（`game_font_step`）: 自分のテクスチャを作った後、30フレームに1回ascii.anmが読み込み済みかを調べる。読み込み済みなら英数字の絵を作業用のバッファ`SCRATCH`へコピーする（`GF_CAPTURED`）
+// 2. 文の更新スレッド（`apply_captured_game_font`）: `SCRATCH`からゲームの文字が入った文字の表を作り、`ATLAS`を差し替える（`GF_APPLIED`）。ヒープを使う処理は全部ここでする
+// 3. ゲームのスレッド（`overlay_inner`）: `ATLAS`が変わったのを見て自分のテクスチャを作り直す
+/// 今の`TEX`を作ったときの文字の表（`Atlas`のアドレス）。`ATLAS`と違えばテクスチャを作り直す。
 static TEX_ATLAS: AtomicUsize = AtomicUsize::new(0);
-/// 状態: 試し中 / コピー済み（更新スレッドが文字の表を作る前）/ 文字の表に反映済み / 拒否（もう試さない）/ 更新スレッドが文字の表を作れなかった。
+// `GF_STATE`の値:
+// - `GF_TRYING`: まだコピーしていない。間隔を空けて試す
+// - `GF_CAPTURED`: コピーした。更新スレッドが文字の表を作るのを待っている
+// - `GF_APPLIED`: 文字の表に反映した
+// - `GF_REFUSED`: コピーできないか、コピーした絵を使わない。もう試さない
+// - `GF_APPLY_FAILED`: コピーしたが更新スレッドが文字の表を作れなかった
 const GF_TRYING: u32 = 0;
 const GF_CAPTURED: u32 = 1;
 const GF_APPLIED: u32 = 2;
 const GF_REFUSED: u32 = 3;
 const GF_APPLY_FAILED: u32 = 4;
 static GF_STATE: AtomicU32 = AtomicU32::new(GF_TRYING);
-/// 最後の理由（`GameFontWhy`の番号）と試した回数（LockRectの失敗を数える）。
+/// 最後にコピーできなかった理由（`GameFontWhy`の番号）。
 static GF_WHY: AtomicU32 = AtomicU32::new(0);
+/// ゲームのテクスチャのLockRectに失敗した回数。何回で試すのをやめるかは`gf_lock_gives_up`が決める。
 static GF_LOCK_FAILS: AtomicU32 = AtomicU32::new(0);
-/// 描画の入口を通った回数（試すのは`GF_EVERY`回に1回で`GF_MAX_ATTEMPTS`回まで —— `gf_gate`）と試した回数。
+/// 描画の入口を通った回数と、コピーを試した回数。`GF_EVERY`回に1回、`GF_MAX_ATTEMPTS`回まで試す（`gf_gate`）。
 static GF_FRAMES: AtomicU32 = AtomicU32::new(0);
 static GF_ATTEMPTS: AtomicU32 = AtomicU32::new(0);
-/// 試しの上限であきらめたとき（`GameFontWhy::GaveUp`）の、その直前の待つ理由（本ログ用）。
+/// 上限まで試してあきらめる直前の理由（本ログ用）。あきらめると`GF_WHY`は`GameFontWhy::GaveUp`になる。
 static GF_LAST_WAIT: AtomicU32 = AtomicU32::new(0);
 
 // ---- 文字の表の差し替えでテクスチャを作り直すのに失敗したときのカウンタ（ゲームのスレッドだけが書く）----
-/// ここまでに作り直しを試した回数（成功したら0に戻す）と最後の失敗からの描画の入口の回数（`swap_should_try`が見る）。
+/// 作り直しを試した回数（成功したら0に戻す）と、最後の失敗の後に描画の入口を通った回数。`swap_should_try`が見る。
 static SWAP_TRIES: AtomicU32 = AtomicU32::new(0);
 static SWAP_SINCE: AtomicU32 = AtomicU32::new(0);
-/// 作り直しの失敗の合計と最後の失敗の理由（`Fail`の番号）とHRESULT（本ログ用。描くのは止めない）。
+/// 作り直しに失敗した合計の回数と、最後の失敗の理由（`Fail`の番号）とHRESULT（本ログ用）。
 static SWAP_FAILS: AtomicU32 = AtomicU32::new(0);
 static SWAP_FAIL_WHY: AtomicU32 = AtomicU32::new(0);
 static SWAP_FAIL_HR: AtomicU32 = AtomicU32::new(0);
-/// コピーした結果の数字（本ログ用）: 実際の形式・テクスチャの幅・高さ・コピーした文字の数・sprite[0x20]（`@`）の絵の幅・高さ・画面の幅・高さ。
+/// コピーしたゲームの文字の情報（本ログ用）。
+/// `[0]` = テクスチャの形式、`[1]` `[2]` = テクスチャの幅と高さ、`[3]` = コピーした文字の数
+/// `[4]` `[5]` = `@`（sprite[0x20]）の絵の幅と高さ、`[6]` `[7]` = `@`を画面に描く幅と高さ
 static GF_INFO: [AtomicU32; 8] = [const { AtomicU32::new(0) }; 8];
 /// コピーにかかったQPCのカウント（LockRectの前からUnlockRectの後まで）。
 static GF_TICKS: AtomicU32 = AtomicU32::new(0);
+/// テクスチャの作り直しにかかったQPCのカウント。
 static SWAP_TICKS: AtomicU32 = AtomicU32::new(0);
-/// 更新スレッドが文字の表を作れなかったときの理由の文（更新スレッドだけが書き、本ログが読む）。
+/// 更新スレッドが文字の表を作れなかった理由（本ログ用。書くのは更新スレッドだけ）。
 static GF_NOTE: std::sync::Mutex<String> = std::sync::Mutex::new(String::new());
-/// コピーした文字の絵の指紋（`ov::game_font_fingerprint`）。更新スレッドが`GF_HASH`を書いてから`GF_HASH_SET`を1にする。
+/// コピーした文字の絵の指紋（`ov::game_font_fingerprint`）と、指紋を書いたかどうか。更新スレッドが`GF_HASH`を書いてから`GF_HASH_SET`を1にする。
 static GF_HASH: AtomicU64 = AtomicU64::new(0);
 static GF_HASH_SET: AtomicU32 = AtomicU32::new(0);
 /// 文字の表に使ったGDIの字体の名前（本ログ用。`build_atlas`が書く）。
 static GF_FACE: std::sync::Mutex<String> = std::sync::Mutex::new(String::new());
-/// 英数字を日本語の字体の代わりに描いた等幅の英字の字体（使わなければ空。本ログ用）。
+/// 英数字を描いた等幅の英字の字体の名前（本ログ用。日本語の字体のまま描いたなら空）。
 static GF_ASCII_FACE: std::sync::Mutex<String> = std::sync::Mutex::new(String::new());
+/// ascii.anmの読み込み口とAnmManagerのポインタが入っているアドレス。検査では偽のメモリを指す。
 static GF_LOADED_PTR: AtomicU32 = AtomicU32::new(ASCII_ANM_LOADED_PTR);
 static GF_MGR_PTR: AtomicU32 = AtomicU32::new(ANM_MANAGER_PTR);
-/// 描いた後に頂点ストリーム0を戻すときに読むAnmManagerのポインタが入っているアドレス（検査は偽のメモリ）。
+/// 頂点ストリーム0を戻すときに読むAnmManagerのポインタが入っているアドレス。検査では偽のメモリを指す。
 static STREAM_MGR_PTR: AtomicU32 = AtomicU32::new(ANM_MANAGER_PTR);
 
-/// 作業場。`GAME_GLYPHS`文字ぶんの領域で、文字1つあたり`SLOT_PX`画素のARGB（幅`GAME_SLOT_W`の行）＋ 大きさの4ワード（絵の幅・高さ・画面の幅・高さ。幅0は「コピーしていない」）を持つ。
+/// コピーしたゲームの文字を更新スレッドへ渡す作業用のバッファ`SCRATCH`の形。`GAME_GLYPHS`文字ぶんの領域が並ぶ。1文字の領域:
+/// - 先頭の`SLOT_PX`ワード: ARGBの画素。1行は`GAME_SLOT_W`画素
+/// - 続く`SLOT_META`ワード: 絵の幅・絵の高さ・画面に描く幅・画面に描く高さ。絵の幅が0なら「コピーしていない」
+///
 /// 読み取りのスレッドが`ensure_scratch`で確保し、解放しない。
 /// 書くのはゲームのスレッドだけ（`GF_STATE`が`GF_TRYING`の間の1回）。
 /// 読むのは更新スレッドだけ（`GF_CAPTURED`をAcquireで見た後）。
@@ -331,21 +337,11 @@ fn ensure_scratch() {
     }
 }
 
-#[derive(Clone, Default)]
-struct UpdaterCfg {
-    preview: bool,
-    /// 右下のfpsの行を出さない（ゲーム内のメニューのためだけに開いたとき）。
-    quiet: bool,
-    /// 回ごとの名前のパスとexeのフォルダ（PNGを本ログの隣へ書く。ゲームのフォルダの中には書かない —— `RealRecord`）。
-    run_path: Option<std::path::PathBuf>,
-    exe_dir: Option<std::path::PathBuf>,
-}
-
 #[cfg(test)]
 pub(crate) static PANIC_NEXT: core::sync::atomic::AtomicBool =
     core::sync::atomic::AtomicBool::new(false);
 
-/// 読み取りのスレッドが文字の表を設定する（`prepare`の前でも後でもよい。1回だけ。2回目は断る）。
+/// 文字の表を設定する（読み取りのスレッド）。設定できるのは1回だけで2回目は断る。
 pub fn place_atlas(spec: AtlasSpec, texels: Vec<u32>) -> Result<(), String> {
     if texels.len() != spec.texel_count() {
         return Err(format!(
@@ -360,14 +356,13 @@ pub fn place_atlas(spec: AtlasSpec, texels: Vec<u32>) -> Result<(), String> {
     }
     let a: &'static Atlas = Box::leak(Box::new(Atlas { spec, texels }));
     ATLAS.store(a as *const Atlas as usize, Ordering::Release);
-    // ゲームの文字をコピーする作業場もゲームのスレッドが必要になる前にここで用意する（ゲームのスレッドでは確保しない）。
+    // ゲームのスレッドでは確保できないので、ゲームの文字をコピーするバッファもここで確保する。
     ensure_scratch();
     Ok(())
 }
 
-/// 読み取りのスレッドがデバイスとpresent parametersのアドレスを設定する。
-/// 読み取り可能でなければ断る（ゲームのスレッドが読めないアドレスを読まないため）。
-/// 描くのはまだ有効にしない（`set_on`）。
+/// デバイスとpresent parametersのアドレスを設定する（読み取りのスレッド）。描くのはまだ始めない（`set_on`で始める）。
+/// 読み取れないアドレスは断る。ゲームのスレッドはここで検証したアドレスをそのまま読む。文字の表が未設定のときも断る。
 pub fn prepare(device_ptr_addr: u32, pp_addr: u32) -> Result<(), String> {
     if OVERLAY_ON.load(Ordering::SeqCst) != 0 {
         return Err("文字の描画は既に有効です".to_string());
@@ -418,8 +413,8 @@ fn stop(f: Fail, hr: u32) {
     stop_with(f, hr, 0);
 }
 
-/// 描くのを止めて最初の理由だけ残す。
-/// ゲームのスレッドから呼ぶのでアトミック変数へ値を書くだけ（ログは書かない。書くのは`take_stop_report`を呼ぶ読み取りのスレッド）。
+/// 描くのを止めて理由を残す。既に理由があれば最初のものを残す。
+/// ゲームのスレッドから呼ぶのでログは書かない。読み取りのスレッドが`take_stop_report`で取り出して書く。
 fn stop_with(f: Fail, hr: u32, detail: u32) {
     OVERLAY_ON.store(0, Ordering::Release);
     if FAIL
@@ -432,9 +427,8 @@ fn stop_with(f: Fail, hr: u32, detail: u32) {
     }
 }
 
-/// 描くのを止めた理由（`Fail`の番号, HRESULT, 詳細）を、止めたあと最初に呼んだ1回だけ返す。
-/// 読み取りのスレッドが本ログへ書く。
-/// 止めていないときと返し済みのときは`None`。
+/// 描くのを止めた理由（`Fail`の番号, HRESULT, 詳細）を1回だけ返す。止めていないときと返した後は`None`。
+/// 読み取りのスレッドが呼んで本ログへ書く。
 pub fn take_stop_report() -> Option<(u32, u32, u32)> {
     if FAIL_PUBLISHED.load(Ordering::Acquire) == 0 || FAIL_REPORTED.swap(1, Ordering::AcqRel) != 0 {
         return None;
@@ -448,8 +442,8 @@ pub fn take_stop_report() -> Option<(u32, u32, u32)> {
 
 // ---- ゲームのスレッドの入口 ----
 
-/// 描画の入口（`draw.rs`）が`OVERLAY_ON`が0でないときに呼ぶ（全部のレジスタとフラグは入口が保つ）。
-/// 中は全部`catch_unwind`で包み、パニックを受けたら描くのを止めて数える。
+/// 文字を描く入口。`OVERLAY_ON`が0でないときに描画の入口（`draw.rs`）が呼ぶ。レジスタとフラグは描画の入口が全部保存する。
+/// パニックしたら描くのを止めて数える。
 pub extern "C" fn overlay_on_draw() {
     if catch_unwind(AssertUnwindSafe(overlay_inner)).is_err() {
         stop(Fail::Panic, 0);
@@ -505,9 +499,8 @@ fn overlay_inner() {
         LOST.fetch_add(1, Ordering::Relaxed);
         return;
     }
-    // SAFETY: `atlas_at`は`place_atlas`が`Box::leak`で作り、解放しない`Atlas`のアドレス。
+    // SAFETY: `atlas_at`は`place_atlas`か`apply_captured_game_font_with`が`Box::leak`で作った`Atlas`のアドレス。解放せず、作った後はだれも書かない。
     // Releaseで書き、上のAcquireで読んだので中身の書き込みは見えている。
-    // 以後だれも書かない。
     let atlas: &'static Atlas = unsafe { &*(atlas_at as *const Atlas) };
     let mut setup = false;
     let mut tex = match TEX.load(Ordering::Relaxed) {
@@ -532,10 +525,10 @@ fn overlay_inner() {
             t
         }
     };
-    // 更新スレッドがゲームの文字をコピーした文字の表に差し替えたらテクスチャを作り直す（1回だけ）。
-    // 作り直せなければ**描くのは止めずに**差し替え前のテクスチャとそれを作った文字の表（`TEX_ATLAS`）で描き続ける（テクスチャと文字の表のペアを崩さない。GDIの文字のまま見えるだけ）。
-    // 失敗は数えて本ログに残し、間を空けて`SWAP_MAX_TRIES`回まで試し直す（`swap_should_try`）。
-    // 最初の1回（`TEX`が無い）だけは描ける絵がまだ無いので、理由を残して描くのを止める。
+    // 更新スレッドがゲームの文字の入った文字の表に差し替えたらテクスチャを作り直す。
+    // 作り直せなくても描くのは止めない。差し替え前のテクスチャを、作ったときの文字の表（`TEX_ATLAS`）と一緒に使い続ける。英数字がGDIの文字のままになるだけ。
+    // 失敗は数えて本ログに残し、間を空けて`SWAP_MAX_TRIES`回まで試す（`swap_should_try`）。
+    // 最初の1回（`TEX`がない）だけは、作れなければ描ける絵がないので描くのを止める。
     let mut draw_atlas = atlas;
     if TEX_ATLAS.load(Ordering::Relaxed) != atlas_at {
         let tries = SWAP_TRIES.load(Ordering::Relaxed);
@@ -572,7 +565,7 @@ fn overlay_inner() {
             }
         }
         if TEX_ATLAS.load(Ordering::Relaxed) != atlas_at {
-            // 差し替えられていない: 今の`TEX`を作ったときの文字の表で頂点を組む。
+            // 差し替えられなかったので、今の`TEX`を作ったときの文字の表で頂点を組む。
             let old_at = TEX_ATLAS.load(Ordering::Relaxed);
             if old_at == 0 {
                 stop(Fail::NoAtlas, 0);
@@ -582,21 +575,19 @@ fn overlay_inner() {
             draw_atlas = unsafe { &*(old_at as *const Atlas) };
         }
     }
-    // ゲームの文字のコピー: 自分のテクスチャができた後まだコピーできていない間だけ、30フレームに1回試す（`game_font_step`）。
+    // ゲームの文字をまだコピーしていなければ試す。自分のテクスチャができた後にするのは、ゲームのテクスチャのvtableを自分のものと比べるため。
     if GF_STATE.load(Ordering::Relaxed) == GF_TRYING && game_font_step(tex) {
         setup = true;
     }
     let mut units = [0u16; TEXT_UNITS];
-    // 書きかけに当たったら数回だけ読み直す（書き手は250 msに1回で数百nsしか書かない）。
-    // 読み直しても書きかけならそのフレームは右下の行を描かない。
-    // ゲーム内のメニューの盤は別の描画なので描く。
+    // 更新スレッドが書いている途中なら数回だけ読み直す。書くのは250 msに1回で、数百nsで終わる。
+    // それでも読めなければこのフレームは右下の行だけを描かない。ゲーム内のメニューは別に描く。
     let len = (0..4).find_map(|_| TEXT.read(&mut units));
     if len.is_none() {
         TORN.fetch_add(1, Ordering::Relaxed);
     }
     let len = len.unwrap_or(0);
-    // バッファのUTF-16を頂点の組み立てが取る`&str`（UTF-8）にする。
-    // スタックの配列に書くだけで確保しない。
+    // 頂点の組み立ては`&str`を取るのでUTF-16をUTF-8にする。スタックの配列に書くので確保しない。
     let mut utf8 = [0u8; ov::MAX_TEXT_UTF8];
     let n8 = ov::utf16_to_utf8(units.get(..len).unwrap_or(&[]), &mut utf8);
     let text = core::str::from_utf8(utf8.get(..n8).unwrap_or(&[])).unwrap_or("");
@@ -620,7 +611,7 @@ fn overlay_inner() {
         screen_h,
         &mut mark_verts,
     );
-    // ゲーム内のメニューの盤。見せるものが無ければアトミック変数を1つ読むだけ。
+    // ゲーム内のメニューの盤。見せるものがなければアトミック変数を1つ読むだけ。
     let board_on = BOARD.show() != 0;
     if n == 0 && mark_n == 0 && !board_on {
         return;
@@ -633,7 +624,14 @@ fn overlay_inner() {
         if mark_n > 0 {
             emit(&mark_verts[..mark_n]);
         }
-        draw_board(&BOARD, &draw_atlas.spec, screen_w, screen_h, emit);
+        draw_board_in(
+            &mut verts,
+            &BOARD,
+            &draw_atlas.spec,
+            screen_w,
+            screen_h,
+            emit,
+        );
     }) {
         stop_with(f, hr, detail);
         return;
@@ -647,6 +645,7 @@ fn overlay_inner() {
     DRAWN.fetch_add(1, Ordering::Relaxed);
 }
 
+/// 描く前に読んだゲームの描画の状態。`rs`と`tss`の並びは`RS`と`TSS`と同じ。`vs` = 頂点シェーダー（FVF）、`vp` = ビューポート
 struct Saved {
     rs: [u32; RS.len()],
     tss: [u32; TSS.len()],
@@ -654,15 +653,14 @@ struct Saved {
     vp: [u32; 6],
 }
 
-/// 頂点を組んで描く側（overlay_inner）の入口。
-/// 状態を設定した後に1回だけ呼ばれる。
-/// 渡された「頂点を出す関数」を何度でも呼んでよい（盤の行ごとのまとまり）。
+/// 描く処理。`draw_with_saved_state`が状態を設定した後に1回だけ呼ぶ。
+/// 引数は頂点を描く関数で、何度呼んでもよい（1回につき`DrawPrimitiveUP`を1回呼ぶ）。
 type DrawFn<'a> = &'a mut dyn FnMut(&mut dyn FnMut(&[Vertex]));
 
-/// 状態を読み、自分の状態を設定し、描き、読んだ値へ戻す。
-/// Get* が1つでも失敗したら何も設定せずに`Err`を返す。
-/// Set* とDrawPrimitiveUPの失敗は数えるだけで、戻しは全部やる。
-/// 呼ぶのは描画の地点（`0x0042DD51`）の入口だけ（テクスチャの戻しがその地点の前提に頼る）。
+/// ゲームの描画の状態を読み、自分の状態を設定して描き、読んだ値へ戻す。
+/// `Get*`が1つでも失敗したら戻す値がないので、何も設定せずに`Err`を返す。
+/// `Set*`と`DrawPrimitiveUP`の失敗は数えるだけ。失敗しても全部戻す。
+/// 描画の地点（`0x0042DD51`）の入口からだけ呼ぶ。ゲームがこの地点の直前でステージ0のテクスチャをNULLにしている前提で、NULLへ戻すため。
 fn draw_with_saved_state(
     d: Dev,
     tex: u32,
@@ -728,10 +726,8 @@ fn draw_with_saved_state(
         }
     };
     draw(&mut emit);
-    // 戻す（設定したのと逆の順）。
-    // ステージ0のテクスチャは、ゲームがこの地点の直前（`0x0042DD4B`）で設定したNULLへ戻す。
-    // DrawPrimitiveUPは頂点ストリーム0をNULLにする。
-    // そのためゲームがSetStreamSourceを飛ばす場面（頂点の形の覚えが2）だけ、ゲームの頂点バッファを設定し直す（`stream0_to_restore`）。
+    // 設定したのと逆の順で戻す。ステージ0のテクスチャは、ゲームがこの地点の直前（`0x0042DD4B`）で設定したNULLにする。
+    // `DrawPrimitiveUP`は頂点ストリーム0をNULLにする。ゲームは覚えている頂点の形式が2だとSetStreamSourceを飛ばすので、そのときだけゲームの頂点バッファを設定し直す（`stream0_to_restore`）。
     let mut read = |a: u32, b: &mut [u8]| read_own_into(a, b);
     let vb = stream0_to_restore(&mut read, STREAM_MGR_PTR.load(Ordering::Relaxed));
     // SAFETY: 同上。戻す値は`save`が読んだ値そのもの。
@@ -766,12 +762,12 @@ fn draw_with_saved_state(
     Ok(())
 }
 
-/// 状態を読む。参照を返すGet*（GetTexture / GetStreamSource）は呼ばない（先頭の注を参照）。
+/// 描画の状態を`s`へ読む。参照を返すGetTextureとGetStreamSourceは呼ばない（理由はファイルの先頭）。
+/// 失敗したら（HRESULT, どの`Get*`か）を返す。
 ///
 /// # Safety
 /// `d`は生きているデバイスで、ゲームのスレッドから呼ぶこと。
 unsafe fn save(d: Dev, s: &mut Saved) -> Result<(), (i32, u32)> {
-    // 失敗したら（HRESULT, どのGet* か）。
     let ok = |hr: i32, detail: u32| if hr < 0 { Err((hr, detail)) } else { Ok(()) };
     // SAFETY: 呼び出し側の約束。書く先はどれも`s`のフィールド（書き込み可能なu32）。
     unsafe {
@@ -796,7 +792,7 @@ unsafe fn save(d: Dev, s: &mut Saved) -> Result<(), (i32, u32)> {
     Ok(())
 }
 
-/// 自分のテクスチャを作り、文字の表の画素をコピーする（最初の1回だけ）。
+/// 自分のテクスチャを作り、文字の表の画素をコピーする。戻り値は参照を1つ持つテクスチャのアドレス。
 fn create_texture(d: Dev, atlas: &Atlas) -> Result<u32, (Fail, u32)> {
     let (w, h) = (atlas.spec.tex_w, atlas.spec.tex_h);
     let mut tex = 0u32;
@@ -841,20 +837,24 @@ fn create_texture(d: Dev, atlas: &Atlas) -> Result<u32, (Fail, u32)> {
     Ok(tex)
 }
 
+/// コピーできなかった理由だけを残す。次の間隔でまた試す。
 fn gf_why(w: GameFontWhy) {
     GF_WHY.store(w as u32, Ordering::Relaxed);
 }
 
+/// コピーしない理由を残し、もう試さない。
 fn gf_refuse(w: GameFontWhy) {
     gf_why(w);
     GF_STATE.store(GF_REFUSED, Ordering::Release);
 }
 
-/// ゲームの文字をコピーする試し（ゲームのスレッド。描画の入口の中）。
-/// 30フレームに1回だけ`probe_game_font`でascii.anmが読み込み済みかどうかをチェックする。
-/// 通ったらゲームのテクスチャをREADONLYで開き、英数字の絵を作業場へARGBでコピーする。
-/// **確保しない・待たない・ゲームのメモリへ書かない**。
-/// コピーする仕事（LockRectを含む）をしたらtrueを返す（その回は描画の上乗せの記録から外す）。
+/// ゲームの英数字の絵を`SCRATCH`へコピーする。描画の入口から毎フレーム呼ばれ、試すのは30フレームに1回だけ。
+/// 1. ascii.anmが読み込み済みかを調べる（`probe_game_font`）
+/// 2. テクスチャの形式と大きさを調べる
+/// 3. テクスチャをREADONLYで開き、1文字ずつARGBにしてコピーする
+///
+/// ゲームのスレッドで走るので確保しない・待たない。ゲームのメモリへ書かない。
+/// 戻り値: ゲームのテクスチャの関数を呼んだかどうか。trueの回は時間がかかるので描画の時間の記録から外す。
 fn game_font_step(own_tex: u32) -> bool {
     match gf_gate(
         GF_FRAMES.fetch_add(1, Ordering::Relaxed),
@@ -862,7 +862,7 @@ fn game_font_step(own_tex: u32) -> bool {
     ) {
         GfGate::Skip => return false,
         GfGate::GiveUp => {
-            // 待つ理由が直らないまま試しの回数の上限を越えた: 最後の理由を残してもう試さない（GDIの文字のまま描く）。
+            // 上限まで試してもコピーできなかった。最後の理由を残し、GDIの文字のまま描く。
             GF_LAST_WAIT.store(GF_WHY.load(Ordering::Relaxed), Ordering::Relaxed);
             gf_refuse(GameFontWhy::GaveUp);
             return false;
@@ -889,7 +889,7 @@ fn game_font_step(own_tex: u32) -> bool {
             return false;
         }
     };
-    // ゲームのテクスチャの先頭（vtableへのアドレス）が自分のテクスチャと同じであること（ポインタが本当にテクスチャかをCOMの関数を呼ぶ前にチェックする）。
+    // COMの関数を呼ぶ前に、ポインタが本当にテクスチャかを調べる。先頭の4バイト（vtableのアドレス）が自分のテクスチャと同じならよい。
     let (mut theirs, mut ours) = ([0u8; 4], [0u8; 4]);
     if !(read_own_into(probed.texture, &mut theirs)
         && read_own_into(own_tex, &mut ours)
@@ -944,13 +944,13 @@ fn game_font_step(own_tex: u32) -> bool {
             gf_why(GameFontWhy::LockFailed);
         }
         if hr >= 0 {
-            // SAFETY: 上のLockRectが通ったので、対にして1回だけ閉じる。
+            // SAFETY: 上のLockRectが通ったので対にして1回だけ閉じる。
             unsafe { t.tex_unlock_rect(0) };
         }
         return true;
     }
     let (pitch, bits) = (locked[0] as usize, locked[1] as usize);
-    // 最後の行は幅ぶんだけ（次の行の分はD3Dの面の外かもしれない）。
+    // 最後の行は幅の分だけ数える。その後ろはテクスチャの領域の外かもしれない。
     let row = w as usize * bpp;
     let len = (h as usize)
         .saturating_sub(1)
@@ -984,7 +984,7 @@ fn game_font_step(own_tex: u32) -> bool {
             count += 1;
         }
     }
-    // SAFETY: 上のLockRectが通ったので、対にして1回だけ閉じる（`data`はここまで）。
+    // SAFETY: 上のLockRectが通ったので対にして1回だけ閉じる（`data`はここまで）。
     unsafe { t.tex_unlock_rect(0) };
     if !ok {
         gf_refuse(GameFontWhy::ExtractFailed);
@@ -1011,6 +1011,7 @@ fn game_font_step(own_tex: u32) -> bool {
 
 // ---- D3D8の呼び出し（COMのvtable）----
 
+/// COMオブジェクト（デバイスかテクスチャ）のアドレス。
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct Dev(pub(crate) u32);
 
@@ -1024,9 +1025,9 @@ impl Dev {
         unsafe { read_u32(read_u32(self.0).wrapping_add(slot)) as usize }
     }
 
-    // 以下はどれも`# Safety`: `self`は生きているデバイス（テクスチャの関数はテクスチャ）で、ゲームのスレッドから呼ぶこと。
+    // 下の関数に共通の`# Safety`: `self`は生きているデバイス（テクスチャの関数では生きているテクスチャ）で、ゲームのスレッドから呼ぶこと。
     // ポインタの引数は書き込み可能 / 読み取り可能な所を指すこと。
-    // 関数の形はD3D8のstdcall（`extern "system"`、第1引数がthis。32ビットなのでアドレスはu32）。
+    // 関数の型はD3D8のstdcall（`extern "system"`）。第1引数はthis。32ビットなのでアドレスはu32。
 
     unsafe fn test_cooperative_level(self) -> i32 {
         type F = unsafe extern "system" fn(u32) -> i32;
@@ -1103,7 +1104,7 @@ impl Dev {
         unsafe { core::mem::transmute::<usize, F>(self.f(DEV_SETVERTEXSHADER))(self.0, handle) }
     }
 
-    /// `vp`はD3DVIEWPORT8（X・Y・幅・高さ・MinZ・MaxZの6語）。
+    /// `vp`はD3DVIEWPORT8（X・Y・幅・高さ・MinZ・MaxZの6ワード）。
     unsafe fn get_viewport(self, vp: &mut [u32; 6]) -> i32 {
         type F = unsafe extern "system" fn(u32, *mut u32) -> i32;
         // SAFETY: 上の注。
@@ -1197,12 +1198,105 @@ impl Dev {
 
 // ---- 読み取りのスレッド: GDIで文字の表を描く ----
 
+/// メモリに描くためのDCと、DCに選ぶ字体とビットマップ。
+/// `old_font`と`old_dib`はDCに元から選ばれていたもの。選んでいる間は消せないので`Drop`が元に戻してから消す。
 struct Gdi {
     dc: windows_sys::Win32::Graphics::Gdi::HDC,
     font: windows_sys::Win32::Graphics::Gdi::HFONT,
     old_font: windows_sys::Win32::Graphics::Gdi::HGDIOBJ,
     dib: windows_sys::Win32::Graphics::Gdi::HBITMAP,
     old_dib: windows_sys::Win32::Graphics::Gdi::HGDIOBJ,
+}
+
+impl Gdi {
+    /// メモリのDCだけを作る。字体とビットマップはまだない。
+    fn new() -> Option<Gdi> {
+        use windows_sys::Win32::Graphics::Gdi::CreateCompatibleDC;
+        // SAFETY: NULLは「画面と同じ形のメモリのDC」を作る決まり。
+        let dc = unsafe { CreateCompatibleDC(core::ptr::null_mut()) };
+        (!dc.is_null()).then(|| Gdi {
+            dc,
+            font: core::ptr::null_mut(),
+            old_font: core::ptr::null_mut(),
+            dib: core::ptr::null_mut(),
+            old_dib: core::ptr::null_mut(),
+        })
+    }
+
+    /// 32ビットのビットマップ`w × h`を黒で作って`dib`に入れる。行は上から順に並ぶ。DCに選ぶのは呼び出し側。1回だけ呼ぶ。
+    /// 戻り値: 画素の先頭（`w × h × 4`バイト。`Drop`まで有効）
+    fn create_dib(&mut self, w: u32, h: u32) -> Option<*mut u8> {
+        use windows_sys::Win32::Graphics::Gdi::{
+            BI_RGB, BITMAPINFO, BITMAPINFOHEADER, CreateDIBSection, DIB_RGB_COLORS,
+        };
+        let bmi = BITMAPINFO {
+            bmiHeader: BITMAPINFOHEADER {
+                biSize: core::mem::size_of::<BITMAPINFOHEADER>() as u32,
+                biWidth: w as i32,
+                // 負の高さ = 上の行から並ぶ面。
+                biHeight: -(h as i32),
+                biPlanes: 1,
+                biBitCount: 32,
+                biCompression: BI_RGB,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let mut bits: *mut c_void = core::ptr::null_mut();
+        // SAFETY: `bmi`は読み取り可能な構造体、`bits`は書き込み可能なアドレス。セクションはNULL（GDIがメモリを確保する）。
+        self.dib = unsafe {
+            CreateDIBSection(
+                self.dc,
+                &bmi,
+                DIB_RGB_COLORS,
+                &mut bits,
+                core::ptr::null_mut(),
+                0,
+            )
+        };
+        if self.dib.is_null() || bits.is_null() {
+            return None;
+        }
+        // SAFETY: `bits`はCreateDIBSectionが返した`w × h × 4`バイトの面（32ビット・パディングなし）。
+        unsafe { core::ptr::write_bytes(bits as *mut u8, 0, w as usize * h as usize * 4) };
+        Some(bits as *mut u8)
+    }
+}
+
+/// 字体を作る。作れなければnull。
+/// `em`: 文字の高さ / `width`: 平均の文字幅（0なら字体の既定）
+/// GDIには高さを負の値で渡す（文字の高さの指定になる）。正の値は行の高さの指定で、上下の余白が大きいYu Gothic UIとMeiryo UIは文字が小さくなる。
+/// ＭＳ ゴシックは余白がないのでどちらでも同じ文字になる。
+fn create_font(
+    face: &str,
+    em: i32,
+    width: i32,
+    charset: u32,
+    pitch_family: u32,
+) -> windows_sys::Win32::Graphics::Gdi::HFONT {
+    use windows_sys::Win32::Graphics::Gdi::{
+        ANTIALIASED_QUALITY, CLIP_DEFAULT_PRECIS, CreateFontW, FW_NORMAL, OUT_DEFAULT_PRECIS,
+    };
+    let face_w: Vec<u16> = face.encode_utf16().chain(Some(0)).collect();
+    // SAFETY: `face_w`は0で終わるUTF-16。ほかは値だけの引数。
+    unsafe {
+        CreateFontW(
+            -em,
+            width,
+            0,
+            0,
+            FW_NORMAL as i32,
+            0,
+            0,
+            0,
+            charset,
+            OUT_DEFAULT_PRECIS as u32,
+            CLIP_DEFAULT_PRECIS as u32,
+            ANTIALIASED_QUALITY as u32,
+            pitch_family,
+            face_w.as_ptr(),
+        )
+    }
 }
 
 impl Drop for Gdi {
@@ -1237,8 +1331,8 @@ const FACE_ALIASES: [&[&str]; 4] = [
     &["Hiragino Sans", "ヒラギノ角ゴシック"],
 ];
 
-/// 頼んだ字体`wanted`とGDIが実際に選んだ字体`actual`が同じかどうか（大文字小文字は問わない。`FACE_ALIASES`の同じグループの名前も同じ）。
-/// 頼んだ字体が無いとGDIは黙って別の字体を選ぶので、`GetTextFaceW`の名前でチェックする。
+/// GDIが実際に選んだ字体`actual`が、頼んだ字体`wanted`と同じかどうか。大文字と小文字は区別しない。`FACE_ALIASES`の同じグループの名前も同じとみなす。
+/// 頼んだ字体がないとGDIは何も知らせずに別の字体を選ぶので名前で調べる。
 fn same_face(wanted: &str, actual: &str) -> bool {
     let eq = |a: &str, b: &str| a.to_lowercase() == b.to_lowercase();
     eq(wanted, actual)
@@ -1257,20 +1351,21 @@ fn selected_face(dc: windows_sys::Win32::Graphics::Gdi::HDC) -> String {
     String::from_utf16_lossy(&buf[..n])
 }
 
+/// GDIで描いた文字の表と、使った字体の情報。
 pub struct GdiAtlas {
     pub spec: AtlasSpec,
     pub texels: Vec<u32>,
     pub face: String,
-    /// 頼んだ字体のどれかと同じかどうか（falseなら無かったのでGDIが代わりの字体を選んだ）。
+    /// 頼んだ字体のどれかを使えたかどうか。falseならGDIが代わりに選んだ字体で描いた。
     pub matched: bool,
     /// 枠・倍率・テクスチャの大きさの説明（字体は含まない）。
     pub desc: String,
-    /// 英数字を日本語の字体の代わりに描いた等幅の英字の字体（実際に選ばれた名前。使わなければ空）。
+    /// 英数字を描いた等幅の英字の字体（実際に選ばれた名前。日本語の字体のまま描いたなら空）。
     pub ascii_face: String,
 }
 
 impl GdiAtlas {
-    /// 本ログに出す1文: 実際に選ばれた字体（頼んだ字体か無くて代わりに選ばれたか）と`desc`。
+    /// 本ログに出す1文。使った字体と`desc`。
     pub fn describe(&self) -> String {
         let face = if self.face.is_empty() {
             "（名前を読めず）"
@@ -1291,27 +1386,19 @@ impl GdiAtlas {
     }
 }
 
-/// 字体を`faces`の順に試す（`CreateFontW`・`SHIFTJIS_CHARSET`。`GetTextFaceW`で実際に選ばれた名前が頼んだ名前と同じものを採る）。
-/// 文字の表（`ov::ui_glyphs`）をGDIでメモリの面に描き、割り付けとテクスチャの画素を返す（読み取りのスレッド）。
-/// 半角1枠は `ceil(height / 2)` × `height`画素、全角はその2枠ぶん。
-/// `scale`が2以上ならその倍の大きさで描いて縮める（ゲームは文字を2倍で描いて縮めている —— `CreateFontA(2h, …)`、`0x004364C0`。縮めるのは`ov::downscale_coverage`）。
-/// 文字は1つずつ自分の枠に切り取って（`ETO_CLIPPED`）描くので、枠より広い文字を持つ字体でも隣の枠を汚さない。
-/// 頼んだ字体がどれも無いときは、GDIが選んだ代わりの字体で作る（`matched` = false）。
-/// 字体の順は呼び出し側が決める（thpracの日本語の字体の順を参考にした）。
-#[cfg(test)] // 本物は`gdi_atlas_with`を呼ぶ。ゴシックの字体の検査は予約なしの表で見る
+/// `gdi_atlas_with`の検査用の形。ゲームの文字の枠を空けず、英数字も描き直さない。
+#[cfg(test)]
 pub fn gdi_atlas(faces: &[&str], height: i32, scale: u32) -> Result<GdiAtlas, String> {
     gdi_atlas_with(faces, height, scale, false, &[])
 }
 
-/// 実物の実装が使う文字の表。
-/// 既定の字体・高さ・倍率（ＭＳ ゴシック、高さ14を2倍で描いて縮める）で、ゲームの文字の枠のブロックを予約したもの。
-/// 既定の値を1か所から取得するための入口（検査が既定を縛る）。
-#[cfg(test)] // 本物はiniの指定を見て`default_atlas_for`を呼ぶ
+/// 本番の既定と同じ文字の表。検査用。
+#[cfg(test)]
 pub fn default_atlas() -> Result<GdiAtlas, String> {
     default_atlas_for(false)
 }
 
-/// 引数付きの`default_atlas`。`skip_ms_gothic`なら日本語の字体の候補からＭＳ ゴシックを外す（ＭＳ ゴシックが無い環境の処理を実機で通すため）。
+/// 本番で使う文字の表。`skip_ms_gothic`ならＭＳ ゴシックを候補から外す（ＭＳ ゴシックがない環境の表示を試すため）。
 fn default_atlas_for(skip_ms_gothic: bool) -> Result<GdiAtlas, String> {
     let faces = font_faces(skip_ms_gothic);
     gdi_atlas_with(&faces, FONT_HEIGHT, FONT_SCALE, true, &ASCII_FACES)
@@ -1337,12 +1424,15 @@ fn skip_ms_gothic_from_ini(ini_text: Option<&str>) -> bool {
         .unwrap_or(false)
 }
 
-/// `gdi_atlas`に、ゲームの文字の枠のブロックを予約するかどうかを選べるようにしたもの。
-/// `reserve_game` = true なら`AtlasSpec::fit_game`を使う。
-/// 予約したブロックの中は透明のまま。GDIは文字の枠にしか描かない。
-/// 絵をコピーする前の文字とコピーできない文字は、文字の枠にGDIの文字で描く。
-/// 選ばれた日本語の字体がＭＳ ゴシックでなく高さが`FONT_HEIGHT`なら、英数字は`ascii_faces`の先に使えた等幅の字体で描き直す（`replace_ascii`。どれも使えなければ日本語の字体のまま）。
-/// ＭＳ ゴシックのときは何も変えない。
+/// 文字の表（`ov::ui_glyphs`の文字を並べた1枚の絵）をGDIで描き、割り付けと画素を返す（読み取りのスレッド）。
+/// - `faces`: 日本語の字体の候補。前から試す。どれもなければGDIが代わりに選んだ字体で描く（`matched` = false）
+/// - `height`: 半角の枠の高さ（画素）。幅はその半分（切り上げ）で、全角の枠は半角2つぶん
+/// - `scale`: 2以上ならこの倍の大きさで描いて縮める。ゲームも2倍で描いて縮めている
+/// - `reserve_game`: ゲームの文字をコピーする枠を空けておくかどうか。空けた枠は透明のまま。コピーする前の文字とコピーできない文字はGDIの文字で描く
+/// - `ascii_faces`: 英数字を描き直す等幅の字体の候補（`replace_ascii`）。どれも使えなければ日本語の字体のまま
+///
+/// 英数字を描き直すのは、選ばれた日本語の字体がＭＳ ゴシックでなく、高さが`FONT_HEIGHT`のときだけ。
+/// 文字は1つずつ枠で切り取って描く（`ETO_CLIPPED`）。枠より広い文字が隣の枠に入らないようにするため。
 pub fn gdi_atlas_with(
     faces: &[&str],
     height: i32,
@@ -1352,10 +1442,8 @@ pub fn gdi_atlas_with(
 ) -> Result<GdiAtlas, String> {
     use windows_sys::Win32::Foundation::RECT;
     use windows_sys::Win32::Graphics::Gdi::{
-        ANTIALIASED_QUALITY, BI_RGB, BITMAPINFO, BITMAPINFOHEADER, CLIP_DEFAULT_PRECIS,
-        CreateCompatibleDC, CreateDIBSection, CreateFontW, DEFAULT_PITCH, DIB_RGB_COLORS,
-        DeleteObject, ETO_CLIPPED, ExtTextOutW, FF_DONTCARE, FW_NORMAL, GdiFlush, GetTextMetricsW,
-        OUT_DEFAULT_PRECIS, SHIFTJIS_CHARSET, SelectObject, SetBkMode, SetTextColor, TEXTMETRICW,
+        DEFAULT_PITCH, DeleteObject, ETO_CLIPPED, ExtTextOutW, FF_DONTCARE, GdiFlush,
+        GetTextMetricsW, SHIFTJIS_CHARSET, SelectObject, SetBkMode, SetTextColor, TEXTMETRICW,
         TRANSPARENT,
     };
     if height <= 0 || !(1..=4).contains(&scale) || faces.is_empty() {
@@ -1373,44 +1461,19 @@ pub fn gdi_atlas_with(
         AtlasSpec::fit(cell_w, cell_h, &glyphs)?
     };
     let (w, h) = (spec.tex_w * scale, spec.tex_h * scale);
-    let mut g = Gdi {
-        dc: core::ptr::null_mut(),
-        font: core::ptr::null_mut(),
-        old_font: core::ptr::null_mut(),
-        dib: core::ptr::null_mut(),
-        old_dib: core::ptr::null_mut(),
-    };
-    // SAFETY: NULLは「画面と同じ形のメモリのDC」を作る決まり。
-    g.dc = unsafe { CreateCompatibleDC(core::ptr::null_mut()) };
-    if g.dc.is_null() {
+    let Some(mut g) = Gdi::new() else {
         return Err("CreateCompatibleDC が失敗しました".to_string());
-    }
+    };
     let (mut face, mut matched) = (String::new(), false);
     for want in faces {
-        let want_w: Vec<u16> = want.encode_utf16().chain(Some(0)).collect();
-        // SAFETY: `want_w`は0で終わるUTF-16。ほかは値だけの引数。
-        // ゲームの`CreateFontA`と同じくSHIFTJIS_CHARSET・ANTIALIASED_QUALITY。
-        // 高さは負（= 文字の高さemで指定）。
-        // 正（行の高さ）で指定すると、上下の余白が大きいYu Gothic UI・Meiryo UIはemが10画素ほどに縮む。
-        // ＭＳ ゴシックは余白が0なので、どちらの指定でも同じ文字になる（実測: 高さ14と -14でtmHeight 14）。
-        let font = unsafe {
-            CreateFontW(
-                -(height * scale as i32),
-                0,
-                0,
-                0,
-                FW_NORMAL as i32,
-                0,
-                0,
-                0,
-                SHIFTJIS_CHARSET as u32,
-                OUT_DEFAULT_PRECIS as u32,
-                CLIP_DEFAULT_PRECIS as u32,
-                ANTIALIASED_QUALITY as u32,
-                (DEFAULT_PITCH | FF_DONTCARE) as u32,
-                want_w.as_ptr(),
-            )
-        };
+        // ゲームの`CreateFontA`と同じくSHIFTJIS_CHARSET。
+        let font = create_font(
+            want,
+            height * scale as i32,
+            0,
+            SHIFTJIS_CHARSET as u32,
+            (DEFAULT_PITCH | FF_DONTCARE) as u32,
+        );
         if font.is_null() {
             continue;
         }
@@ -1434,10 +1497,8 @@ pub fn gdi_atlas_with(
     if g.font.is_null() {
         return Err("CreateFontW が全候補で失敗しました".to_string());
     }
-    // 基準線をＭＳ ゴシックに揃える。ＭＳ ゴシックは文字の高さ（em）の6/7のところが基準線（高さ14でascent 12）。
-    // 全角の文字の墨は基準線の上に約0.88 em乗る。
-    // そのため字体のascentがそれより大きい字体（Yu Gothic UI・Meiryo UIはem 14でascent 15）は、その差だけ上へ描き出して墨を枠の中に収める。
-    // 実測では差3画素で墨のyが3..15 → 0..12になり、ＭＳ ゴシックと同じ位置に揃う。
+    // 基準線（文字が乗る線）をＭＳ ゴシックに揃える。ＭＳ ゴシックの基準線は上端から文字の高さの6/7の所（高さ14で12）。
+    // Yu Gothic UIとMeiryo UIの基準線はそれより下（高さ14で15）なので、そのまま描くと文字の下が枠で切れる。差の分だけ上へずらして描く。
     let em_px = (cell_h * scale) as i32;
     // SAFETY: `TEXTMETRICW`は数だけの構造体で、0で埋めた値は正しい値の1つ。
     let mut tm: TEXTMETRICW = unsafe { core::mem::zeroed() };
@@ -1447,46 +1508,18 @@ pub fn gdi_atlas_with(
     } else {
         0
     };
-    let bmi = BITMAPINFO {
-        bmiHeader: BITMAPINFOHEADER {
-            biSize: core::mem::size_of::<BITMAPINFOHEADER>() as u32,
-            biWidth: w as i32,
-            // 負の高さ = 上の行から並ぶ面。
-            biHeight: -(h as i32),
-            biPlanes: 1,
-            biBitCount: 32,
-            biCompression: BI_RGB,
-            ..Default::default()
-        },
-        ..Default::default()
-    };
-    let mut bits: *mut c_void = core::ptr::null_mut();
-    // SAFETY: `bmi`は読み取り可能な構造体、`bits`は書き込み可能なアドレス。区画はNULL（GDIが確保する）。
-    g.dib = unsafe {
-        CreateDIBSection(
-            g.dc,
-            &bmi,
-            DIB_RGB_COLORS,
-            &mut bits,
-            core::ptr::null_mut(),
-            0,
-        )
-    };
-    if g.dib.is_null() || bits.is_null() {
+    let Some(bits) = g.create_dib(w, h) else {
         return Err(format!("CreateDIBSection（{w}×{h}）が失敗しました"));
-    }
-    let len = w as usize * h as usize * 4;
-    // SAFETY: `bits`はCreateDIBSectionが返した`w × h × 4`バイトの面（32ビット・パディングなし）。黒で埋める。
-    unsafe { core::ptr::write_bytes(bits as *mut u8, 0, len) };
+    };
     // SAFETY: `g.dc`と`g.dib`は上で作ったオブジェクト。戻すオブジェクトは`Gdi`のDropが戻す。
     // 以下のGDIの呼び出しは値か、スタックのUTF-16の1〜2ワードと切り取りの矩形を渡すだけ。
-    // 小さい字体のステップは、0で終わるUTF-16の字体名（`face_w`）で作った字体を選び、描いたあと元の字体を選び直してから消す（`g.font`はDropが消す。`TEXTMETRICW`は0で埋めた値が正しい値の1つ）。
+    // 小さい字体のステップは、作った字体を選び、描いたあと元の字体を選び直してから消す（`g.font`はDropが消す。`TEXTMETRICW`は0で埋めた値が正しい値の1つ）。
     unsafe {
         g.old_dib = SelectObject(g.dc, g.dib);
         SetTextColor(g.dc, 0x00FF_FFFF);
         SetBkMode(g.dc, TRANSPARENT as i32);
         for (slot, &c) in spec.glyphs.iter().enumerate() {
-            // 小さい文字の鍵（`ov::small_key`）の枠は次のステップ（下）で小さい字体で描く。
+            // 小さい文字（`ov::small_key`）の枠は下で小さい字体を作って描く。
             if c == ' ' || ov::small_ascii(c).is_some() {
                 continue;
             }
@@ -1512,26 +1545,16 @@ pub fn gdi_atlas_with(
                 core::ptr::null(),
             );
         }
-        // 小さい文字（観戦者の左下の行。`ov::SMALL_CELL_H`）は、同じ字体を小さい高さで作り直し、鍵の枠の左上の `SMALL_CELL_W` × `SMALL_CELL_H` だけに描く。
-        // 残りは透明のまま。描く側がこの大きさだけを貼る（`ov::resolve_small`）。
-        // 作れなければ小さい文字の枠は透明のままで、観戦者の行の文字が出ない（ほかは変わらない）。
-        let face_w: Vec<u16> = face.encode_utf16().chain(Some(0)).collect();
+        // 小さい文字（観戦者の左下の行）は同じ字体を小さい高さで作り直して描く。
+        // 枠の左上の`SMALL_CELL_W` × `SMALL_CELL_H`だけに描き、残りは透明のままにする。貼る側もこの大きさだけを貼る（`ov::resolve_small`）。
+        // 字体を作れなければ観戦者の行の文字だけが出ない。
         let small_em = (ov::SMALL_CELL_H * scale) as i32;
-        let small = CreateFontW(
-            -small_em,
-            0,
-            0,
-            0,
-            FW_NORMAL as i32,
-            0,
-            0,
+        let small = create_font(
+            &face,
+            small_em,
             0,
             SHIFTJIS_CHARSET as u32,
-            OUT_DEFAULT_PRECIS as u32,
-            CLIP_DEFAULT_PRECIS as u32,
-            ANTIALIASED_QUALITY as u32,
             (DEFAULT_PITCH | FF_DONTCARE) as u32,
-            face_w.as_ptr(),
         );
         if !small.is_null() {
             let main_font = SelectObject(g.dc, small);
@@ -1573,8 +1596,9 @@ pub fn gdi_atlas_with(
         }
         GdiFlush();
     }
-    // SAFETY: 同じ面の`len`バイト。GdiFlushで描き終えている。この後`g`のDropで消すので先にコピーする。
-    let bytes = unsafe { core::slice::from_raw_parts(bits as *const u8, len) }.to_vec();
+    let len = w as usize * h as usize * 4;
+    // SAFETY: `create_dib`が返した面の`len`バイト。GdiFlushで描き終えている。この後`g`のDropで消すので先にコピーする。
+    let bytes = unsafe { core::slice::from_raw_parts(bits, len) }.to_vec();
     drop(g);
     let mut cov = ov::coverage_from_bgrx(&bytes, w, h)?;
     if scale > 1 {
@@ -1607,7 +1631,7 @@ pub fn gdi_atlas_with(
     })
 }
 
-/// 'M'・'i'・'W' の送り幅が等しいかどうか（1画素の丸めは許す）。
+/// 'M'・'i'・'W' の送り幅が等しいかどうか（等幅の字体かを調べる）。1画素の差は丸めとして許す。
 fn advances_equal(adv: [i32; 3]) -> bool {
     adv.iter().all(|a| a.abs_diff(adv[0]) <= 1)
 }
@@ -1623,8 +1647,8 @@ struct AsciiFit {
     dy: i32,
 }
 
-/// `chars`を1つずつ幅`cell.0` × 高さ`cell.1`の枠（横に並べた1枚の面）にANSIの等幅の字体`face`で描く。
-/// 戻り値は（実際に選ばれた字体・濃さの面（幅 = 枠 × 文字数）・'M'・'i'・'W' の送り幅）。
+/// `chars`をANSIの等幅の字体`face`で横1列に描く。1文字の枠は幅`cell.0` × 高さ`cell.1`で、はみ出た分は切る。
+/// 戻り値:（実際に選ばれた字体, 濃さの画像, 'M'・'i'・'W' の送り幅）。画像の幅は 枠の幅 × 文字数
 fn gdi_ascii_row(
     face: &str,
     fit: AsciiFit,
@@ -1633,74 +1657,31 @@ fn gdi_ascii_row(
 ) -> Option<(String, Vec<u8>, [i32; 3])> {
     use windows_sys::Win32::Foundation::RECT;
     use windows_sys::Win32::Graphics::Gdi::{
-        ANSI_CHARSET, ANTIALIASED_QUALITY, BI_RGB, BITMAPINFO, BITMAPINFOHEADER,
-        CLIP_DEFAULT_PRECIS, CreateCompatibleDC, CreateDIBSection, CreateFontW, DIB_RGB_COLORS,
-        DeleteDC, DeleteObject, ETO_CLIPPED, ExtTextOutW, FF_MODERN, FIXED_PITCH, FW_NORMAL,
-        GdiFlush, GetCharWidth32W, OUT_DEFAULT_PRECIS, SelectObject, SetBkMode, SetTextColor,
-        TRANSPARENT,
+        ANSI_CHARSET, ETO_CLIPPED, ExtTextOutW, FF_MODERN, FIXED_PITCH, GdiFlush, GetCharWidth32W,
+        SelectObject, SetBkMode, SetTextColor, TRANSPARENT,
     };
     let (cw, ch) = cell;
     let (w, h) = (cw * chars.len() as u32, ch);
-    let face_w: Vec<u16> = face.encode_utf16().chain(Some(0)).collect();
-    // SAFETY: 値だけの引数と0終わりのUTF-16。
-    // 作ったGDIのオブジェクト（DC・字体・DIB）は選び戻してから1回ずつ消す。
-    // `bits`はCreateDIBSectionが返した`w × h × 4`バイトの面で、GdiFlushの後に読む。
-    unsafe {
-        let dc = CreateCompatibleDC(core::ptr::null_mut());
-        if dc.is_null() {
-            return None;
-        }
-        let font = CreateFontW(
-            -fit.em,
-            fit.width,
-            0,
-            0,
-            FW_NORMAL as i32,
-            0,
-            0,
-            0,
-            ANSI_CHARSET as u32,
-            OUT_DEFAULT_PRECIS as u32,
-            CLIP_DEFAULT_PRECIS as u32,
-            ANTIALIASED_QUALITY as u32,
-            (FIXED_PITCH | FF_MODERN) as u32,
-            face_w.as_ptr(),
-        );
-        let bmi = BITMAPINFO {
-            bmiHeader: BITMAPINFOHEADER {
-                biSize: core::mem::size_of::<BITMAPINFOHEADER>() as u32,
-                biWidth: w as i32,
-                biHeight: -(h as i32),
-                biPlanes: 1,
-                biBitCount: 32,
-                biCompression: BI_RGB,
-                ..Default::default()
-            },
-            ..Default::default()
-        };
-        let mut bits: *mut c_void = core::ptr::null_mut();
-        let dib = CreateDIBSection(
-            dc,
-            &bmi,
-            DIB_RGB_COLORS,
-            &mut bits,
-            core::ptr::null_mut(),
-            0,
-        );
-        if font.is_null() || dib.is_null() || bits.is_null() {
-            if !font.is_null() {
-                DeleteObject(font);
-            }
-            if !dib.is_null() {
-                DeleteObject(dib);
-            }
-            DeleteDC(dc);
-            return None;
-        }
-        let len = w as usize * h as usize * 4;
-        core::ptr::write_bytes(bits as *mut u8, 0, len);
-        let old_font = SelectObject(dc, font);
-        let old_dib = SelectObject(dc, dib);
+    let mut g = Gdi::new()?;
+    g.font = create_font(
+        face,
+        fit.em,
+        fit.width,
+        ANSI_CHARSET as u32,
+        (FIXED_PITCH | FF_MODERN) as u32,
+    );
+    let bits = g.create_dib(w, h)?;
+    if g.font.is_null() {
+        return None;
+    }
+    let dc = g.dc;
+    let len = w as usize * h as usize * 4;
+    let mut adv = [0i32; 3];
+    // SAFETY: `dc`・`g.font`・`g.dib`は上で作ったオブジェクト。選び出したオブジェクトは`Gdi`のDropが戻してから消す。
+    // `bits`は`create_dib`が返した`len`バイトの面で、GdiFlushの後に読む。
+    let bytes = unsafe {
+        g.old_font = SelectObject(dc, g.font);
+        g.old_dib = SelectObject(dc, g.dib);
         SetTextColor(dc, 0x00FF_FFFF);
         SetBkMode(dc, TRANSPARENT as i32);
         for (i, &c) in chars.iter().enumerate() {
@@ -1725,24 +1706,19 @@ fn gdi_ascii_row(
             );
         }
         GdiFlush();
-        let mut adv = [0i32; 3];
         for (a, c) in adv.iter_mut().zip(['M', 'i', 'W']) {
             if GetCharWidth32W(dc, c as u32, c as u32, a) == 0 {
                 *a = 0;
             }
         }
-        let got = selected_face(dc);
-        let bytes = core::slice::from_raw_parts(bits as *const u8, len).to_vec();
-        SelectObject(dc, old_dib);
-        SelectObject(dc, old_font);
-        DeleteObject(dib);
-        DeleteObject(font);
-        DeleteDC(dc);
-        Some((got, ov::coverage_from_bgrx(&bytes, w, h).ok()?, adv))
-    }
+        core::slice::from_raw_parts(bits, len).to_vec()
+    };
+    let got = selected_face(dc);
+    drop(g);
+    Some((got, ov::coverage_from_bgrx(&bytes, w, h).ok()?, adv))
 }
 
-/// 濃さの面（幅`w`）の墨のある行（α >= 128）の上端と下端。
+/// 濃さの画像（幅`w`）で文字の線がある行（α >= 128）の上端と下端。
 fn ink_rows(cov: &[u8], w: u32) -> Option<(u32, u32)> {
     let rows: Vec<u32> = (0..cov.len() as u32 / w)
         .filter(|&y| {
@@ -1754,15 +1730,17 @@ fn ink_rows(cov: &[u8], w: u32) -> Option<(u32, u32)> {
     Some((*rows.first()?, *rows.last()?))
 }
 
-/// 等幅の英字の字体`face`の大きさと位置を、半角`cell_w`の枠（`scale`倍）に合わせて決める。
-/// 'H' の墨の高さを`ASCII_CAP_ROWS`に、下端をその下端に揃える。
-/// 送り幅が枠の幅を越えるなら横だけ縮める（枠より狭ければ真ん中に置く）。
-/// 実際に選ばれた字体が`face`でなければ`None`。
+/// 等幅の英字の字体`face`をＭＳ ゴシックに合わせて描くための大きさと位置を決める。`cell_w`は縮めた後の半角の枠の幅。
+/// 1. 'H' の線の高さが`ASCII_CAP_ROWS`の高さに一番近くなる大きさを選ぶ
+/// 2. 送り幅が枠より広ければ横だけ縮める。狭ければ枠の真ん中に置く
+/// 3. 'H' の下端を`ASCII_CAP_ROWS`の下端に揃える
+///
+/// `face`が選ばれないとき、高さが合わないとき、等幅でないときは`None`。
 fn fit_ascii_face(face: &str, scale: u32, cell_w: u32) -> Option<AsciiFit> {
     let cell2 = (cell_w * scale) as i32;
     let want_h = (ASCII_CAP_ROWS.1 - ASCII_CAP_ROWS.0 + 1) * scale;
     let bottom = ((ASCII_CAP_ROWS.1 + 1) * scale - 1) as i32;
-    // 'H' を大きな枠の中ほどに描いて墨の高さ・下端（描き出す位置からの相対）・送り幅を測る。
+    // 'H' を大きな枠の中ほどに描いて、線の高さ・下端（描き出す位置からの相対）・送り幅を測る。
     let measure = |em: i32, width: i32| -> Option<(u32, i32, [i32; 3])> {
         let fit = AsciiFit {
             em,
@@ -1777,7 +1755,7 @@ fn fit_ascii_face(face: &str, scale: u32, cell_w: u32) -> Option<AsciiFit> {
         let (t, b) = ink_rows(&cov, 80)?;
         Some((b - t + 1, b as i32 - 24, adv))
     };
-    // 墨の高さが`want_h`以上になる最小のem（高さはemに対して増えるだけ）とその1つ下で近いほうを採る。
+    // 線の高さが`want_h`以上になる最小のemを二分探索で探し（emを増やして高さが減ることはない）、1つ下のemと比べて近いほうを使う。
     let (mut lo, mut hi) = (6, 60);
     while lo < hi {
         let mid = (lo + hi) / 2;
@@ -1793,7 +1771,7 @@ fn fit_ascii_face(face: &str, scale: u32, cell_w: u32) -> Option<AsciiFit> {
         em -= 1;
     }
     let (height, _, natural) = measure(em, 0)?;
-    // 等幅でなければ（'M'・'i'・'W' の送り幅が違う）枠に並べても間延びするので使わない。
+    // 高さが合わない字体と等幅でない字体は使わない。等幅でないと枠に並べたときに間延びする。
     if height.abs_diff(want_h) > scale || !advances_equal(natural) || natural[0] <= 0 {
         return None;
     }
@@ -1807,14 +1785,15 @@ fn fit_ascii_face(face: &str, scale: u32, cell_w: u32) -> Option<AsciiFit> {
     })
 }
 
-/// 下の端に墨が出る文字（`_`と下へ突き出る文字。枠の下2行）と上の端に出る文字（枠の上2行）。
-/// 英字の字体は基準線の下の深さが字体で違い、枠の外へ切れて消える文字があるので、描いた結果で調べる。
+/// 枠の下端に線が出るはずの文字（`_`と下へ突き出る文字）と、上端に出るはずの文字。
+/// 基準線から下の深さは字体で違い、枠で切れて線が消えることがあるので、描いた結果をこの文字で調べる。
 const EDGE_BOTTOM: [char; 7] = ['_', 'g', 'j', 'p', 'q', 'y', '|'];
 const EDGE_TOP: [char; 2] = ['^', '|'];
-/// 端の行数。
+/// 端とみなす行数。
 const EDGE_ROWS: usize = 2;
 
-/// 濃さの面`row`（幅`stride`・枠`cw`×`ch`。`chars`を1つずつ横に並べたもの）で端に出るはずの文字の墨（α >= 128）が枠の中に残っているかどうか。
+/// 端に線が出るはずの文字（`EDGE_BOTTOM`と`EDGE_TOP`）の線（α >= 128）が枠の中に残っているかどうか。
+/// `row`は`chars`を1つずつ横に並べた濃さの画像（幅`stride`、枠`cw` × `ch`）。
 fn edges_inked(row: &[u8], stride: usize, cw: usize, ch: usize, chars: &[char]) -> bool {
     let inked = |c: char, rows: std::ops::Range<usize>| {
         chars.iter().position(|&x| x == c).is_some_and(|i| {
@@ -1829,10 +1808,9 @@ fn edges_inked(row: &[u8], stride: usize, cw: usize, ch: usize, chars: &[char]) 
         && EDGE_TOP.iter().all(|&c| inked(c, 0..EDGE_ROWS))
 }
 
-/// 濃さの面`cov`（文字の表と同じ大きさ。縮めた後）のASCIIの枠を、`faces`の先に使えた等幅の字体の文字で置き換える。
-/// 戻り値は実際に選ばれた字体（どれも使えなければ`None`で、`cov`は変えない）。
-/// 端の文字が枠から切れる字体は、1画素上げて描き直す。
-/// それでも切れるなら次の字体へ進む。
+/// 文字の表の濃さの画像`cov`（縮めた後）の英数字を、`faces`のうち最初に使えた等幅の字体の文字で置き換える。
+/// 端の文字が枠で切れる字体は1画素上げて描き直す。それでも切れるなら次の字体を試す。
+/// 戻り値: 実際に選ばれた字体。どれも使えなければ`None`で、`cov`は変えない
 fn replace_ascii(spec: &AtlasSpec, cov: &mut [u8], scale: u32, faces: &[&str]) -> Option<String> {
     let chars: Vec<char> = ov::ASCII.iter().copied().filter(|&c| c != ' ').collect();
     let (cw, ch) = (spec.cell_w, spec.cell_h);
@@ -1884,12 +1862,12 @@ fn replace_ascii(spec: &AtlasSpec, cov: &mut [u8], scale: u32, faces: &[&str]) -
 
 // ---- 読み取りのスレッド: 文の更新スレッド ----
 
-/// 文の更新スレッドを作る（1本だけ）。
-/// 250 msごとに描画の回数からfpsを出し、文をバッファに書く。
-/// パニックしたら止まる（描画は最後に書いた文のまま続く）。
-/// ゲームの文字をコピーした後（`GF_CAPTURED`）は、ここで文字の表を作り直して差し替える（`apply_captured_game_font`。ヒープを使う仕事は全部このスレッド）。
-/// 文の更新の失敗と文字の表の作り直しの失敗は別々に受けて、片方が止まってももう片方は続ける。
-fn start_updater(cfg: UpdaterCfg) -> Result<(), String> {
+/// 文の更新スレッドを作る（1本だけ）。250 msごとに次の2つをする。
+/// 1. 描画の回数からfpsを出し、右下の行の文を`TEXT`に書く。`quiet`なら空の文にする（ゲーム内のメニューのためだけに開いたとき）
+/// 2. ゲームの文字のコピーが済んでいれば文字の表を作り直して差し替える（`apply_captured_game_font`）。ヒープを使うのでゲームのスレッドではしない
+///
+/// パニックした方だけをやめて、もう片方は続ける（`update_once`）。1をやめても描画は最後に書いた文のまま続く。
+fn start_updater(quiet: bool) -> Result<(), String> {
     if UPDATER_STARTED.swap(1, Ordering::SeqCst) != 0 {
         return Ok(());
     }
@@ -1898,30 +1876,19 @@ fn start_updater(cfg: UpdaterCfg) -> Result<(), String> {
         .spawn(move || {
             let mut u = Updater::default();
             let f = qpf();
-            let mut game_font_ok = true;
+            let mut ok = [true; 2];
             loop {
-                let r = catch_unwind(AssertUnwindSafe(|| {
-                    let line = u.step(
-                        qpc(),
-                        crate::draw::draw_calls(),
-                        f,
-                        crate::overlay::LATENCY.load(Ordering::Relaxed),
-                    );
-                    // 見本のフラグが立っているときはfpsの行の代わりに見本の行を出し続ける（撮影で画面の中の見え方を撮る）。
-                    TEXT.publish(if cfg.quiet {
-                        ""
-                    } else {
-                        shown_text(cfg.preview, &line)
-                    });
-                }));
-                if r.is_err() {
-                    return;
-                }
-                if game_font_ok
-                    && catch_unwind(AssertUnwindSafe(|| apply_captured_game_font(&cfg))).is_err()
-                {
-                    game_font_ok = false;
+                let line = || {
+                    let line = u.step(qpc(), crate::draw::draw_calls(), f);
+                    TEXT.publish(if quiet { "" } else { &line });
+                };
+                let was = ok;
+                let go_on = update_once(&mut ok, line, apply_captured_game_font);
+                if was[1] && !ok[1] {
                     set_apply_failed("文字の表を作る仕事でパニックした".to_string());
+                }
+                if !go_on {
+                    return;
                 }
                 std::thread::sleep(std::time::Duration::from_millis(250));
             }
@@ -1933,15 +1900,19 @@ fn start_updater(cfg: UpdaterCfg) -> Result<(), String> {
         })
 }
 
-/// 画面に出す文: 見本のフラグが立っていれば見本の行（`PREVIEW_SCREEN_TEXT`）。なければ更新スレッドの計算した行。
-fn shown_text(preview: bool, line: &str) -> &str {
-    if preview {
-        ov::PREVIEW_SCREEN_TEXT
-    } else {
-        line
+/// 文の更新スレッドの1回分。`ok`がtrueの仕事だけを順に呼び、パニックした仕事は`ok`をfalseにして次から呼ばない。
+/// `ok`: 文の更新・文字の表の順 / 戻り値: 続ける仕事が残っているかどうか
+fn update_once(ok: &mut [bool; 2], line: impl FnOnce(), font: impl FnOnce()) -> bool {
+    if ok[0] {
+        ok[0] = catch_unwind(AssertUnwindSafe(line)).is_ok();
     }
+    if ok[1] {
+        ok[1] = catch_unwind(AssertUnwindSafe(font)).is_ok();
+    }
+    ok[0] || ok[1]
 }
 
+/// 文字の表を作れなかった理由を残す。GDIの文字のまま描く。
 fn set_apply_failed(note: String) {
     if let Ok(mut g) = GF_NOTE.lock() {
         *g = note;
@@ -1950,15 +1921,15 @@ fn set_apply_failed(note: String) {
     GF_STATE.store(GF_APPLY_FAILED, Ordering::Release);
 }
 
-/// ゲームのスレッドが作業場へコピーしたゲームの文字（`GF_CAPTURED`）から、ゲームの文字をコピーした文字の表を作って差し替える（読み取りのスレッド）。
-/// 作れなければ理由を残してGDIの文字のままにする。見本のフラグが立っていれば見本のPNGを本ログの隣へ書く。
-fn apply_captured_game_font(cfg: &UpdaterCfg) {
-    apply_captured_game_font_with(cfg, ov::KNOWN_GAME_FONT_HASHES);
+/// ゲームのスレッドが`SCRATCH`へコピーしたゲームの文字で文字の表を作り直し、`ATLAS`を差し替える（更新スレッド）。まだコピーしていなければ何もしない。
+/// 作れなければ理由を残してGDIの文字のままにする。
+fn apply_captured_game_font() {
+    apply_captured_game_font_with(ov::KNOWN_GAME_FONT_HASHES);
 }
 
-/// `apply_captured_game_font`の、元の花映塚の指紋の表を引数にしたもの。
-/// 表にない指紋（パッチで差し替わった絵）なら文字の表を差し替えず（GDIの文字のまま）、`GF_REFUSED`にする。
-fn apply_captured_game_font_with(cfg: &UpdaterCfg, known: &[u64]) {
+/// `known`は元の花映塚の文字の絵の指紋。検査で別の値を渡せるように引数にした。
+/// `known`にない指紋はパッチで差し替わった絵とみなして使わず、GDIの文字のままにする（`GF_REFUSED`）。`known`が空なら比べずに使う。
+fn apply_captured_game_font_with(known: &[u64]) {
     if GF_STATE.load(Ordering::Acquire) != GF_CAPTURED {
         return;
     }
@@ -2016,9 +1987,6 @@ fn apply_captured_game_font_with(cfg: &UpdaterCfg, known: &[u64]) {
     }
     match ov::apply_game_font(&before.spec, &before.texels, &srcs, GAME_ADVANCE) {
         Ok((spec, texels)) => {
-            if cfg.preview {
-                write_previews(cfg, before, &spec, &texels);
-            }
             let a: &'static Atlas = Box::leak(Box::new(Atlas { spec, texels }));
             ATLAS.store(a as *const Atlas as usize, Ordering::Release);
             GF_STATE.store(GF_APPLIED, Ordering::Release);
@@ -2027,72 +1995,9 @@ fn apply_captured_game_font_with(cfg: &UpdaterCfg, known: &[u64]) {
     }
 }
 
-/// 見本のPNGを本ログの隣へ書く。
-/// - `<本ログの名前の先頭>_glyphs_lines.png`: GDIだけの表とゲームの文字の表を並べた、日本語と英数字の混ざった行・ASCII全部。3倍に拡大。
-/// - `_glyphs_atlas.png`: コピーした後の文字の表そのもの。3倍。
-/// - `_glyphs.txt`（`game_font_text`）。
-///
-/// 本ログは回ごとに別名で、開くのは`create_new`（既存を上書きしない）。
-/// 出力先がゲームのフォルダの中なら書かない —— `RealRecord`。
-/// 失敗は本ログには書けない（更新スレッドは本ログを持たない）ので、`GF_NOTE`に残して本ログの集計が読む。
-fn write_previews(cfg: &UpdaterCfg, before: &Atlas, spec: &AtlasSpec, texels: &[u32]) {
-    use crate::observe::RecordEnv;
-    let mut rec = crate::record_win::RealRecord::new(cfg.run_path.clone(), cfg.exe_dir.clone());
-    let mut note = String::new();
-    let (w, h, sheet) = ov::preview_sheet_rgb(&[
-        ("GDI only", &before.spec, &before.texels),
-        ("Game font", spec, texels),
-    ]);
-    let atlas_img = ov::atlas_preview_rgb(spec, texels);
-    let files: [(&str, u32, u32, Vec<u8>); 2] = [
-        (
-            "_glyphs_lines.png",
-            w * 3,
-            h * 3,
-            ov::upscale_rgb(&sheet, w, h, 3),
-        ),
-        (
-            "_glyphs_atlas.png",
-            spec.tex_w * 3,
-            spec.tex_h * 3,
-            ov::upscale_rgb(&atlas_img, spec.tex_w, spec.tex_h, 3),
-        ),
-    ];
-    for (suffix, pw, ph, rgb) in files {
-        let r = higanr_core::shot::encode_png(pw, ph, &rgb)
-            .map_err(|e| e.to_string())
-            .and_then(|png_bytes| {
-                let (name, mut f) = rec.open_output(suffix)?;
-                f.write_all(&png_bytes)
-                    .and_then(|()| f.flush())
-                    .map_err(|e| format!("{name} に書けない: {e}"))?;
-                Ok(name)
-            });
-        if let Err(e) = r {
-            note.push_str(&format!("{suffix}: {e}。"));
-        }
-    }
-    let text = game_font_text_with(GF_APPLIED);
-    match rec.open_output("_glyphs.txt") {
-        Ok((name, mut f)) => {
-            if let Err(e) = f.write_all(text.as_bytes()).and_then(|()| f.flush()) {
-                note.push_str(&format!("{name} に書けない: {e}。"));
-            }
-        }
-        Err(e) => note.push_str(&format!("_glyphs.txt: {e}。")),
-    }
-    if !note.is_empty()
-        && let Ok(mut g) = GF_NOTE.lock()
-    {
-        *g = format!("見本のファイル: {note}");
-    }
-}
-
+/// ゲームの文字のコピーがどうなったかを本ログに出す文。
 fn game_font_text() -> String {
-    game_font_text_with(GF_STATE.load(Ordering::Acquire))
-}
-
-fn game_font_text_with(state: u32) -> String {
+    let state = GF_STATE.load(Ordering::Acquire);
     let why = GameFontWhy::from_code(GF_WHY.load(Ordering::Relaxed)).unwrap_or(GameFontWhy::None);
     let info: Vec<u32> = GF_INFO.iter().map(|a| a.load(Ordering::Relaxed)).collect();
     let us = |t: &AtomicU32| t.load(Ordering::Relaxed) as f64 * 1_000_000.0 / qpf().max(1) as f64;
@@ -2116,7 +2021,7 @@ fn game_font_text_with(state: u32) -> String {
             us(&GF_TICKS),
         )
     };
-    // 文字の表の差し替えでテクスチャを作り直せなかった回数（0なら書かない）。描くのは止めず、差し替え前の文字で描き続ける。
+    // テクスチャの作り直しに失敗していたら、その回数と理由と今どちらの文字で描いているかを足す。
     let swap_fails = SWAP_FAILS.load(Ordering::Relaxed);
     let swap = if swap_fails == 0 {
         String::new()
@@ -2172,7 +2077,7 @@ fn game_font_text_with(state: u32) -> String {
     }
 }
 
-/// 詳細でなくても本ログに残す行: ＭＳ ゴシックでない字体の代用、コピーした絵の指紋、パッチと判定して不使用にしたこと。
+/// 詳細なログでなくても本ログに残す行。ＭＳ ゴシックの代わりの字体を使ったこと・コピーした絵の指紋・パッチの絵と判定して使わなかったこと。
 fn game_font_notes_text() -> String {
     let mut lines: Vec<String> = Vec::new();
     let face = GF_FACE.lock().map(|g| g.clone()).unwrap_or_default();
@@ -2215,25 +2120,13 @@ fn game_font_notes_text() -> String {
 
 pub struct RealOverlayHost {
     ini: Result<Option<String>, String>,
-    /// 見本のPNGの出力先（本ログのパスとexeのフォルダ）と見本のフラグ。
-    cfg: UpdaterCfg,
+    /// 右下のfpsの行を出さないかどうか。ゲーム内のメニューのためだけに開いたときはtrue。
+    quiet: bool,
 }
 
 impl RealOverlayHost {
-    pub fn new(
-        ini: Result<Option<String>, String>,
-        run_path: Option<std::path::PathBuf>,
-        exe_dir: Option<std::path::PathBuf>,
-    ) -> RealOverlayHost {
-        RealOverlayHost {
-            ini,
-            cfg: UpdaterCfg {
-                preview: false,
-                quiet: false,
-                run_path,
-                exe_dir,
-            },
-        }
+    pub fn new(ini: Result<Option<String>, String>) -> RealOverlayHost {
+        RealOverlayHost { ini, quiet: false }
     }
 }
 
@@ -2243,7 +2136,7 @@ impl OverlayHost for RealOverlayHost {
     }
 
     fn build_atlas(&mut self) -> Result<String, String> {
-        // ゲームの文字の枠のブロックを予約した文字の表を作る（ゲームの文字をコピーできなければGDIの文字のまま描く）。
+        // ゲームの文字をコピーする枠も空けておく。コピーできなければGDIの文字のまま描く。
         let skip = skip_ms_gothic_from_ini(self.ini.as_ref().ok().and_then(|t| t.as_deref()));
         let a = default_atlas_for(skip)?;
         let desc = a.describe();
@@ -2263,20 +2156,12 @@ impl OverlayHost for RealOverlayHost {
             crate::th09_addr::D3D8_PRESENT_PARAMS,
         )?;
         let first = ov::status_line(&Status::default());
-        TEXT.publish(if self.cfg.quiet {
-            ""
-        } else {
-            shown_text(self.cfg.preview, &first)
-        });
-        start_updater(self.cfg.clone())
-    }
-
-    fn set_preview(&mut self, on: bool) {
-        self.cfg.preview = on;
+        TEXT.publish(if self.quiet { "" } else { &first });
+        start_updater(self.quiet)
     }
 
     fn set_quiet(&mut self, on: bool) {
-        self.cfg.quiet = on;
+        self.quiet = on;
     }
 
     fn game_font_report(&self) -> String {
@@ -2310,6 +2195,7 @@ pub(crate) mod tests {
     //! 偽のデバイスは状態を配列に持ち、DrawPrimitiveUPの時点の状態をコピーして残す。
     use super::*;
     use crate::draw::{draw_entry_address, set_draw_trampoline};
+    use crate::net_ui::draw_board;
     use crate::overlay::{GF_EVERY, GF_MAX_ATTEMPTS, SWAP_MAX_TRIES, SWAP_RETRY_EVERY};
     use crate::stub::testkit::{
         AFTER, EFLAGS_ARITH, PRE_ESP, PRE_FLAGS, REAL_HOOK_TESTS, REG_EAX, REG_EBP, REG_EBX,
@@ -2343,7 +2229,7 @@ pub(crate) mod tests {
     static GAME_VB_REFS: AtomicU32 = AtomicU32::new(0);
 
     /// GetTexture / GetStreamSourceの番号（SDKの並び）。本体は呼ばないので定数を持たない。
-    /// 偽のデバイスはENBSeriesの変換と同じく、何も設定されていなくても中身の無いラッパー（`ENB_EMPTY`）を返し、そのReleaseを数える。
+    /// 偽のデバイスはENBSeriesの変換と同じく、何も設定されていなくても中身のないラッパー（`ENB_EMPTY`）を返し、そのReleaseを数える。
     const DEV_GETTEXTURE: u32 = 0xF0;
     const DEV_GETSTREAMSOURCE: u32 = 0x150;
     static ENB_EMPTY: Obj = Obj(AtomicU32::new(0));
@@ -2381,6 +2267,8 @@ pub(crate) mod tests {
     static AT_DRAW_VP: [AtomicU32; 6] = [const { AtomicU32::new(0) }; 6];
     static AT_DRAW: [AtomicU32; 4] = [const { AtomicU32::new(0) }; 4];
     static AT_DRAW_V0: [AtomicU32; 7] = [const { AtomicU32::new(0) }; 7];
+    /// 描いた順（`N_DRAW` % 32）に、渡された頂点の全部のワードから作った値。
+    static DRAW_HASH: [AtomicU32; 32] = [const { AtomicU32::new(0) }; 32];
 
     /// 自分のテクスチャの画素の領域。pitchは1行（幅 × 4バイト）＋ パディング16バイト（`pitch()`。128幅なら528）。
     /// 日本語の文字の表（幅・高さとも512まで）が入る大きさ。
@@ -2579,10 +2467,16 @@ pub(crate) mod tests {
         data: *const c_void,
         stride: u32,
     ) -> i32 {
-        N_DRAW.fetch_add(1, Ordering::SeqCst);
+        let n = N_DRAW.fetch_add(1, Ordering::SeqCst);
         if !dev_ok(this) {
             bad();
         }
+        // SAFETY: `data`は三角形`count`個ぶんの頂点（1頂点は28バイト = 7ワード）。
+        let words = unsafe { core::slice::from_raw_parts(data as *const u32, count as usize * 21) };
+        let hash = words
+            .iter()
+            .fold(1u32, |h, w| h.wrapping_mul(31).wrapping_add(*w));
+        DRAW_HASH[n as usize % 32].store(hash, Ordering::SeqCst);
         for (i, &(st, _)) in RS.iter().enumerate() {
             AT_DRAW_RS[i].store(
                 RS_STATE[st as usize].load(Ordering::SeqCst),
@@ -2648,7 +2542,7 @@ pub(crate) mod tests {
         if hr != 0 {
             return hr as i32;
         }
-        // SAFETY: `locked`は`create_texture`のスタックの2語。
+        // SAFETY: `locked`は`create_texture`のスタックの2ワード。
         unsafe {
             locked.write(pitch() as u32);
             locked.add(1).write(addr_of(&TEX_BITS));
@@ -2728,9 +2622,8 @@ pub(crate) mod tests {
         (spec, texels)
     }
 
-    /// `slot`に覚えてある文字の表のアドレスを返す。無ければ`make`で作って保存する。
-    /// `place_atlas`は`ATLAS`が空でなければ断るので、いったん空にしてから設定する。
-    /// 呼ぶのは`REAL_HOOK_TESTS`のロックを持つ間だけ。
+    /// `slot`に保存してある文字の表のアドレスを返す。なければ`make`で作って保存する。
+    /// `place_atlas`は2回目を断るので`ATLAS`を空にしてから呼ぶ。`REAL_HOOK_TESTS`のロックを持つ間だけ呼ぶこと。
     fn kept_atlas(slot: &AtomicUsize, make: fn() -> (AtlasSpec, Vec<u32>)) -> usize {
         match slot.load(Ordering::SeqCst) {
             0 => {
@@ -2807,14 +2700,15 @@ pub(crate) mod tests {
         let scratch = SCRATCH.load(Ordering::SeqCst);
         if scratch != 0 {
             // SAFETY: `ensure_scratch`の`SCRATCH_WORDS`ワード。
-            // 検査は`REAL_HOOK_TESTS`のロックを持つ間だけ動くので、ゲームのスレッドの代わりの書き手ともこの書き手しかいない。
+            // 検査は`REAL_HOOK_TESTS`のロックを持つ間だけ動くので、同時に読み書きするスレッドはほかにない。
             unsafe { core::ptr::write_bytes(scratch as *mut u32, 0, SCRATCH_WORDS) };
         }
     }
 
-    /// 偽のゲームの物を「読み込み済み・文字の絵が128×128の一枚に並んでいる」形にする。文字c（`0x21`〜`0x7E`）の絵は幅7 × 高さ9、
-    /// `(k % 16) × 8`, `(k / 16) × 10`（k = c − 0x21）。`` ` `` のスプライトも用意する（使わないことを見る）。画素はA8R8G8B8
-    /// （B = x, G = y, R = 0xAA, A = 0xFF）で、`fmt`を変えるなら`fill_glyph_pixels`で入れ直す。
+    /// 偽のゲームのメモリを、ascii.anmが読み込み済みの状態にする。
+    /// - 文字の絵は128×128のテクスチャ1枚に並べる。文字c（`0x21`〜`0x7E`）の絵は幅7 × 高さ9で、左上は`(k % 16) × 8`, `(k / 16) × 10`（k = c − 0x21）
+    /// - `` ` `` の絵も用意する。使わないことを検査するため
+    /// - 画素はA8R8G8B8（B = x, G = y, R = 0xAA, A = 0xFF）。形式を変えるなら`fill_glyph_pixels`で書き直す
     fn game_world() {
         let l = addr_of(&FAKE_L);
         FAKE_L_PTR.store(l, Ordering::SeqCst);
@@ -2822,13 +2716,13 @@ pub(crate) mod tests {
         for w in FAKE_L.iter() {
             w.store(0, Ordering::SeqCst);
         }
-        FAKE_L[1].store(0x1234, Ordering::SeqCst); // +4ファイルの中身
-        FAKE_L[3].store(addr_of(&FAKE_SPRITES), Ordering::SeqCst); // +0x0C
-        FAKE_L[6].store(0, Ordering::SeqCst); // +0x18進み
+        FAKE_L[1].store(0x1234, Ordering::SeqCst); // +4: ファイルの中身
+        FAKE_L[3].store(addr_of(&FAKE_SPRITES), Ordering::SeqCst); // +0x0C: スプライトの配列
+        FAKE_L[6].store(0, Ordering::SeqCst); // +0x18: 読み込みの進み（0 = 終わった）
         for (i, ch) in b"ascii.anm\0".chunks(4).enumerate() {
             let mut b = [0u8; 4];
             b[..ch.len()].copy_from_slice(ch);
-            FAKE_L[8 + i].store(u32::from_le_bytes(b), Ordering::SeqCst); // +0x20名前
+            FAKE_L[8 + i].store(u32::from_le_bytes(b), Ordering::SeqCst); // +0x20: 名前
         }
         GF_LOADED_PTR.store(addr_of(&FAKE_L_PTR), Ordering::SeqCst);
         GF_MGR_PTR.store(addr_of(&FAKE_MGR_PTR), Ordering::SeqCst);
@@ -3254,6 +3148,9 @@ pub(crate) mod tests {
             d_base + 4,
             "まとまりの数"
         );
+        // 盤は右下の行と同じ頂点の配列を使い回す。
+        let hash = |n: u32| DRAW_HASH[n as usize % 32].load(Ordering::SeqCst);
+        assert_eq!(hash(d1), hash(d0), "盤を描くフレームで右下の行が変わった");
         assert_eq!(
             N_SET.load(Ordering::SeqCst) - s1,
             s_base,
@@ -3509,7 +3406,7 @@ pub(crate) mod tests {
             );
         }
 
-        // AnmManagerがまだ無い・ポインタのフィールドが読み取り不可・バッファが0。
+        // AnmManagerがまだない・ポインタのフィールドが読み取り不可・バッファが0。
         let none = [
             Box::new(|| {
                 fake_anm(2, game_vb);
@@ -3781,6 +3678,30 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn gdi_objects_are_released_after_drawing() {
+        use windows_sys::Win32::System::Threading::{
+            GR_GDIOBJECTS, GetCurrentProcess, GetGuiResources,
+        };
+        // SAFETY: 自分のプロセスの疑似ハンドルと定数を渡して数を読むだけ。
+        let count = || unsafe { GetGuiResources(GetCurrentProcess(), GR_GDIOBJECTS) };
+        let fit = AsciiFit {
+            em: 24,
+            width: 14,
+            dx: 0,
+            dy: 0,
+        };
+        let row = || gdi_ascii_row(ASCII_FACES[0], fit, &['A', 'B'], (14, 28)).expect("列");
+        row();
+        let before = count();
+        for _ in 0..300 {
+            row();
+        }
+        // 並行して走るほかの検査のぶんを見込む。戻し忘れがあれば300以上増える。
+        let after = count();
+        assert!(after < before + 150, "{before} → {after}");
+    }
+
+    #[test]
     fn gdi_atlas_draws_japanese() {
         let a = gdi_atlas(&FONT_FACES, FONT_HEIGHT, FONT_SCALE).expect("GDI の文字の表");
         println!("文字の表: {}", a.describe());
@@ -3856,7 +3777,7 @@ pub(crate) mod tests {
 
     #[test]
     fn writes_the_watch_line_preview_png() {
-        use crate::net_ui::{Board, ROW_HUD, SHOW_HUD, draw_board};
+        use crate::net_ui::{Board, ROW_HUD, SHOW_HUD};
         use higanr_core::net_menu::{PeerStats, WatchHudView, watch_hud_line};
         use higanr_core::ui_layout::RowStyle;
         let a = gdi_atlas(&FONT_FACES, FONT_HEIGHT, FONT_SCALE).expect("GDI の文字の表");
@@ -3929,10 +3850,24 @@ pub(crate) mod tests {
         println!("PNG: {}", path4.display());
     }
 
-    /// 通信状態の行を、ゲームの文字がある表とGDIだけの表で描く。
-    /// 下の帯が同じで、左上の行はGDIのほうが狭いことを見る。
-    /// 環境変数`HIGANR_PREVIEW_DIR`があればその下へ見本のPNG（`hud_font_fallback_<時刻>.png`）も書く。
-    /// ゲームの文字は実物の絵が無いのでGDIの文字の絵を`GAME_ADVANCE`の送り幅で並べた代用。
+    /// 環境変数`HIGANR_PREVIEW_DIR`があればその下へ`<name>_<UTCの日付>_<時刻>.png`を2倍の大きさで書く（上書きしない）。
+    fn write_preview(name: &str, rgb: &[u8], w: u32, h: u32) {
+        let Some(dir) = std::env::var_os("HIGANR_PREVIEW_DIR").map(std::path::PathBuf::from) else {
+            return;
+        };
+        std::fs::create_dir_all(&dir).expect("プレビューのフォルダ");
+        let stamp = higanr_core::log_days::utc_stamp(std::time::SystemTime::now());
+        let path = dir.join(format!("{name}_{stamp}.png"));
+        assert!(!path.exists(), "既存のファイルを上書きしない");
+        let big = ov::upscale_rgb(rgb, w, h, 2);
+        let png = higanr_core::shot::encode_png(w * 2, h * 2, &big).expect("PNG");
+        std::fs::write(&path, png).expect("PNG を書く");
+        println!("PNG: {}", path.display());
+    }
+
+    /// 通信状態の行を、ゲームの文字がある表とGDIだけの表で描いて比べる。下の帯は同じ絵で、左上の行はGDIのほうが狭い。
+    /// ゲームの文字は実物の絵がないので、GDIの文字の絵を`GAME_ADVANCE`の送り幅で並べて代わりにする。
+    /// 環境変数`HIGANR_PREVIEW_DIR`があれば見本のPNG（`hud_font_fallback_<時刻>.png`）も書く。
     #[test]
     fn hud_rows_with_and_without_the_game_font_render_to_preview() {
         use crate::net_ui::{Board, ROW_HUD, ROW_TL0, SHOW_HUD, SHOW_TL0};
@@ -3977,7 +3912,7 @@ pub(crate) mod tests {
         );
         board.set_row(
             ROW_HUD,
-            "Delay 1F (0F)  ping 33ms  rollback 1",
+            "Delay 1F (0F)  Ping 33ms  Rollback 1",
             RowStyle::Normal,
         );
         board.set_show(SHOW_TL0 | SHOW_HUD);
@@ -4028,38 +3963,11 @@ pub(crate) mod tests {
             with_game[..(48 * W * 3) as usize],
             gdi_only[..(48 * W * 3) as usize]
         );
-        if let Some(dir) = std::env::var_os("HIGANR_PREVIEW_DIR").map(std::path::PathBuf::from) {
-            let secs = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map_or(0, |d| d.as_secs());
-            let (days, rem) = (secs / 86_400, secs % 86_400);
-            let z = days as i64 + 719_468;
-            let era = z.div_euclid(146_097);
-            let doe = z.rem_euclid(146_097);
-            let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
-            let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-            let mp = (5 * doy + 2) / 153;
-            let day = doy - (153 * mp + 2) / 5 + 1;
-            let month = if mp < 10 { mp + 3 } else { mp - 9 };
-            let year = yoe + era * 400 + i64::from(month <= 2);
-            std::fs::create_dir_all(&dir).expect("プレビューのフォルダ");
-            let path = dir.join(format!(
-                "hud_font_fallback_{year:04}{month:02}{day:02}_{:02}{:02}{:02}.png",
-                rem / 3600,
-                rem % 3600 / 60,
-                rem % 60
-            ));
-            assert!(!path.exists(), "既存のファイルを上書きしない");
-            let big = ov::upscale_rgb(&sheet, W, sheet_h, 2);
-            let png = higanr_core::shot::encode_png(W * 2, sheet_h * 2, &big).expect("PNG");
-            std::fs::write(&path, png).expect("PNG を書く");
-            println!("PNG: {}", path.display());
-        }
+        write_preview("hud_font_fallback", &sheet, W, sheet_h);
     }
 
-    /// 字体の候補を1つずつに固定して下の帯と左上の行を描く。
+    /// 字体の候補を1つずつ使って下の帯と左上の行を描き、文字の線の統計を標準出力へ出す。
     /// `HIGANR_PREVIEW_DIR`があれば`hud_font_faces_<時刻>.png`を書く。
-    /// 字体ごとの墨の統計を標準出力へ出す。
     #[test]
     fn hud_rows_in_each_candidate_face_render_to_preview() {
         use crate::net_ui::{Board, ROW_HUD, ROW_TL0, ROW_TL1, SHOW_HUD, SHOW_TL0, SHOW_TL1};
@@ -4085,7 +3993,7 @@ pub(crate) mod tests {
         board.set_row(ROW_TL1, "iIl1|0O WMw @#%&() j,g.y", RowStyle::Normal);
         board.set_row(
             ROW_HUD,
-            "Delay 1F (0F)  ping 33ms  rollback 1",
+            "Delay 1F (0F)  Ping 33ms  Rollback 1",
             RowStyle::Normal,
         );
         board.set_show(SHOW_TL0 | SHOW_TL1 | SHOW_HUD);
@@ -4152,7 +4060,7 @@ pub(crate) mod tests {
             sheet.extend(panel);
             sheet.extend(std::iter::repeat_n(255u8, (W * 3 * 3) as usize));
             panels += 1;
-            // 半角1枠（7×14）の中の墨の統計（α >= 128 の画素）。
+            // 半角1枠（7×14）の中の文字の画素の統計（α >= 128 の画素）。
             let (cw, ch) = (a.spec.cell_w, a.spec.cell_h);
             let (mut hit_r, mut hit_l, mut hit_t, mut hit_b, mut ink_sum, mut n_glyph) =
                 (0, 0, 0, 0, 0, 0);
@@ -4187,34 +4095,7 @@ pub(crate) mod tests {
             );
         }
         assert_eq!(sheet.len(), (W * (TOP + BOT + 3) * 3 * panels) as usize);
-        if let Some(dir) = std::env::var_os("HIGANR_PREVIEW_DIR").map(std::path::PathBuf::from) {
-            let secs = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map_or(0, |d| d.as_secs());
-            let (days, rem) = (secs / 86_400, secs % 86_400);
-            let z = days as i64 + 719_468;
-            let era = z.div_euclid(146_097);
-            let doe = z.rem_euclid(146_097);
-            let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
-            let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-            let mp = (5 * doy + 2) / 153;
-            let day = doy - (153 * mp + 2) / 5 + 1;
-            let month = if mp < 10 { mp + 3 } else { mp - 9 };
-            let year = yoe + era * 400 + i64::from(month <= 2);
-            std::fs::create_dir_all(&dir).expect("プレビューのフォルダ");
-            let path = dir.join(format!(
-                "hud_font_faces_{year:04}{month:02}{day:02}_{:02}{:02}{:02}.png",
-                rem / 3600,
-                rem % 3600 / 60,
-                rem % 60
-            ));
-            assert!(!path.exists(), "既存のファイルを上書きしない");
-            let sh = (TOP + BOT + 3) * panels;
-            let big = ov::upscale_rgb(&sheet, W, sh, 2);
-            let png = higanr_core::shot::encode_png(W * 2, sh * 2, &big).expect("PNG");
-            std::fs::write(&path, png).expect("PNG を書く");
-            println!("PNG: {}", path.display());
-        }
+        write_preview("hud_font_faces", &sheet, W, (TOP + BOT + 3) * panels);
     }
 
     /// 名前の帯（`rn_hud_a`）と左下の行を、ＭＳ ゴシック・BIZ UDゴシック ＋ 英字・Yu Gothic UI ＋ 英字で1行ずつ描く。
@@ -4230,7 +4111,7 @@ pub(crate) mod tests {
         let board = Board::new();
         board.set_row(ROW_NAME_L, "1P rn_hud_a", RowStyle::Normal);
         board.set_row(ROW_NAME_R, "rn_hud_a 2P", RowStyle::Normal);
-        board.set_row(ROW_HUD, "Delay 1F (0F)  ping 0ms", RowStyle::Normal);
+        board.set_row(ROW_HUD, "Delay 1F (0F)  Ping 0ms", RowStyle::Normal);
         board.set_show(SHOW_NAMES | SHOW_HUD);
         let background: Vec<u8> = (0..W * H)
             .flat_map(|i| {
@@ -4306,33 +4187,7 @@ pub(crate) mod tests {
         }
         let sh = (TOP + BOT + 3) * panels.len() as u32;
         assert_eq!(sheet.len(), (W * sh * 3) as usize);
-        if let Some(dir) = std::env::var_os("HIGANR_PREVIEW_DIR").map(std::path::PathBuf::from) {
-            let secs = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map_or(0, |d| d.as_secs());
-            let (days, rem) = (secs / 86_400, secs % 86_400);
-            let z = days as i64 + 719_468;
-            let era = z.div_euclid(146_097);
-            let doe = z.rem_euclid(146_097);
-            let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
-            let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-            let mp = (5 * doy + 2) / 153;
-            let day = doy - (153 * mp + 2) / 5 + 1;
-            let month = if mp < 10 { mp + 3 } else { mp - 9 };
-            let year = yoe + era * 400 + i64::from(month <= 2);
-            std::fs::create_dir_all(&dir).expect("プレビューのフォルダ");
-            let path = dir.join(format!(
-                "hud_name_band_{year:04}{month:02}{day:02}_{:02}{:02}{:02}.png",
-                rem / 3600,
-                rem % 3600 / 60,
-                rem % 60
-            ));
-            assert!(!path.exists(), "既存のファイルを上書きしない");
-            let big = ov::upscale_rgb(&sheet, W, sh, 2);
-            let png = higanr_core::shot::encode_png(W * 2, sh * 2, &big).expect("PNG");
-            std::fs::write(&path, png).expect("PNG を書く");
-            println!("PNG: {}", path.display());
-        }
+        write_preview("hud_name_band", &sheet, W, sh);
     }
 
     /// 実物の文字の表（`gdi_atlas_with`）で描いた見本: 今の（ＭＳ ゴシック）・BIZ UDゴシック ＋ 英字の字体・Yu Gothic UI ＋ このPCで選べる英字の字体ごと。
@@ -4361,7 +4216,7 @@ pub(crate) mod tests {
         board.set_row(ROW_TL2, "iIl1|0O WMw @#%&() j,g.y", RowStyle::Normal);
         board.set_row(
             ROW_HUD,
-            "Delay 1F (0F)  ping 33ms  rollback 1",
+            "Delay 1F (0F)  Ping 33ms  Rollback 1",
             RowStyle::Normal,
         );
         board.set_show(SHOW_TL0 | SHOW_TL1 | SHOW_TL2 | SHOW_HUD);
@@ -4441,33 +4296,7 @@ pub(crate) mod tests {
         assert!(panels.len() >= 2, "現在の段のほかに 1 段は作れる");
         let sh = (TOP + BOT + 3) * panels.len() as u32;
         assert_eq!(sheet.len(), (W * sh * 3) as usize);
-        if let Some(dir) = std::env::var_os("HIGANR_PREVIEW_DIR").map(std::path::PathBuf::from) {
-            let secs = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map_or(0, |d| d.as_secs());
-            let (days, rem) = (secs / 86_400, secs % 86_400);
-            let z = days as i64 + 719_468;
-            let era = z.div_euclid(146_097);
-            let doe = z.rem_euclid(146_097);
-            let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
-            let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-            let mp = (5 * doy + 2) / 153;
-            let day = doy - (153 * mp + 2) / 5 + 1;
-            let month = if mp < 10 { mp + 3 } else { mp - 9 };
-            let year = yoe + era * 400 + i64::from(month <= 2);
-            std::fs::create_dir_all(&dir).expect("プレビューのフォルダ");
-            let path = dir.join(format!(
-                "hud_font_asciiA_{year:04}{month:02}{day:02}_{:02}{:02}{:02}.png",
-                rem / 3600,
-                rem % 3600 / 60,
-                rem % 60
-            ));
-            assert!(!path.exists(), "既存のファイルを上書きしない");
-            let big = ov::upscale_rgb(&sheet, W, sh, 2);
-            let png = higanr_core::shot::encode_png(W * 2, sh * 2, &big).expect("PNG");
-            std::fs::write(&path, png).expect("PNG を書く");
-            println!("PNG: {}", path.display());
-        }
+        write_preview("hud_font_asciiA", &sheet, W, sh);
     }
 
     #[test]
@@ -4511,6 +4340,43 @@ pub(crate) mod tests {
         assert!(gdi_atlas(&FONT_FACES, FONT_HEIGHT, 0).is_err());
         assert!(gdi_atlas(&FONT_FACES, FONT_HEIGHT, 5).is_err());
         assert!(gdi_atlas(&[], FONT_HEIGHT, 1).is_err());
+    }
+
+    /// 見本の絵に描く数行（日本語・ASCII・混ざった行）。
+    const SAMPLE_TEXT: &str = "接続コード\n接続しました。あなたは1Pです。\n遅延2フレーム / 観戦0人\nHiganRTool 59.94fpsホスト";
+
+    /// 文字の表そのものの絵（RGB8）: 暗い地に文字の濃さを白で重ね、枠の境を薄い線で引く。
+    fn atlas_rgb(spec: &AtlasSpec, texels: &[u32]) -> Vec<u8> {
+        let (w, h) = (spec.tex_w as usize, spec.tex_h as usize);
+        if texels.len() != w * h {
+            return Vec::new();
+        }
+        const BG: [u32; 3] = [24, 24, 40];
+        const EDGE: [u32; 3] = [70, 70, 110];
+        let mut img = vec![0u8; w * h * 3];
+        for (i, &t) in texels.iter().enumerate() {
+            let a = t >> 24;
+            for (k, bg) in BG.iter().enumerate() {
+                img[i * 3 + k] = ((bg * (255 - a) + 255 * a + 127) / 255) as u8;
+            }
+        }
+        for slot in 0..=spec.solid_slot() {
+            let (ox, oy) = spec.cell_origin(slot);
+            let (cw, chh) = (spec.slot_cells(slot) * spec.cell_w, spec.cell_h);
+            for (x, y) in (0..cw)
+                .map(|d| (ox + d, oy))
+                .chain((0..chh).map(|d| (ox, oy + d)))
+            {
+                let i = (y as usize * w + x as usize) * 3;
+                // 文字の濃い所は消さない（線は地の色のときだけ）。
+                if let Some(px) = img.get_mut(i..i + 3)
+                    && *px == BG.map(|v| v as u8)
+                {
+                    px.copy_from_slice(&EDGE.map(|v| v as u8));
+                }
+            }
+        }
+        img
     }
 
     #[test]
@@ -4571,7 +4437,7 @@ pub(crate) mod tests {
                 bottom: 2,
             };
             let n = ov::layout_lines(
-                ov::PREVIEW_TEXT,
+                SAMPLE_TEXT,
                 &a.spec,
                 W,
                 BLOCK_H,
@@ -4629,7 +4495,7 @@ pub(crate) mod tests {
         write("lines_x3", W * 3, h * 3, &ov::upscale_rgb(&sheet, W, h, 3));
         let a = gdi_atlas(&FONT_FACES, FONT_HEIGHT, FONT_SCALE).expect("GDI の文字の表");
         println!("文字の表（既定）: {}", a.describe());
-        let atlas_img = ov::atlas_preview_rgb(&a.spec, &a.texels);
+        let atlas_img = atlas_rgb(&a.spec, &a.texels);
         write(
             "atlas_x3",
             a.spec.tex_w * 3,
@@ -4765,7 +4631,7 @@ pub(crate) mod tests {
         let old_at = ATLAS.load(Ordering::SeqCst);
         // SAFETY: `use_game_atlas`が用意した、解放しない文字の表。
         let old: &Atlas = unsafe { &*(old_at as *const Atlas) };
-        apply_captured_game_font_with(&UpdaterCfg::default(), &[]);
+        apply_captured_game_font_with(&[]);
         assert_eq!(GF_STATE.load(Ordering::SeqCst), GF_APPLIED);
         assert_ne!(
             ATLAS.load(Ordering::SeqCst),
@@ -4839,7 +4705,7 @@ pub(crate) mod tests {
         let _g = setup();
         use_game_atlas();
         game_world();
-        FAKE_L[1].store(0, Ordering::SeqCst); // ファイルの中身が無い = 読み込み前
+        FAKE_L[1].store(0, Ordering::SeqCst); // ファイルの中身がない = 読み込み前
         for _ in 0..31 {
             overlay_on_draw();
         }
@@ -5116,7 +4982,7 @@ pub(crate) mod tests {
         TEXT.publish("AB");
         overlay_on_draw();
         assert_eq!(GF_STATE.load(Ordering::SeqCst), GF_CAPTURED);
-        apply_captured_game_font_with(&UpdaterCfg::default(), &[]);
+        apply_captured_game_font_with(&[]);
         assert_eq!(GF_STATE.load(Ordering::SeqCst), GF_APPLIED);
         assert_ne!(
             TEX_ATLAS.load(Ordering::SeqCst),
@@ -5131,8 +4997,10 @@ pub(crate) mod tests {
         f32::from_bits(AT_DRAW_V0[0].load(Ordering::SeqCst)) + 0.5
     }
 
-    /// 差し替えの後のCreateTexture / LockRectの失敗の1ケース。
-    /// 検証する内容: 失敗で描画ごと止めない・差し替え前のテクスチャに差し替え後の文字の表の頂点を組まない・失敗の直後の毎フレームにCreateTextureを呼ばない・直った後の試し直しで差し替える。
+    /// 文字の表を差し替えた後のCreateTexture（`fail_lock`ならLockRect）の失敗を1つ試す。検証すること:
+    /// - 描画を止めず、差し替え前のテクスチャを差し替え前の文字の表の頂点で描く
+    /// - 失敗の直後の毎フレームにはCreateTextureを呼ばない
+    /// - 失敗しなくなったら次に試すときに差し替える
     fn swap_failure_case(fail_lock: bool) {
         let _g = setup();
         applied_but_texture_not_rebuilt();
@@ -5480,7 +5348,7 @@ pub(crate) mod tests {
         FAKE_SPRITES[sprite_at('A') + 13].store(4.0f32.to_bits(), Ordering::SeqCst);
         assert_eq!(try_capture(), (GF_CAPTURED, GameFontWhy::None));
         assert_captured('A', [8, 10, 4, 5], glyph_px);
-        apply_captured_game_font_with(&UpdaterCfg::default(), &[]);
+        apply_captured_game_font_with(&[]);
         assert_eq!(GF_STATE.load(Ordering::SeqCst), GF_APPLIED);
         let g = atlas().spec.game_glyph('A').unwrap();
         assert_eq!((g.w, g.h), (4, 5));
@@ -5505,7 +5373,7 @@ pub(crate) mod tests {
         capture_for_apply();
         *GF_FACE.lock().unwrap() = "ＭＳ ゴシック".to_string();
         let gdi_at = ATLAS.load(Ordering::SeqCst);
-        apply_captured_game_font_with(&UpdaterCfg::default(), &[1, 2]);
+        apply_captured_game_font_with(&[1, 2]);
         assert_eq!(GF_STATE.load(Ordering::SeqCst), GF_REFUSED);
         assert_eq!(
             GF_WHY.load(Ordering::SeqCst),
@@ -5542,7 +5410,7 @@ pub(crate) mod tests {
     fn game_font_in_the_table_or_with_an_empty_table_is_used() {
         let _g = setup();
         capture_for_apply();
-        apply_captured_game_font_with(&UpdaterCfg::default(), &[]);
+        apply_captured_game_font_with(&[]);
         assert_eq!(GF_STATE.load(Ordering::SeqCst), GF_APPLIED, "表が空");
         let hash = GF_HASH.load(Ordering::SeqCst);
         let notes = game_font_notes_text();
@@ -5552,12 +5420,12 @@ pub(crate) mod tests {
         );
         assert!(!notes.contains("不使用"), "{notes}");
         capture_for_apply();
-        apply_captured_game_font_with(&UpdaterCfg::default(), &[7, hash]);
+        apply_captured_game_font_with(&[7, hash]);
         assert_eq!(GF_STATE.load(Ordering::SeqCst), GF_APPLIED, "表にある");
         assert!(atlas().spec.game.is_some());
         assert_eq!(GF_HASH.load(Ordering::SeqCst), hash, "同じ絵で値が変わった");
         capture_for_apply();
-        apply_captured_game_font_with(&UpdaterCfg::default(), &[hash ^ 1]);
+        apply_captured_game_font_with(&[hash ^ 1]);
         assert_eq!(GF_STATE.load(Ordering::SeqCst), GF_REFUSED, "表にない");
         teardown();
     }
@@ -5669,7 +5537,7 @@ pub(crate) mod tests {
         assert!(with.texels == without.texels, "文字の表の画素が変わった");
         assert_eq!(with.spec, without.spec);
         assert!(!with.describe().contains("英数字は"));
-        // 'H' の墨の行は、英字の字体を合わせる目標と同じ。
+        // 'H' の画素がある行は、英字の字体を合わせる目標と同じ。
         assert_eq!(ink_rows_of(&with, 'H'), ASCII_CAP_ROWS);
     }
 
@@ -5720,7 +5588,7 @@ pub(crate) mod tests {
         }
     }
 
-    /// 英字の字体で描いた英数字のうち、下の端・上の端に出る文字の墨が枠の中に残る（字体ごとに1つずつ試す）。
+    /// 英字の字体で描いた英数字のうち、下の端・上の端に出る文字の画素が枠の中に残る（字体ごとに1つずつ試す）。
     #[test]
     fn ascii_glyphs_at_the_cell_edges_keep_their_ink() {
         let jp = installed_non_ms_gothic_face();
@@ -5766,19 +5634,19 @@ pub(crate) mod tests {
             put(c, 0);
         }
         assert!(edges_inked(&row, stride, cw, ch, &chars));
-        // `_`の墨が枠の下へ切れて消えた形。
+        // `_`の画素が枠の下へ切れて消えた形。
         let i = chars.iter().position(|&x| x == '_').unwrap();
         let mut cut = row.clone();
         for y in 0..ch {
             cut[y * stride + i * cw + 3] = 0;
         }
         assert!(!edges_inked(&cut, stride, cw, ch, &chars));
-        // 上の端の`^`の墨が消えた形。
+        // 上の端の`^`の画素が消えた形。
         let j = chars.iter().position(|&x| x == '^').unwrap();
         let mut no_caret = row.clone();
         no_caret[j * cw + 3] = 0;
         assert!(!edges_inked(&no_caret, stride, cw, ch, &chars));
-        // 墨が端の行より内側にあるだけでも通さない。
+        // 文字の画素が端の行より内側にあるだけでも通さない。
         let mut inner = row.clone();
         inner[(ch - 1) * stride + i * cw + 3] = 0;
         inner[(ch - 4) * stride + i * cw + 3] = 255;
@@ -5829,7 +5697,7 @@ pub(crate) mod tests {
                 assert_eq!(cell_texels(&a, c), cell_texels(&base, c), "{c}");
             }
         }
-        // 英字の字体の 'H' は、目標の墨の行（ＭＳ ゴシックの 'H'）に1画素以内で揃う。
+        // 英字の字体の 'H' は、目標の画素の行（ＭＳ ゴシックの 'H'）に1画素以内で揃う。
         let (t, b) = ink_rows_of(&a, 'H');
         assert!(
             t.abs_diff(ASCII_CAP_ROWS.0) <= 1 && b.abs_diff(ASCII_CAP_ROWS.1) <= 1,
@@ -5859,7 +5727,7 @@ pub(crate) mod tests {
         overlay_on_draw();
         assert_eq!(GF_STATE.load(Ordering::SeqCst), GF_CAPTURED);
         let at = ATLAS.load(Ordering::SeqCst);
-        apply_captured_game_font_with(&UpdaterCfg::default(), &[]);
+        apply_captured_game_font_with(&[]);
         assert_eq!(GF_STATE.load(Ordering::SeqCst), GF_APPLY_FAILED);
         assert_eq!(ATLAS.load(Ordering::SeqCst), at, "文字の表を差し替えた");
         let text = game_font_text();
@@ -5898,7 +5766,7 @@ pub(crate) mod tests {
             assert!(t.contains(want), "{want} が無い: {t}");
         }
         assert!(t.contains("文字の表への反映はこれから"), "{t}");
-        apply_captured_game_font_with(&UpdaterCfg::default(), &[]);
+        apply_captured_game_font_with(&[]);
         let t = game_font_text();
         assert!(t.contains("英数字") && t.contains("送り 9 画素"), "{t}");
         reset_game_font_state();
@@ -5916,99 +5784,26 @@ pub(crate) mod tests {
         teardown();
     }
 
+    /// 文の更新と文字の表のどちらかがパニックしても、もう片方は次の回も呼ばれる。両方やめたらスレッドを終える。
     #[test]
-    fn preview_flag_chooses_the_screen_text() {
-        assert_eq!(
-            shown_text(true, "HiganRTool 60.00fps"),
-            ov::PREVIEW_SCREEN_TEXT
-        );
-        assert_eq!(
-            shown_text(false, "HiganRTool 60.00fps"),
-            "HiganRTool 60.00fps"
-        );
-    }
-
-    fn temp_case(tag: &str) -> std::path::PathBuf {
-        let d = std::env::temp_dir().join(format!(
-            "higanrtool_gf_{tag}_{}_{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map_or(0, |d| d.as_nanos())
-        ));
-        std::fs::create_dir_all(&d).unwrap();
-        d
-    }
-
-    #[test]
-    fn previews_are_written_next_to_the_log_and_never_into_the_game_folder() {
-        let dir = temp_case("prev");
-        let game_dir = dir.join("game");
-        std::fs::create_dir_all(&game_dir).unwrap();
-        let cfg = |preview: bool, exe: &std::path::Path| UpdaterCfg {
-            preview,
-            quiet: false,
-            run_path: Some(dir.join("dll_t.log")),
-            exe_dir: Some(exe.to_path_buf()),
-        };
-        let run = |c: &UpdaterCfg| {
-            game_world();
-            reset_game_font_state();
-            GF_STATE.store(GF_TRYING, Ordering::SeqCst);
-            assert_eq!(try_capture(), (GF_CAPTURED, GameFontWhy::None));
-            ATLAS.store(
-                kept_atlas(&GAME_ATLAS, game_synthetic_atlas),
-                Ordering::SeqCst,
-            );
-            apply_captured_game_font_with(c, &[]);
-            assert_eq!(GF_STATE.load(Ordering::SeqCst), GF_APPLIED);
-        };
-        let _g = setup();
-        run(&cfg(false, &game_dir));
-        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1, "game/ だけ");
-        run(&cfg(true, &game_dir));
-        let names: Vec<String> = ["_glyphs_lines.png", "_glyphs_atlas.png", "_glyphs.txt"]
-            .iter()
-            .map(|s| format!("dll_t{s}"))
-            .collect();
-        for n in &names {
-            assert!(dir.join(n).is_file(), "{n} が無い");
+    fn a_panic_in_one_updater_job_does_not_stop_the_other() {
+        for bad in 0..2 {
+            let mut ok = [true; 2];
+            let calls = [std::cell::Cell::new(0), std::cell::Cell::new(0)];
+            let job = |i: usize, fail: bool| {
+                calls[i].set(calls[i].get() + 1);
+                assert!(!fail, "検査用のパニック");
+            };
+            for _ in 0..3 {
+                assert!(update_once(
+                    &mut ok,
+                    || job(0, bad == 0),
+                    || job(1, bad == 1)
+                ));
+            }
+            assert_eq!(calls[bad].get(), 1, "パニックした方は次から呼ばない");
+            assert_eq!(calls[1 - bad].get(), 3, "もう片方は毎回呼ぶ");
+            assert!(!update_once(&mut ok, || job(0, true), || job(1, true)));
         }
-        let a = atlas();
-        for (n, w, h) in [
-            (&names[0], 640 * 3, 320 * 3),
-            (&names[1], a.spec.tex_w * 3, a.spec.tex_h * 3),
-        ] {
-            let dec = png::Decoder::new(std::io::Cursor::new(std::fs::read(dir.join(n)).unwrap()));
-            let mut r = dec.read_info().expect("PNG を読み戻す");
-            let mut buf = vec![0; r.output_buffer_size().unwrap_or(0)];
-            let info = r.next_frame(&mut buf).expect("PNG の画素");
-            assert_eq!((info.width, info.height), (w, h), "{n}");
-            assert!(buf.iter().any(|&b| b != buf[0]), "{n} が一色");
-        }
-        let txt = std::fs::read_to_string(dir.join(&names[2])).unwrap();
-        assert!(txt.starts_with("コピーした（"), "{txt}");
-        let before = std::fs::read(dir.join(&names[0])).unwrap();
-        run(&cfg(true, &game_dir));
-        assert_eq!(std::fs::read(dir.join(&names[0])).unwrap(), before);
-        let note = GF_NOTE.lock().unwrap().clone();
-        assert!(
-            note.contains("見本のファイル") && note.contains("既に存在します"),
-            "{note}"
-        );
-        let inside = temp_case("prev_inside");
-        let c = UpdaterCfg {
-            preview: true,
-            quiet: false,
-            run_path: Some(inside.join("dll_u.log")),
-            exe_dir: Some(inside.clone()),
-        };
-        run(&c);
-        assert_eq!(std::fs::read_dir(&inside).unwrap().count(), 0);
-        let note = GF_NOTE.lock().unwrap().clone();
-        assert!(note.contains("exe のフォルダの中"), "{note}");
-        let _ = std::fs::remove_dir_all(&dir);
-        let _ = std::fs::remove_dir_all(&inside);
-        teardown();
     }
 }

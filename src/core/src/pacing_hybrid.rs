@@ -1,52 +1,40 @@
-//! ウィンドウモードのペースの第3の待ち方b-hybridの判断（pure）。
-//! 期限の手前までは寝て最後の短い間だけb-spinと同じく回る。
+//! フレームの待ち方`b-hybrid`の判断。寝るか譲るかと寝る長さを決める。`auto`の既定の待ち方（`[pacing] wait = passive`）。
+//! 期限（次のフレームを始める時刻）の手前までタイマーで寝て最後の短い間は寝ずに待つ。
+//! 寝ない`b-spin`は論理コア1つを使い続ける。期限の近くまで寝る`b`は入力から画面の差し替えまでが長くなるフレームがあった（実測。原因は推定）。
+//! 期限の手前で起きておけば`b-spin`と同じ速さに戻る見込み（実機では測っていない）。
 //!
-//! b-spinは期限の前ずっと`Sleep(0)`で回って論理コア1つを使い続ける。
-//! 寝る方式bは入力 → Presentの前がb-spinよりp99で約 +500 µs悪かった（実測。原因は寝ることまでで電源まわりの副作用と推定）。
-//! b-hybridは寝るのを「期限 −（回し読みの幅 + 余裕）」までにとどめ、その後はb-spinと同じに回る。
-//! 余裕の間にCPUが起き直す見込み（実機で測っていない）。
-//! autoの既定の待ち方（`[pacing] wait = passive`）。
-//! 数値はiniの`[pacing]`で変えられる（`HybridParams`。名前・範囲・既定は`HYBRID_KEYS`）。
-//! フレームの始まり（期限D・いまt・残り r = D − t。`spin`は`hybrid_spin_us`）で、rに応じて次のように動く。
-//! - r > spin + 余裕: 高分解能の待機タイマーで寝る（長さ = min(r − spin − 余裕, `hybrid_chunk_us`)をµsに切り捨て）。
-//! - r ≤ spin + 余裕: `Sleep(0)`で譲る。
-//! - r ≤ spin: QPCを読み続けて期限ちょうどに始める（`Pace::decide`の`Head::Spin`）。
+//! 残りの時間による動き（r = 期限までの残り、spin = `hybrid_spin_us`）:
+//! - r > spin + 余裕: 待機タイマーで寝る。長さは r − spin − 余裕（上限`hybrid_chunk_us`）
+//! - r ≤ spin + 余裕: `Sleep(0)`でほかのスレッドへ譲る
+//! - r ≤ spin: 時計（QPC）を読み続けて期限ちょうどに始める（`Pace::decide`の`Head::Spin`）
 //!
-//! **余裕**（`Doze::margin`）= max(`hybrid_margin_us`, 寝過ごしの山 + `hybrid_guard_us`)を`hybrid_margin_max_us`で抑えたもの。
-//! 寝過ごし = 実際に寝た長さ − 頼んだ長さ。
-//! 山は寝るたびに減る。新しい寝過ごしがそれより大きければその値になる。
-//! 寝る長さは`us ≤ r − spin − 余裕 `で決めるので寝過ごしが「余裕 + spin」以下なら期限を越えない。
-//! 越えたフレームは`late = 1`になる。
-//! 越え続けるPCでは`hybrid_fallback_*`の数に達した時点でその実行の残りをb-spinに戻す（`Doze::fell_back`）。
-//! 遅延: 入力 → Presentの間は変えない。増えうるのは寝過ごしが余裕 + spin を越えたフレームの開始の遅れだけ。
+//! 余裕（`Doze::margin`）はタイマーの寝過ごし（実際に寝た長さ − 頼んだ長さ）に備えて早めに起きる時間:
+//! - 値は「寝過ごしの山 + `hybrid_guard_us`」。`hybrid_margin_us`を下限、`hybrid_margin_max_us`を上限にする
+//! - 山は寝るたびに少し減る。もっと大きい寝過ごしがあればその値になる
+//!
+//! 寝過ごしが「余裕 + spin」以下なら期限に間に合う。超えたフレームは始まりが遅れる（`late`）。
+//! 遅れが続いてもほかの待ち方へは切り替えない（iniの`wait`で指定した待ち方を保つ）。
 #![forbid(unsafe_code)]
 
+use crate::num_text::int_in;
 use crate::pacing::{ticks_to_us_floor, us_to_ticks_ceil};
 
-/// `hybrid_margin_us`の既定（µs）。余裕の下限。回し読みの1 msと合わせて期限の3 ms前から回る。
-/// bの実測では寝過ごしが最大でおよそ1.9 ms・期限を越えた量は最大882 µsだった。そのためそれを越える2 msにした。
+/// `hybrid_margin_us`（余裕の下限）の既定（µs）。`b`で測った寝過ごしの最大（約1.9 ms）を超える値にした。
 pub const DEFAULT_MARGIN_US: u32 = 2_000;
-/// `hybrid_margin_max_us`の既定（µs）。余裕の上限。
-/// 60 fpsの1周期の約半分。これより大きいと寝る区間がほとんど残らない。
+/// `hybrid_margin_max_us`（余裕の上限）の既定（µs）。60 fpsの1フレームの約半分。これより大きいと寝る時間がほとんど残らない。
 pub const MAX_MARGIN_US: u32 = 8_000;
-/// 余裕の下限・上限のiniの範囲の上端（µs）。
-/// 60 fpsの1周期に近い。これ以上は寝る区間が残らない。
+/// iniで指定できる余裕の下限と上限の最大値（µs）。60 fpsの1フレームに近い。これ以上は寝る時間が残らない。
 pub const MARGIN_LIMIT_US: u32 = 16_000;
 /// 寝過ごしの山に足す上乗せの既定（µs）。
 pub const GUARD_US: u32 = 250;
-/// 山の減り方の既定: 寝るたびに`山 >> 10`（1/1024）だけ減らす。
-/// 60 fpsで1フレームに10回前後寝るなら半分になるのは約1秒強（寝る回数は余裕で変わる。推定）。
-/// 単発の大きな寝過ごしは数秒で既定へ戻る（推定）。
-/// 数秒ごとに引っかかるPCでは余裕が上限の近くに居続けて処理の重さは下がりきらない。
+/// 寝過ごしの山の減り方の既定。寝るたびに`山 >> 10`（1/1024）だけ減らす。
+/// 1フレームに10回前後寝るなら約1秒強で半分になる。1回だけの大きな寝過ごしは数秒で影響がなくなる（どちらも推定）。
+/// 数秒ごとに引っかかるPCでは余裕が上限の近くに残り、処理の重さは下がりきらない。
 pub const PEAK_DECAY_SHIFT: u32 = 10;
-/// 1回に寝る長さの上限の既定（µs）。寝続けるとメッセージを汲まないためbと同じ1 ms。
+/// 1回に寝る長さの上限の既定（µs）。長く寝るとその間ウィンドウのメッセージを処理できない。
 pub const CHUNK_US: u32 = 1_000;
-/// 最後にQPCを回し読みする幅の既定（µs）。b / b-spinの`pacing::SPIN_US`と同じ1 ms。
+/// 期限の直前に時計を読み続ける長さの既定（µs）。`b`と`b-spin`の`pacing::SPIN_US`と同じ。
 pub const SPIN_US: u32 = 1_000;
-/// b-spinへ戻す条件の既定: 「寝た後に期限を越えた枠」が`FALLBACK_FRAMES`枠の期間の中で`FALLBACK_COUNT`回。
-/// 単発の引っかかりでは戻らない。寝過ごしが余裕の上限を越え続けるPCでだけ戻る。
-pub const FALLBACK_COUNT: u32 = 10;
-pub const FALLBACK_FRAMES: u32 = 60;
 
 /// b-hybridの数値（iniの`[pacing]`の`hybrid_*`）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -57,9 +45,6 @@ pub struct HybridParams {
     pub decay_shift: u32,
     pub chunk_us: u32,
     pub spin_us: u32,
-    /// 0ならb-spinへ戻さない。
-    pub fallback_count: u32,
-    pub fallback_frames: u32,
 }
 
 impl HybridParams {
@@ -70,25 +55,19 @@ impl HybridParams {
         decay_shift: PEAK_DECAY_SHIFT,
         chunk_us: CHUNK_US,
         spin_us: SPIN_US,
-        fallback_count: FALLBACK_COUNT,
-        fallback_frames: FALLBACK_FRAMES,
     };
 
-    /// iniのキーに値を設定する（`HYBRID_KEYS`の範囲で検証する）。知らないキーは`Ok(false)`。
+    /// iniのキーに値を設定する。`HYBRID_KEYS`の範囲の外なら`Err`。戻り値: `HYBRID_KEYS`にあるキーかどうか
     pub fn set(&mut self, key: &str, value: &str) -> Result<bool, String> {
         let Some(k) = HYBRID_KEYS.iter().find(|k| k.name == key) else {
             return Ok(false);
         };
-        let t = value.trim();
-        // `u32::from_str`は先頭の`+`を通すので数字だけかを先に見る。
-        let n = (!t.is_empty() && t.bytes().all(|b| b.is_ascii_digit()))
-            .then(|| t.parse::<u32>().ok())
-            .flatten()
-            .filter(|n| (k.min..=k.max).contains(n))
-            .ok_or(format!(
+        let n = int_in(value.trim(), k.min..=k.max).ok_or_else(|| {
+            format!(
                 "{} の値 {value:?} は {}〜{} の整数にしてください（{}。既定 {}）",
                 k.name, k.min, k.max, k.unit, k.default
-            ))?;
+            )
+        })?;
         *(k.field)(self) = n;
         Ok(true)
     }
@@ -128,7 +107,7 @@ pub struct HybridKey {
 }
 
 /// b-hybridのiniのキー（名前・範囲・既定）。
-pub const HYBRID_KEYS: [HybridKey; 8] = [
+pub const HYBRID_KEYS: [HybridKey; 6] = [
     HybridKey {
         name: "hybrid_margin_us",
         min: 0,
@@ -177,62 +156,38 @@ pub const HYBRID_KEYS: [HybridKey; 8] = [
         unit: "µs",
         field: |p| &mut p.spin_us,
     },
-    HybridKey {
-        name: "hybrid_fallback_count",
-        min: 0,
-        max: 10_000,
-        default: FALLBACK_COUNT,
-        unit: "回。0 = 戻さない",
-        field: |p| &mut p.fallback_count,
-    },
-    HybridKey {
-        name: "hybrid_fallback_frames",
-        min: 1,
-        max: 1_000_000,
-        default: FALLBACK_FRAMES,
-        unit: "枠",
-        field: |p| &mut p.fallback_frames,
-    },
 ];
 
-/// フレームの始まりの処理が寝るか譲るか（`Pace::decide`が`Head::Sleep`を返したときに聞く）。
+/// 寝るか譲るか。期限まで遠いとき（`Pace::decide`が`Head::Sleep`を返したとき）に`Doze::choose`が決める。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Wait {
     Sleep { us: u32 },
     Yield,
 }
 
-/// 余裕の見積もりとb-spinへ戻すための記録（ゲームのスレッドのフレームの始まりの処理だけが触る。確保しない）。
+/// 余裕の見積もりを持ち、寝るか譲るかを決める。使うのはゲームのスレッドだけ。確保しない。
+/// 時間の単位は名前に`_us`が付くものがµs、付かないものがQPCのカウント。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Doze {
+    /// QPCの1秒あたりのカウント数。
     qpf: u64,
     params: HybridParams,
-    /// iniの余裕の下限・上乗せ・上限（カウント）。
+    /// iniの余裕の下限・上乗せ・上限。
     base: u64,
     guard: u64,
     max: u64,
-    /// 最後の回し読みの幅（カウント）。
+    /// 期限の直前に時計を読み続ける長さ。
     spin: u64,
-    /// 寝過ごしの山（カウント。`max`以下）。
+    /// 寝過ごしの山（`max`以下）。
     peak: u64,
-    /// いまの余裕（カウントとµs）。山が変わるとき（`new` / `woke`）だけ出し直す。
-    /// フレームの始まりが来るたびに割り算をしないようにするため。i686のu128の割り算は関数呼び出しになる。
+    /// 今の余裕。山が変わるとき（作ったときと`woke`）にだけ計算し直す。
+    /// 32bitではu128の割り算が関数呼び出しになるのでフレームの始まりのたびには計算しない。
     margin: u64,
     margin_us: u32,
-    /// 寝た回数・寝過ごしがそのときの余裕を越えた回数・寝過ごしの最大（カウント。山と違って減らない）。
-    sleeps: u64,
-    over_margin: u64,
-    over_max: u64,
-    /// b-spinへ戻すための記録: 見た枠の数・いまの期間の始まりの枠・期間の中の「寝た後に期限を越えた枠」の数・その全体の数・戻したか。
-    frames: u64,
-    window_start: u64,
-    window_late: u32,
-    late_after_sleep: u64,
-    fell_back: bool,
 }
 
 impl Doze {
-    /// 余裕の下限だけを変えてほかは既定にする（余裕だけを見るコンストラクタ）。
+    /// 余裕の下限だけを指定する。ほかは既定値。
     pub fn new(qpf: u64, margin_us: u32) -> Doze {
         Doze::with_params(
             qpf,
@@ -256,14 +211,6 @@ impl Doze {
             peak: 0,
             margin: 0,
             margin_us: 0,
-            sleeps: 0,
-            over_margin: 0,
-            over_max: 0,
-            frames: 0,
-            window_start: 0,
-            window_late: 0,
-            late_after_sleep: 0,
-            fell_back: false,
         };
         d.refresh();
         d
@@ -277,10 +224,6 @@ impl Doze {
         self.margin_us = ticks_to_us_floor(self.margin, self.qpf).min(u64::from(u32::MAX)) as u32;
     }
 
-    pub fn params(&self) -> &HybridParams {
-        &self.params
-    }
-
     pub fn spin(&self) -> u64 {
         self.spin
     }
@@ -289,17 +232,16 @@ impl Doze {
         self.margin
     }
 
-    /// いまの余裕（µsに切り捨て。CSVの`hybrid_margin_us`）。
+    /// 今の余裕（µsに切り捨て）。CSVの`hybrid_margin_us`の列になる。
     pub fn margin_us(&self) -> u32 {
         self.margin_us
     }
 
-    /// 寝るか譲るか。`rest`は「期限 − いま − 回し読みの幅」（カウント）。
-    /// 寝る長さは`rest − 余裕`をµsに切り捨てて`hybrid_chunk_us`で抑えたもの（0なら譲る）。
-    /// 「頼んだ長さ + 余裕 ≤ rest」がいつも成り立つ。b-spinへ戻した後はいつも譲る。
+    /// 寝るか譲るかを決める。`rest`は「期限 − 今 − `spin`」（カウント）。
+    /// 寝る長さはµsに切り捨てるのでいつも「寝る長さ + 余裕 ≤ `rest`」になる。切り捨てて0になったら譲る。
     pub fn choose(&self, rest: u64) -> Wait {
         let m = self.margin;
-        if self.fell_back || rest <= m {
+        if rest <= m {
             return Wait::Yield;
         }
         match ticks_to_us_floor(rest - m, self.qpf).min(u64::from(self.params.chunk_us)) {
@@ -308,70 +250,17 @@ impl Doze {
         }
     }
 
-    /// `us` µsを頼んで寝て、実際には`slept`カウント経っていた。寝過ごし（カウント）を返して山を更新する。
-    /// 入口から寝るまでの処理も入るので0まで下がりきらない。
-    /// 寝過ごしが寝る前の余裕を越えたら数える。
+    /// 寝た後に呼び、寝過ごしを山に反映する。`us`は頼んだ長さ（µs）、`slept`は実際に経ったカウント。戻り値: 寝過ごし（カウント）
+    /// `slept`にはフレームの始まりの処理に入ってから寝るまでの時間も入るので寝過ごしは0まで下がりきらない。
     pub fn woke(&mut self, us: u32, slept: u64) -> u64 {
-        let margin = self.margin;
         let over = slept.saturating_sub(us_to_ticks_ceil(u64::from(us), self.qpf));
-        self.sleeps += 1;
-        if over > margin {
-            self.over_margin += 1;
-        }
-        self.over_max = self.over_max.max(over);
-        // 小さい山でも1カウントずつは減らす（`>>`だけだと2^Nカウント未満で止まってQPFの小さいPCで余裕が既定へ戻りきらない）。
+        // 最低でも1カウントは減らす。`>>`だけだと山が2^Nカウント未満で減らなくなり、QPFの小さいPCで余裕が既定へ戻りきらない。
         let decayed = self
             .peak
             .saturating_sub((self.peak >> self.params.decay_shift).max(1));
         self.peak = decayed.max(over.min(self.max));
         self.refresh();
         over
-    }
-
-    /// 新しい枠の始まりで呼ぶ。
-    pub fn on_frame(&mut self) {
-        self.frames += 1;
-    }
-
-    /// 寝た後に期限を越えて始めた枠。
-    /// 期間（最初に越えた枠から`hybrid_fallback_frames`枠。過ぎてから越えたら数え直す）の中で`hybrid_fallback_count`回に達したらb-spinへ戻す。
-    pub fn late_after_sleep(&mut self) {
-        self.late_after_sleep += 1;
-        let p = self.params;
-        if p.fallback_count == 0 || self.fell_back {
-            return;
-        }
-        if self.window_late == 0 || self.frames - self.window_start >= u64::from(p.fallback_frames)
-        {
-            self.window_start = self.frames;
-            self.window_late = 0;
-        }
-        self.window_late += 1;
-        if self.window_late >= p.fallback_count {
-            self.fell_back = true;
-        }
-    }
-
-    /// b-spinへ戻したか（その実行の残りは戻さない）。
-    pub fn fell_back(&self) -> bool {
-        self.fell_back
-    }
-
-    /// 寝た後に期限を越えた枠の数（戻した後は数えない —— 寝ないので）。
-    pub fn late_after_sleep_count(&self) -> u64 {
-        self.late_after_sleep
-    }
-
-    pub fn sleeps(&self) -> u64 {
-        self.sleeps
-    }
-
-    pub fn over_margin(&self) -> u64 {
-        self.over_margin
-    }
-
-    pub fn over_max_us(&self) -> u64 {
-        ticks_to_us_floor(self.over_max, self.qpf)
     }
 }
 
@@ -429,7 +318,6 @@ mod tests {
         /// `dll::pacing::Pacer::head`のb-hybridの経路を真似てフレームを1つ始めるまで回す。
         fn frame(&mut self, pace: &mut Pace, doze: &mut Doze) -> Frame {
             let spin = doze.spin();
-            doze.on_frame();
             let mut f = Frame::default();
             let mut last_wake = None;
             for _ in 0..1_000_000 {
@@ -469,9 +357,6 @@ mod tests {
             f.start = self.now;
             f.awake_before = last_wake.map_or(0, |w| f.deadline.saturating_sub(w));
             pace.started(f.start);
-            if f.late && f.sleeps > 0 {
-                doze.late_after_sleep();
-            }
             self.adv_us(self.work_us);
             f
         }
@@ -522,7 +407,6 @@ mod tests {
             }
             // 寝過ごしの山（最大1,899 µs）+ 上乗せで余裕は2,149 µsまで上がる。上限は越えない。
             assert!(doze.margin_us() <= MAX_MARGIN_US);
-            assert_eq!(doze.over_margin(), 0, "qpf {qpf}");
         }
     }
 
@@ -538,12 +422,6 @@ mod tests {
             assert!(f1.late, "qpf {qpf}: {f1:?}");
             assert!(f1.start > f1.deadline, "qpf {qpf}: {f1:?}");
             assert_eq!(f1.sleeps, 1, "qpf {qpf}: {f1:?}");
-            assert_eq!(doze.over_margin(), 1, "qpf {qpf}");
-            assert!(
-                (13_999..=14_000).contains(&doze.over_max_us()),
-                "qpf {qpf}: {}",
-                doze.over_max_us()
-            );
             assert_eq!(doze.margin_us(), MAX_MARGIN_US, "qpf {qpf}");
             for i in 0..30 {
                 let f = sim.frame(&mut pace, &mut doze);
@@ -556,19 +434,17 @@ mod tests {
                 let _ = sim.frame(&mut pace, &mut doze);
             }
             assert_eq!(doze.margin_us(), DEFAULT_MARGIN_US, "qpf {qpf}");
-            assert_eq!(doze.over_margin(), 1, "qpf {qpf}");
         }
     }
 
     #[test]
-    fn oversleep_past_the_margin_but_within_the_spin_is_counted_not_late() {
-        // 眠りは毎回2.5 ms寝過ごす。1回目は余裕2 msを越える（数える）。以後は余裕2.75 msの中。
+    fn oversleep_past_the_margin_but_within_the_spin_is_not_late() {
+        // 眠りは毎回2.5 ms寝過ごす。1回目は余裕2 msを越える。以後は余裕2.75 msの中。
         let mut sim = Sim::new(QPF, |_| 2_500);
         let mut pace = Pace::new(QPF, 60).unwrap();
         let mut doze = Doze::new(QPF, DEFAULT_MARGIN_US);
         let _ = sim.frame(&mut pace, &mut doze);
         let f = sim.frame(&mut pace, &mut doze);
-        assert_eq!(doze.over_margin(), 1);
         assert!(!f.late && f.start == f.deadline, "{f:?}");
         assert_eq!(doze.margin_us(), 2_500 + GUARD_US);
     }
@@ -581,7 +457,6 @@ mod tests {
         let over = d.woke(1_000, us_to_ticks_ceil(48_000, QPF));
         assert_eq!(over, us_to_ticks_ceil(47_000, QPF));
         assert_eq!(d.margin_us(), MAX_MARGIN_US);
-        assert_eq!(d.over_max_us(), 47_000);
         assert_eq!(
             d.choose(us_to_ticks_ceil(15_666, QPF)),
             Wait::Sleep { us: 1_000 }
@@ -613,80 +488,21 @@ mod tests {
         let m = d.margin();
         assert_eq!(d.woke(1_000, 0), 0);
         assert!(d.margin() <= m && d.margin() >= m - (m >> PEAK_DECAY_SHIFT) - 1);
-        assert_eq!(d.sleeps(), 2);
     }
 
     #[test]
-    fn repeated_late_frames_fall_back_to_b_spin() {
+    fn repeated_late_frames_do_not_stop_the_sleep() {
         for qpf in QPFS {
             let mut sim = Sim::new(qpf, |_| 14_000);
             let mut pace = Pace::new(qpf, 60).unwrap();
             let mut doze = Doze::with_params(qpf, &HybridParams::DEFAULT);
-            let _ = sim.frame(&mut pace, &mut doze);
             // 遅れた枠の後はフレームの始まりへ来るのが遅くなる。そのため余裕の中に入って寝ない枠も混ざる。
-            let mut late = 0u32;
-            for i in 0..60 {
-                if doze.fell_back() {
-                    break;
-                }
-                let f = sim.frame(&mut pace, &mut doze);
-                if f.late && f.sleeps > 0 {
-                    late += 1;
-                } else {
-                    assert!(!f.late, "qpf {qpf} {i}: 寝ずに遅れた {f:?}");
-                }
-                assert_eq!(
-                    doze.fell_back(),
-                    late >= FALLBACK_COUNT,
-                    "qpf {qpf} {i}: 遅れ {late} 回"
-                );
-            }
-            assert!(doze.fell_back(), "qpf {qpf}: 60 枠で戻らない");
-            assert_eq!(late, FALLBACK_COUNT, "qpf {qpf}");
-            assert!(doze.fell_back(), "qpf {qpf}");
-            assert_eq!(
-                doze.late_after_sleep_count(),
-                u64::from(FALLBACK_COUNT),
-                "qpf {qpf}"
-            );
-            for i in 0..30 {
-                let f = sim.frame(&mut pace, &mut doze);
-                assert!(f.sleeps == 0 && !f.late, "qpf {qpf} {i}: {f:?}");
-                assert!(f.start == f.deadline, "qpf {qpf} {i}: {f:?}");
-            }
+            let late = (0..100)
+                .map(|_| sim.frame(&mut pace, &mut doze))
+                .filter(|f| f.late && f.sleeps > 0)
+                .count();
+            assert!(late >= 50, "qpf {qpf}: {late}");
         }
-        let mut sim = Sim::new(QPF, |_| 14_000);
-        let mut pace = Pace::new(QPF, 60).unwrap();
-        let p = HybridParams {
-            fallback_count: 0,
-            ..HybridParams::DEFAULT
-        };
-        let mut doze = Doze::with_params(QPF, &p);
-        for _ in 0..100 {
-            let _ = sim.frame(&mut pace, &mut doze);
-        }
-        assert!(!doze.fell_back());
-        assert!(
-            doze.late_after_sleep_count() >= 50,
-            "{}",
-            doze.late_after_sleep_count()
-        );
-        let mut d = Doze::with_params(QPF, &HybridParams::DEFAULT);
-        for f in 0..1_000u64 {
-            d.on_frame();
-            if f % 100 < 9 {
-                d.late_after_sleep();
-            }
-        }
-        assert!(!d.fell_back(), "期間ごとに 9 回では戻さない");
-        let mut d = Doze::with_params(QPF, &HybridParams::DEFAULT);
-        for f in 0..60u64 {
-            d.on_frame();
-            if f == 0 || f >= 51 {
-                d.late_after_sleep();
-            }
-        }
-        assert!(d.fell_back(), "60 枠の期間の中で 10 回");
     }
 
     #[test]

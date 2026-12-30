@@ -1,13 +1,14 @@
-//! 受信のイベントと、ゲームスレッドが相手を待つ待ち（Win32の層。unsafeはここにもある。1つずつ`// SAFETY:`）。
+//! ゲームスレッドの待ち（`Waiter`）とOSの乱数（`os_random`）。Win32を直接呼ぶ。
 //!
-//! 受信スレッドは1通書くたびにイベント（自動リセット）を立てる。ゲームスレッドはイベントと高分解能の待機タイマー（`CREATE_WAITABLE_TIMER_HIGH_RESOLUTION`。Windows 10 1803から）を`WaitForMultipleObjects`で待つ。
-//! 届けばすぐ起き、届かなければタイマーの時刻に起きる。
-//! `WaitForSingleObject`の待ち時間だけで待つとOSの時計の分解能（既定15.6 ms）に丸められる。
-//! そのため4 msの再送と1フレームの予算が崩れる。
-//! タイマーが作れなければイベントだけをmsで待つ（`high_resolution()`がfalse。ログに出す）。
-//! ここは待ち方だけを持つ。何を待つか・いつまで待つかは`netplay.rs`。
-//! OSの乱数（`os_random`）もここにある。接続の秘密の乱数とSTUNのtransaction idに使う。
-//! 暗号は自作しないのでWindowsの`BCryptGenRandom`（`BCRYPT_USE_SYSTEM_PREFERRED_RNG`なのでアルゴリズムのハンドルは要らない）を呼ぶだけ。
+//! 待ちは「何か届いた」と「決めた時刻が来た」の早い方で終わる:
+//! - 届いたこと: 受信スレッドが1通書くたびに`Event`を立てる
+//! - 時刻: 高分解能の待機タイマー（Windows 10 1803から）で決める
+//!
+//! 待ち時間を渡すだけの待ちはOSの時計の分解能（既定15.6 ms）に丸められる。4 msごとの再送と1フレームの予算に間に合わない。
+//! 高分解能のタイマーを作れないWindowsではその待ち方になる（`high_resolution()`がfalse。ログに出す）。
+//! 何をいつまで待つかは`netplay.rs`が決める。
+//!
+//! 乱数は接続の秘密の乱数とSTUNのtransaction idに使う。暗号は自作せずWindowsの`BCryptGenRandom`を呼ぶ。
 
 use std::sync::Arc;
 
@@ -20,7 +21,7 @@ use windows_sys::Win32::System::Threading::{
     SetEvent, SetWaitableTimer, TIMER_ALL_ACCESS, WaitForMultipleObjects, WaitForSingleObject,
 };
 
-/// タイマーが鳴らないときの歯止め（ms）。待ちたい長さにこれを足した所で必ず戻る。
+/// タイマーが鳴らないときの保険（ms）。待つ長さにこれを足した時間が過ぎたら必ず戻る。
 const WAIT_GUARD_MS: u32 = 50;
 
 /// 受信のイベント（自動リセット）。受信スレッドが立て、ゲームスレッドが待つ。
@@ -84,7 +85,7 @@ impl Drop for Timer {
 pub enum Woke {
     /// イベントが立った（何か届いた）。
     Signaled,
-    /// 時刻が来た（か歯止めで戻った）。
+    /// 時刻が来た。`WAIT_GUARD_MS`の保険で戻ったときも同じ。
     TimedOut,
 }
 
@@ -113,7 +114,7 @@ impl Waiter {
         }
         let guard_ms = us / 1000 + WAIT_GUARD_MS;
         if let Some(t) = &self.timer {
-            // 100 ns単位。負は「今から」の相対。
+            // 単位は100 ns。負の値は「今から」の長さになる。
             let due: i64 = -(i64::from(us) * 10);
             // SAFETY: `t.0`は作ってまだ閉じていないタイマー。`due`はこの呼び出しの間生きている。
             // 周期0（1回だけ）・完了ルーチンなし・電源の復帰なし。前の待ちで残っていた時刻はここで設定し直される。
@@ -140,8 +141,8 @@ impl Waiter {
     }
 }
 
-/// `buf`をOSの乱数で埋める（`BCryptGenRandom`）。失敗したらfalse（`buf`の中身は使わない）。
-/// 接続を開くとき（読み取りのスレッド）にだけ呼ぶ。ゲームスレッドでは呼ばない。
+/// `buf`をOSの乱数で埋める。戻り値: 埋められたかどうか。falseなら`buf`の中身を使わないこと。
+/// 接続を開くときに読み取りのスレッドで呼ぶ。ゲームスレッドでは呼ばない。
 pub fn os_random(buf: &mut [u8]) -> bool {
     let Ok(len) = u32::try_from(buf.len()) else {
         return false;
@@ -159,10 +160,8 @@ pub fn os_random(buf: &mut [u8]) -> bool {
     st >= 0
 }
 
-/// マルチキャストを出すインターフェースを`ip`を持つネットワークインターフェースに指定する（`IP_MULTICAST_IF`）。stdにこの設定が無い。
-/// このPCのようにネットワークインターフェースが複数ある場合に指定しないと、送り出しが既定の経路のインターフェースから出る。
-/// そのためルーターへ届かずSSDPの返事が来ない。
-/// UPnPの問い合わせ（`upnp.rs`）だけが呼ぶ。
+/// マルチキャストを送り出すネットワークインターフェースを、`ip`を持つものに決める（`IP_MULTICAST_IF`）。stdにはこの設定がない。
+/// 決めないと既定の経路から出る。インターフェースが複数あるPCではルーターに届かず、UPnPの問い合わせ（SSDP）に返事が来ない。
 pub fn set_multicast_if(sock: &std::net::UdpSocket, ip: std::net::Ipv4Addr) -> std::io::Result<()> {
     use std::os::windows::io::AsRawSocket;
     use windows_sys::Win32::Networking::WinSock::{
@@ -253,7 +252,7 @@ mod tests {
         assert!(os_random(&mut a) && os_random(&mut b));
         assert_ne!(a, [0u8; 32]);
         assert_ne!(a, b);
-        // 後ろの半分も埋まっている（長さを取り違えて前だけ埋める形を落とす）。
+        // 後ろの半分も埋まっていること。長さを取り違えると前だけが埋まる。
         assert_ne!(&a[16..], &[0u8; 16][..]);
         assert!(os_random(&mut []));
     }

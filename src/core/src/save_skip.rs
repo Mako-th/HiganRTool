@@ -1,32 +1,29 @@
-//! ネットワークの対戦のマッチ終了時のメニューで「リプレイを保存して終了」が決まったときゲーム自身の保存の画面（MainMenuの画面15）を飛ばしてタイトルへ戻す印の判断（pure）。
+//! ネット対戦の後に「リプレイを保存して終了」を選んだときにゲーム自身の保存の画面を飛ばしてタイトルへ戻す。
+//! 対戦した人のリプレイは自動保存が済んでいて、観戦者には保存の画面を出さないため。
 //!
-//! 飛ばし方（ゲームのコードには書かない）: 画面15の副状態0の最初のフレームにゲーム自身の分岐`0x00429B5E testb $0x20,0x4a7ec5`がある。
-//! この分岐はグローバル状態ワード`0x4A7EC4`のbit13（Storyのコンティニュー済みの印）を見る。
-//! 印が立っていれば`0x00429B6E`で画面1（タイトル）へ移り、何も保存しない。
-//! dllはこの印をネットワークの対戦で「保存して終了」が決まったtickに立てる。
-//! ゲームが画面15を通ってタイトルへ着いたら落とす。
-//! 落とし忘れても新規開始のたびに`0x0041B062`でbit13が落ちる。
-//! そのため後のStoryの保存の画面は飛ばない。
-//! 害が出るのは印が残ったまま継続の開始から画面15へ来たときだけ。落とすのはその経路を閉じるため。
-//! ここにあるのはゲームのアドレスに依らない判断だけ: 立てるかどうか（`mark`）といつ落とすか（`Watch`）。
-//! 分岐のアドレス・期待バイト列・印のビットはdllの`th09_addr`が持って渡す。
+//! ゲームには「何も保存せずにタイトルへ戻る」分岐が元からあるので、それを使う。ゲームのコードは書き換えない。
+//! 1. 「保存して終了」が決まったtickにグローバル状態ワード`0x4A7EC4`のbit13を1にする（`mark`）。このビットは「Storyでコンティニューしたかどうか」
+//! 2. ゲームは保存の画面の最初のフレームでbit13を見て、1ならタイトルへ移る（`0x00429B5E`）
+//! 3. タイトルに着いたらbit13を0に戻す（`Watch`と`clear`）
+//!
+//! 0に戻し損ねても、メニューから新しく始めればゲームが0にする（`0x0041B062`）。
+//! その処理を通らないのは場面の要求が3・10・12のとき。そのまま保存の画面へ来ると、保存できずにタイトルへ戻ってしまう。
+//! アドレスと期待するバイト列はDLLの`th09_addr`が持つ。
 #![forbid(unsafe_code)]
 
-/// MainMenuの画面の番号（`[0x4AC8C0]`の`+0x1B228`）のうちこの判断が見るもの。
-/// タイトル。画面15の分岐が印を見て移る先（`0x00429B67 push $0x1` → `0x00429B6E call 0x422f39`）。
+// MainMenuの画面の番号（`[0x4AC8C0]`の先の`+0x1B228`、u32）。
 pub const SCREEN_TITLE: u32 = 1;
-/// マッチの後の画面。要求6で作り直したMainMenuが最初に通る（`0x0042929C`が画面14のハンドラ）。
+/// マッチの後に最初に通る画面。処理は`0x0042929C`。
 pub const SCREEN_AFTER_MATCH: u32 = 14;
-/// リプレイの保存の画面。画面14はMatch（`0x004295B1 cmpl $0x2,0x4a7ea8`）なら`0x004295C1`でここへ移る。
-/// ハンドラは`0x00429662`。副状態0の最初のフレームが`0x00429B52`〜`0x00429B65`で印を見る。
+/// リプレイの保存の画面。Matchモードなら画面14からここへ移る（`0x004295C1`）。処理は`0x00429662`。
 pub const SCREEN_SAVE: u32 = 15;
 
-/// 分岐の期待バイト列の長さの上限（読むバッファの大きさ。今の行は9バイト）。
+/// 分岐のバイト列を読むバッファの大きさ。
 pub const SITE_MAX: usize = 16;
 
-/// 立てる・落とすのに要るゲームのメモリ（本物はdllの`script_win`。検査では偽物）。確保もパニックもしない。
+/// `mark`と`clear`が読み書きするゲームのメモリ。本物は`script_win`。検査は偽物を使う。ゲームのスレッドで走るので確保もパニックもしない。
 pub trait SkipMem {
-    /// 分岐のバイト列を`out`の長さだけ読む。読めなければfalse。
+    /// 分岐のバイト列を`out`へ読む。戻り値: 読めたかどうか
     fn read_site(&mut self, out: &mut [u8]) -> bool;
     fn read_state(&mut self) -> Option<u32>;
     fn write_state(&mut self, v: u32) -> bool;
@@ -34,12 +31,12 @@ pub trait SkipMem {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Refuse {
-    /// このマッチでこのツールの自動保存が保存関数を呼んでいない。リプレイが残っていないのでいつもの保存の画面に任せる。
+    /// このマッチは自動保存をしていない。飛ばすとリプレイが残らないのでいつもの保存の画面を出す。
     NotSaved,
     SiteUnreadable,
-    /// 分岐のバイト列が期待と違う（別のバージョンのexeか書き換え）。
+    /// 分岐のバイト列が期待と違う。別のバージョンのexeか、ほかのツールが書き換えている。
     SiteMismatch,
-    /// 照合した分岐が見るアドレス・ビットがこれから書くワードのアドレス・ビットと違う。立てても分岐は見ないので書かない。
+    /// 分岐が見る場所とこれから書く場所が違う。書いても画面は飛ばない。
     SiteTarget,
     StateUnreadable,
     WriteFailed,
@@ -57,12 +54,12 @@ impl Refuse {
 
     pub fn text(self) -> &'static str {
         match self {
-            Refuse::NotSaved => "この試合の自動保存が保存関数を呼んでいない",
-            Refuse::SiteUnreadable => "分かれ道のバイト列が読めない",
-            Refuse::SiteMismatch => "分かれ道のバイト列が期待と違う",
-            Refuse::SiteTarget => "分かれ道が見るアドレス・ビットが書く語と違う",
-            Refuse::StateUnreadable => "グローバル状態語が読めない",
-            Refuse::WriteFailed => "グローバル状態語を書けなかった",
+            Refuse::NotSaved => "このマッチの自動保存が保存関数を呼んでいない",
+            Refuse::SiteUnreadable => "分岐のバイト列が読めない",
+            Refuse::SiteMismatch => "分岐のバイト列が期待と違う",
+            Refuse::SiteTarget => "分岐が見るアドレス・ビットが書くワードと違う",
+            Refuse::StateUnreadable => "グローバル状態のワードが読めない",
+            Refuse::WriteFailed => "グローバル状態のワードを書けなかった",
         }
     }
 }
@@ -70,13 +67,13 @@ impl Refuse {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Side {
     Player,
-    /// 観戦者（ホストの押下を辿ったゲームが「今2・次6」にした）。
+    /// 観戦者。対戦のホストの操作に従って「保存して終了」になった。
     Watcher,
 }
 
-/// `mark`の`saved`に渡す値（立ててよいかの材料）。
-/// - 対戦する側: 自動保存が保存関数を呼んだときだけ真（リプレイが1本も残らないのに保存の画面を飛ばさない）。
-/// - 観戦者: いつも真。観戦者にはゲームの保存の画面を出さない。
+/// 保存の画面を飛ばしてよいかどうか（`mark`の`saved`に渡す）。
+/// - 対戦した人: このマッチを自動保存したときだけ飛ばす
+/// - 観戦者: いつも飛ばす
 pub fn may_skip(side: Side, saved_this_seg: bool) -> bool {
     match side {
         Side::Player => saved_this_seg,
@@ -87,18 +84,18 @@ pub fn may_skip(side: Side, saved_this_seg: bool) -> bool {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Marked {
     Set,
-    /// 印はもう立っていた（ゲームが立てたもの）。書かず落とさない（ゲームの値を消さない）。保存の画面は飛ぶ。
+    /// bit13は元から1だった。ゲームが1にしたものなので後で0に戻さない。保存の画面は飛ぶ。
     AlreadySet,
-    /// 立てなかった（いつもの保存の画面）。
+    /// 何も書いていない。いつもの保存の画面が出る。
     Refused(Refuse),
 }
 
-/// 分岐のバイト列（`testb $imm8, abs32` = `F6 05 <アドレス 4 バイト> <即値>` で始まる形）が、アドレス`state_at`のワードのビット`bit`を見ているかどうか。
-/// 期待バイト列と書くワードのアドレスは出どころが別なので、書く前にこの2つを結び付ける。
-/// 埋まったアドレスはワードの中の1バイト（`state_at` 〜 `state_at + 3`）で、即値をそのバイトの位置へずらしたものが`bit`に等しいこと。
-/// 1.50aではアドレス`0x4A7EC5`（ワード`0x4A7EC4`の2バイト目）・即値`0x20` → bit13（`0x2000`）。
+/// 分岐の命令がアドレス`state_at`のワードのビット`bit`を見ているかどうか。
+/// 期待するバイト列と書くアドレスは別々の定数なので、食い違っていないかを書く前に調べる。
+/// 命令の形は`F6 05 <アドレス4バイト> <即値1バイト>`（1バイトを読んで即値とANDを取る）。
+/// 1.50aではアドレスが`0x4A7EC5`、即値が`0x20`。`0x4A7EC4`のワードで見るとbit13になる。
 pub fn site_reads_bit(site: &[u8], state_at: u32, bit: u32) -> bool {
-    // `F6 /0 ib`のModRM `05` = 32ビットの絶対アドレス。
+    // `05`は「32ビットの絶対アドレスを読む」の意味。
     let [0xF6, 0x05, a0, a1, a2, a3, imm, ..] = *site else {
         return false;
     };
@@ -106,18 +103,16 @@ pub fn site_reads_bit(site: &[u8], state_at: u32, bit: u32) -> bool {
     off < 4 && u32::from(imm) << (8 * off) == bit
 }
 
-/// 「保存して終了」が決まったtickに1回: 立ててよければ印を立てる。
-/// 書く前に分岐のバイト列を`site`と照合し、合わなければ何も書かない。
-/// 合ってもその分岐が`state_at`のワードの`bit`を見ていなければ書かない（`site_reads_bit`）。
-/// `saved`はこのマッチで自動保存が保存関数を呼んだかどうか。
-/// 書くのは読んだワードにORした`bit`だけ（ゲームのスレッドで読み書きするので他の書き手は無い）。
+/// bit13を1にする。「保存して終了」が決まったtickに1回だけ呼ぶ。
+/// 分岐のバイト列が`site`と違うか別の場所を見ていれば何も書かない。
+/// `saved`: `may_skip`の戻り値 / `site`: 分岐の期待するバイト列
 pub fn mark(m: &mut dyn SkipMem, saved: bool, site: &[u8], state_at: u32, bit: u32) -> Marked {
     if !saved {
         return Marked::Refused(Refuse::NotSaved);
     }
     let mut buf = [0u8; SITE_MAX];
     let Some(got) = buf.get_mut(..site.len()) else {
-        // 期待バイト列がバッファより長い（表の誤り）。照合できないので書かない。
+        // 期待するバイト列がバッファより長い。定数の誤りなので何も書かない。
         return Marked::Refused(Refuse::SiteUnreadable);
     };
     if site.is_empty() || !m.read_site(got) {
@@ -145,23 +140,23 @@ pub fn mark(m: &mut dyn SkipMem, saved: bool, site: &[u8], state_at: u32, bit: u
 pub enum Watch {
     #[default]
     Idle,
-    /// 立てたtickの後まだ場面2の外を見ていない。
+    /// bit13を1にした。まだマッチの場面にいる。
     Leaving,
-    /// 場面2の外へ出た。マッチの後の画面（14）か保存の画面（15）をまだ見ていない。
+    /// マッチの場面を出た。画面14も15もまだ見ていない。
     Away,
-    /// 14か15を見た。次にタイトル（1）を見たら、ゲームが印を使い終えた。
+    /// 画面14か15を見た。次にタイトルへ着いたらbit13を0に戻す。
     Passed,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Clear {
     Title,
-    /// 場面2へ入り直した（タイトルを見ないまま次のマッチへ。念のため）。
+    /// タイトルを見ないまま次のマッチに入った。
     MatchAgain,
 }
 
 impl Watch {
-    /// 立てた結果から監視を始める（このツールが立てたときだけ監視する）。
+    /// 監視を始める。bit13を1にしたのがこのツールのときだけ。
     pub fn after(m: Marked) -> Watch {
         match m {
             Marked::Set => Watch::Leaving,
@@ -169,13 +164,12 @@ impl Watch {
         }
     }
 
-    /// 1 tick。`in_match`は今の場面がマッチ（2）かどうか。`screen`は場面がメニュー（1）のときのMainMenuの画面（読めなければ`None`）。
-    /// 落とすべきなら理由を返す（呼び手が印を落とし、落とせたら`Idle`にする —— `cleared`）。
+    /// 1 tickに1回呼ぶ。bit13を0に戻すときが来たら理由を返す。
+    /// `in_match`: 今の場面がマッチかどうか / `screen`: MainMenuの画面の番号（読めなければ`None`）
     ///
-    /// タイトルを見ただけでは落とさない。
-    /// 場面1へ戻った最初のtickのMainMenuのポインタは前の（解放された）MainMenuを指しうる（`th09_addr::MAIN_MENU_PTR`）。
-    /// そのため画面14か15を見てからのタイトルだけを「使い終えた」と読む。
-    /// 見られなかったときは次に場面2へ入ったときに落とす。
+    /// タイトルは画面14か15を見た後だけ信じる。
+    /// メニューに戻った最初のtickは解放済みの古いMainMenuを読んで「タイトル」と見えることがあるため。
+    /// タイトルを見逃したら次のマッチに入ったときに0に戻す。
     pub fn step(self, in_match: bool, screen: Option<u32>) -> (Watch, Option<Clear>) {
         match self {
             Watch::Idle => (Watch::Idle, None),
@@ -195,7 +189,7 @@ impl Watch {
     }
 }
 
-/// 印を落とす。読めない・書けないときはfalse（次のtickにやり直す）。このツールが立てたビットだけを落とす。もう落ちていれば書かずにtrue。
+/// bit13を0に戻す。戻り値: 0になったかどうか。falseなら次のtickにもう一度呼ぶ。
 pub fn clear(m: &mut dyn SkipMem, bit: u32) -> bool {
     let Some(word) = m.read_state() else {
         return false;
@@ -226,7 +220,7 @@ mod tests {
         fn good() -> Mem {
             Mem {
                 site: Some(SITE.to_vec()),
-                // 関係の無い上のビットを生のMatchの値に足し、書き戻しで他のビットを落とさないかを見る。
+                // 関係のない上のビットを生のMatchの値に足し、書き戻しで他のビットを落とさないかを見る。
                 state: Some(0x0001_0804),
                 writable: true,
                 writes: Vec::new(),

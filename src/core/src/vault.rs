@@ -1,7 +1,14 @@
-//! 保管庫（`Replay_HiganRTool\`）の名前を決める。
-//! ファイルには触らない（フォルダの中の名前の一覧はdllが渡す。作るのも書き込むのもdll）。
-//! 保存はゲーム自身の`CreateFileA`を通る。そのため名前はANSIコードページ（`Ansi`）で表せる文字だけにする。
-//! 検査の`EncodingAnsi`が使う`encoding_rs`のShift_JISはWHATWGの定義で、WindowsのCP932の表に合わせたもの（NEC・IBMの重複の文字などの細部の一致は検証していない）。
+//! 保管庫（`Replay_HiganRTool\`）に保存するリプレイのフォルダ名とファイル名を決める。
+//! ファイルには触らない。フォルダの中の名前の一覧はDLLが渡し、フォルダを作るのも書き込むのもDLL。
+//!
+//! フォルダの区切り方（[`Split`]）:
+//! - `peer`: 対戦した2人の名前ごと
+//! - `date`: マッチが終わった日ごと
+//! - `flat`: 区切らずに保管庫の直下へ置く
+//! - `pack50`: 番号のフォルダに50本ずつ
+//!
+//! 保存はゲーム自身の`CreateFileA`を通るので名前はANSIコードページ（[`Ansi`]）で表せる文字だけにする。
+//! 検査ではCP932の代わりに`encoding_rs`のShift_JISを使う。WindowsのCP932に合わせた表だが、NEC・IBMの重複の文字などの細部が一致するかは検証していない。
 
 use crate::ansi::Ansi;
 use crate::replay::Timestamp;
@@ -13,23 +20,22 @@ pub const NAME_MAX_ANSI: usize = 32;
 pub const NONAME: &str = "noname";
 pub const UD_MAX: u16 = 9999;
 pub const PACK50_FOLDER_MAX: u16 = 9999;
-/// pack50の1フォルダの半分（`th9_01`〜`th9_25`と`th9_ud0001`〜`th9_ud0025`）。
-/// 25はゲームの一覧の枠の数（`replay_menu_path::SLOTS`。ゲームの保存の画面の枠と同じ名前を使うので同じ値を共有する）。
+/// pack50の1フォルダに入れる2種類の名前のそれぞれの本数。`th9_01`〜`th9_25`と`th9_ud0001`〜`th9_ud0025`。
+/// `th9_01`〜はゲームの保存の画面の枠と同じ名前なので枠の数（`replay_menu_path::SLOTS`）と同じ値にする。
 pub const PACK50_HALF: u16 = SLOTS as u16;
 
-/// `_`に置き換える文字（制御文字は別に見る）。
+/// フォルダ名に使えないので`_`に置き換える文字。制御文字は`is_control`で見る。
 const FORBIDDEN_CHARS: [char; 9] = ['\\', '/', ':', '*', '?', '"', '<', '>', '|'];
 
-/// `_`に置き換える制御文字: C0（U+0000〜U+001F）・DEL（U+007F）・C1（U+0080〜U+009F）。
-/// C1はCP932ではU+0080 ↔ `0x80`のように往復してしまい、往復の判定では弾けない。そのためここで弾く（コードページによらず弾く）。
+/// 制御文字かどうか。C0（U+0000〜U+001F）・DEL（U+007F）・C1（U+0080〜U+009F）。
+/// C1はCP932でもU+0080 ↔ `0x80`のように元に戻せるのでANSIで表せるかの判定では除けない。そのためコードページによらずここで除く。
 fn is_control(c: char) -> bool {
     let u = c as u32;
     u <= 0x1F || (0x7F..=0x9F).contains(&u)
 }
 
-/// Windowsの予約名（大小文字を問わない。最初の`.`の前がこれなら同じ扱い）。
-/// `COM0`と`LPT0`と`CONIN$` `CONOUT$`も含める。
-/// `COM0`が予約かどうかは検証していない。ただし加えても困るのは名前が`COM0`の人だけで、それも`_`が1文字付くだけ。そのため疑わしい側へ倒した。
+/// Windowsの予約名かどうか。`stem`は最初の`.`より前の部分。大文字と小文字は区別しない。
+/// `COM0`が予約名かどうかは検証していない。余分に含めても`COM0`という名前の人に`_`が1文字付くだけなので`LPT0`とともに含める。
 pub(crate) fn is_reserved_stem(stem: &str) -> bool {
     const FIXED: [&str; 6] = ["CON", "PRN", "AUX", "NUL", "CONIN$", "CONOUT$"];
     if FIXED.iter().any(|r| stem.eq_ignore_ascii_case(r)) {
@@ -41,22 +47,23 @@ pub(crate) fn is_reserved_stem(stem: &str) -> bool {
         && b[3].is_ascii_digit()
 }
 
-/// 1文字をANSIに符号化して戻したとき同じ文字に戻るかどうか。
-/// ANSIに無い文字（絵文字など）は偽になる。CP932の`¥`（U+00A5 → `0x5C` = `\`）や`‾`（U+203E → `0x7E`）のように別の文字に変わるものも偽になる（`\`に変わるとパスの区切りになる）。
+/// 1文字をANSIに変換して元の文字に戻せるかどうか。次の文字はfalseになる。
+/// - ANSIにない文字（絵文字など）
+/// - 別の文字に変わる文字。CP932では`¥`（U+00A5）が`0x5C`の`\`に変わり、パスの区切りになってしまう。`‾`（U+203E）は`0x7E`に変わる
 fn round_trips(ansi: &dyn Ansi, c: char) -> bool {
     let mut buf = [0u8; 4];
     ansi.encode(c.encode_utf8(&mut buf)).is_some()
 }
 
-/// 1文字のANSIのバイト数。表せない文字は上限を必ず超える長さ（切る側に倒す）。
+/// 1文字のANSIのバイト数。表せない文字は上限を必ず超える値にして、その手前で切らせる。
 fn ansi_len(ansi: &dyn Ansi, c: char) -> usize {
     let mut buf = [0u8; 4];
     ansi.encode(c.encode_utf8(&mut buf))
         .map_or(usize::MAX / 2, |b| b.len())
 }
 
-/// 末尾の半角空白と`.`を落とす（Windowsが黙って落とすので落ちた名前と食い違わないように）。
-/// 全角空白は落とさないので残す。
+/// 末尾の半角空白と`.`を除く。残すとWindowsが黙って除き、できたフォルダの名前と食い違う。
+/// 全角空白はWindowsも除かないので残す。
 fn trim_tail(s: &mut String) {
     let n = s.trim_end_matches([' ', '.']).len();
     s.truncate(n);
@@ -76,8 +83,8 @@ fn truncate_ansi(ansi: &dyn Ansi, s: &mut String, max: usize) {
     s.truncate(cut);
 }
 
-/// 予約名なら最初の`.`の前の部分の直後に`_`を差し込む。
-/// `CON.txt_`は最初の`.`の前がまだ`CON`なので`CON_.txt`にする。
+/// 予約名なら最初の`.`の前に`_`を差し込む（`CON.txt` → `CON_.txt`）。
+/// 末尾に付けた`CON.txt_`は最初の`.`の前が`CON`のままなので予約名を避けられない。
 fn fix_reserved(s: &mut String) {
     let stem_end = s.find('.').unwrap_or(s.len());
     let stem = s[..stem_end].trim_end_matches(' ');
@@ -87,10 +94,14 @@ fn fix_reserved(s: &mut String) {
     }
 }
 
-/// 名前の無害化。入力はUTF-8の名前。出力はANSIで往復できる文字だけの、フォルダ名に使える名前。
+/// プレイヤー名（UTF-8）をフォルダ名に使える名前にする。結果はANSIに変換して元に戻せる文字だけで32バイトまで。
+/// 1. 使えない文字を`_`に置き換える
+/// 2. 末尾の空白と`.`を除く
+/// 3. 32バイトに切り、もう一度末尾を除く
+/// 4. 空になったら`noname`にする
+/// 5. 予約名なら`_`を差し込む。32バイトを超えたらもう一度切って末尾を除く
 ///
-/// 順序: 文字の置き換え → 末尾の空白と`.`を落とす → 32バイトに切る → もう一度末尾を落とす → 空なら`noname` → 予約名なら`_` → `_`で32バイトを超えたらもう一度切って末尾を落とす。
-/// 予約名の判定を切った後に行うのは、切って末尾を落とした結果が予約名になることがあるため（例: `COM1` ＋ 空白28個 ＋ `x`）。
+/// 予約名を3の後に調べるのは切って末尾を除いた結果が予約名になることがあるため（例: `COM1` + 空白28個 + `x`）。
 pub fn sanitize_name(ansi: &dyn Ansi, name: &str) -> String {
     let mut s: String = name
         .chars()
@@ -109,7 +120,7 @@ pub fn sanitize_name(ansi: &dyn Ansi, name: &str) -> String {
         return NONAME.to_string();
     }
     fix_reserved(&mut s);
-    // 予約名の最初の`.`の前は4文字 ＋ `_`なのでここで切っても`_`までは残る。
+    // 予約名の最初の`.`の前は長くても7文字（`CONOUT$`）＋ `_`なのでここで切っても`_`までは残る。
     truncate_ansi(ansi, &mut s, NAME_MAX_ANSI);
     trim_tail(&mut s);
     s
@@ -138,11 +149,6 @@ impl Split {
         .find(|(name, _)| v.eq_ignore_ascii_case(name))
         .map(|(_, split)| split)
     }
-
-    /// 無い・知らない値は既定の`peer`。知らない値をログに出したいならdllは先に`parse`を呼んで`None`を見る。
-    pub fn from_ini(value: Option<&str>) -> Split {
-        value.and_then(Split::parse).unwrap_or(Split::Peer)
-    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -151,11 +157,11 @@ pub enum Folder {
     Root,
     /// `Replay_HiganRTool\<名前>\`（`peer` / `date`）。
     Sub(String),
-    /// 番号のフォルダ。中身の一覧が要るので`pack50_last_folder`と`pack50_next`で決める。
+    /// 番号のフォルダ。中身の一覧が要るので`pack50_last`と`pack50_next_in`（中身を数え済みなら`pack50_counted_next`）で決める。
     Pack50,
 }
 
-/// `peer`のフォルダ名: `<1P の名前> vs <2P の名前>`（無害化した名前。1Pが先 —— adonisと同じ）。
+/// `peer`のフォルダ名: `<1P の名前> vs <2P の名前>`（無害化した名前。1Pが先）。
 pub fn peer_folder_name(ansi: &dyn Ansi, p1: &str, p2: &str) -> String {
     format!("{} vs {}", sanitize_name(ansi, p1), sanitize_name(ansi, p2))
 }
@@ -169,7 +175,7 @@ pub fn pack50_folder_name(n: u16) -> String {
     format!("{n:04}")
 }
 
-/// 区切り方ごとのフォルダ。`p1` / `p2`は無害化の前の名前、`date`はマッチの終わりの手元の時刻。
+/// 区切り方に応じたフォルダ。`p1`と`p2`は無害化する前の名前、`date`はマッチが終わったときのPCの時刻。
 pub fn folder_for(ansi: &dyn Ansi, split: Split, p1: &str, p2: &str, date: &Timestamp) -> Folder {
     match split {
         Split::Peer => Folder::Sub(peer_folder_name(ansi, p1, p2)),
@@ -204,15 +210,13 @@ fn ud_name(n: u16) -> String {
     format!("th9_ud{n:04}.rpy")
 }
 
-/// `names`で使われていない一番小さい番号の`th9_udNNNN.rpy`。形でない名前は数えない。9999まで埋まっていたら`None`。
+/// `names`で使われていない一番小さい番号の`th9_udNNNN.rpy`。形の違う名前は数えない。9999まで埋まっていれば`None`。
 pub fn next_ud_name<S: AsRef<str>>(names: &[S]) -> Option<String> {
     next_ud_name_from(names, 1)
 }
 
-/// `next_ud_name`を`floor`以上の番号に限ったもの。
-/// 保存の後に別の名前へ変えるテンプレートでは使った番号が空きに戻る。
-/// そのため呼び出し側が「使った番号の次」を`floor`に渡して同じ番号を続けて使わないようにする。
-/// `floor`以上が無ければ`None`。
+/// [`next_ud_name`]と同じだが`floor`より小さい番号は使わない。`floor`以上に空きがなければ`None`。
+/// 保存の後に別の名前へ変えるテンプレートでは使った番号が空きに戻る。呼ぶ側が使った番号の次を`floor`に渡し、同じ番号を続けて使わないようにする。
 pub fn next_ud_name_from<S: AsRef<str>>(names: &[S], floor: u16) -> Option<String> {
     let mut used = vec![false; UD_MAX as usize + 1];
     for n in names.iter().filter_map(|s| ud_number(s.as_ref())) {
@@ -223,7 +227,8 @@ pub fn next_ud_name_from<S: AsRef<str>>(names: &[S], floor: u16) -> Option<Strin
         .map(ud_name)
 }
 
-/// 番号が尽きたときの枝のフォルダ名: `k` = 1 は`base`のまま、2からは`<base>_<k>`（`base`が無い保管庫の直下は`_<k>`だけ）。
+/// ファイルの番号が尽きたときに続きを入れる枝のフォルダ名。枝の番号`k`が1なら枝なしで`base`のまま、2以上なら`<base>_<k>`。
+/// `base`が`None`なら保管庫の直下を表す。枝なしは`None`のまま、枝の名前は`_<k>`だけになる。
 pub fn branch_name(base: Option<&str>, k: u32) -> Option<String> {
     if k <= 1 {
         base.map(str::to_string)
@@ -232,10 +237,11 @@ pub fn branch_name(base: Option<&str>, k: u32) -> Option<String> {
     }
 }
 
-/// pack50の1フォルダの本数（枠25 ＋ `th9_ud` 25）。
+/// pack50の1フォルダに入れる本数。
 pub const PACK50_FILES: usize = PACK50_HALF as usize * 2;
 
-/// pack50のフォルダ。番号`n`（0001〜9999）と枝`k`（1は枝なし。9999が満杯になったら`9999_2`、`9999_3` … と続ける）。
+/// pack50のフォルダ。`n`は番号（0001〜9999）、`k`は枝の番号（1 = 枝なし）。
+/// 9999が満杯になったら`9999_2`、`9999_3` … と続ける。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub struct PackFolder {
     pub n: u16,
@@ -284,7 +290,7 @@ impl PackFolder {
     }
 }
 
-/// `pack50`の最後のフォルダ（番号が最大で、同じ番号なら枝が最大）。`PackFolder::parse`が解釈できる名前だけを数える。1つも無ければ`None`。
+/// `pack50`の最後のフォルダ（番号が最大で、同じ番号なら枝が最大）。`PackFolder::parse`が解釈できる名前だけを数える。1つもなければ`None`。
 pub fn pack50_last<S: AsRef<str>>(dir_names: &[S]) -> Option<PackFolder> {
     dir_names
         .iter()
@@ -292,7 +298,8 @@ pub fn pack50_last<S: AsRef<str>>(dir_names: &[S]) -> Option<PackFolder> {
         .max()
 }
 
-/// 既定のテンプレートのpack50の次の（フォルダ, ファイル名）。枠の名前の空きで数える（`pack50_next`）。9999が満杯なら`9999_2`の`th9_01.rpy`。
+/// pack50の次の（フォルダ, ファイル名）。既定のテンプレートのときに使い、名前の空きで決める（[`pack50_next`]）。
+/// 9999が満杯なら次の枝（`9999_2`など）の`th9_01.rpy`。
 pub fn pack50_next_in<S: AsRef<str>>(
     last: Option<PackFolder>,
     names_in_last: &[S],
@@ -313,9 +320,8 @@ pub fn pack50_next_in<S: AsRef<str>>(
     }
 }
 
-/// テンプレートのpack50の次の（フォルダ, そのフォルダの何本目か1〜50）。
-/// 名前を問わず`.rpy`の本数で数える（保存の後に別の名前へ変えるので、枠の名前の空きでは数えられない）。
-/// 50本に達していたら次のフォルダの1本目。
+/// pack50の次の（フォルダ, そのフォルダの何本目か）。利用者がテンプレートを決めたときに使う。何本目かは1〜50。
+/// 保存の後に別の名前へ変えるので名前の空きでは数えられない。名前を問わず`.rpy`の本数で数え、50本あれば次のフォルダの1本目にする。
 pub fn pack50_counted_next<S: AsRef<str>>(
     last: Option<PackFolder>,
     names_in_last: &[S],
@@ -334,9 +340,13 @@ pub fn pack50_counted_next<S: AsRef<str>>(
     }
 }
 
-/// `pack50`の次の（フォルダ番号, ファイル名）。`last`は最後の番号のフォルダ。`names_in_last`はその中の名前の一覧。
-/// 選ぶ順: `th9_01`〜`th9_25`の空きのうち一番小さい番号 → `th9_ud0001`〜`th9_ud0025`の空きのうち一番小さい番号 → どちらも埋まっていたら次の番号のフォルダの`th9_01.rpy`（フォルダが1つも無ければ`0001`）。
-/// フォルダ番号が9999を超えるなら`None`。
+/// pack50の次の（フォルダ番号, ファイル名）。`last`は最後のフォルダの番号、`names_in_last`はその中の名前の一覧。
+/// 次の順に見て最初の空きを選ぶ。同じ種類の中では一番小さい番号にする。
+/// 1. `th9_01`〜`th9_25`
+/// 2. `th9_ud0001`〜`th9_ud0025`
+/// 3. 次の番号のフォルダの`th9_01.rpy`
+///
+/// フォルダが1つもなければ`0001`から始める。フォルダ番号が9999を超えるなら`None`。
 pub fn pack50_next<S: AsRef<str>>(last: Option<u16>, names_in_last: &[S]) -> Option<(u16, String)> {
     let Some(folder) = last else {
         return Some((1, slot_file_name(1)));
@@ -376,7 +386,7 @@ mod tests {
         EncodingAnsi::gbk()
     }
 
-    // 以下の既存の検査は日本語のWindows（CP932）の動き。
+    // ここから下の検査は断りがなければ日本語のWindows（CP932）での動きを見る。
     fn sanitize_name(name: &str) -> String {
         super::sanitize_name(&sjis(), name)
     }
@@ -573,7 +583,7 @@ mod tests {
     fn gbk_names_keep_chinese_chars_and_replace_what_gbk_cannot_hold() {
         let g = gbk();
         assert_eq!(super::sanitize_name(&g, "东方花映塚"), "东方花映塚");
-        // 半角カナはGBKに無い。仮名はGBKにもある。
+        // 半角カナはGBKにない。仮名はGBKにもある。
         assert_eq!(super::sanitize_name(&g, "ｱ"), "_");
         assert_eq!(super::sanitize_name(&g, "あ"), "あ");
         assert_eq!(super::sanitize_name(&g, "a😀b"), "a_b");
@@ -646,15 +656,18 @@ mod tests {
     }
 
     #[test]
-    fn split_reads_the_ini_value_with_peer_as_default() {
-        assert_eq!(Split::from_ini(None), Split::Peer);
-        assert_eq!(Split::from_ini(Some("")), Split::Peer);
-        assert_eq!(Split::from_ini(Some("pack")), Split::Peer);
-        assert_eq!(Split::from_ini(Some("DATE")), Split::Date);
-        assert_eq!(Split::from_ini(Some(" flat\r")), Split::Flat);
-        assert_eq!(Split::from_ini(Some("Pack50")), Split::Pack50);
-        assert_eq!(Split::from_ini(Some("peer")), Split::Peer);
-        assert_eq!(Split::parse("pack5"), None);
+    fn split_parses_the_four_words_only() {
+        for (v, want) in [
+            ("DATE", Some(Split::Date)),
+            (" flat\r", Some(Split::Flat)),
+            ("Pack50", Some(Split::Pack50)),
+            ("peer", Some(Split::Peer)),
+            ("", None),
+            ("pack", None),
+            ("pack5", None),
+        ] {
+            assert_eq!(Split::parse(v), want, "{v:?}");
+        }
     }
 
     #[test]

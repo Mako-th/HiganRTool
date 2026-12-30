@@ -1,7 +1,6 @@
-//! PE32のヘッダを読む（pure）。
-//!
-//! 32bitのPE32だけを受け付ける（`MZ`・`PE\0\0`・machine `0x014C`・optional headerのmagic `0x10B`）。
-//! PE32+ やx64は`Err`。どの読み取りも長さを検証してから行う。壊れたバイト列でもパニックしない。
+//! exeのヘッダ（PE32）を読み、花映塚1.50aかどうかを調べる。
+//! 受け付けるのは32bitのexeだけ（machine `0x014C`、magic `0x10B`）。PE32+とx64は`Err`。
+//! 壊れたバイト列でもパニックしない。読む前に必ず長さを調べる。
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PeError {
@@ -19,7 +18,7 @@ pub enum PeError {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SectionHeader {
-    /// 生の8バイト（`.text`のように短ければ後ろは`0x00`）。
+    /// 8バイトより短い名前（`.text`など）の後ろは0で埋まっている。
     pub name: [u8; 8],
     pub virtual_size: u32,
     pub virtual_address: u32,
@@ -55,7 +54,7 @@ const MACHINE_I386: u16 = 0x014C;
 const MAGIC_PE32: u16 = 0x10B;
 const MAGIC_PE32_PLUS: u16 = 0x20B;
 
-/// PE32のヘッダを読む。壊れた・切り詰められたバイト列は`Err`を返すだけでパニックしない。
+/// PE32のヘッダを読む。
 pub fn parse(bytes: &[u8]) -> Result<PeInfo, PeError> {
     if bytes.len() < 0x40 {
         return Err(PeError::TooShortForDosHeader);
@@ -153,15 +152,16 @@ impl PeInfo {
             .find(|s| trim_trailing_nul(&s.name) == target)
     }
 
-    /// RVAをファイル上の位置に変換する。どの節にも属さない、またはファイル実体の無い範囲（BSS相当）なら`None`。
+    /// RVA（メモリに読み込んだときの先頭からの位置）をファイルの中の位置に変換する。
+    /// どのセクションにも入らないか、ファイルに中身のない範囲（BSSなど）なら`None`。
     pub fn rva_to_file_offset(&self, rva: u32) -> Option<u32> {
         for s in &self.sections {
-            // BSS相当の領域も「その節に属するRVA」として扱うため範囲の判定にはvirtual_sizeを使う。
+            // ファイルに中身のない範囲もそのセクションとして見つけるため範囲はvirtual_sizeで決める。
             let va_end = s.virtual_address.checked_add(s.virtual_size)?;
             if rva >= s.virtual_address && rva < va_end {
                 let delta = rva - s.virtual_address;
                 if delta >= s.size_of_raw_data {
-                    return None; // BSS相当。ファイル上に実体が無い
+                    return None; // BSS相当。ファイル上に実体がない
                 }
                 return s.pointer_to_raw_data.checked_add(delta);
             }
@@ -169,18 +169,18 @@ impl PeInfo {
         None
     }
 
-    /// 入口（`address_of_entry_point`）から`n`バイト。`image`は`PeInfo`を作った元のバイト列。
+    /// 入口（`address_of_entry_point`）からの`n`バイト。`image`は`parse`に渡したバイト列。
     pub fn entry_bytes<'a>(&self, image: &'a [u8], n: usize) -> Option<&'a [u8]> {
         let file_off = self.rva_to_file_offset(self.address_of_entry_point)? as usize;
         get_range(image, file_off, n)
     }
 }
 
-/// ゲームの同定に使う値の組み合わせ（thpracと同じ材料: timeStamp / textSize / 入口のバイト列）。
+/// ゲームのバージョンを見分ける値。thpracが見分けに使う3つと同じ。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Ident<'a> {
     pub time_date_stamp: u32,
-    /// `.text`節のSizeOfRawData。optional headerのSizeOfCodeではない（1.50aでは偶然同じ値）。
+    /// `.text`セクションのSizeOfRawData。optional headerのSizeOfCodeではない（1.50aでは偶然同じ値）。
     pub text_size_of_raw_data: u32,
     pub entry_bytes: &'a [u8],
 }
@@ -192,14 +192,13 @@ pub enum IdentField {
     EntryBytes,
 }
 
-/// 花映塚1.50aの入口（RVA `0x0007D45F`、ファイル位置`0x0007C85F`）から20バイト（実機のexeを読み取り専用で読んだ）。
-/// 20バイトはthpracが同定に使う長さ。
+/// 花映塚1.50aの入口（RVA `0x0007D45F`、ファイル位置`0x0007C85F`）からの20バイト。長さはthpracに合わせた。
 pub const TH09_V150A_ENTRY_BYTES: [u8; 20] = [
     0x6A, 0x60, 0x68, 0xA8, 0x55, 0x49, 0x00, 0xE8, 0x45, 0x1C, 0x00, 0x00, 0xBF, 0x94, 0x00, 0x00,
     0x00, 0x8B, 0xC7, 0xE8,
 ];
 
-/// 花映塚1.50aの同定の値。
+/// 花映塚1.50aを見分ける値。
 pub const TH09_V150A: Ident<'static> = Ident {
     time_date_stamp: 1_128_708_539,     // 0x4346B9BB
     text_size_of_raw_data: 0x0008_CC00, // 576,512
@@ -211,7 +210,7 @@ pub struct IdentMismatch {
     pub fields: Vec<IdentField>,
 }
 
-/// `bytes`が`ident`の指すゲーム本体と一致するかどうか。PE32として読めなければ3つのフィールドすべてを食い違いとして返す。
+/// `bytes`（exeの中身）が`ident`のゲームかを調べる。違う値があれば`Err`で並べる。PE32として読めなければ3つとも違うとみなす。
 pub fn check_ident(bytes: &[u8], ident: &Ident<'_>) -> Result<(), IdentMismatch> {
     let info = match parse(bytes) {
         Ok(info) => info,
@@ -230,7 +229,7 @@ pub fn check_ident(bytes: &[u8], ident: &Ident<'_>) -> Result<(), IdentMismatch>
     if info.time_date_stamp != ident.time_date_stamp {
         fields.push(IdentField::TimeDateStamp);
     }
-    // `.text`が無いexeは花映塚ではないので既定値0と比べて素通りさせず食い違いに数える。
+    // `.text`がなければ食い違いに数える。0として比べると期待する値が0のときに一致してしまう。
     let text_size = info.section_by_name(".text").map(|s| s.size_of_raw_data);
     if text_size != Some(ident.text_size_of_raw_data) {
         fields.push(IdentField::TextSizeOfRawData);
@@ -251,13 +250,13 @@ pub fn check_ident(bytes: &[u8], ident: &Ident<'_>) -> Result<(), IdentMismatch>
 
 #[cfg(test)]
 mod tests {
-    //! 実物のexeは使わない。合成の最小PE32（データディレクトリ無しの96バイトのoptional header）を組む。
+    //! 実物のexeは使わない。合成の最小PE32（データディレクトリなしの96バイトのoptional header）を組む。
     use super::*;
 
     const E_LFANEW: usize = 0x40;
     const FILE_HEADER_OFF: usize = E_LFANEW + 4; // 0x44
     const OPTIONAL_HEADER_OFF: usize = FILE_HEADER_OFF + 20; // 0x58
-    const SIZE_OF_OPTIONAL_HEADER: usize = 96; // データディレクトリ無し
+    const SIZE_OF_OPTIONAL_HEADER: usize = 96; // データディレクトリなし
     const SECTION_TABLE_OFF: usize = OPTIONAL_HEADER_OFF + SIZE_OF_OPTIONAL_HEADER; // 0xB8
     const SECTION_HEADER_LEN: usize = 40;
 

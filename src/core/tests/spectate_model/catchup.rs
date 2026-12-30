@@ -1,9 +1,11 @@
-//! 遅れて入った観戦者の追いつきの模型。
-//! ホスト（`SpectateHost`）とdllの観戦者の形を、往復・落としのあるネットワークで接続する。
-//! dllの観戦者の形は60 Hzの表示ごとに届いた便を受けてACKを返し、1記録を使い、溜まりに応じて早送りする。
-//! 重複の割合・追いつくまでの時間・ホストの送信・観戦者の止まりを数える。
+//! 遅れて入った観戦者が追いつくまでの模型。ホスト（`SpectateHost`）と観戦者（`Display`）を、遅延とパケットロスのあるネットワークで接続する。
+//! 観戦者は60 Hzの表示ごとに次の順で動く:
+//! 1. 届いたパケットを受けてACKを返す
+//! 2. 記録を1つ使う
+//! 3. たまっている記録の数に応じて余分に使う（早送り）
 //!
-//! ホストの`poll`はdllの受信スレッドと同じく便が届いたmsと16 msごと（対戦の相手のINPUTの間隔）にだけ回す。
+//! 重複の割合・追いつくまでの時間・ホストの送信量・観戦者の画面が止まった回数を数える。
+//! ホストの`poll`はDLLの受信スレッドと同じく、パケットが届いたmsと16 msごと（対戦相手のINPUTの間隔）にだけ呼ぶ。
 
 use super::*;
 use higanr_core::spectate_pace::{
@@ -11,23 +13,24 @@ use higanr_core::spectate_pace::{
     join_updates,
 };
 
-/// 観戦者の余裕（dllの`WATCH_MARGIN_FRAMES`）と、マッチの1フレーム目の前に観戦者が余裕を待つ上限（`START_HOLD_TICKS`）。
-/// 旧の早送りが1表示に余分に回す更新の数の上限。
+/// 前の早送り（`Policy::Old`）が1表示で余分に使う記録の数の上限。
 const OLD_MAX_EXTRA: u32 = 16;
-/// 1表示に使った記録の数の度数の長さ（旧の17回と16倍の早送りまで。それを越えた表示は数えない）。
+/// 1表示で使った記録の数を数える度数表の長さ。前の早送りの17個と今の16倍の早送りまで入る。それより多く使った表示は数えない。
 const HIST_LEN: usize = 18;
-/// ホストの追いつきの送信の上限（JOINの1表示あたりの更新の数の最大）に当たる`ff_fps`。
+/// ホストの追いつきの送信の上限に当たる`ff_fps`。JOINに載せられる速さの最大。
 pub(super) const FF_FPS_HOST_CAP: u32 = FF_UPDATES_MAX * FF_GRID_FPS;
+/// 観戦者が使わずに残しておく記録の数。DLLの`WATCH_MARGIN_FRAMES`と同じ値。
 const MARGIN: u32 = 3;
+/// 最初の記録を使う前に、余裕がたまるのを待つ表示の数の上限。DLLの`START_HOLD_TICKS`と同じ値。
 const START_HOLD: u32 = 30;
-/// 追いついたと見る遅れ: 観戦者が使う記録が積まれてから 片道 ＋ これ 以内。
+/// 追いついたとみなす遅れ（ms）。記録が積まれてから使うまでの時間が、片道の時間 ＋ この値以内なら追いついている。
 const CAUGHT_UP_SLACK_MS: u32 = 250;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum Policy {
-    /// 前のdllの早送り（溜まりが6を越えたら1表示に余分16回まで・3以下で戻る。止まった後は待たない）。比べるためのコピー。
+    /// 前の早送り。比較用。たまった記録が6個を超えたら1表示に余分に16個まで使い、3個以下になったら普段の速さに戻る。画面が止まった後に余裕をためない。
     Old,
-    /// `spectate_pace::Pace`（届く速さに合わせる・止まった後に余裕を作り直す）。
+    /// 今の早送り（`spectate_pace::Pace`）。記録が届く速さに合わせる。画面が止まった後は余裕をためてから再開する。
     Pace,
 }
 
@@ -42,12 +45,12 @@ pub(super) struct Display {
     started: bool,
     start_hold: u32,
     frozen: bool,
-    /// 使っていた表示から止まった・待った表示へ変わった回数（見て分かる止まり）。
+    /// 動いていた画面が止まった回数。続けて止まった表示はまとめて1回と数える。
     pub freezes: u32,
     pub stall_displays: u64,
     pub refill_displays: u64,
     pub caught_up_at: Option<u32>,
-    /// 追いつくまでの表示ごとに使った記録の数（1 = 普段の速さ）の度数。
+    /// 追いつくまでの表示を、使った記録の数（添字。1が普段の速さ）ごとに数えた度数表。
     pub speed_hist: [u64; HIST_LEN],
 }
 
@@ -93,7 +96,7 @@ impl Display {
         used
     }
 
-    /// 旧の早送り: 1表示の余分は溜まりが戻る閾値に着くか上限まで。
+    /// 前の早送りが今の表示で余分に使う記録の数。たまった記録が`FF_EXIT_FRAMES`個に減るまでで、`OLD_MAX_EXTRA`個を超えない。
     fn old_extras(&mut self, backlog: u32) -> u32 {
         if !self.old_active && backlog <= FF_ENTER_FRAMES {
             return 0;
@@ -195,10 +198,10 @@ pub(super) struct Case {
 
 #[derive(Debug, Clone, Copy, Default)]
 pub(super) struct Outcome {
-    /// 観戦者が受けた記録のうち重複（観戦者の数の合計）。
+    /// 観戦者が受けた記録のうち重複していた数（全員の合計）。
     pub dup: u64,
     pub received: u64,
-    /// 追いつくまでのms（入ってから。観戦者の最も遅い人。追いつかなければNone）。
+    /// 最も遅い観戦者が、入ってから追いつくまでの時間（ms）。1人でも追いつかなければ`None`。
     pub catchup_ms: Option<u32>,
     pub host_packets: u64,
     pub host_resent_records: u64,
@@ -209,7 +212,7 @@ pub(super) struct Outcome {
     pub freezes: u32,
     pub stall_displays: u64,
     pub refill_displays: u64,
-    /// 追いつくまでの表示で使った記録の数（添字）ごとの度数。
+    /// 追いつくまでの表示を、使った記録の数（添字）ごとに数えた度数表（全員の合計）。
     pub hist: [u64; HIST_LEN],
 }
 
@@ -228,7 +231,7 @@ pub(super) fn run(c: Case) -> Outcome {
     for n in 1..=c.watchers {
         sim.add_watcher(n, start, 0, ASM_CAP);
         let w = sim.watchers.last_mut().expect("足した");
-        // dllの観戦者と同じくJOINに早送りの速さを載せる（ホストがこの観戦者へ追いつきの送信をする上限）。
+        // DLLの観戦者と同じく早送りの速さをJOINに載せる。ホストはこの速さから追いつきの送信の上限を決める。
         w.w.set_ff_max(u32::from(join_updates(c.ff_fps)));
         w.display = Some(Box::new(Display::new(c.policy, one_way, c.ff_fps)));
     }
@@ -244,7 +247,7 @@ pub(super) fn run(c: Case) -> Outcome {
         {
             done_at = Some(sim.now);
         }
-        // 追いついた後も3秒は回す（追いついた直後の止まりも数える）。
+        // 追いついた直後に画面が止まるのも数えるため3秒続ける。
         if done_at.is_some_and(|t| sim.now >= t + 3_000) {
             break;
         }
@@ -253,7 +256,7 @@ pub(super) fn run(c: Case) -> Outcome {
     let mut hist = [0u64; HIST_LEN];
     o.catchup_ms = Some(0);
     for w in &sim.watchers {
-        // 使った列はホストが積んだ列の頭からの続きと一致する（追いつきの途中で打ち切っても使った所まで）。
+        // 観戦者が使った記録はホストが積んだ記録と先頭から一致する。追いつく前に打ち切ったときも使った所までを見る。
         assert!(!w.got.is_empty(), "{c:?}: 1 つも使っていない");
         for (k, (idx, rec)) in w.got.iter().enumerate() {
             assert_eq!(*idx as usize, k, "{c:?}: 番号が連続でない");
@@ -290,7 +293,7 @@ pub(super) fn run(c: Case) -> Outcome {
     o
 }
 
-/// 種ごとの結果を1行にまとめる（数は合計、追いつくまでは平均と最長、B/sは最大）。
+/// 乱数の種ごとの結果を1行にまとめたもの。数は合計、追いつくまでの時間は種ごとの値、B/sは最大。
 struct Row {
     runs: u32,
     dup: u64,
@@ -388,9 +391,9 @@ fn row(c: Case, r: &Row) -> String {
     )
 }
 
-/// 往復30 / 300 / 600 ms・落とす0 / 2 %・試合の頭から135秒遅れて入る観戦者の追いつきの表（標準エラー）。
-/// 種3つの合計（追いつくまでは平均と最長、通数と送り直した記録は1回あたり）。
-/// 前後の比べはこの検査を前のホストのソース（`spectate.rs`）で回した表と並べて行う。
+/// 往復（30 / 300 / 600 ms）とパケットロス（0 / 2 %）を変えて、135秒遅れて入った観戦者の追いつき方を表にする（標準エラー）。
+/// 1行は乱数の種3つの合計。追いつくまでの時間は平均と最長、通数と送り直した記録は1回あたり。
+/// ホストを変えた前後を比べるときは変える前の`spectate.rs`でも実行して表を並べる。
 #[test]
 #[ignore = "手で回す測り（release で数秒）。表を標準エラーに出す"]
 fn measure_a_late_spectators_catchup_by_round_trip_and_loss() {
@@ -425,7 +428,7 @@ fn measure_a_late_spectators_catchup_by_round_trip_and_loss() {
     }
 }
 
-/// 往復300 msで遅れて入った観戦者: 届く途中の記録を送り直さず（重複がほぼ0）、往復ごとのまとまりで止まらない（`Pace`）。
+/// 往復300 msで遅れて入った観戦者。届く途中の記録は送り直されず（重複はほぼ0）、記録が往復ごとにまとまって届いてもそのたびに画面が止まることはない。
 #[test]
 fn a_late_spectator_on_a_300ms_line_gets_few_duplicates_and_does_not_freeze() {
     let c = Case {
@@ -455,8 +458,9 @@ fn a_late_spectator_on_a_300ms_line_gets_few_duplicates_and_does_not_freeze() {
     );
 }
 
-/// 往復600 ms・`ff_fps` 960の観戦者: 届く速さ（ウィンドウ ÷ 往復 ≒ 1表示に14記録）が早送りの最大より遅い回線では`Pace`は往復ごとのまとまりで止まらない。
-/// 比べるために旧の早送り（溜まりが閾値を越えたら最大の速さ）を同じ回線で回し、止まりが1桁以上少ないことを見る。
+/// 往復600 msでは記録が届く速さがウィンドウ ÷ 往復（1表示に約14個）で決まり、早送りの最大（`ff_fps` 960なら16個）より遅い。
+/// `Pace`は届く速さに合わせるので記録を使い切って往復のたびに止まることがない。
+/// 同じ回線で前の早送り（たまったら最大の速さで使う）と比べ、止まる回数が1桁以上少ないことを見る。
 #[test]
 fn on_a_window_limited_600ms_line_pace_freezes_far_less_than_the_old_fast_forward() {
     let case = |policy| Case {
@@ -504,9 +508,9 @@ impl Row {
     }
 }
 
-/// 往復30 msで遅れて入った観戦者は早送りの最大の速さ（1表示に`ff_fps` ÷ 60記録）で追いつく。
-/// 遅れL秒を詰める時間はホストが積む速さ（1表示に約1記録）を引いた記録 / 表示で求める。その時間に2割と0.5秒の余白を足した値を上限にする。
-/// ホストの追いつきの送信の上限は16倍相当。それを越える`ff_fps`は16倍の速さで見る。
+/// 往復30 msなら早送りの最大の速さ（1表示に`ff_fps` ÷ 60個）で追いつく。
+/// 追いついている間もホストは1表示に約1個積むので遅れはその分を引いた速さで縮む。その計算の時間に2割と0.5秒の余裕を足した値を上限にする。
+/// ホストの追いつきの送信は16倍の速さまでなのでそれより速い`ff_fps`も16倍として計算する。
 #[test]
 fn a_late_spectator_on_a_30ms_line_catches_up_at_the_top_speed_of_ff_fps() {
     let late_s = 30;
@@ -536,9 +540,9 @@ fn a_late_spectator_on_a_30ms_line_catches_up_at_the_top_speed_of_ff_fps() {
     }
 }
 
-/// 往復290 ms・30秒遅れて入った観戦者が既定の`ff_fps` 480で平均7倍以上（追いつくまでの表示1回あたりに使った記録の数の平均）で追いつく。
-/// 先送りが往復で切れる（64記録 ÷ 0.29 s ≒ 3.7倍）と届かない。
-/// 最初のACKまで1往復待つので待たない場合の7.5倍よりわずかに低い。
+/// 往復290 msで30秒遅れて入っても既定の`ff_fps` 480（8倍）で平均7倍以上の速さが出る。平均は追いつくまでの1表示あたりに使った記録の数。
+/// ホストが先に送れる記録が64個だと、往復ごとに送信が止まって約3.7倍（64個 ÷ 0.29秒）しか出ない。
+/// 最初のACKが返るまで1往復待つので待たない場合の7.5倍よりわずかに低い。
 #[test]
 fn a_30s_late_spectator_on_a_290ms_line_averages_7x_or_more_at_ff_fps_480() {
     assert_eq!(FF_FPS_DEFAULT, 480, "この検査の前提は既定の 480");

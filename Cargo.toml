@@ -7,6 +7,8 @@
 #   src/manifest_sign bin -> target/.../manifest_sign.exe (distributor's tool: update manifest key / sign / verify. Not shipped)
 #   src/prng_shim lib   -> used by loader and dll: stand-in for std's ProcessPrng (bcryptprimitives.dll) when its delay load fails (old Wine)
 #   src/http_win lib    -> used by loader and dll: one WinHTTP GET (update manifest / files, new-version notice)
+#   src/module_at lib   -> used by loader and dll: file name and RVA of the module that contains an address (crash records)
+#   src/runfile lib     -> dev only (core's integration tests): reads scripts/runs/*.run and checks each combination
 #   src/replay_fix bin  -> target/dist/.../replay_fix.exe (shipped as HiganRTool_replay_fix.exe: window tool that fixes the charge types of old replays)
 #
 # The target triple and static CRT are set in .cargo/config.toml.
@@ -14,11 +16,11 @@
 
 [workspace]
 resolver = "3"
-members = ["src/core", "src/dll", "src/loader", "src/peer_sim", "src/manifest_sign", "src/replay_fix", "src/build_res", "src/prng_shim", "src/http_win"]
+members = ["src/core", "src/dll", "src/loader", "src/peer_sim", "src/manifest_sign", "src/replay_fix", "src/build_res", "src/prng_shim", "src/http_win", "src/module_at", "src/runfile"]
 
 [workspace.package]
 # 配布のバージョン（zip の名前と、更新の目録の表示名に使う）
-version = "1.3.1"
+version = "1.3.2"
 edition = "2024"
 # いまのツールチェーン（rustc 1.98.1）。これより古い cargo は建てずに断る
 rust-version = "1.98"

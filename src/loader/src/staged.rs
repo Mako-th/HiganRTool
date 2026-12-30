@@ -1,6 +1,7 @@
-//! 起動の各ステップ（プロセスの作成・領域の確保・書き込み・読み込みスレッドの作成・LoadLibraryWの戻り・再開）を呼ぶ前に1行ログへ書いてからそのまま呼ぶラッパー。
-//! 呼んだ先で落ちても、どのステップだったかが最後の行に残る。
-//! 結果は呼んだ後に続けて書く。パスは書かない。
+//! 起動の各ステップをログに残すラッパー。`Win32`の呼び出しをそのまま`inner`に渡してその前後に1行ずつ書く。
+//! 呼ぶ前に書くので呼んだ先で落ちてもどのステップだったかが最後の行に残る。
+//! `load_library_w_address`・`virtual_free`・`close_handle`は失敗したときだけ、`thread_exit_code`は結果だけを書く。
+//! パスは書かない。
 
 use std::path::Path;
 
@@ -101,7 +102,7 @@ impl<W: Win32> Win32 for Logged<'_, W> {
         r
     }
 
-    /// 待ち0（生きているかの問い合わせ）はゲームが続く間に何度も呼ばれるのでログに書かない。
+    /// 待ち時間0の呼び出し（生きているかの問い合わせ）はゲームが続く間に何度も来るのでログに書かない。
     fn wait(&mut self, handle: Handle, timeout_ms: u32) -> WaitResult {
         if timeout_ms == 0 {
             return self.inner.wait(handle, timeout_ms);

@@ -1,9 +1,8 @@
-//! 配布するバージョンで`HiganRTool.ini`が無いときに配布用のiniと同じ中身をDLLのフォルダへ書き出す（unsafe無し）。
+//! 配布するバージョンで`HiganRTool.ini`がないときに配布用のiniと同じ中身を書き出す。
+//! 更新のファイルには利用者の設定を守るためiniを入れていない。そのファイルだけをコピーした環境ではiniがなく、ネットワークなしで動いてしまう。
 //!
-//! 更新は利用者の設定を守るためiniを置き換えない（配布の更新の置き場にiniを含めない）。
-//! そのため更新の置き場のコピーだけを渡された環境ではiniが無く、ネットワークなしで走ってしまう。
-//! 書くのは起動時の1回だけ（読み取りのスレッド。ゲームのスレッドの経路には入らない）。
-//! 既にあるiniは読みも書きもしない。書けなければ埋めた中身をiniを読む処理へ返して動かす（`fallback`）。
+//! 起動時に1回だけ、読み取りのスレッドで書く。既にあるiniは読みも書きもしない。
+//! 書けなければ同じ中身をiniの代わりに読ませる（`fallback`）。
 
 #![forbid(unsafe_code)]
 
@@ -13,19 +12,19 @@ use std::sync::OnceLock;
 
 use crate::net_config::Located;
 
-/// 書き出す中身（配布用のiniの原本と同じ。ローダーが先に作るときと同じ中身にするためcoreにある）。
+/// 書き出す中身。ローダーが先に作るiniと同じにするためcoreにある。
 pub fn dist_ini_text() -> String {
     higanr_core::ini_store::dist_ini_text()
 }
 
-/// そのビルドで書き出す中身。配布するバージョンだけ（開発用のビルドはiniが無ければネットワークなしのまま）。
+/// このビルドで書き出す中身。開発用のビルドは`None`。iniがなければネットワークなしのまま動かす。
 pub fn default_for_build(dist: bool) -> Option<String> {
     dist.then(dist_ini_text)
 }
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum Seed {
-    /// 書かない経路（開発用のビルド・ローダーがiniを渡した）。
+    /// 書かない場合（開発用のビルドか、ローダーがiniの場所を渡した）。
     Skipped,
     /// 既にある。触らない。
     Present,
@@ -35,7 +34,7 @@ pub enum Seed {
 }
 
 impl Seed {
-    /// 本ログに出す1行（書かなかったなら`None`）。
+    /// 本ログに出す1行。書く必要がなかったときは`None`。
     pub fn log_line(&self) -> Option<String> {
         match self {
             Seed::Skipped | Seed::Present => None,
@@ -49,7 +48,7 @@ impl Seed {
     }
 }
 
-/// iniが無くて書き出せなかったときにiniを読む処理へ返す中身。
+/// iniがなく書き出せなかったときにiniの代わりに読ませる中身。
 static FALLBACK: OnceLock<String> = OnceLock::new();
 
 pub fn fallback() -> Option<&'static str> {
@@ -65,9 +64,11 @@ pub fn seed_process(loc: &Located, default: Option<&str>) -> Seed {
     r
 }
 
-/// 次が全部揃ったときだけ書く: `default`がある・ローダーがiniを渡していない（渡されたiniが無いのは渡し方の誤り）・置き場にiniが無い。
-/// 一時ファイルへ書いてから「あれば移さない」移し方で書き込む。
-/// そのため同時に起きた別の起動に半端な中身を読ませず、先にあったiniも潰さない。
+/// iniがなければ`default`を書く。次のときは書かない:
+/// - `default`がない（開発用のビルド）
+/// - ローダーがiniの場所を渡した。そこにiniがないのは渡し方の誤りなので既定で隠さない
+///
+/// 一時ファイルに書いてから、iniがまだないときだけ移す。同時に起動したもう1つに書きかけの中身を読ませず、先に書かれたiniも上書きしない。
 pub fn seed(loc: &Located, default: Option<&str>) -> Seed {
     let Some(text) = default else {
         return Seed::Skipped;
@@ -100,7 +101,7 @@ pub fn seed(loc: &Located, default: Option<&str>) -> Seed {
     let _ = std::fs::remove_file(&tmp);
     match moved {
         Ok(()) => Seed::Written,
-        // 移す間に別の起動が書いたなら、それが正。
+        // 移す前にもう1つの起動が書いていればそのiniを使う。
         Err(_) if loc.path.exists() => Seed::Present,
         Err(code) => Seed::Failed(format!(
             "{} へ移動不能（GetLastError = {code}）",
@@ -123,15 +124,7 @@ mod tests {
 
     impl Tmp {
         fn new(tag: &str) -> Tmp {
-            let d = std::env::temp_dir().join(format!(
-                "higanr_ini_seed_{tag}_{}_{}",
-                std::process::id(),
-                std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .map_or(0, |d| d.as_nanos())
-            ));
-            std::fs::create_dir_all(&d).unwrap();
-            Tmp(d)
+            Tmp(crate::test_dir::temp_dir(tag))
         }
 
         fn loc(&self) -> Located {
@@ -244,7 +237,7 @@ mod tests {
     #[test]
     fn unwritable_folder_returns_the_reason_and_the_embedded_text_runs() {
         let t = Tmp::new("fail");
-        // フォルダが無いので一時ファイルを作れない。
+        // フォルダがないので一時ファイルを作れない。
         let loc = Located {
             path: t.0.join("none").join(crate::net_config::INI_FILE),
             from_env: None,

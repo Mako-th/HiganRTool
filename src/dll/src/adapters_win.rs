@@ -1,8 +1,6 @@
-//! ネットワークアダプターの一覧をOSから取得する（Win32の層。unsafeはここにもある。1つずつ`// SAFETY:`を付ける）。選び方はcoreの`adapter_pick`。
-//!
-//! `GetAdaptersAddresses`でIPv4のアドレスを持つアダプターを取得し、アドレスごとに`Adapter`を作る。
-//! 呼ぶのはネットワークを開くスレッド（`bind = auto`の解決・LANのホストが相手の接続を待つ）だけ。
-//! ゲームのスレッドでは呼ばない（確保とカーネルの呼び出しがある）。
+//! ネットワークアダプターの一覧をWindowsから取得する。使うアドレスの選び方は`higanr_core::adapter_pick`。
+//! `GetAdaptersAddresses`を呼び、IPv4のアドレス1つにつき`Adapter`を1つ作る。
+//! メモリの確保とカーネルの呼び出しがあるのでゲームのスレッドでは呼ばない。
 
 use std::net::Ipv4Addr;
 
@@ -17,16 +15,16 @@ use windows_sys::Win32::Networking::WinSock::{
     AF_INET, IpDadStatePreferred, SOCKADDR_IN, SOCKET_ADDRESS,
 };
 
-/// 最初に渡す書き込み先の大きさ（バイト）。足りなければOSが必要な大きさを返すので取得し直す。
+/// 最初に渡すバッファの大きさ（バイト）。足りなければOSが必要な大きさを返すので取得し直す。
 const START_BYTES: u32 = 16 * 1024;
-/// 取得し直す回数の上限（アダプターが増えた直後の競合に備える）。
+/// 取得を試す回数の上限。大きさを聞いた後にアダプターが増えるとまた足りなくなることがある。
 const RETRIES: usize = 4;
-/// リストをたどる数の上限（壊れた一覧で終わらなくならないように）。
+/// 連結リストをたどる数の上限。一覧が壊れていても必ず終わるようにする。
 const WALK_MAX: usize = 512;
 /// `Description`と`FriendlyName`を読む長さの上限（UTF-16の単位）。
 const DESCRIPTION_MAX: usize = 256;
 
-/// IPv4のアドレスを持つアダプターをアドレスごとに返す。取得できなければ理由の文を返す。
+/// IPv4のアドレス1つにつき`Adapter`を1つ返す。取得できなければ理由の文を返す。
 pub fn list() -> Result<Vec<Adapter>, String> {
     let flags = GAA_FLAG_SKIP_ANYCAST
         | GAA_FLAG_SKIP_MULTICAST
@@ -123,7 +121,7 @@ unsafe fn push_adapter(a: &IP_ADAPTER_ADDRESSES_LH, out: &mut Vec<Adapter>) {
     }
 }
 
-/// IPv4のゲートウェイを持つかどうか（IPv6のゲートウェイだけなら偽）。
+/// IPv4のゲートウェイを持つかどうか。IPv6のゲートウェイだけならfalse。
 ///
 /// # Safety
 /// `a.FirstGatewayAddress`はNULLか有効な連結リスト。

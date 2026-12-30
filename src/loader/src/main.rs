@@ -1,11 +1,16 @@
-//! HiganRTool.exe —— 起動用のexe。th09.exeを止めた状態で起動し、HiganRTool.dllを読み込ませてから動かす。
+//! HiganRTool.exe。th09.exeを止めた状態で起動し、HiganRTool.dllを読み込ませてから動かす。
 //!
-//! 手順と後始末は`launch.rs`。本物のWin32は`real.rs`。引数は`cli.rs`。
-//! `--game`なしの起動でth09.exeの場所を選ばせるのは`game_pick.rs`。
-//! 配布バージョンの起動前の更新は`update.rs`。
-//! 接続コードの受け渡しのウィンドウは`code_relay.rs`。
-//! 古い成果物での起動を断るのは`freshness.rs`。
-//! OSのキーボード・マウスの注入や前面を奪う呼び出しはしない。ゲームのフォルダに書くのは`HiganRTool.ini`だけ（ツールがその中に置かれたとき）。
+//! 起動の流れ（`main`と`run_launch`）:
+//! 1. 引数を読み（`cli.rs`）、表示の言語を決めてログの用意をする
+//! 2. 開発の環境なら、成果物がソースより古くないかを調べる（`freshness.rs`）
+//! 3. th09.exeの場所を決める。`--game`がなければ覚えた場所を使うか選んでもらう（`game_pick.rs`）
+//! 4. 配布バージョンなら更新を確認する（`update.rs`）。更新したら新しいバージョンに任せ、花映塚は起動しない
+//! 5. DLLが使う関数がこのWindowsにあるか（`imports.rs`）、花映塚がもう動いていないか（`single.rs`）を調べる
+//! 6. 花映塚を起動する（`launch.rs`。Win32の呼び出しは`real.rs`）
+//! 7. iniで選んでいれば接続コードの受け渡しのウィンドウを開く（`code_relay.rs`）
+//!
+//! OSのキーボード・マウスの注入や前面を奪う呼び出しはしない。
+//! ゲームのフォルダに書くのは`HiganRTool.ini`だけ。書くのはツールがその中に置かれたときだけ。
 
 // unsafeを書いてよいのはreal.rs・folder_dialog.rsだけ（WinHTTPは`higanr_http_win`）。
 #[forbid(unsafe_code)]
@@ -31,6 +36,8 @@ mod launch;
 #[forbid(unsafe_code)]
 mod ledger;
 #[forbid(unsafe_code)]
+mod paths;
+#[forbid(unsafe_code)]
 mod post_update;
 mod real;
 #[cfg(not(feature = "dist"))]
@@ -43,6 +50,9 @@ mod staged;
 #[cfg(any(test, not(feature = "dist")))]
 #[forbid(unsafe_code)]
 mod synth;
+#[cfg(test)]
+#[forbid(unsafe_code)]
+mod test_dir;
 #[forbid(unsafe_code)]
 mod ui_lang;
 #[forbid(unsafe_code)]
@@ -51,7 +61,7 @@ mod update;
 mod win;
 #[forbid(unsafe_code)]
 mod writable;
-// build.rsと同じ定義を検査するためだけに取り込む。
+// 定義を使うのはbuild.rs。ここでは検査のためだけに取り込む。
 #[cfg(test)]
 #[path = "../manifest_link.rs"]
 mod manifest_link;
@@ -64,18 +74,20 @@ use higanr_core::ini_edit::Edit;
 use higanr_core::ini_store::{self, Legacy};
 use higanr_core::lang::Lang;
 use higanr_core::lang::Tx;
-use launch::{CleanupIssue, LaunchError, LaunchRequest};
+use higanr_core::mode_pick::{self, Pick, Shape};
+use launch::{CleanupIssue, LaunchError, LaunchFailure, LaunchRequest, Launched};
 use staged::Logged;
 use ui_lang::by_lang;
 use win::{LaunchNote, Win32};
 
-/// このexeと同じフォルダの`HiganRTool.dll`（`target\...\release`ではcdylibの`higanrtool.dll`。大文字小文字は区別しない）。
-/// 自己検査は日本語のまま使う。
+/// 自己検査用。文は日本語にする。
 #[cfg(not(feature = "dist"))]
 pub(crate) fn default_dll_path(exe: &Path) -> Result<PathBuf, String> {
     default_dll_path_in(exe, Lang::Ja)
 }
 
+/// このexeと同じフォルダの`HiganRTool.dll`。
+/// `target\...\release`ではcdylibの`higanrtool.dll`だが、大文字小文字は区別されないので同じ名前で開ける。
 fn default_dll_path_in(exe: &Path, lang: Lang) -> Result<PathBuf, String> {
     exe.parent()
         .map(|d| d.join("HiganRTool.dll"))
@@ -91,7 +103,7 @@ fn folder_unknown(exe: &Path, lang: Lang) -> String {
     )
 }
 
-/// 起動の引数でiniやDLLの場所が分かったらその場所で言語を決め直す。
+/// `--ini`か`--dll`があればそれで決まる場所のiniから表示の言語を決め直す。
 fn refine_lang(lang: Lang, ini: Option<&Path>, dll: Option<&Path>, exe: Option<&Path>) -> Lang {
     if ini.is_none() && dll.is_none() {
         return lang;
@@ -106,7 +118,7 @@ fn refine_lang(lang: Lang, ini: Option<&Path>, dll: Option<&Path>, exe: Option<&
     }
 }
 
-/// 起動の最初にこのexeのフォルダをDLLのフォルダとして言語を決める。
+/// 引数を読む前の表示の言語。このexeのフォルダをDLLのフォルダとみなして決める。
 fn initial_lang() -> Lang {
     let os = real::user_ui_langid();
     match std::env::current_exe() {
@@ -204,22 +216,22 @@ fn describe(e: &LaunchError, lang: Lang) -> String {
         ),
         LaunchError::PatchRead(at, e) => by_lang!(
             lang,
-            ja: "2つ目の起動の書き換え: 0x{at:08X}が読めません（GetLastError {e}）。何も書いていません",
+            ja: "起動時の書き換え: 0x{at:08X}が読めません（GetLastError {e}）。何も書いていません",
             en: "Start-up patch: cannot read 0x{at:08X} (GetLastError {e}). Nothing was written"
         ),
         LaunchError::PatchMismatch { at, found } => by_lang!(
             lang,
-            ja: "2つ目の起動の書き換え: 0x{at:08X}が期待のバイト列と違います（{found:02X?}）。何も書いていません",
+            ja: "起動時の書き換え: 0x{at:08X}が期待のバイト列と違います（{found:02X?}）。何も書いていません",
             en: "Start-up patch: 0x{at:08X} does not hold the expected bytes ({found:02X?}). Nothing was written"
         ),
         LaunchError::PatchWrite(at, e) => by_lang!(
             lang,
-            ja: "2つ目の起動の書き換え: 0x{at:08X}に書けません（GetLastError {e}）",
+            ja: "起動時の書き換え: 0x{at:08X}に書けません（GetLastError {e}）",
             en: "Start-up patch: cannot write to 0x{at:08X} (GetLastError {e})"
         ),
         LaunchError::PatchVerify { at, found } => by_lang!(
             lang,
-            ja: "2つ目の起動の書き換え: 0x{at:08X}を読み直すと書いた値になっていません（{found:02X?}）",
+            ja: "起動時の書き換え: 0x{at:08X}を読み直すと書いた値になっていません（{found:02X?}）",
             en: "Start-up patch: reading 0x{at:08X} back does not give the value that was written ({found:02X?})"
         ),
     }
@@ -243,8 +255,8 @@ fn print_issues(issues: &[CleanupIssue], lang: Lang) {
     }
 }
 
-/// `--ini` / `--script`を子の環境の変数にする。
-/// 絶対パスに直してファイルがあることを起動の前にチェックする（綴りの誤りでDLLがini無しで黙って走らないように）。
+/// `--ini`と`--script`を、ゲームに渡す環境変数にする。
+/// 絶対パスに直し、ファイルがあるかも起動の前に調べる。綴りを誤ったまま起動するとDLLがiniなしで何も言わずに動くため。
 fn child_env(
     ini: Option<&Path>,
     script: Option<&Path>,
@@ -280,15 +292,15 @@ fn child_env(
     Ok(env)
 }
 
-/// DLLの新しいバージョンの知らせを許すかどうか。
-/// 開発用のビルドだけは親の環境の`NOTICE_ENV`が`1`でも許す（台本で動かす実機のテストで本物のサーバーから取らせるため）。
-/// 配布ビルドはローダーの判断（`allowed`）だけで決める。
+/// 遊んでいる間に新しいバージョンの知らせを出してよいかどうか。
+/// 配布ビルドは`allowed`だけで決める。
+/// 開発用のビルドは親の環境の`NOTICE_ENV`が`1`でも許す。台本で動かす実機のテストで本物のサーバーから取らせるため。
 fn notice_decision(dist: bool, inherited: Option<&OsStr>, allowed: impl FnOnce() -> bool) -> bool {
     (!dist && higanr_core::update_notice::allowed_by_env(inherited)) || allowed()
 }
 
-/// DLLの新しいバージョンの知らせを許すかどうか（`update_notice::NOTICE_ENV`）を子の環境の変数にする。
-/// 許さないときも`0`を渡す（親の環境に同じ名前があってもそれを継がせない）。
+/// 新しいバージョンの知らせを許すかどうかをDLLへ伝える環境変数（`1` = 許す、`0` = 許さない）。
+/// 許さないときも`0`を渡す。渡さないと親の環境にある同じ名前の値がゲームに引き継がれる。
 fn notice_env(allowed: bool) -> (OsString, OsString) {
     (
         OsString::from(higanr_core::update_notice::NOTICE_ENV),
@@ -296,17 +308,14 @@ fn notice_env(allowed: bool) -> (OsString, OsString) {
     )
 }
 
-/// 接続コードのウィンドウを開くかどうか。iniはdllと同じ場所（`--ini` → 継いだ変数 → DLLのフォルダ）から読む。
+/// 接続コードのウィンドウの計画。開かないならNone。`ini_text`はDLLが読むiniの本文。
 fn relay_plan(
-    env: &[(OsString, OsString)],
-    inherited: Option<&OsStr>,
+    ini_text: Option<&str>,
     dll: &Path,
     game: &Path,
     lang: Lang,
 ) -> Option<code_relay::Plan> {
-    let (dll_dir, game_dir) = (dll.parent()?, game.parent()?);
-    let text = relay_ini_text(env, inherited, dll_dir);
-    match code_relay::plan(text.as_deref(), dll_dir, game_dir, lang) {
+    match code_relay::plan(ini_text, dll.parent()?, game.parent()?, lang) {
         Ok(p) => p,
         Err(e) => {
             eprintln!(
@@ -318,42 +327,41 @@ fn relay_plan(
     }
 }
 
-fn relay_game_menu(env: &[(OsString, OsString)], inherited: Option<&OsStr>, dll: &Path) -> bool {
-    dll.parent()
-        .and_then(|d| relay_ini_text(env, inherited, d))
-        .is_some_and(|t| code_relay::is_game_menu(&t))
+/// 接続コードのウィンドウに出す同期方式とディレイ。iniが読めないか値が誤りならNone。
+/// NoneのときDLLはネットワークの準備をしないのでウィンドウにも出さない。
+fn relay_shape(ini_text: Option<&str>) -> Option<Shape> {
+    mode_pick::ini_shape_of_text(ini_text?, "netplay")?.ok()
 }
 
-fn relay_ini_text(
-    env: &[(OsString, OsString)],
-    inherited: Option<&OsStr>,
-    dll_dir: &Path,
-) -> Option<String> {
-    ini_path_of(env, inherited, dll_dir).and_then(|p| std::fs::read_to_string(p).ok())
-}
-
-/// dllが読むiniのパス（`--ini` → 継いだ変数 → DLLのフォルダ）。
-fn ini_path_of(
-    env: &[(OsString, OsString)],
-    inherited: Option<&OsStr>,
-    dll_dir: &Path,
-) -> Option<PathBuf> {
-    let name = OsStr::new(higanr_core::ini::PATH_ENV);
-    let flag = env
-        .iter()
-        .find(|(k, _)| k.as_os_str() == name)
-        .map(|(_, v)| Path::new(v));
-    code_relay::ini_location(flag, inherited, dll_dir)
-}
-
-/// ウィンドウに出すiniの対戦の形。読めない・値が誤りならNone（dllはネットワークの準備をしないのでウィンドウは形を出さない）。
-fn relay_shape(
-    env: &[(OsString, OsString)],
-    inherited: Option<&OsStr>,
-    dll: &Path,
-) -> Option<higanr_core::mode_pick::Shape> {
-    let text = relay_ini_text(env, inherited, dll.parent()?)?;
-    higanr_core::mode_pick::ini_shape_of_text(&text, "netplay")?.ok()
+/// `--choose`の値を使えるときだけ返す。使えるのはウィンドウが開き、iniの同期方式とディレイが読めるとき。
+/// 使えないのにウィンドウへ渡すと選択の文字が相手の接続コードとして書かれてしまう。
+fn usable_choice(
+    choose: Option<Pick>,
+    window_opens: bool,
+    shape_known: bool,
+    lang: Lang,
+) -> Option<Pick> {
+    let why = match (choose?, window_opens, shape_known) {
+        (pick, true, true) => return Some(pick),
+        (_, false, _) => match lang {
+            Lang::Ja => {
+                "HiganRTool: --chooseは接続コードのウィンドウを開く回（iniのcode_sideがofferかanswer）にだけ効きます。このまま起動します。"
+            }
+            Lang::En => {
+                "HiganRTool: --choose only works when the connection code window opens (code_side in the ini is offer or answer). Starting anyway."
+            }
+        },
+        (_, true, false) => match lang {
+            Lang::Ja => {
+                "HiganRTool: iniの同期方式とディレイ（modeとdelay）が読めないので、--chooseは使いません。このまま起動します。"
+            }
+            Lang::En => {
+                "HiganRTool: Cannot read the netcode in the ini (mode and delay), so --choose is not used. Starting anyway."
+            }
+        },
+    };
+    eprintln!("{why}");
+    None
 }
 
 fn prepare_relay(relay: Option<&code_relay::Plan>, lang: Lang) -> Option<code_relay::Before> {
@@ -390,8 +398,8 @@ impl code_relay::Host for RealRelayHost<'_> {
     }
 }
 
-/// 標準入力を1行ずつ読んでウィンドウの手順へ送るスレッド（読み取りで止まってもウィンドウの手順は止まらない）。
-/// `first`は標準入力より先にウィンドウへ届ける1行（`--choose`）。
+/// 標準入力を1行ずつ読んで送るスレッドを作る。読み取りは入力があるまで止まるのでウィンドウの手順とは別のスレッドにする。
+/// `first`: 標準入力より先に届ける1行（`--choose`）
 fn spawn_paste_reader(first: Option<String>) -> mpsc::Receiver<String> {
     let (tx, rx) = mpsc::channel();
     if let Some(l) = first {
@@ -412,7 +420,7 @@ fn spawn_paste_reader(first: Option<String>) -> mpsc::Receiver<String> {
 }
 
 struct RealPickHost {
-    /// 覚える場所を書くini（dllが読むiniと同じ）。
+    /// 選んだ場所を書くini（DLLが読むiniと同じ）。
     ini: PathBuf,
     lang: Lang,
 }
@@ -448,7 +456,7 @@ impl game_pick::Host for RealPickHost {
     }
 
     fn standard_dir(&mut self) -> Option<PathBuf> {
-        // 32bitのProgram Files（`ProgramFiles(x86)`。32bitのWindowsには無いので`ProgramFiles`を後ろ盾にする）。
+        // 32bitのWindowsには`ProgramFiles(x86)`がないので`ProgramFiles`も調べる。
         ["ProgramFiles(x86)", "ProgramFiles"]
             .iter()
             .filter_map(std::env::var_os)
@@ -470,7 +478,8 @@ impl game_pick::Host for RealPickHost {
     }
 }
 
-/// iniが無いときに作る中身。配布バージョンは配布iniと同じ（一部の設定だけのiniを作るとdllが既定を書き出さなくなる）。
+/// iniがないときに作る中身。
+/// 配布バージョンでは配布iniの全文にする。一部の設定だけのiniを作るとDLLが既定のiniを書き出さなくなる。
 fn new_ini_text() -> String {
     if cfg!(feature = "dist") {
         ini_store::dist_ini_text()
@@ -479,8 +488,8 @@ fn new_ini_text() -> String {
     }
 }
 
-/// 以前のバージョンのgame_path.txt（このexeと同じフォルダ）があればiniの`[loader] game`へ移して消す（iniに値があればiniが先）。
-/// 選ぶ前と、保存済みの場所を先に読む前（`early_game_dir`）の両方で呼ぶ。2回目は何もしない。
+/// 以前のバージョンの`game_path.txt`（このexeと同じフォルダ）の値をiniの`[loader] game`へ移して消す。iniに値があればiniを優先する。
+/// `early_game_dir`と`pick_game`の両方が呼ぶ。2回目は何もしない。
 fn migrate_legacy_game(ini: &Path) {
     let Some(legacy_file) = std::env::current_exe()
         .ok()
@@ -503,14 +512,14 @@ fn migrate_legacy_game(ini: &Path) {
     }
 }
 
-/// dllが読むiniのパス（`--ini` → 継いだ変数 → DLLのフォルダ。DLLを指さなければこのexeのフォルダ）。
+/// DLLが読むiniの場所（`paths::ini_location`）。`dll`がなければこのexeのフォルダをDLLのフォルダとみなす。
 fn loader_ini_path(ini: Option<&Path>, dll: Option<&Path>) -> Option<PathBuf> {
     let flag = ini.and_then(|p| std::path::absolute(p).ok());
     let dll_dir = match dll {
         Some(d) => std::path::absolute(d).ok()?.parent()?.to_path_buf(),
         None => std::env::current_exe().ok()?.parent()?.to_path_buf(),
     };
-    code_relay::ini_location(
+    paths::ini_location(
         flag.as_deref(),
         std::env::var_os(higanr_core::ini::PATH_ENV).as_deref(),
         &dll_dir,
@@ -540,25 +549,26 @@ fn announce_note(lang: Lang, note: LaunchNote) {
     }
 }
 
-/// Wineの上で読み込みの待ちが時間切れになったときの次の一手。
-/// Wineの前回の起動（死にきらないth09.exe・wineserverの状態）が残っていると次の読み込みが止まるという推定による（Linuxの実機では測っていない）。
+/// Wineで読み込みが時間切れになったときに勧める操作。
+/// 前回の起動で終わりきらなかったth09.exeやwineserverが残っていると次の読み込みが止まる（推定。Linuxの実機では測っていない）。
 const WINE_LEFTOVER_TEXT: Tx = Tx {
     ja: "Wineの前回の起動が残っている可能性があります。wineserver -kを実行してから、もう一度起動してください。",
     en: "A previous Wine session may still be running. Run `wineserver -k`, then start again.",
 };
 
-/// 時間切れの案内に足す1文。Wineのときだけ出す（Windowsの時間切れは今までどおり）。
+/// 時間切れの案内に足す1文。Wineのときだけ出す。
 fn wine_hint(e: &LaunchError, wine: bool, lang: Lang) -> Option<&'static str> {
     (wine && matches!(e, LaunchError::RemoteThreadTimedOut)).then(|| WINE_LEFTOVER_TEXT.get(lang))
 }
 
-/// 起動を止める理由の文を画面に出すとともに段階ログにも残す。
+/// 起動を止める理由を画面と段階ログの両方に出す。
 fn fail_line(text: &str) {
     eprintln!("{text}");
     crash_log::stage(&format!("画面: {text}"));
 }
 
-/// 段階ログを用意し、未処理例外のフィルターを登録し、起動の最初の行を貯める。ログのファイルはまだ開かない（`settle_tool_folder`）。
+/// 段階ログ（起動がどこまで進んだかの記録）と未処理例外のフィルターを用意し、最初の行をためる。
+/// ファイルはゲームのフォルダが分かるまで開かない（`settle_tool_folder`）。
 fn start_log(lang: Lang, args: &[OsString]) {
     let Some(dir) = std::env::current_exe()
         .ok()
@@ -566,7 +576,7 @@ fn start_log(lang: Lang, args: &[OsString]) {
     else {
         return;
     };
-    let logs = dir.join(code_relay::LOGS_DIR);
+    let logs = dir.join(paths::LOGS_DIR);
     let scrub = higanr_core::log_scrub::Scrub::new().dir(&dir.to_string_lossy(), "<ツール>");
     let mut log = crash_log::StageLog::new(&logs, real::local_stamp, scrub);
     real::install_exception_filter(real::EXCEPTION_PASS_ON);
@@ -582,7 +592,7 @@ fn start_log(lang: Lang, args: &[OsString]) {
         "HiganRTool.exe {} ビルド番号 {build}（{kind}）",
         env!("CARGO_PKG_VERSION")
     ));
-    // 値を持つ引数（パス）は書かず、スイッチの名前だけを書く。
+    // 引数の値にはパスが入るので書かない。スイッチの名前だけを書く。
     let flags: Vec<String> = args
         .iter()
         .map(|a| a.to_string_lossy().into_owned())
@@ -609,10 +619,9 @@ fn start_log(lang: Lang, args: &[OsString]) {
     ));
 }
 
-/// ゲームのフォルダが分かったときにログのファイルを開いてよいかどうか（ツールのフォルダがゲームのフォルダの外か）を決める。
-/// 外ならログを開いて貯めた行を書き、フォルダへ書き込めるかをチェックする。
-/// 中（同じ・下の階層・`th09.exe`が同居）ならゲームのフォルダへは何も作らず、ログは書かない（画面だけ）。
-/// 決めるのは1回だけ。
+/// ゲームのフォルダが分かったときに、ログをファイルに書いてよいかを決める。決めるのは1回だけ。
+/// - ツールのフォルダがゲームのフォルダの外: ログを開いてためた行を書く。フォルダへ書き込めるかも調べる
+/// - 中（同じフォルダ・下の階層・`th09.exe`が同居）: ゲームのフォルダに何も作らない。ログは書かず画面にだけ出す
 fn settle_tool_folder(game_dir: &Path, lang: Lang) {
     if !crash_log::is_waiting() {
         return;
@@ -624,15 +633,15 @@ fn settle_tool_folder(game_dir: &Path, lang: Lang) {
         crash_log::decide(true);
         return;
     };
-    let inside = update::in_game_folder(&dir) || crash_log::is_inside_game(&dir, game_dir);
+    let inside = paths::tool_is_in_game(&dir, game_dir);
     if crash_log::decide(inside) == crash_log::Decision::Opened {
         if let Some(file) = crash_log::clone_file() {
             real::attach_exception_file(file);
         }
-        // 配布バージョンだけ古いログを消す（DLLのログと同じ扱い）。
+        // 古いログを消すのは配布バージョンだけ（DLLのログと同じ扱い）。
         if cfg!(feature = "dist") {
             let (removed, failed) = crash_log::prune(
-                &dir.join(code_relay::LOGS_DIR),
+                &dir.join(paths::LOGS_DIR),
                 &real::local_stamp(),
                 crash_log::KEEP_LOG_DAYS,
             );
@@ -645,15 +654,15 @@ fn settle_tool_folder(game_dir: &Path, lang: Lang) {
     check_tool_folder_writable(&dir, inside, lang);
 }
 
-/// 配布バージョンの起動でこのexeのフォルダへ書き込めるかをチェックし、書き込めなければ知らせて起動を続ける。
-/// ゲームのフォルダの中では試さない（一時ファイルでもゲームのフォルダに作らない）。
+/// このexeのフォルダへ書き込めるかを調べ、書き込めなければ知らせる。起動は続ける。
+/// 調べるのは配布バージョンだけ。一時ファイルを作るのでゲームのフォルダの中では調べない。
 fn check_tool_folder_writable(dir: &Path, in_game: bool, lang: Lang) {
     let mut site = writable::RealSite(writable::FsProbe::real());
     writable::check(update::this_build_is_dist(), in_game, dir, lang, &mut site);
 }
 
-/// 花映塚を起動する前（更新の確認の前）に分かるゲームのフォルダ。`--game`で指した場所か保存済みの場所のうちそのまま使えるもの（選び直しにならないもの）。
-/// 分からなければNoneで、`run_launch`が選んだ後に決める。
+/// 選ぶウィンドウも更新の確認もまだのうちに分かるゲームのフォルダ。`--game`の場所か、そのまま使える覚えた場所から決める。
+/// 分からなければNone。そのときは`run_launch`が場所を選んだ後に決める。
 fn early_game_dir(
     source: &cli::GameSource,
     ini_path: Option<&Path>,
@@ -681,8 +690,8 @@ fn early_game_dir(
     }
 }
 
-/// 注入するDLLのimportがこのWindowsで全部解決できるかどうか。欠けていれば理由を出して終了コードを返す（ゲームは起動しない）。
-/// Wine / Protonの上では欠けて見えても止めない。チェックできなかった場合（DLLが読めない・表が読めない・DLLを読み込めない）も止めずに続ける。
+/// DLLが使う関数がこのWindowsに全部あるかを調べる。足りなければ理由を出して終了コードを返す。ゲームは起動しない。
+/// Wine / Protonの上では足りなくても止めない。調べられなかったとき（DLLか表が読めない・使うDLLを読み込めない）も止めない。
 fn check_dll_imports(dll: &Path, lang: Lang) -> Result<(), i32> {
     let Ok(bytes) = std::fs::read(dll) else {
         crash_log::stage("import の確認: DLL が読めないので省く（起動の手順が理由を出す）");
@@ -737,19 +746,7 @@ fn cannot_use_path(e: &str, lang: Lang) {
     )
 }
 
-/// 開発用の引数があるか（あれば更新は確認しない）。
-fn has_dev_args(
-    ini: Option<&Path>,
-    script: Option<&Path>,
-    second: bool,
-    no_clipboard: bool,
-    choose: Option<higanr_core::mode_pick::Pick>,
-    background: bool,
-) -> bool {
-    ini.is_some() || script.is_some() || second || no_clipboard || choose.is_some() || background
-}
-
-/// 花映塚を起動する前の更新の確認（配布バージョンだけ。開発用の引数があれば確認しない）。`game_dir`は決定済みのゲームのフォルダ。
+/// 花映塚を起動する前に更新を確認する。確認するのは配布バージョンで開発用の引数がないときだけ。
 fn check_for_update(dev_args: bool, game_dir: &Path, lang: Lang) -> update::Outcome {
     crash_log::stage(&format!(
         "更新の確認を始める（開発用の引数: {}。配布版でなければチェックしない）",
@@ -769,9 +766,13 @@ enum Decided {
     Restarted(i32),
 }
 
-/// ゲームのパスを決め（`--game`・覚え・選ぶウィンドウ）、`on_decided`でログの場所を決めてから`update`で更新を確認する。
-/// 更新の確認はパスが決まった後（ツールがゲームの下の階層にあるとき確認がその中へ書かないため）。
-/// ゲームのフォルダが分からないパスなら更新は確認しない。
+/// ゲームの場所を決めてから更新を確認する。
+/// 1. 場所を決める。`--game`の値か、`pick`が返す値（覚えた場所か選ばれた場所）
+/// 2. `on_decided`: ログを書いてよいかを決める
+/// 3. `update`: 更新を確認する
+///
+/// 更新を後にするのはツールがゲームのフォルダの中にあるときに更新のファイルをそこへ書かないため。
+/// パスからゲームのフォルダが分からなければ更新を確認しない。
 fn decide_game_then_update(
     source: cli::GameSource,
     lang: Lang,
@@ -781,7 +782,7 @@ fn decide_game_then_update(
 ) -> Result<Decided, i32> {
     let game = match source {
         cli::GameSource::Path(p) => {
-            // `D:原作\th09.exe`のように`D:`の後に`\`が無い値は、起動した場所で指す先が変わるので断る。
+            // `D:原作\th09.exe`のように`D:`の後に`\`がないパスは、起動した場所によって指す先が変わるので断る。
             if game_pick::is_drive_relative(&p) {
                 cannot_use_path(&game_pick::drive_relative_message(&p, lang), lang);
                 return Err(1);
@@ -815,28 +816,20 @@ fn decide_game_then_update(
     Ok(Decided::Go(game))
 }
 
-// 引数はcliの`Command::Launch`のフィールドをそのまま受ける。まとめる型を足すと増えるだけなので8個のまま。
-#[allow(clippy::too_many_arguments)]
-fn run_launch(
-    game: cli::GameSource,
-    dll: Option<PathBuf>,
-    ini: Option<PathBuf>,
-    script: Option<PathBuf>,
-    second: bool,
-    no_clipboard: bool,
-    choose: Option<higanr_core::mode_pick::Pick>,
-    background: bool,
-    lang: Lang,
-) -> i32 {
-    let no_activate = cli::launches_in_background(background, script.as_ref());
-    let dev_args = has_dev_args(
-        ini.as_deref(),
-        script.as_deref(),
+/// 花映塚を起動する。戻り値は終了コード。`ini_path`はDLLが読むiniの場所（分からなければNone）。
+fn run_launch(args: cli::LaunchArgs, ini_path: Option<&Path>, lang: Lang) -> i32 {
+    let no_activate = args.launches_in_background();
+    let dev_args = args.has_dev_args();
+    let cli::LaunchArgs {
+        game,
+        dll,
+        ini,
+        script,
         second,
         no_clipboard,
         choose,
         background,
-    );
+    } = args;
     let env = match child_env(ini.as_deref(), script.as_deref(), lang) {
         Ok(e) => e,
         Err(e) => {
@@ -848,7 +841,6 @@ fn run_launch(
             return 1;
         }
     };
-    let ini_path = loader_ini_path(ini.as_deref(), dll.as_deref());
     let resolve = |p: &Path| std::path::absolute(p).map_err(|e| format!("{}: {e}", p.display()));
     let dll = match dll {
         Some(d) => resolve(&d),
@@ -863,26 +855,25 @@ fn run_launch(
             return 1;
         }
     };
-    // 開発の形（build\binから走っている）で成果物がソースより古ければウィンドウを出す前に断る（`freshness`）。
+    // 開発の環境で成果物がソースより古ければウィンドウを出す前に断る。
     if let Ok(me) = std::env::current_exe()
         && let freshness::Verdict::Stale(list) = freshness::check(&me, &dll)
     {
         for s in &list {
             eprintln!("HiganRTool: {}", freshness::describe(s));
         }
-        // 開発のビルド専用の検査なので、日本語のまま。
+        // 開発の環境でしか出ないので日本語だけ。
         eprintln!(
             "HiganRTool: build\\binの成果物がソースより古いので、何も起動していません。build.batを先に回してください。"
         );
         return 1;
     }
-    // ゲームのパスが決まり、ゲームのフォルダの外と判定してから更新を確認する（ツールがゲームの下の階層にあってもその中へ書かないため）。
-    // 更新したらこのexeは何もせず終わる。
+    // 更新したら花映塚の起動は新しいバージョンに任せ、このexeは何もせずに終わる。
     let game = match decide_game_then_update(
         game,
         lang,
         &mut |choose| {
-            let Some(ini_path) = ini_path.as_deref() else {
+            let Some(ini_path) = ini_path else {
                 cannot_use_path(&folder_unknown(&dll, lang), lang);
                 return Err(1);
             };
@@ -896,7 +887,7 @@ fn run_launch(
     ) {
         Ok(Decided::Go(g)) => g,
         Ok(Decided::Restarted(code)) => {
-            // 新しいバージョンが終わるまで待った後。その終了コードで終わり、失敗ならmainのEnter待ち（このexeだけのウィンドウのとき）に任せる。
+            // ここへ来るのは新しいバージョンが終わった後。失敗していれば`main`がEnterを待つ（このexeだけのウィンドウのとき）。
             crash_log::stage(&format!(
                 "更新の確認: 更新して、新しい版で起動し直した。その終了コード {code} で終わる"
             ));
@@ -921,13 +912,13 @@ fn run_launch(
     ));
     let mut env = env;
     env.push(notice_env(notice));
-    // ゲームを起動する前に、DLLが使う関数がこのWindowsに揃っているかをチェックする。
     if let Err(code) = check_dll_imports(&dll, lang) {
         return code;
     }
 
-    // 花映塚が動いていれば何もせず終わる。確認から起動の終わりまでミューテックスを持つ（Enterのキーリピートで2つ起動しないため）。
-    // 台本の起動と`--second`は開発用なので確認しない。開発用の起動（`--background`も）は印を名前なしにするので、印は見ない。
+    // 花映塚がもう動いていれば起動しない。Enterのキーリピートで2つ起動しないように、調べてから起動が終わるまでミューテックスを持つ。
+    // 台本の起動と`--second`は開発用なので調べない。
+    // `--background`でも花映塚の二重起動のミューテックスは見ない。開発用の起動では名前なしにして、利用者の花映塚と独立させるため。
     let isolated = single::is_isolated(second, script.as_deref(), background);
     let single_guard = if !single::is_checked(second, script.as_deref()) {
         None
@@ -953,41 +944,16 @@ fn run_launch(
         }
     };
 
-    // 接続コードのウィンドウ（iniに`code_side`があるときだけ）。前回の残りを新しく現れたものと取り違えないようフォルダの中身を起動前に書き留める。
-    let inherited = std::env::var_os(higanr_core::ini::PATH_ENV);
-    let relay = relay_plan(&env, inherited.as_deref(), &dll, &game, lang);
-    let shape = relay_shape(&env, inherited.as_deref(), &dll);
-    // ウィンドウで選べるのはウィンドウが開いていてiniの対戦の形が読めるときだけ。選べないときの`--choose`はウィンドウに届けない（選択の文字が相手のコードとして書かれる）。
-    let choose = match (choose, relay.is_some(), shape.is_some()) {
-        (Some(_), false, _) => {
-            eprintln!(
-                "{}",
-                match lang {
-                    Lang::Ja =>
-                        "HiganRTool: --chooseは接続コードのウィンドウを開く回（iniのcode_sideがofferかanswer）にだけ効きます。このまま起動します。",
-                    Lang::En =>
-                        "HiganRTool: --choose only works when the connection code window opens (code_side in the ini is offer or answer). Starting anyway.",
-                }
-            );
-            None
-        }
-        (Some(_), true, false) => {
-            eprintln!(
-                "{}",
-                match lang {
-                    Lang::Ja =>
-                        "HiganRTool: iniの同期方式とディレイ（modeとdelay）が読めないので、--chooseは使いません。このまま起動します。",
-                    Lang::En =>
-                        "HiganRTool: Cannot read the netcode in the ini (mode and delay), so --choose is not used. Starting anyway.",
-                }
-            );
-            None
-        }
-        (c, _, _) => c,
-    };
-    // ウィンドウを開くときだけ前回の相手のコードも後始末する（古い相手へ接続しにいくのを防ぐ）。
+    // 接続コードのウィンドウはiniに`code_side`があるときだけ開く。
+    let read_ini = || std::fs::read_to_string(ini_path?).ok();
+    let ini_text = read_ini();
+    let relay = relay_plan(ini_text.as_deref(), &dll, &game, lang);
+    let shape = relay_shape(ini_text.as_deref());
+    let choose = usable_choice(choose, relay.is_some(), shape.is_some(), lang);
+    // ウィンドウを開くときは前回の相手のコードを消す（古い相手へ接続しにいくのを防ぐ）。
+    // フォルダの中身も起動前に記録する。前回の残りと新しくできたファイルを見分けるため。
     let before = prepare_relay(relay.as_ref(), lang);
-    let logs_dir = dll.parent().map(|d| d.join(code_relay::LOGS_DIR));
+    let logs_dir = dll.parent().map(|d| d.join(paths::LOGS_DIR));
 
     let req = LaunchRequest {
         game,
@@ -996,7 +962,7 @@ fn run_launch(
         env: env.clone(),
         ident: higanr_core::pe::TH09_V150A,
         keep_process_handle: relay.is_some(),
-        // 開発用の起動だけ起動中の別の花映塚と独立させる（`ISOLATED_INSTANCE`）。`--second`は名残。
+        // `--second`も`ISOLATED_INSTANCE`だけで起動できる。`SECOND_INSTANCE`は以前の作りの名残。
         patches: match (isolated, second) {
             (_, true) => vec![launch::ISOLATED_INSTANCE, launch::SECOND_INSTANCE],
             (true, false) => vec![launch::ISOLATED_INSTANCE],
@@ -1018,66 +984,12 @@ fn run_launch(
                 "起動できた（pid {}、DLL のアドレス 0x{:08X}）",
                 ok.pid, ok.module
             ));
-            // 新しいバージョンが花映塚を起動できた印（`.old`を消してよいという通知）。ゲームが長く続いても起動の時点で残す。
+            // 新しいバージョンが花映塚を起動できた印を残す。この印があると前のバージョンの`.old`を消してよい。
+            // ゲームは長く続くので終わりを待たずに書く。
             update::note_launched(req.game.parent(), lang);
-            let (pid, module) = (ok.pid, ok.module);
-            println!(
-                "{}",
-                by_lang!(
-                    lang,
-                    ja: "HiganRTool: 起動しました（pid {pid}、DLLをゲームの中の0x{module:08X}に読み込みました）。",
-                    en: "HiganRTool: Started (pid {pid}, loaded the DLL at 0x{module:08X} inside the game)."
-                )
-            );
-            for (k, v) in &env {
-                let (k, v) = (k.to_string_lossy(), v.to_string_lossy());
-                println!(
-                    "{}",
-                    by_lang!(
-                        lang,
-                        ja: "HiganRTool: ゲームの環境変数に{k}={v}を設定しました。",
-                        en: "HiganRTool: Set {k}={v} in the game's environment."
-                    )
-                );
-            }
-            if isolated {
-                let iso = launch::ISOLATED_INSTANCE;
-                let (at, expect, new) = (iso.at, iso.expect, iso.new);
-                println!(
-                    "{}",
-                    by_lang!(
-                        lang,
-                        ja: "HiganRTool: ふだんの花映塚と独立させました（プロセスのメモリの0x{at:08X}を{expect:02X?} → {new:02X?}に書き換えました。名前つきの印は作りません。ゲームのファイルには書いていません）。",
-                        en: "HiganRTool: Made it independent from your usual Touhou 9 (process memory 0x{at:08X}: {expect:02X?} -> {new:02X?}. No named marker is created. Game files are not written)."
-                    )
-                );
-            }
-            if no_activate {
-                println!(
-                    "{}",
-                    match lang {
-                        Lang::Ja =>
-                            "HiganRTool: 起こしたウィンドウを前面にしません（SW_SHOWNOACTIVATE）。",
-                        Lang::En =>
-                            "HiganRTool: The game window is not brought to the front (SW_SHOWNOACTIVATE).",
-                    }
-                );
-            }
-            if second {
-                let sec = launch::SECOND_INSTANCE;
-                let (at, expect, new) = (sec.at, sec.expect, sec.new);
-                println!(
-                    "{}",
-                    by_lang!(
-                        lang,
-                        ja: "HiganRTool: 2つ目の起動として、プロセスのメモリの0x{at:08X}を{expect:02X?} → {new:02X?}に書き換えました（読み直して一致しました。ゲームのファイルには書いていません）。",
-                        en: "HiganRTool: Second launch: changed process memory 0x{at:08X} from {expect:02X?} to {new:02X?} (read back and matched. Game files are not written)."
-                    )
-                );
-            }
-            print_issues(&ok.cleanup_issues, lang);
-            // ゲームの中のメニューで接続する実行（`code_side = game`）はウィンドウでコードを受け渡さない。接続元を1行出して終わる。
-            if relay_game_menu(&env, inherited.as_deref(), &req.dll) {
+            print_started(&ok, &env, isolated, no_activate, second, lang);
+            // `code_side = game`ではゲームの中のメニューで接続するのでその案内を1行出して終わる。
+            if read_ini().is_some_and(|t| code_relay::is_game_menu(&t)) {
                 println!("HiganRTool: {}", code_relay::GAME_MENU_HINT.get(lang));
             }
             if let (Some(plan), Some(process)) = (relay, ok.process) {
@@ -1100,7 +1012,7 @@ fn run_launch(
                 {
                     code_relay::linger(&mut host, &pasted, code_relay::POLL, lang);
                 }
-                // ゲームが終わった。ウィンドウが閉じる前に開発者に送ってほしいファイルを出す。端末ならEnterを待つ（待たないと読めないまま消える）。
+                // ゲームが終わったら開発者に送ってほしいファイルを出す。端末ならEnterを待つ。待たないと読む前にウィンドウが閉じる。
                 if let Some(logs) = &logs_dir {
                     code_relay::farewell(
                         &mut host,
@@ -1117,57 +1029,128 @@ fn run_launch(
             0
         }
         Err(f) => {
-            let (what, row, after) = (
-                describe(&f.error, lang),
-                f.error.row(),
-                aftermath(&f.error, lang),
-            );
-            crash_log::stage(&format!(
-                "起動に失敗（表の行 {row}）: {}。{}",
-                describe(&f.error, Lang::Ja),
-                aftermath(&f.error, Lang::Ja)
-            ));
-            if !f.cleanup_issues.is_empty() {
-                crash_log::stage(&format!("後始末の問題: {:?}", f.cleanup_issues));
-            }
-            eprintln!(
-                "{}",
-                by_lang!(
-                    lang,
-                    ja: "HiganRTool: {what}（表の行 {row}）。{after}",
-                    en: "HiganRTool: {what} (table row {row}). {after}"
-                )
-            );
-            if let Some(hint) = wine_hint(&f.error, real::is_wine(), lang) {
-                eprintln!("  {hint}");
-                crash_log::stage(&format!("  {}", WINE_LEFTOVER_TEXT.ja));
-            }
-            // 一致しなかったときは読んだファイルと値・期待の値を続けて出す（そのまま送ってもらえるように）。
-            if matches!(f.error, LaunchError::GameIdentMismatch(_)) {
-                match std::fs::read(&req.game) {
-                    Ok(bytes) => {
-                        for l in game_pick::ident_details(&req.game, &bytes, lang) {
-                            eprintln!("  {l}");
-                            crash_log::stage(&format!("  {l}"));
-                        }
-                    }
-                    Err(e) => {
-                        let shown = req.game.display();
-                        eprintln!(
-                            "{}",
-                            by_lang!(
-                                lang,
-                                ja: "  読んだファイル: {shown}（読み直せません: {e}）",
-                                en: "  File read: {shown} (cannot be read again: {e})"
-                            )
-                        )
-                    }
-                }
-            }
-            print_issues(&f.cleanup_issues, lang);
+            report_failure(&f, &req.game, lang);
             1
         }
     }
+}
+
+/// 起動できたことと、起動の前に変えたものを画面に出す。
+fn print_started(
+    ok: &Launched,
+    env: &[(OsString, OsString)],
+    isolated: bool,
+    no_activate: bool,
+    second: bool,
+    lang: Lang,
+) {
+    let (pid, module) = (ok.pid, ok.module);
+    println!(
+        "{}",
+        by_lang!(
+            lang,
+            ja: "HiganRTool: 起動しました（pid {pid}、DLLをゲームの中の0x{module:08X}に読み込みました）。",
+            en: "HiganRTool: Started (pid {pid}, loaded the DLL at 0x{module:08X} inside the game)."
+        )
+    );
+    for (k, v) in env {
+        let (k, v) = (k.to_string_lossy(), v.to_string_lossy());
+        println!(
+            "{}",
+            by_lang!(
+                lang,
+                ja: "HiganRTool: ゲームの環境変数に{k}={v}を設定しました。",
+                en: "HiganRTool: Set {k}={v} in the game's environment."
+            )
+        );
+    }
+    if isolated {
+        let iso = launch::ISOLATED_INSTANCE;
+        let (at, expect, new) = (iso.at, iso.expect, iso.new);
+        println!(
+            "{}",
+            by_lang!(
+                lang,
+                ja: "HiganRTool: ふだんの花映塚と独立させました（プロセスのメモリの0x{at:08X}を{expect:02X?} → {new:02X?}に書き換えました。名前つきの印は作りません。ゲームのファイルには書いていません）。",
+                en: "HiganRTool: Made it independent from your usual Touhou 9 (process memory 0x{at:08X}: {expect:02X?} -> {new:02X?}. No named marker is created. Game files are not written)."
+            )
+        );
+    }
+    if no_activate {
+        println!(
+            "{}",
+            match lang {
+                Lang::Ja => "HiganRTool: 起こしたウィンドウを前面にしません（SW_SHOWNOACTIVATE）。",
+                Lang::En =>
+                    "HiganRTool: The game window is not brought to the front (SW_SHOWNOACTIVATE).",
+            }
+        );
+    }
+    if second {
+        let sec = launch::SECOND_INSTANCE;
+        let (at, expect, new) = (sec.at, sec.expect, sec.new);
+        println!(
+            "{}",
+            by_lang!(
+                lang,
+                ja: "HiganRTool: 2つ目の起動として、プロセスのメモリの0x{at:08X}を{expect:02X?} → {new:02X?}に書き換えました（読み直して一致しました。ゲームのファイルには書いていません）。",
+                en: "HiganRTool: Second launch: changed process memory 0x{at:08X} from {expect:02X?} to {new:02X?} (read back and matched. Game files are not written)."
+            )
+        );
+    }
+    print_issues(&ok.cleanup_issues, lang);
+}
+
+/// 起動できなかった理由を画面と段階ログに出す。
+fn report_failure(f: &LaunchFailure, game: &Path, lang: Lang) {
+    let (what, row, after) = (
+        describe(&f.error, lang),
+        f.error.row(),
+        aftermath(&f.error, lang),
+    );
+    crash_log::stage(&format!(
+        "起動に失敗（表の行 {row}）: {}。{}",
+        describe(&f.error, Lang::Ja),
+        aftermath(&f.error, Lang::Ja)
+    ));
+    if !f.cleanup_issues.is_empty() {
+        crash_log::stage(&format!("後始末の問題: {:?}", f.cleanup_issues));
+    }
+    eprintln!(
+        "{}",
+        by_lang!(
+            lang,
+            ja: "HiganRTool: {what}（表の行 {row}）。{after}",
+            en: "HiganRTool: {what} (table row {row}). {after}"
+        )
+    );
+    if let Some(hint) = wine_hint(&f.error, real::is_wine(), lang) {
+        eprintln!("  {hint}");
+        crash_log::stage(&format!("  {}", WINE_LEFTOVER_TEXT.ja));
+    }
+    // 一致しなかったときは読んだファイルと値・期待の値も出す。利用者がそのまま開発者へ送れるようにする。
+    if matches!(f.error, LaunchError::GameIdentMismatch(_)) {
+        match std::fs::read(game) {
+            Ok(bytes) => {
+                for l in game_pick::ident_details(game, &bytes, lang) {
+                    eprintln!("  {l}");
+                    crash_log::stage(&format!("  {l}"));
+                }
+            }
+            Err(e) => {
+                let shown = game.display();
+                eprintln!(
+                    "{}",
+                    by_lang!(
+                        lang,
+                        ja: "  読んだファイル: {shown}（読み直せません: {e}）",
+                        en: "  File read: {shown} (cannot be read again: {e})"
+                    )
+                )
+            }
+        }
+    }
+    print_issues(&f.cleanup_issues, lang);
 }
 
 /// 引数の誤りの理由に使い方を続けた文。
@@ -1181,49 +1164,30 @@ fn main() {
     crash_log::set_lang(lang);
     crash_log::install_panic_hook(hold::wait_after_panic);
     let code = match cli::parse(&args, lang) {
-        Ok(cli::Command::Launch {
-            game,
-            dll,
-            ini,
-            script,
-            second,
-            no_clipboard,
-            choose,
-            background,
-        }) => {
+        Ok(cli::Command::Launch(launch)) => {
             lang = refine_lang(
                 lang,
-                ini.as_deref(),
-                dll.as_deref(),
+                launch.ini.as_deref(),
+                launch.dll.as_deref(),
                 std::env::current_exe().ok().as_deref(),
             );
             crash_log::set_lang(lang);
             start_log(lang, &args);
-            // --gameの値はどの行にも出さないよう最初に伏せる。
-            // ゲームのフォルダが先に分かれば選ぶウィンドウや更新の確認の前にログを開く（途中で落ちても残る）。
-            // 分からなければ`run_launch`が選んだ後に開く。
-            if let cli::GameSource::Path(p) = &game {
+            // `--game`の値がログのどの行にも出ないように先に伏せる。
+            if let cli::GameSource::Path(p) = &launch.game {
                 crash_log::hide_dir(&p.to_string_lossy(), "<ゲーム>");
                 if let Some(dir) = p.parent() {
                     crash_log::hide_dir(&dir.to_string_lossy(), "<ゲーム>");
                 }
             }
-            let ini_path = loader_ini_path(ini.as_deref(), dll.as_deref());
-            if let Some(dir) = early_game_dir(&game, ini_path.as_deref(), lang) {
+            let ini_path = loader_ini_path(launch.ini.as_deref(), launch.dll.as_deref());
+            // ゲームのフォルダが先に分かれば選ぶウィンドウや更新の確認の前にログを開く。途中で落ちても記録が残る。
+            // 分からなければ`run_launch`が選んだ後に開く。
+            if let Some(dir) = early_game_dir(&launch.game, ini_path.as_deref(), lang) {
                 crash_log::hide_dir(&dir.to_string_lossy(), "<ゲーム>");
                 settle_tool_folder(&dir, lang);
             }
-            run_launch(
-                game,
-                dll,
-                ini,
-                script,
-                second,
-                no_clipboard,
-                choose,
-                background,
-                lang,
-            )
+            run_launch(launch, ini_path.as_deref(), lang)
         }
         #[cfg(not(feature = "dist"))]
         Ok(cli::Command::SelfTest { dll }) => selftest::run(dll),
@@ -1238,12 +1202,12 @@ fn main() {
             2
         }
     };
-    // 標準ライブラリの乱数の種を最初に取得するのは起動の途中なので、使ったかどうかは終わりに読む。
+    // 標準ライブラリが乱数の種を取るのは起動の途中なので代わりの乱数を使ったかどうかは最後に調べる。
     if higanr_prng_shim::fallback_in_use() {
         crash_log::stage(&higanr_prng_shim::fallback_log_line());
     }
     crash_log::stage(&format!("終了 コード {code}"));
-    // ショートカットから開いたウィンドウなら断った理由を読めるようEnterまで残す。
+    // 失敗して終わるとき、ショートカットなどから開いたウィンドウならEnterが押されるまで残す。
     if hold::should_hold(code, real::console_process_count()) {
         eprintln!("{}", hold::hold_text(code).get(lang));
         let mut line = String::new();
@@ -1255,9 +1219,10 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_dir::temp_dir;
     use game_pick::Host;
 
-    // 綴りが違ってもリンクは通り、delayimp.libの何もしない既定のhookが選ばれる。
+    // フックの変数の綴りを間違えてもリンクは通り、delayimp.libの何もしない既定のフックが選ばれる。
     #[test]
     fn delay_load_hook_variables_are_ours() {
         higanr_prng_shim::assert_delay_load_hooks_installed!();
@@ -1276,16 +1241,6 @@ mod tests {
         }
     }
 
-    fn temp_dir(tag: &str) -> PathBuf {
-        let d = std::env::temp_dir().join(format!(
-            "HiganRTool_loader_main_{tag}_{}",
-            std::process::id()
-        ));
-        let _ = std::fs::remove_dir_all(&d);
-        std::fs::create_dir_all(&d).unwrap();
-        d
-    }
-
     #[test]
     fn the_picked_game_is_written_to_and_read_from_the_ini_loader_section() {
         let dir = temp_dir("pick_ini");
@@ -1295,7 +1250,7 @@ mod tests {
             lang: Lang::Ja,
         };
         assert_eq!(h.read_saved(), None);
-        // iniが無ければ作る（開発用のビルドは[loader]だけ。配布ビルドは配布iniと同じ中身から）。
+        // iniがなければ作る（開発用のビルドは[loader]だけ。配布ビルドは配布iniと同じ中身から）。
         h.write_saved("C:\\花映塚\\th09.exe").unwrap();
         assert_eq!(h.read_saved().as_deref(), Some("C:\\花映塚\\th09.exe"));
         let made = std::fs::read_to_string(&ini).unwrap();
@@ -1331,27 +1286,6 @@ mod tests {
     }
 
     #[test]
-    fn the_ini_path_follows_the_flag_then_the_inherited_variable_then_the_dll_folder() {
-        let dll_dir = Path::new("C:\\bin");
-        let flag = vec![(
-            OsString::from(higanr_core::ini::PATH_ENV),
-            OsString::from("C:\\other\\a.ini"),
-        )];
-        assert_eq!(
-            ini_path_of(&flag, None, dll_dir),
-            Some(PathBuf::from("C:\\other\\a.ini"))
-        );
-        assert_eq!(
-            ini_path_of(&[], None, dll_dir),
-            Some(PathBuf::from("C:\\bin\\HiganRTool.ini"))
-        );
-        assert_eq!(
-            ini_path_of(&[], Some(OsStr::new("C:\\inh.ini")), dll_dir),
-            Some(PathBuf::from("C:\\inh.ini"))
-        );
-    }
-
-    #[test]
     fn the_loader_ini_path_follows_the_flag_then_the_dll_folder() {
         let dir = temp_dir("loader_ini");
         let flag = dir.join("a.ini");
@@ -1368,12 +1302,7 @@ mod tests {
 
     #[test]
     fn child_env_names_absolute_paths_of_existing_files() {
-        let dir = std::env::temp_dir().join(format!(
-            "HiganRTool_loader_child_env_{}",
-            std::process::id()
-        ));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
+        let dir = temp_dir("child_env");
         let ini = dir.join("two_host.ini");
         let script = dir.join("two_01_host.txt");
         std::fs::write(&ini, "[netplay]\n").unwrap();
@@ -1442,11 +1371,7 @@ mod tests {
 
     #[test]
     fn relay_opens_only_for_an_ini_with_code_side() {
-        let root = std::env::temp_dir().join(format!(
-            "HiganRTool_loader_relay_plan_{}",
-            std::process::id()
-        ));
-        let _ = std::fs::remove_dir_all(&root);
+        let root = temp_dir("relay_plan");
         let (bin, game_dir) = (root.join("bin"), root.join("game"));
         std::fs::create_dir_all(&bin).unwrap();
         std::fs::create_dir_all(&game_dir).unwrap();
@@ -1454,13 +1379,20 @@ mod tests {
         let offer = "[netplay]\nenable = 1\nbind = 127.0.0.1:0\ncode_side = offer\n";
         let plain = "[netplay]\nenable = 1\nbind = 127.0.0.1:0\npeer = 127.0.0.1:7\nsession = 1\n";
 
-        // iniが無い・今までのini: 開かない。フォルダの前回のpeer_code.txtにも触らない。
+        // dllと同じ場所のini（`--ini`・継いだ変数・DLLのフォルダの順）を読んで決める。
+        let plan = |flag: Option<&Path>, inherited: Option<&OsStr>| {
+            let text = paths::ini_location(flag, inherited, &bin)
+                .and_then(|p| std::fs::read_to_string(p).ok());
+            relay_plan(text.as_deref(), &dll, &game, Lang::Ja)
+        };
+
+        // iniがない・今までのini: 開かない。フォルダの前回のpeer_code.txtにも触らない。
         let code = bin.join("code");
         std::fs::create_dir_all(&code).unwrap();
         std::fs::write(code.join("peer_code.txt"), "OLDPEER\r\n").unwrap();
-        assert_eq!(relay_plan(&[], None, &dll, &game, Lang::Ja), None);
+        assert_eq!(plan(None, None), None);
         std::fs::write(bin.join("HiganRTool.ini"), plain).unwrap();
-        let none = relay_plan(&[], None, &dll, &game, Lang::Ja);
+        let none = plan(None, None);
         assert_eq!(none, None);
         assert_eq!(prepare_relay(none.as_ref(), Lang::Ja), None);
         assert!(
@@ -1468,7 +1400,7 @@ mod tests {
             "ウィンドウを開かない回に消した"
         );
         std::fs::write(bin.join("HiganRTool.ini"), offer).unwrap();
-        let p = relay_plan(&[], None, &dll, &game, Lang::Ja).unwrap();
+        let p = plan(None, None).unwrap();
         assert_eq!(p.dir, code);
         assert!(prepare_relay(Some(&p), Lang::Ja).is_some());
         assert!(
@@ -1477,56 +1409,42 @@ mod tests {
         );
         let other = root.join("two_host.ini");
         std::fs::write(&other, plain).unwrap();
-        let env = child_env(Some(&other), None, Lang::Ja).unwrap();
-        assert_eq!(relay_plan(&env, None, &dll, &game, Lang::Ja), None);
-        assert_eq!(
-            relay_plan(&[], Some(other.as_os_str()), &dll, &game, Lang::Ja),
-            None
-        );
+        assert_eq!(plan(Some(&other), None), None);
+        assert_eq!(plan(None, Some(other.as_os_str())), None);
         std::fs::write(&other, offer.replace("offer", "answer")).unwrap();
-        let p = relay_plan(&env, None, &dll, &game, Lang::Ja).unwrap();
+        let p = plan(Some(&other), None).unwrap();
         assert_eq!(p.side, code_relay::Side::Answer);
 
         std::fs::remove_dir_all(&root).unwrap();
     }
 
     #[test]
-    fn relay_shape_follows_the_ini_the_dll_reads() {
-        let root = std::env::temp_dir().join(format!(
-            "HiganRTool_loader_relay_shape_{}",
-            std::process::id()
-        ));
-        let _ = std::fs::remove_dir_all(&root);
-        let bin = root.join("bin");
-        std::fs::create_dir_all(&bin).unwrap();
-        let dll = bin.join("HiganRTool.dll");
-        let write = |p: &Path, extra: &str| {
-            std::fs::write(
-                p,
-                format!("[netplay]\nenable = 1\nbind = 127.0.0.1:0\ncode_side = offer\n{extra}"),
-            )
-            .unwrap()
-        };
+    fn relay_shape_is_read_only_from_a_valid_ini() {
         use higanr_core::wire::Mode;
+        let base = "[netplay]\nenable = 1\nbind = 127.0.0.1:0\ncode_side = offer\n";
         let shape =
-            |env: &[(OsString, OsString)]| relay_shape(env, None, &dll).map(|s| (s.mode, s.delay));
-        assert_eq!(shape(&[]), None, "ini が無いのに形を出した");
-        write(&bin.join("HiganRTool.ini"), "");
-        assert_eq!(shape(&[]), Some((Mode::Rollback, 1)));
-        write(&bin.join("HiganRTool.ini"), "mode = delay\n");
-        assert_eq!(shape(&[]), Some((Mode::Delay, 1)));
-        let other = root.join("other.ini");
-        write(&other, "mode = rollback\ndelay = 2\n");
-        let env = child_env(Some(&other), None, Lang::Ja).unwrap();
-        assert_eq!(shape(&env), Some((Mode::Rollback, 2)));
-        write(&other, "mode = Rollback\n");
-        assert_eq!(shape(&env), None);
-        std::fs::write(&other, "[netplay\n").unwrap();
-        assert_eq!(shape(&env), None);
-        std::fs::remove_dir_all(&root).unwrap();
+            |extra: &str| relay_shape(Some(&format!("{base}{extra}"))).map(|s| (s.mode, s.delay));
+        assert_eq!(relay_shape(None), None, "ini が無いのに形を出した");
+        assert_eq!(shape(""), Some((Mode::Rollback, 1)));
+        assert_eq!(shape("mode = delay\n"), Some((Mode::Delay, 1)));
+        let both = "mode = rollback\ndelay = 2\n";
+        assert_eq!(shape(both), Some((Mode::Rollback, 2)));
+        assert_eq!(shape("mode = Rollback\n"), None);
+        assert_eq!(relay_shape(Some("[netplay\n")), None);
     }
 
-    /// 選択・決定・更新の確認が起きた順を記録して`decide_game_then_update`を走らせる。
+    /// 選べない組み合わせの`--choose`は捨てる。
+    #[test]
+    fn a_choice_is_used_only_when_the_window_opens_with_a_known_shape() {
+        let pick = Some(Pick::Rollback(2));
+        for (window, shape) in [(false, false), (false, true), (true, false)] {
+            assert_eq!(usable_choice(pick, window, shape, Lang::Ja), None);
+        }
+        assert_eq!(usable_choice(pick, true, true, Lang::Ja), pick);
+        assert_eq!(usable_choice(None, true, true, Lang::Ja), None);
+    }
+
+    /// `decide_game_then_update`を実行し、選択・決定・更新の確認が起きた順を記録する。
     fn run_decide(
         source: cli::GameSource,
         pick: Result<PathBuf, i32>,
@@ -1564,7 +1482,7 @@ mod tests {
             _ => None,
         };
 
-        // 覚えも --gameも無い初回: 選ぶウィンドウ → 決定 → 更新の確認の順。
+        // 覚えも --gameもない初回: 選ぶウィンドウ → 決定 → 更新の確認の順。
         let remembered = cli::GameSource::Remembered { choose: false };
         let (r, ev) = run_decide(remembered, Ok(game.clone()), update::Outcome::Proceed);
         assert_eq!(go(&r), Some(game.clone()));
@@ -1603,7 +1521,7 @@ mod tests {
         assert_eq!(go(&r), Some(game.clone()));
         assert_eq!(ev, [format!("decided {dir}"), format!("update {dir}")]);
 
-        // ドライブ名の後に \ が無い --gameは断り、何も確認しない。
+        // ドライブ名の後に \ がない --gameは断り、何も確認しない。
         let (r, ev) = run_decide(
             cli::GameSource::Path(PathBuf::from("D:th09.exe")),
             Err(9),
@@ -1623,16 +1541,30 @@ mod tests {
 
     #[test]
     fn dev_arguments_turn_the_update_check_off() {
-        let none = || has_dev_args(None, None, false, false, None, false);
-        assert!(!none());
-        let p = Path::new("x");
-        assert!(has_dev_args(Some(p), None, false, false, None, false));
-        assert!(has_dev_args(None, Some(p), false, false, None, false));
-        assert!(has_dev_args(None, None, true, false, None, false));
-        assert!(has_dev_args(None, None, false, true, None, false));
-        let pick = Some(higanr_core::mode_pick::Pick::Delay);
-        assert!(has_dev_args(None, None, false, false, pick, false));
-        assert!(has_dev_args(None, None, false, false, None, true));
+        let none = cli::LaunchArgs {
+            game: cli::GameSource::Remembered { choose: false },
+            dll: Some("x".into()),
+            ini: None,
+            script: None,
+            second: false,
+            no_clipboard: false,
+            choose: None,
+            background: false,
+        };
+        assert!(!none.has_dev_args(), "--dll は開発用に数えない");
+        let set: [fn(&mut cli::LaunchArgs); 6] = [
+            |a| a.ini = Some("x".into()),
+            |a| a.script = Some("x".into()),
+            |a| a.second = true,
+            |a| a.no_clipboard = true,
+            |a| a.choose = Some(Pick::Delay),
+            |a| a.background = true,
+        ];
+        for (i, f) in set.iter().enumerate() {
+            let mut a = none.clone();
+            f(&mut a);
+            assert!(a.has_dev_args(), "{i}");
+        }
     }
 
     #[test]
@@ -1655,7 +1587,7 @@ mod tests {
             Lang::Ja,
         );
         assert!(
-            t.contains("custom.exe") && t.contains("vpatch.exe") && t.contains("修正パッチ"),
+            t.contains("custom.exe") && t.contains("ほかのツールのexe") && t.contains("修正パッチ"),
             "{t}"
         );
         assert!(
@@ -1781,11 +1713,7 @@ mod tests {
 
     #[test]
     fn refine_lang_follows_the_ini_and_dll_the_arguments_name() {
-        let root = std::env::temp_dir().join(format!(
-            "HiganRTool_loader_refine_lang_{}",
-            std::process::id()
-        ));
-        let _ = std::fs::remove_dir_all(&root);
+        let root = temp_dir("refine_lang");
         let bin = root.join("bin");
         std::fs::create_dir_all(&bin).unwrap();
         let ini = root.join("other.ini");

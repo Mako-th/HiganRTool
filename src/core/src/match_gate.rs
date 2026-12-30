@@ -1,36 +1,43 @@
-//! 対戦の成立（READY。type 20）のステートマシン（pure。確保しない）。
+//! 接続した後に対戦の成立を待つステートマシン。両者が「妖怪 対 妖怪」を選ぶと成立する。
+//! 選んだことはREADY（type 20）で相手に知らせる。成立までは選択の同期・lockstep・CHECKを始めないので待つ間にほかのモードで遊べる。
 //!
-//! 成立は「両者が『妖怪 対 妖怪』を選んだ」とき。成立の前はlockstep・選択の同期（MENU / STEP_REQ / STEP / SELECT）・CHECKに入らない（待っている間に別のモードで遊べる）。接続してから`MATCH_WAIT_MS`の間に成立しなければ閉じる。
-//! `code_side = game`の実行だけが使う（`link::Link::set_match_gate`）。それ以外は接続時に成立したことになり、READYを1通も送らない。
-//! - 単調: 自分の「選んだ」も相手の「選んだ」も一度立ったら戻らない。取り消したいときは「抜ける」（BYE）だけ。
-//! - 再送: 自分が選んでいる間`READY_RESEND_MS`ごとにREADYを送る。成立した後も相手から成立後の通信を1通受けるまでは送り続ける（相手が自分のREADYを落としたとき相手だけが成立しないまま残らないため）。
-//! - 時間切れ: 接続した時刻から`MATCH_WAIT_MS`経っても成立していなければ一度だけ「切れた」と言う（呼び手がBYE(取消)で閉じる）。成立した後は切れない。
-//! - ゲートの無い相手: 相手から成立後の通信を受けたのに相手のREADYを1通も受けていない状態が`NO_GATE_MS`続いたら一度だけ「相手にゲートが無い」と言う（閉じ方は時間切れと同じ。待ち続けると相手だけが難易度の画面で止まるため）。
+//! 使うのはゲーム内のメニューから接続する形（iniの`code_side = game`）だけ。`Link::set_match_gate`で有効にする。
+//! ほかの形は接続した時点で成立したことにし、READYを1通も送らない。
 //!
-//! 時刻はu32のmsで、差は`wrapping_sub`で取る（`liveness.rs`と同じ）。
+//! 決まり（「成立後の通信」はMENU・STEP_REQ・STEP・SELECT・INPUT・CHECK）:
+//! - 選んだことは両者とも取り消せない。やめるときは接続を閉じる（BYE）
+//! - READYの再送: 自分が選んだ後`READY_RESEND_MS`ごとに送る。成立しても相手から成立後の通信が届くまで続ける。すぐやめると自分のREADYを受け取れなかった相手だけが成立しないまま残る
+//! - 時間切れ: 接続から`MATCH_WAIT_MS`たっても成立しなければ閉じる。成立した後は時間切れにならない
+//! - ゲートのない相手: 成立後の通信が届いてから`NO_GATE_MS`たってもREADYが1通も届かなければ閉じる。待ち続けると相手だけが難易度の画面で止まる
+//!
+//! 閉じるときは`check_close`が理由を1回だけ返し、呼び手がBYE(取消)を送る。
+//! 時刻はu32のms。値が一周しても差が正しくなるよう`wrapping_sub`で引く。確保しない。
 
+use crate::handshake::due;
 use crate::liveness::PING_INTERVAL_MS;
 
-/// 接続してから成立を待つ長さ（ms）。10分。画面の文（`net_menu`）もここから作る。
+/// 接続してから成立を待つ長さ（ms）。10分。画面の文の分数もこの値から作る（`net_menu`）。
 pub const MATCH_WAIT_MS: u32 = 10 * 60 * 1000;
 
-/// READYを再送する間隔（ms）。生存のPINGと同じ間隔（`liveness::PING_INTERVAL_MS`）。
+/// READYを再送する間隔（ms）。生存確認（ping）と同じ。
 pub const READY_RESEND_MS: u32 = PING_INTERVAL_MS;
 
-/// 相手から成立後の通信が届いてから相手のREADYを待つ長さ（ms）。過ぎてもREADYが1通も届かなければ相手にゲートが無いと見て閉じる。
-/// 再送の間隔の3倍。ゲートのある相手なら1通目とその後の2回の再送が続けて失われない限り届く。
+/// 成立後の通信が届いてからREADYを待つ長さ（ms）。
+/// 再送の間隔の3倍。相手がREADYを送っていれば1通目とその後の2回の再送が続けて失われない限り届く。
 pub const NO_GATE_MS: u32 = 3 * READY_RESEND_MS;
 
-/// 成立しないまま閉じた理由。`Gate::check_close`が返すのは`TimedOut`と`PeerHasNoGate`だけ。
-/// `PeerLeft`は呼び手（dll）が成立の前に相手のBYE(取消)を受けたときに使う。
-/// 同じ画面の行と終わりの種類に載せるため、ここに定義する。
+/// 成立しないまま閉じた理由。画面に出す行と終わりの種類に使う。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum NoMatch {
+    /// `MATCH_WAIT_MS`の間に成立しなかった。
     TimedOut,
+    /// 相手がREADYを送らないまま成立後の通信を始めた。
     PeerHasNoGate,
+    /// 成立の前に相手がBYE(取消)を送ってきた。`check_close`は返さない。呼び手（DLL）が使う。
     PeerLeft,
 }
 
+/// ログに出すREADYの数。`ready_dup`は届いたうちの2通目からの数。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct GateCounts {
     pub ready_sent: u32,
@@ -40,14 +47,19 @@ pub struct GateCounts {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Gate {
-    /// 接続した時刻（時間切れの起点）。
+    /// 接続した時刻。時間切れをここから数える。
     since: u32,
+    /// 自分が選んだかどうか。
     local: bool,
+    /// 相手が選んだかどうか（READYが届いたかどうか）。
     peer: bool,
+    /// 相手の成立後の通信が届いたかどうか。
     peer_post: bool,
-    /// 相手の成立後の通信を最初に受けた時刻（ゲートの無い相手を見分ける起点）。
+    /// 相手の成立後の通信が最初に届いた時刻。`NO_GATE_MS`をここから数える。
     post_since: Option<u32>,
+    /// 最後にREADYを送った時刻。
     last_sent: Option<u32>,
+    /// 閉じた理由。閉じていなければ`None`。
     closed: Option<NoMatch>,
     counts: GateCounts,
 }
@@ -66,7 +78,7 @@ impl Gate {
         }
     }
 
-    /// 自分が選んだ。初めてならtrue（呼び手はすぐ`poll_send`を呼んで1通目を出す）。閉じた後は立てない。
+    /// 自分が選んだことを記録する。戻り値: 初めてかどうか。trueなら呼び手はすぐ`poll_send`で1通目を送る。閉じた後は記録しない。
     pub fn set_local(&mut self) -> bool {
         if self.local || self.closed.is_some() {
             return false;
@@ -83,9 +95,8 @@ impl Gate {
         self.peer = true;
     }
 
-    /// 相手から成立後の通信が時刻`now`に届いた。相手はもう成立しているので再送をやめる。
-    /// 相手の「選んだ」はREADYでだけ立てる（成立後の通信で立てるとゲートの無い相手と成立してしまう）。
-    /// 最初の1通の時刻をゲートの無い相手を見分ける起点として覚える。
+    /// 相手の成立後の通信が届いた。相手はもう成立しているのでREADYの再送をやめる。
+    /// 相手が選んだことにはしない。ここで選んだことにするとREADYを送らない相手とも成立してしまう。
     pub fn on_post(&mut self, now: u32) {
         self.peer_post = true;
         if self.post_since.is_none() {
@@ -113,25 +124,23 @@ impl Gate {
         self.closed
     }
 
-    /// 今READYを送るかどうか（送るなら送ったことにしてtrue）。
-    /// 送るのは次が全部揃ったとき: 自分が選んでいる・相手の成立後の通信をまだ受けていない・前に送ってから`READY_RESEND_MS`経った（1度も送っていなければすぐ）。
+    /// 今READYを送るかどうか。trueを返したら送ったものとして数える。
+    /// 送るのは自分が選んだ後、相手の成立後の通信が届くまで。1通目はすぐ送り、その後は`READY_RESEND_MS`ごとに送る。
     /// 閉じた後は送らない。
     pub fn poll_send(&mut self, now: u32) -> bool {
         if !self.local || self.peer_post || self.closed.is_some() {
             return false;
         }
-        let due = self
-            .last_sent
-            .is_none_or(|t| now.wrapping_sub(t) >= READY_RESEND_MS);
-        if due {
+        let send = due(self.last_sent, now, READY_RESEND_MS);
+        if send {
             self.last_sent = Some(now);
             self.counts.ready_sent = self.counts.ready_sent.saturating_add(1);
         }
-        due
+        send
     }
 
-    /// 閉じるかどうかを見る。相手にゲートが無いと分かった（相手の成立後の通信から`NO_GATE_MS`の間READYが来ない）か`MATCH_WAIT_MS`経ったときに、最初の1回だけ理由を返す。
-    /// 両方が同じ時刻に当たったら具体的なゲートの無い方を採る。
+    /// 閉じるときが来たら理由を1回だけ返す。成立した後は返さない。
+    /// 時間切れと重なったらゲートのない相手の方を返す。原因がより具体的なため。
     pub fn check_close(&mut self, now: u32) -> Option<NoMatch> {
         if self.closed.is_some() || self.matched() {
             return None;
@@ -151,6 +160,7 @@ impl Gate {
         Some(why)
     }
 
+    /// 時間切れまでの残り（ms）。成立した後と閉じた後は0。
     pub fn left_ms(&self, now: u32) -> u32 {
         if self.matched() || self.closed.is_some() {
             return 0;
@@ -309,7 +319,7 @@ mod tests {
         assert!(g.matched());
         assert_eq!(g.check_close(10_000 + 10 * NO_GATE_MS), None);
         assert_eq!(g.closed(), None);
-        // READYを1通でも受けていれば成立後の通信が来てもゲートの無い相手とは見ない。
+        // READYを1通でも受けていれば成立後の通信が届いてもゲートのない相手とはみなさない。
         let mut g = Gate::new(0);
         g.on_ready();
         g.on_post(1_000);

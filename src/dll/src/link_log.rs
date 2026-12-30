@@ -1,8 +1,9 @@
-//! 相手との1回の接続ごとの本ログの行（pure。unsafe無し）。
+//! 接続1回ごとの本ログの行を作る。
+//! - 接続したとき: 選んだ項目・自分の側・待った秒数（`connect_line`）と、どちらが対戦のホストになったか（`pick_line`）。監視の処理のスレッドが書く
+//! - 接続できずに待ちが終わったとき: 終わり方と待った秒数（`unconnected_line`）。書くのは同じスレッド
+//! - 接続の間と終わり: 観戦者の出入り・stallの内訳・RTTの中央値と最大（`LinkLog`）。読み取りのスレッドが1秒ごとに`NetSnapshot`から作る
 //!
-//! - 接続したときの1行（`connect_line`）は選択した項目・自分の側・待った秒数。どちらがホストに決まったかの1行は`pick_line`。書くのは接続コードの監視の処理のスレッド（ゲームのスレッドではない）。
-//! - 接続の間とその終わりの行（`LinkLog`）は観戦者の出入り・stallの内訳・RTTの中央値と最大。読み取りのスレッドが1秒ごとに`NetSnapshot`から作る。
-//!   ゲームのスレッドは数をアトミック変数へ書くだけ。ここで確保するのは読み取りのスレッドの中だけ。
+//! メモリを確保するのでゲームのスレッドからは呼ばない。ゲームのスレッドは数をアトミック変数へ書くだけ。
 #![forbid(unsafe_code)]
 
 use higanr_core::host_pick::{Basis, PickNote};
@@ -13,7 +14,7 @@ use crate::net_config::CodeSide;
 use crate::net_watch::{NetSnapshot, SpectatorCounts};
 use crate::trial_summary::{CodeFacts, Route};
 
-/// 項目の名前（メニューの文字そのもの）。ログと試験のまとめが同じ言葉を使う。
+/// 項目の名前（メニューに出る文字と同じもの）。ログと試験のまとめが同じ言葉を使う。
 pub fn route_name(r: Route) -> &'static str {
     match r {
         Route::Random => T_RANDOM.ja,
@@ -24,7 +25,7 @@ pub fn route_name(r: Route) -> &'static str {
     }
 }
 
-/// 項目ごとの自分の側。ランダムマッチは待ち列に入った順、ルームマッチはルームに入った順、コードは作った側（始める側）か貼った側（返す側）。
+/// 選んだ項目での自分の側。ランダムマッチは待ち列に入った順、ルームマッチはルームに入った順、コードは作った側か貼った側、LANはホストかクライアントか。
 fn side_words(c: &CodeFacts, r: Route) -> &'static str {
     match (r, c.queue_first, c.placed_side) {
         (Route::Random, Some(true), _) => "待ち列に先に入った側",
@@ -41,7 +42,7 @@ fn side_words(c: &CodeFacts, r: Route) -> &'static str {
     }
 }
 
-/// 「ランダムマッチ（待ち列に先に入った側）」の形。項目を選んでいない実行はNone。
+/// 「ランダムマッチ（待ち列に先に入った側）」の形の文。項目を選んでいない実行では`None`。
 pub fn route_label(c: &CodeFacts) -> Option<String> {
     let r = c.route?;
     Some(format!("{}（{}）", route_name(r), side_words(c, r)))
@@ -56,7 +57,7 @@ fn secs_phrase(what: &str, secs: Option<f32>) -> Option<String> {
     secs.map(|s| format!("{what} {s:.1} 秒"))
 }
 
-/// 相手のコードを受け取る（読む）までに待った秒数の句。まだ着いていない区間は出さない（0秒と読まれないように）。
+/// 相手のコードを読めるまでに待った秒数の文。まだ終わっていない区間は出さない（0秒と読まれないように）。
 pub fn waits_to_read(c: &CodeFacts) -> Vec<String> {
     let Some(r) = c.route else {
         return Vec::new();
@@ -91,7 +92,7 @@ pub fn waits_to_read(c: &CodeFacts) -> Vec<String> {
     v
 }
 
-/// `waits_to_read`に、接続の手順を始めてから接続できるまでを足したもの。
+/// `waits_to_read`の文に、接続の手順を始めてから接続できるまでの秒数を足す。
 pub fn waits(c: &CodeFacts) -> Vec<String> {
     let mut v = waits_to_read(c);
     if c.route.is_some() {
@@ -103,7 +104,7 @@ pub fn waits(c: &CodeFacts) -> Vec<String> {
     v
 }
 
-/// 接続した1行（見張りが接続を見た1回だけ）。
+/// 接続したときの1行。監視の処理が接続を見たときに1回だけ書く。
 pub fn connect_line(c: &CodeFacts) -> String {
     let Some(r) = c.route else {
         return "メニューで選んだ項目は分からないまま、接続しました。".to_string();
@@ -143,7 +144,7 @@ fn nat_words(m: NatMark) -> String {
     }
 }
 
-/// どちらがホストに決まったかの1行（接続した1回だけ）。`host`は自分がホストかどうか（分からなければNone）。
+/// どちらが対戦のホストになったかの1行。接続したときに1回だけ書く。`host`: 自分がホストかどうか（分からなければ`None`）。
 pub fn pick_line(p: &PickNote, host: Option<bool>) -> String {
     let who = match host {
         Some(true) => "自分",
@@ -167,7 +168,8 @@ pub fn pick_line(p: &PickNote, host: Option<bool>) -> String {
     )
 }
 
-/// 接続できないまま待ちが終わった1行。`what`は終わり方（取りやめました・時間切れ・ネットワークが終わりました）。`now`は監視の処理を起動してからの秒。
+/// 接続できないまま待ちが終わったときの1行。
+/// `what`: 終わり方の文（取りやめました・時間切れ・ネットワークが終わりました） / `now`: 監視の処理を作ってからの秒数
 pub fn unconnected_line(c: &CodeFacts, what: &str, now: f32) -> String {
     let Some(label) = route_label(c) else {
         return format!("{what}（メニューで選んだ項目は分からない）");
@@ -187,16 +189,17 @@ pub fn unconnected_line(c: &CodeFacts, what: &str, now: f32) -> String {
 
 // ---- 読み取りのスレッド（1秒ごと）----
 
-/// RTTのサンプルのバケットの数（1 ms刻み。最後のバケットは「その値以上」）。
+/// RTTの度数表の長さ。1 msごとに数え、最後の枠は1023 ms以上をまとめる。
 const RTT_BUCKETS: usize = 1024;
 
-/// 接続の間のRTTのサンプル（1秒ごとに読んだ最後の測定値）。同じPONGを2度取り込まないようPONGの数で見る。
+/// 接続の間のRTTの集計。1秒ごとに最後の測定値を1つ取る。同じ測定値を2度取らないようPONGの数が増えたときだけ取る。
 #[derive(Debug, Clone)]
 struct RttTally {
     hist: Vec<u32>,
     n: u32,
     max: u32,
-    /// 最後にサンプルにしたPONGの数と、サンプルにできずに見逃したPONGの数（1秒の間に2個以上届いたとき）。
+    /// `seen_pongs`: 最後に取ったときのPONGの数
+    /// `missed`: 取れなかった測定値の数。1秒の間にPONGが2つ以上届くと最後の1つしか取れない
     seen_pongs: u32,
     missed: u32,
 }
@@ -231,7 +234,7 @@ impl RttTally {
         self.max = self.max.max(rtt);
     }
 
-    /// 偶数個なら真ん中の2つの平均（切り捨て）。枠の上限を越える値は上限に丸める。
+    /// 偶数個なら真ん中の2つの平均（切り捨て）。最後の枠の値は1023 msとして扱う。
     fn median(&self) -> Option<u32> {
         if self.n == 0 {
             return None;
@@ -251,7 +254,7 @@ impl RttTally {
     }
 }
 
-/// 読み取りのスレッドが持つ接続1本分の状態。接続が替わったら（`link_started_ms`が変わる）作り直す。
+/// 接続1回分の集計。接続が替わったら（`link_started_ms`が変わったら）作り直す。
 #[derive(Debug, Clone)]
 pub struct LinkLog {
     link: u32,
@@ -270,7 +273,7 @@ impl Default for LinkLog {
 }
 
 impl LinkLog {
-    /// 1秒ごとに呼ぶ。書く行を返す（観戦者が来た・抜けた・断った。無ければ空）。
+    /// 1秒ごとに呼ぶ。`k`は計測の経過秒。戻り値: 観戦者が入った・抜けた・上限で断ったときに書く行。
     pub fn step(&mut self, snap: &NetSnapshot, k: u32) -> Vec<String> {
         if snap.link_started_ms != self.link {
             *self = LinkLog {
@@ -308,7 +311,7 @@ impl LinkLog {
         lines
     }
 
-    /// 接続の終わりに足す行（stallの内訳・RTT・観戦者）。`snap`はこの接続の最後の数。
+    /// 接続が終わったときに書く行（stallの内訳・RTT・観戦者）。`snap`はこの接続の最後の値。
     pub fn end_lines(&self, snap: &NetSnapshot) -> Vec<String> {
         let mut v = Vec::new();
         if let Some(l) = stall_line(snap) {
@@ -341,7 +344,7 @@ impl LinkLog {
     }
 }
 
-/// stallの内訳。5つの和を「合計」に出す（`NetSnapshot::stalls`と同じ場所で数えた値）。
+/// stallの内訳の行。「合計」は5つの内訳の和。`stalls`と違うときは読んでいる途中で数が変わったと書き添える。
 pub fn stall_line(s: &NetSnapshot) -> Option<String> {
     if s.watcher || !s.connected {
         return None;
@@ -510,7 +513,7 @@ mod tests {
         assert_eq!((big.max, big.median()), (5_000, Some(1_023)));
     }
 
-    /// 観戦者の実行に出ない・使ったフレームに対する割合の分母があることも見る。
+    /// 観戦者の実行では行が出ないことと、割合の分母（使ったフレームの数）が出ることも見る。
     #[test]
     fn the_stall_split_adds_up_to_the_stall_count() {
         let s = NetSnapshot {

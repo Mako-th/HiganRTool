@@ -1,18 +1,21 @@
-//! `_pacing.csv.gz`（DLLが`build\bin\logs\`に書く。平文の`_pacing.csv`も読む）をあとから集計するツール。読むだけ。どのファイルにも書かない。
-//! gzipが強制終了で切れていたら読み取れた所までを使って標準エラーに知らせる。
+//! フレームの間隔の記録（DLLが`build\bin\logs\`に書く`_pacing.csv.gz`。平文の`_pacing.csv`も読む）を集計して表示するツール。ファイルには書かない。
+//! gzipが強制終了で切れていたら読み取れた所までを集計して標準エラーに知らせる。
 //!
 //! 使い方: `cargo run --release -p higanr_core --bin pacing_sum -- [--fps N] [--frames A-B] <_pacing.csv.gz> [...]`
-//! ファイルごとに形（game / b / b-spin / b-hybrid / vpatch / cycle / auto）を出す。
-//! 周期・起床の遅れ・入力 → Presentの前 / 後・Presentの長さのp50 / p95 / p99 / maxと母数も出す（集計の式はDLLと同じ`higanr_core::pacing::Splitter`）。
-//! 方式や効率クラスが複数あればその別にも出す。
-//! 列`glide_req_ppm` `glide_moved_us`に0でない要求があれば「格子の寄せ」の行を出す。b-hybridの列があれば使用率の見込みと寝過ごしの行も出す。
-//! `--fps`は長い周期の閾値に使うペース（既定60。CSVには書かれていないので本ログの「ペース:」のNを渡す）。
-//! `--frames A-B`はPresentの番号（CSVの`frame`）の範囲（両端を含む）の行だけを集計する。場面の境目は人が決めて渡す。
+//! - `--fps N`: 長い周期の閾値に使うペース（既定60）。CSVには書かれていないので本ログの「ペース:」のNを渡す
+//! - `--frames A-B`: Presentの番号（CSVの`frame`）がA〜B（両端を含む）の行だけを集計する。場面の境目は人が決めて渡す
+//!
+//! ファイルごとに出すもの（集計の式はDLLと同じ`higanr_core::pacing::Splitter`）:
+//! - フレームの進め方（game / b / b-spin / b-hybrid / cycle / auto）
+//! - 周期・起床の遅れ・入力からPresentの前と後までの時間・Presentの長さ。それぞれp50 / p95 / p99 / maxと母数。方式や効率クラスが複数あればその別にも出す
+//! - 「格子の寄せ」の行: 列`glide_req_ppm` `glide_moved_us`に0でない要求があるときだけ
+//! - 使用率の見込みと寝過ごしの行: b-hybridの列があるときだけ
 #![forbid(unsafe_code)]
 
 use std::process::ExitCode;
 
 use higanr_core::gzlog;
+use higanr_core::num_text::int_in;
 use higanr_core::pacing::{DEFAULT_FPS, parse_fps, summarize_csv};
 
 const USAGE: &str =
@@ -30,12 +33,7 @@ struct Args {
 fn parse_frames(v: &str) -> Result<(u32, u32), String> {
     let bad = || format!("--frames の値 {v:?} は A-B（10 進の整数、A ≤ B）");
     let (a, b) = v.split_once('-').ok_or_else(bad)?;
-    let num = |s: &str| -> Result<u32, String> {
-        (!s.is_empty() && s.bytes().all(|c| c.is_ascii_digit()))
-            .then(|| s.parse::<u32>().ok())
-            .flatten()
-            .ok_or_else(bad)
-    };
+    let num = |s: &str| int_in(s, 0..=u32::MAX).ok_or_else(bad);
     let (a, b) = (num(a)?, num(b)?);
     if a > b {
         return Err(bad());

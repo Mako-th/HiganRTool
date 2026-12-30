@@ -1,25 +1,22 @@
-//! 差し替え先の入口（素のアセンブリ）と入口が触る静的変数。アセンブリのunsafeはここだけ。
+//! フックの入口（アセンブリ）と、入口が使う静的変数。どちらの入口も、ゲームのcallのrel32を書き換えてここへ向ける。
+//! - `input_wait_entry`: 毎tickの入力と待ちのcall（`0x0043112D`の`call 0x0042E9C0`）
+//! - `match_start_entry`: 開始のcall（`0x0041AB2B`の`call 0x0043BF30`）。回数を数え、`NET_ON`が0でなければ`match_start_on`を呼んでから元の飛び先へ`jmp`する
 //!
-//! `0x0043112D`の`call 0x0042E9C0`のrel32をこの入口へ向ける。
-//! 入口は回数を1つ増やし、tickごとの記録を1件（1024バイト）リングバッファに書いて元の飛び先へ`jmp`する。
-//! **ゲームのスレッドでRustのコードは走らない**（例外は`script_win::SCRIPT_ON`が0でないときの`script_on_tick`の呼び出しだけ）。
-//! 使うレジスタはpush / popで戻す。`jmp`の時点のスタックは入った時と同じなので元の飛び先（poll_all）の`ret`は呼び出し元（on_tickのcallの次）へ直接戻る。
+//! `input_wait_entry`の流れ:
+//! 1. 通った回数を1つ増やし、tickの記録を1件（1024バイト）リングバッファに書く。先頭の64バイトの後ろにはコピーの表（最大8行）の範囲をコピーする
+//! 2. `SCRIPT_ON`が0なら元の飛び先（poll_all）へ`jmp`する。使ったレジスタもスタックも入った時と同じなので、poll_allの`ret`はon_tickのcallの次へ戻る
+//! 3. `SCRIPT_ON`が0でなければ（台本かネットワークの対戦）`script_on_tick(k)`を呼び、戻り値で分ける
+//!    - 0: 元の飛び先へ`jmp`する
+//!    - 1: poll_allを呼ばずに戻る
+//!    - 2: 戻りアドレスを`RENDER_ONLY_EXIT`に替えて戻る。更新せずに描画だけをするフレームになる（lockstepで相手の入力ワードが揃わなかったときなど）
 //!
-//! 書く順は「`lock xadd`で番号を取る → チケットを0 → 中身 → チケット = 番号 + 1」。
-//! 読み取りのスレッドはチケット・中身・チケットの順に読み、2回とも番号 + 1 のときだけ採る（`read_slot`・`ticks::classify`）。
-//! x86は普通の書きの順を入れ替えないので、チケットが番号 + 1 に見えたら中身は書き終わっている。
-//! 先頭の64バイトの後ろへ**コピーの表**（最大8行）の範囲を`rep movsb`でチケットの前にコピーする。
-//! `rep movsb`の中の書きは互いに順が入れ替わりうるが、後の書き（チケット）とは入れ替わらない —— Intel SDM Vol.3Aの「Fast-String Operation and Out-of-Order Stores」。
-//! 原文は未確認。検査`concurrent_reader_never_takes_a_torn_slot`が破れた枠0件を見る。
+//! 入口がゲームのスレッドでRustのコードを呼ぶのは`script_on_tick`・`match_start_on`・`pace_input`（時刻の記録が有効なとき）だけ。
 //!
-//! **描画だけのフレーム**: 出口`RENDER_ONLY_EXIT`が0でなく`RENDER_ONLY_LEFT`が0より大きければ、枠の`+52`にマーク1を書いて残りを1減らす。
-//! チケットを書いた後、スタックの頂上の戻りアドレスを出口へ替えて`ret`する（poll_allを呼ばない）。
-//! callの時点のスタックは[戻りアドレス`0x00431132`][esi][ebx]。出口`0x00431259`は`pop esi; mov eax,3; pop ebx; ret`なのでon_tickが3を返し、そのフレームは更新を走らせずに描画へ進む。
-//! 普通の件は`+52`に0を書く。
-//!
-//! **台本・ネットワークの分岐**: チケットを書いた後、`SCRIPT_ON`が0なら元の飛び先へ`jmp`。0でなければ`script_on_tick(k)`を呼び、戻り値が0なら元の飛び先へ`jmp`、1なら`ret`、2なら戻りアドレスを`RENDER_ONLY_EXIT`へ替えて`ret`（lockstepで相手の入力ワードが揃わなかったフレーム）。
-//!
-//! **開始のフック**の入口`match_start_entry`: `0x0041AB2B`の`call 0x0043BF30`のrel32をここへ向ける。回数を数え、`NET_ON`が0でなければ`match_start_on`を呼んでから元の飛び先へ`jmp`する。
+//! 記録は、書いている途中のものを読まないようにチケットで守る:
+//! - 書く順: `lock xadd`で番号を取る → チケットを0にする → 中身 → チケットを番号 + 1 にする
+//! - 読む順（`read_slot`・`ticks::classify`）: チケット → 中身 → チケット。2回とも番号 + 1 のときだけ使う
+//! - x86は普通の書き込みの順を入れ替えないので、チケットが番号 + 1 に見えたら中身は書き終わっている
+//! - コピーの`rep movsb`は中の書き込みどうしの順が入れ替わりうるが、後のチケットとは入れ替わらない（Intel SDM Vol.3Aの「Fast-String Operation and Out-of-Order Stores」。原文は未確認）
 
 use core::sync::atomic::{AtomicU32, Ordering, fence};
 
@@ -27,52 +24,49 @@ use crate::copies::check_layout;
 use crate::th09_addr::{SUP_FRAME, SUP_SCENE_CUR, SUP_SCENE_REQ, WINDOW_DEADLINE, WINDOW_NOW};
 use crate::ticks::{
     COPY_MAX_ROWS, CopyRow, OFF_DEADLINE_HI, OFF_DEADLINE_LO, OFF_ESI, OFF_FPUCW, OFF_NOW_HI,
-    OFF_NOW_LO, OFF_RENDER_ONLY, OFF_SCENE_CUR, OFF_SCENE_REQ, OFF_SUP_FRAME, OFF_TICKET, OFF_TID,
-    OFF_TSC_HI, OFF_TSC_LO, RING_LEN, RING_MASK, SLOT_BYTES, SLOT_SHIFT, SLOT_WORDS, SlotRead,
-    SlotState, Snap, classify,
+    OFF_NOW_LO, OFF_SCENE_CUR, OFF_SCENE_REQ, OFF_SUP_FRAME, OFF_TICKET, OFF_TID, OFF_TSC_HI,
+    OFF_TSC_LO, RING_LEN, RING_MASK, SLOT_BYTES, SLOT_SHIFT, SLOT_WORDS, SlotRead, SlotState, Snap,
+    classify,
 };
 
-/// 32ビットのTEBの中のスレッドIDの位置（`ClientId`の `UniqueThread` = 0x24）。x86の`GetCurrentThreadId`と同じ所を読む。
-/// 検査`entry_writes_one_slot_per_call`が`GetCurrentThreadId`と比べる。
+/// 32ビットのTEBの中のスレッドIDの位置（`ClientId`の`UniqueThread`）。x86の`GetCurrentThreadId`が読むのと同じ所。
 pub(crate) const TEB_THREAD_ID: u32 = 0x24;
 
-/// 入口を通った回数。ゲームのスレッドが`lock inc`で増やし、読み取りのスレッドが読む（1秒ごとの行）。
-/// `AtomicU32`は`u32`と同じ大きさ・並びなので、アセンブリから素の4バイトとして書いてよい（下の静的変数も同じ）。
+/// 入口を通った回数。ゲームのスレッドが`lock inc`で増やし、読み取りのスレッドが1秒ごとに読む。
+/// `AtomicU32`は`u32`と大きさも並びも同じなので、アセンブリから4バイトの値として書いてよい。下の静的変数も同じ。
 pub static CALLS: AtomicU32 = AtomicU32::new(0);
 
-/// 元の飛び先。設置の前にrel32から計算して表の値と一致したものだけを書く（`hook::install_call_hook`）。
-/// 書く前（0の間）は、この入口へ向いたcallはまだ1つも無い。
+/// 元の飛び先。設置のときにcallのrel32から計算し、表の値と一致したものだけを設定する（`hook::install_call_hook`）。
+/// 0の間はこの入口へ向いたcallがまだ1つもない。
 pub static ORIGINAL_TARGET: AtomicU32 = AtomicU32::new(0);
 
-/// ウィンドウの構造体のアドレス（花映塚では`th09_addr::WINDOW_ADDR`）。元の飛び先と同じくrel32を書く前に設定する。
-/// **0なら入口はウィンドウを読まず、ウィンドウの2つのフィールドに0を書く**（検査のプロセスやウィンドウが読めなかったとき）。
+/// ウィンドウの構造体のアドレス（花映塚では`th09_addr::WINDOW_ADDR`）。rel32を書く前に設定する。
+/// 0 = 読まない（検査のプロセスか、ウィンドウが読めなかったとき）。入口は記録のウィンドウの2つのフィールドに0を書く。
 pub static WINDOW: AtomicU32 = AtomicU32::new(0);
 
-/// 次に書く番号。入口が`lock xadd`で1つずつ取る（呼ぶスレッドが1本でなくても枠が重ならない）。
+/// 次に書く番号。入口が`lock xadd`で1つずつ取るので、呼ぶスレッドが1本でなくても枠が重ならない。
 pub static SEQ: AtomicU32 = AtomicU32::new(0);
 
-/// 描画だけのフレームの出口（花映塚では`0x00431259`）。ウィンドウのアドレスと同じくrel32を書く前に設定する。
-/// **0なら入口は分岐を通らない**（検査のプロセスと、`render_only_exit`行が照合で一致しなかったとき）。
+/// 描画だけのフレームの出口（花映塚では`0x00431259`）。rel32を書く前に設定する。
+/// 出口の命令は`pop esi; mov eax,3; pop ebx; ret`。on_tickが3を返し、そのフレームは更新を走らせずに描画へ進む。
+/// 入口のcallの時点のスタックが[戻りアドレス`0x00431132`][esi][ebx]なので、戻りアドレスを替えるだけで出口の`pop`と合う。
+/// 0 = 替えない（検査のプロセスか、`render_only_exit`行が照合で一致しなかったとき）。
 pub static RENDER_ONLY_EXIT: AtomicU32 = AtomicU32::new(0);
 
-/// 描画だけのフレームをあと何回作るか。
-/// 0からNにするのは読み取りのスレッドだけ（`try_start_render_only`。compare-exchangeで0のときだけ）。1減らすのは入口だけ（`lock dec`）。
-/// 入口は「読んで0より大きい → 減らす」の2手で処理する。その間に読み取りのスレッドが書かないのは「0のときだけNにする」決まりによる（入口を呼ぶゲームのスレッドは1本の見込み）。
-pub static RENDER_ONLY_LEFT: AtomicU32 = AtomicU32::new(0);
-
-/// コピーの表の1行の大きさ（元・長さ・コピー先の4バイトずつ。入口のアセンブリが`add eax, 12`で進む）。
+/// コピーの表の1行の大きさ（元・長さ・コピー先の4バイトずつ）。入口のアセンブリはこの幅で次の行へ進む。
 const COPY_ROW_BYTES: u32 = 12;
 const COPY_ROW_WORDS: usize = (COPY_ROW_BYTES / 4) as usize;
 
-/// コピーの表の行の数。**0なら入口は何もコピーしない**（検査のプロセスと、表を設定できなかったとき）。
-/// 元の飛び先・ウィンドウのアドレスと同じくrel32を書く前に設定する（`set_copy_table`）。
+/// コピーの表の行の数。rel32を書く前に`set_copy_table`で設定する。
+/// 0 = 何もコピーしない（検査のプロセスか、表を設定できなかったとき）。
 pub static COPY_COUNT: AtomicU32 = AtomicU32::new(0);
-/// コピーの表（行iはワード3i・3i+1・3i+2に元・長さ・コピー先）。`COPY_COUNT`より後ろの行は読まれない。
+/// コピーの表。tickごとに記録へコピーするゲームのメモリの範囲。
+/// 行iはワード3i・3i+1・3i+2に元・長さ・コピー先を持つ。`COPY_COUNT`より後ろの行は読まれない。
 pub static COPY_ROWS: [AtomicU32; COPY_MAX_ROWS * COPY_ROW_WORDS] =
     [const { AtomicU32::new(0) }; COPY_MAX_ROWS * COPY_ROW_WORDS];
 
-/// リングバッファの1件（1024バイト。中の配置は`ticks`の`OFF_*`と`OFF_COPY_*`）。
-/// 64バイト境界に揃え、先頭の64バイトがキャッシュライン1つに収まるようにする（読み取りのスレッドとゲームのスレッドが別の件を触るときに同じラインを取り合わない）。
+/// リングバッファの1件（1024バイト）。中の配置は`ticks`の`OFF_*`と`OFF_COPY_*`。
+/// 64バイト境界にそろえて先頭の64バイトをキャッシュライン1つに収める。読み取りのスレッドとゲームのスレッドが別の件を触るときに同じラインを取り合わない。
 #[repr(C, align(64))]
 pub struct Slot {
     pub words: [AtomicU32; SLOT_WORDS],
@@ -95,29 +89,30 @@ pub static RING: Ring = Ring {
     }; RING_LEN as usize],
 };
 
-// SAFETY（`#[unsafe(naked)]`）: 本体は`naked_asm!`だけ。入る時の状態（戻りアドレスがスタックの頂上、引数なし）をそのまま元の飛び先へ渡す:
-// - eax・ecx・edx・ebxをpushし、最後に逆の順でpopしてから`jmp`する。esi・ediはコピーの間だけ使い、push / popで戻す。ebp・espには書かない（espはpush / popで動くだけで、`jmp`の時点では入った時と同じ）。
-// - 書くのはDLLの静的変数と、描画だけのフレームの経路での自分の戻りアドレスだけ。
-//   ゲームのメモリは読むだけ。読むのは`[esi + 0x454/0x58C/0x590]`（on_tickのthis）と、WINDOWが0でなければ`[WINDOW + 0x2C/0x3C]`の8バイトずつ。
-//   枠の番号は`and RING_MASK`でリングバッファの中に収め、`shl SLOT_SHIFT`で1024バイトの位置にする。
-// - コピーの表の各行は`set_copy_table`が`copies::check_layout`を通したものだけ（枠の先頭64バイトの後ろ・1024バイトの中・互いに重ならない）。
+// SAFETY（`#[unsafe(naked)]`）: 本体は`naked_asm!`だけ。入った時の状態（戻りアドレスがスタックの頂上、引数なし）をそのまま元の飛び先へ渡す。
+// - レジスタ: eax・ecx・edx・ebxは最初にpushし、最後に逆の順でpopする。esi・ediはコピーの間だけ使い、push / popで戻す。
+//   ebpには書かない。espはpush / popで動くだけで、`jmp`の時点では入った時と同じ。
+// - 書く所: DLLの静的変数と、描画だけのフレームでの自分の戻りアドレスだけ。
+//   枠の番号は`and RING_MASK`でリングバッファの中に収まり、`shl SLOT_SHIFT`で1024バイトの位置になる。
+// - ゲームのメモリは読むだけ: `[esi + 0x454/0x58C/0x590]`（on_tickのthis）と、WINDOWが0でなければ`[WINDOW + 0x2C/0x3C]`の8バイトずつ。
+// - コピー先: 表の各行は`set_copy_table`が`copies::check_layout`を通したものだけ（枠の先頭64バイトの後ろ・1024バイトの中・互いに重ならない）。
 //   そのため`rep movsb`は自分の枠の中だけに書く。
-//   元の範囲は設置の前に、読み取りのスレッドが「コミット済みで読み取り可能な保護」と検証したもの（`session`。花映塚ではth09.exeの .data）。
+//   `cld`は、呼ぶ側が決まりを破ってDFを1にしていても`rep movsb`が後ろ向きに枠の外へ書かないための守り。
+// - コピー元: 設置の前に読み取りのスレッドが「コミット済みで読み取り可能な保護」と検証した範囲（`session`。花映塚ではth09.exeの .data）。
 //   コピーする間はecx（番号）・esi・ediをpush / popで戻す。
-//   `cld`は呼ぶ側が決まりを破っても`rep movsb`が後ろ向きに枠の外へ書かないための守り。
-// - 静的変数は絶対アドレスで指す（32ビットでは`sym`が絶対アドレスになり、リンカーの再配置で直る。objdumpで確認）。
+// - 静的変数: 絶対アドレスで指す（32ビットでは`sym`が絶対アドレスになり、リンカーの再配置で直る。objdumpで確認）。
 //   ORIGINAL_TARGET・WINDOW・コピーの表・RENDER_ONLY_EXITは、この入口へ向くcallを書く前に設定される（`hook::install_call_hook`）。
-// - 描画だけのフレームの経路は`[esp + 16]`の戻りアドレスをRENDER_ONLY_EXIT（照合で`5E B8 03 00 00 00 5B C3`と一致したアドレス。0ならこの経路を通らない）に書き換え、popで全部戻して`ret`する（書き換えるのは自分が呼ばれたcallの戻りアドレスだけ）。
-//   出口はesiとebxをpopするので、呼ぶ側（on_tick）がcallの前にpush ebx; push esiを積んでいることが前提（`0x00431110`〜`0x00431111`）。
-// - 台本の経路: tickの番号kを積んで`script_on_tick`（`extern "C"`。中は全部`catch_unwind`）を呼ぶ。
-//   cdeclの決まりでebx・esi・edi・ebpとespは保たれ、DFは`cld`で0、x87はcallの境目で空（制御ワードは変えない）。
+// - 台本の分岐: tickの番号kを積んで`script_on_tick`（`extern "C"`。中は全部`catch_unwind`）を呼ぶ。
+//   cdeclの決まりでebx・esi・edi・ebpとespは保たれる。DFは`cld`で0、x87はcallの境目で空（制御ワードは変えない）。
 //   戻った後は4つのpopで入った時のレジスタへ戻す。
-//   戻り値が0なら元の飛び先へ`jmp`、0でなければ`ret`で呼び出し元（`0x00431132`）へ戻る。そこは`mov al, [esi+0x5D4]`でeaxを読み直すのでeaxは使われない。
-//   戻り値が2なら`[esp + 16]`をRENDER_ONLY_EXITに書き換える（出口が0なら書き換えない）。
-// - 進め直し中の呼び出し（`rollback_play_win::RESIM_TICK`が0でない）: 記録・時刻の記録・コピー・描画だけの分岐を全部飛ばし、`ecx = 1`（k = 0）で台本の分岐（`7:`）へ進む。
-//   `SCRIPT_ON`が0なら元の飛び先へ`jmp`する（進め直しは`SCRIPT_ON`が開いたネットワークの経路の中でしか起きないので、実際には通らない守り）。
+// - 台本の戻り値が0でないとき: `ret`で呼び出し元（`0x00431132`）へ戻る。そこは`mov al, [esi+0x5D4]`でeaxを読み直すので、eaxの値は使われない。
+// - 台本の戻り値が2のとき: `[esp + 16]`にある自分の戻りアドレスだけをRENDER_ONLY_EXITに書き換える（0なら書き換えない）。
+//   RENDER_ONLY_EXITは照合で`5E B8 03 00 00 00 5B C3`と一致したアドレス。
+//   出口はesiとebxをpopするので、呼ぶ側（on_tick）がcallの前にpush ebx; push esiを積んでいることが前提（`0x00431110`〜`0x00431111`）。
+// - 進め直し中の呼び出し（`rollback_play_win::RESIM_TICK`が0でない）: 記録・時刻の記録・コピーを全部飛ばし、`ecx = 1`（k = 0）で台本の分岐（`7:`）へ進む。
+//   `SCRIPT_ON`が0なら元の飛び先へ`jmp`する。進め直しは`SCRIPT_ON`が開いたネットワークの経路の中でしか起きないので、実際には通らない守り。
 // - 時刻の記録（`pacing::INPUT_STAMP_ON`が0でない）: `[esi + 0x454]`を積んで`pacing_win::pace_input`（`extern "C"`。中は`catch_unwind`）を呼び、`add esp, 4`で後始末する。
-//   壊れてよいeax・ecx・edxはこの後の命令が読む前に戻し直し、出口で4つのpopが入った時の値へ戻す。DFは`cld`で0、x87は使わない。
+//   壊れてよいeax・ecx・edxはこの後の命令が読む前に入れ直し、出口の4つのpopで入った時の値へ戻す。DFは`cld`で0、x87は使わない。
 /// 入力と待ちのcall（`0x0043112D`）の差し替え先。Rustからは呼ばない（アドレスを取るだけ）。
 #[unsafe(naked)]
 pub extern "C" fn input_wait_entry() {
@@ -126,8 +121,8 @@ pub extern "C" fn input_wait_entry() {
         "push ecx",
         "push edx",
         "push ebx",
-        // 進め直し中の呼び出し（rollbackのPresentの後の進め直し。`RESIM_TICK`が0でない）は、回数もtickの記録も時刻の記録も積まない。
-        // その呼び出しは台本の分岐へ直に進む（kは使わない）。0の間はcmpとjeの2命令だけ。
+        // rollbackの進め直し中（`RESIM_TICK`が0でない）は、回数・tickの記録・時刻の記録を残さずに台本の分岐へ進む。kは使わない。
+        // 進め直し中でなければcmpとjeの2命令で通り過ぎる。
         "cmp dword ptr [{resim}], 0",
         "je 13f",
         "cmp dword ptr [{script_on}], 0",
@@ -142,7 +137,7 @@ pub extern "C" fn input_wait_entry() {
         "jmp dword ptr [{orig}]",
         "13:",
         "lock inc dword ptr [{calls}]",
-        // 時刻の記録（`pacing::INPUT_STAMP_ON`が0ならcmpとjeの2命令で素通り）。tickのフィールドを積んで入った瞬間のQPCを記録のリングバッファへ。
+        // 時刻の記録。`INPUT_STAMP_ON`が0ならcmpとjeの2命令で通り過ぎる。0でなければtickのフィールドを渡し、入った瞬間のQPCを記録のリングバッファに書く。
         "cmp dword ptr [{stamp_on}], 0",
         "je 12f",
         "cld",
@@ -212,32 +207,10 @@ pub extern "C" fn input_wait_entry() {
         "pop esi",
         "pop ecx",
         "5:",
-        // 描画だけのフレームの分岐（edx = 出口、eax = 残り）。出口が0か残りが0なら普通の経路へ。
-        "mov edx, dword ptr [{exit}]",
-        "test edx, edx",
-        "jz 6f",
-        "mov eax, dword ptr [{left}]",
-        "test eax, eax",
-        "jz 6f",
-        // マーク1 → 残りを1減らす → チケット（マークはチケットより前に見える）。
-        "mov dword ptr [{ring} + ebx + {o_mark}], 1",
-        "lock dec dword ptr [{left}]",
+        // チケット = seq + 1。x86は書き込みの順を入れ替えないので、中身を書き終えた後に見える。
         "inc ecx",
         "mov dword ptr [{ring} + ebx + {o_ticket}], ecx",
-        // 戻りアドレス（4つのpushの下。on_tickのcallの次0x00431132）を出口へ替えて戻る。poll_allは呼ばない。
-        "mov dword ptr [esp + 16], edx",
-        "pop ebx",
-        "pop edx",
-        "pop ecx",
-        "pop eax",
-        "ret",
-        "6:",
-        // 普通の件のマークは0（前の周の1を消す）。
-        "mov dword ptr [{ring} + ebx + {o_mark}], 0",
-        // チケット = seq + 1（ここまでの中身の書きより後に見える。x86は書きの順を入れ替えない）。
-        "inc ecx",
-        "mov dword ptr [{ring} + ebx + {o_ticket}], ecx",
-        // 台本の分岐。SCRIPT_ONが0なら今までどおり（下の4つのpopと元の飛び先へのjmp）。
+        // 台本の分岐。`SCRIPT_ON`が0なら4つpopして元の飛び先へ進む。
         "cmp dword ptr [{script_on}], 0",
         "jne 7f",
         "pop ebx",
@@ -246,13 +219,13 @@ pub extern "C" fn input_wait_entry() {
         "pop eax",
         "jmp dword ptr [{orig}]",
         "7:",
-        // script_on_tick(k)。k = チケット - 1 = lock xaddで取った番号。cdecl（引数1つ。呼ぶ側が後始末する）。
+        // script_on_tick(k)を呼ぶ。k = チケット - 1 = lock xaddで取った番号。cdeclなので積んだ引数は呼ぶ側が取り除く。
         "dec ecx",
         "cld",
         "push ecx",
         "call {script_on_tick}",
         "add esp, 4",
-        // 戻り値 2 = 描画だけのフレーム。戻りアドレス（4つのpushの下）を出口へ替えてから下の1と同じ経路で戻る。出口が0なら替えない。
+        // 戻り値 2 = 描画だけのフレーム。4つのpushの下にある戻りアドレスを出口に替え、戻り値 1 と同じ経路で戻る。出口が0なら替えない。
         "cmp eax, 2",
         "jne 9f",
         "mov edx, dword ptr [{exit}]",
@@ -260,7 +233,7 @@ pub extern "C" fn input_wait_entry() {
         "jz 9f",
         "mov dword ptr [esp + 16], edx",
         "9:",
-        // 戻り値 0 = 元の飛び先へ。それ以外 = poll_all を呼ばずに戻る（内蔵ネット対戦の分岐と同じ）。
+        // 戻り値 0 = 元の飛び先へ。それ以外 = poll_allを呼ばずに戻る（ゲームに元からあるネット対戦の分岐と同じ）。
         // popはフラグを変えないのでtestの結果をpopの後で使える。
         "test eax, eax",
         "pop ebx",
@@ -277,8 +250,6 @@ pub extern "C" fn input_wait_entry() {
         script_on = sym crate::script_win::SCRIPT_ON,
         script_on_tick = sym crate::script_win::script_on_tick,
         exit = sym RENDER_ONLY_EXIT,
-        left = sym RENDER_ONLY_LEFT,
-        o_mark = const OFF_RENDER_ONLY,
         calls = sym CALLS,
         seq = sym SEQ,
         ring = sym RING,
@@ -320,8 +291,8 @@ pub static MATCH_ORIGINAL: AtomicU32 = AtomicU32::new(0);
 pub static MATCH_CALLS: AtomicU32 = AtomicU32::new(0);
 
 // SAFETY（`#[unsafe(naked)]`）: `0x0041AB2B`の`call 0x0043BF30`の差し替え先。
-// 呼ぶ側はthiscall（`0x0041AB23 mov 0x4dc550,%ecx`、`0x0041AB29 push $0x8`）で、入った時のスタックは[戻りアドレス`0x0041AB30`][引数8]。
-// - `lock inc`と`cmp`はフラグだけを変える（callの境目なので呼ぶ側はフラグを当てにしない）。
+// 呼ぶ側はthiscall（`0x0041AB23 mov 0x4dc550,%ecx`、`0x0041AB29 push $0x8`）。入った時のスタックは[戻りアドレス`0x0041AB30`][引数8]。
+// - `lock inc`と`cmp`が変えるのはフラグだけ。callの境目なので呼ぶ側はフラグを当てにしない。
 // - `NET_ON`が0でなければeax・ecx（this）・edxをpushし、`script_win::match_start_on`（`extern "C"`、引数なし。中は全部`catch_unwind`）を呼び、逆の順でpopする。
 //   cdeclの決まりでebx・esi・edi・ebpとespは保たれる。DFは`cld`で0。x87のスタックはcallの境目なので空。
 // - 最後の`jmp`の時点のスタックは入った時と同じなので、元の飛び先の`ret 4`は呼ぶ側へ直に戻る。
@@ -362,7 +333,7 @@ pub fn calls() -> u32 {
     CALLS.load(Ordering::Acquire)
 }
 
-/// 元の飛び先を設定する。rel32を書くより前に呼ぶこと（書いた後に呼ぶと入口が0アドレスへ飛びうる）。
+/// 元の飛び先を設定する。rel32を書くより前に呼ぶこと。後に呼ぶと入口がアドレス0へ飛ぶことがある。
 pub fn set_original_target(target: u32) {
     ORIGINAL_TARGET.store(target, Ordering::SeqCst);
 }
@@ -372,26 +343,15 @@ pub fn set_window(addr: u32) {
     WINDOW.store(addr, Ordering::SeqCst);
 }
 
-/// 描画だけのフレームの出口を設定する（0なら入口は分岐を通らない）。rel32を書くより前に呼ぶこと。
+/// 描画だけのフレームの出口を設定する（0なら入口は戻りアドレスを替えない）。rel32を書くより前に呼ぶこと。
 pub fn set_render_only_exit(addr: u32) {
     RENDER_ONLY_EXIT.store(addr, Ordering::SeqCst);
 }
 
-/// 描画だけのフレームを`n`回作るよう入口に頼む。残りが0のときだけセットし（compare-exchange）、セットできたらtrue。
-/// 残りが0でない（前の頼みをまだ使い切っていない）なら何もせずfalse。
-pub fn try_start_render_only(n: u32) -> bool {
-    RENDER_ONLY_LEFT
-        .compare_exchange(0, n, Ordering::SeqCst, Ordering::SeqCst)
-        .is_ok()
-}
-
-pub fn render_only_left() -> u32 {
-    RENDER_ONLY_LEFT.load(Ordering::SeqCst)
-}
-
-/// コピーの表を設定する。rel32を書くより前に呼ぶこと。
-/// 枠の側の検証（`copies::check_layout`）を通らなければ、件数0のまま設定してfalseを返す（入口が枠の外へ書かないための最後の守り。元が読み取り可能かどうかは呼び出し側が先に検証する）。
-/// 件数をいったん0にしてから行を書き、最後に件数を書く（書き換え途中の表を入口が使わない）。
+/// コピーの表を設定する。rel32を書くより前に呼ぶこと。戻り値: 設定できたかどうか
+/// コピー先が枠に収まらない表（`copies::check_layout`）は断り、件数を0にしておく。入口が枠の外へ書かないための最後の守り。
+/// 元が読み取り可能かどうかは呼び出し側が先に検証する。
+/// 件数は先に0にし、行を全部書いてから入れる。入口が書きかけの表を使わないようにするため。
 pub fn set_copy_table(rows: &[CopyRow]) -> bool {
     COPY_COUNT.store(0, Ordering::SeqCst);
     if check_layout(rows).is_err() {
@@ -421,14 +381,14 @@ pub fn copy_table() -> Vec<CopyRow> {
         .collect()
 }
 
-/// 次に書かれる番号（ここより前の番号は入口が取った。書き終わったかどうかはチケットで見る）。
+/// 次に書かれる番号。これより前の番号は入口が取った。書き終わったかどうかはチケットで見る。
 pub fn next_seq() -> u32 {
     SEQ.load(Ordering::Acquire)
 }
 
-/// 番号`seq`の枠を、チケット・中身（1024バイト全部）・チケットの順に読む。
-/// 書き手は素のアセンブリなので、ここはアトミック変数で読む: 1回目のチケットはAcquire、中身の後にAcquireのfence（2回目のチケットの読みが中身の前へ動かない）。
-/// いわゆるseqlockの読み方。
+/// 番号`seq`の枠をチケット・中身（1024バイト全部）・チケットの順に読む（seqlockの読み方）。
+/// 1回目のチケットはAcquireで読み、中身の後にAcquireのfenceを置く。2回目のチケットの読みが中身より前に動かないようにするため。
+/// 書く側がアセンブリなので、全部アトミック変数として読む。
 pub fn read_slot(seq: u32) -> SlotRead {
     let slot = &RING.slots[(seq & RING_MASK) as usize];
     let ticket = &slot.words[(OFF_TICKET / 4) as usize];
@@ -448,14 +408,14 @@ pub fn read_slot(seq: u32) -> SlotRead {
 
 #[cfg(test)]
 pub(crate) mod testkit {
-    //! 本物の入口を検査のプロセスで呼ぶためのツール（素のアセンブリ）。
-    //! `seen_target`は元の飛び先の代わり（入った時のレジスタ・`[esp]`・esp・EFLAGSを`SEEN`に書き、何も変えずに`ret`）。
-    //! `call_with_regs(target)`は各レジスタに決まった値を設定し、FPUの制御ワードを`TEST_CW`にして`target`を呼び、戻った直後のレジスタを`AFTER`に書く。
-    //! `COPY_SRC`はコピーの表の元の代わり。
+    //! 本物の入口を検査のプロセスで呼ぶための部品（アセンブリ）。
+    //! - `call_with_regs(target)`: 各レジスタに決まった値を入れ、FPUの制御ワードを`TEST_CW`にして`target`を呼ぶ。戻った直後のレジスタを`AFTER`に書く
+    //! - `seen_target`: 元の飛び先の代わり。入った時のレジスタ・`[esp]`・esp・EFLAGSを`SEEN`に書き、何も変えずに`ret`する
+    //! - `COPY_SRC`: コピーの表の元の代わり
     use super::*;
     use std::sync::Mutex;
 
-    /// 本物の入口の静的変数は1つしか無いので本物の検査は1本ずつ走らせる。
+    /// 本物の入口の静的変数は1組しかないので、本物の入口を使う検査は1本ずつ走らせる。
     pub(crate) static REAL_HOOK_TESTS: Mutex<()> = Mutex::new(());
 
     pub(crate) const EFLAGS_DF: u32 = 1 << 10;
@@ -616,9 +576,10 @@ pub(crate) mod testkit {
     }
 
     pub(crate) fn call_with_regs(target: u32) {
-        // SAFETY: `target`は呼び出し元（検査）が上の約束どおりに選ぶ。
-        // 入口を呼ぶときは次が全部成り立つ: 元の飛び先が`seen_target`に設定されている・ウィンドウは0か`FAKE_WINDOW`・esiは`FAKE_THIS`（入口が読む`+0x590`まで入る大きさ）・コピーの表は0行か`COPY_SRC`の中を指す行だけ。
-        // RENDER_ONLY_EXITは、入口を直に呼ぶときは0（戻りアドレスを替えられるとここへ戻れない）。`fake_on_tick`を呼ぶときは0か`fake_exit`。
+        // SAFETY: `target`は呼び出し元（検査）が`call_with_regs_asm`の約束どおりに選ぶ。入口を呼ぶときは次も全部成り立つ:
+        // - 元の飛び先が`seen_target`に設定されている。ウィンドウは0か`FAKE_WINDOW`
+        // - esiは`FAKE_THIS`（入口が読む`+0x590`まで入る大きさ）。コピーの表は0行か`COPY_SRC`の中を指す行だけ
+        // - RENDER_ONLY_EXITは、入口を直に呼ぶときは0（戻りアドレスを替えられるとここへ戻れない）。`fake_on_tick`を呼ぶときは0か`fake_exit`
         unsafe { call_with_regs_asm(target) }
     }
 
@@ -626,9 +587,9 @@ pub(crate) mod testkit {
         seen_target as *const () as usize as u32
     }
 
-    // SAFETY（`#[unsafe(naked)]`）: on_tick `0x00431110`の先頭と入口のcallの次を再現する。`push ebx; push esi`でcallの時点のスタックを[戻りアドレス][esi][ebx]にして入口を呼ぶ。
-    // 入口が元の飛び先（`seen_target`）へ飛べば、それが`ret`でここへ戻り1を返す。
-    // 入口が戻りアドレスを出口（`fake_exit`）へ替えれば、そちらがesi・ebxをpopして3を返す。
+    // SAFETY（`#[unsafe(naked)]`）: on_tick（`0x00431110`）の先頭と、入口のcallの次を再現する。`push ebx; push esi`でcallの時点のスタックを[戻りアドレス][esi][ebx]にして入口を呼ぶ。
+    // - 入口が元の飛び先（`seen_target`）へ飛んだとき: その`ret`でここへ戻り、1を返す
+    // - 入口が戻りアドレスを出口（`fake_exit`）に替えたとき: `fake_exit`がesi・ebxをpopして3を返す
     // どちらでも積んだ2つはpopで戻り、`ret`は呼んだ所へ戻る。
     #[unsafe(naked)]
     pub(crate) extern "C" fn fake_on_tick() {
@@ -666,7 +627,7 @@ pub(crate) mod testkit {
 
 #[cfg(test)]
 mod tests {
-    //! 本物の入口を、検査のプロセス自身で呼ぶ（花映塚は使わない）。
+    //! 本物の入口を検査のプロセス自身で呼ぶ（花映塚は使わない）。
     use super::testkit::*;
     use super::*;
     use core::sync::atomic::AtomicBool;
@@ -704,7 +665,6 @@ mod tests {
         assert!(set_copy_table(&[]));
         TEST_CW.store(TEST_CW_VALUE, Ordering::SeqCst);
         set_render_only_exit(0);
-        RENDER_ONLY_LEFT.store(0, Ordering::SeqCst);
         crate::script_win::stop();
         crate::shot_win::set_off();
     }
@@ -716,7 +676,7 @@ mod tests {
         }
     }
 
-    /// 検査のコピーの表: 4バイト境界の元、4バイト境界に無い元（+0x46 = 2余り。InputManagerの2本目と同じずれ）、奇数のアドレスの元で枠の終わりちょうどまで。
+    /// 検査用のコピーの表。元のアドレスは順に、4バイト境界・4バイト境界でない（+0x46 = 2余り。InputManagerの2本目と同じずれ）・奇数。3行目のコピー先は枠の終わりちょうどまで。
     fn test_table() -> [CopyRow; 3] {
         let s = copy_src_addr();
         [
@@ -825,15 +785,13 @@ mod tests {
             }
         }
         assert_eq!(copied, 20 + 0x38 + 7);
-        assert!(!s.render_only_mark(), "普通の件で印 +52 が 1");
-        assert_eq!(s.read(OFF_RENDER_ONLY, 4), Some(0), "印 +52 が 0 でない");
-        let untouched = (OFF_RENDER_ONLY + 4..SLOT_BYTES).filter(|&p| !covered[p as usize]);
+        let untouched = (OFF_TICKET + 4..SLOT_BYTES).filter(|&p| !covered[p as usize]);
         let mut n = 0;
         for p in untouched {
             assert_eq!(s.byte(p), Some(POISON_BYTE), "枠 +{p} に書いた");
             n += 1;
         }
-        assert_eq!(n, SLOT_BYTES - (OFF_RENDER_ONLY + 4) - copied);
+        assert_eq!(n, SLOT_BYTES - (OFF_TICKET + 4) - copied);
         assert!(set_copy_table(&[]));
     }
 
@@ -849,8 +807,7 @@ mod tests {
         poison_slot(s0);
         call_with_regs(entry_address());
         let s = snap_of(s0);
-        assert_eq!(s.read(OFF_RENDER_ONLY, 4), Some(0), "印 +52 が 0 でない");
-        for p in OFF_RENDER_ONLY + 4..SLOT_BYTES {
+        for p in OFF_TICKET + 4..SLOT_BYTES {
             assert_eq!(s.byte(p), Some(POISON_BYTE), "枠 +{p} に書いた");
         }
         assert_eq!(s.rec.esi, fake_this_addr(), "頭は書かれている");
@@ -899,7 +856,7 @@ mod tests {
         let b = snap_of(s0.wrapping_add(1)).rec;
         assert_ne!(a.tsc, 0);
         assert!(b.tsc > a.tsc, "TSC が進まない: {} → {}", a.tsc, b.tsc);
-        // SAFETY: 引数の無い問い合わせ。
+        // SAFETY: 引数のない問い合わせ。
         let tid = unsafe { GetCurrentThreadId() };
         for (r, frame, cur, req, now) in [(a, 1000, 5, 6, 12.5), (b, 1001, 6, 6, 12.75)] {
             assert_eq!(r.game_now(), now);
@@ -910,8 +867,7 @@ mod tests {
             assert_eq!(r.fpucw, TEST_CW_VALUE, "FPU の制御語（上位 2 バイトは 0）");
         }
         let s = snap_of(s0);
-        assert_eq!(s.read(OFF_RENDER_ONLY, 4), Some(0), "印 +52 が 0 でない");
-        for p in OFF_RENDER_ONLY + 4..crate::ticks::HEAD_BYTES {
+        for p in OFF_TICKET + 4..crate::ticks::HEAD_BYTES {
             assert_eq!(s.byte(p), Some(POISON_BYTE), "予備 +{p} に書いた");
         }
     }
@@ -936,7 +892,7 @@ mod tests {
             hits0 + 1,
             "台本の分岐が閉じているのに元の飛び先へ渡さなかった"
         );
-        // 対照: 進め直しでない呼び出しは今までどおり1件書く。
+        // 対照: 進め直しでない呼び出しは1件書く。
         call_with_regs(entry_address());
         assert_eq!(next_seq(), s0.wrapping_add(1), "普通の回が番号を進めない");
         assert_eq!(calls(), c0 + 1);
@@ -1004,41 +960,6 @@ mod tests {
     }
 
     #[test]
-    fn render_only_branch_returns_three_and_marks() {
-        let _g = lock();
-        prepare(0);
-        set_render_only_exit(fake_exit_addr());
-        assert_eq!(
-            RENDER_ONLY_EXIT.load(Ordering::SeqCst),
-            fake_exit_addr(),
-            "出口のアドレスを置けていない"
-        );
-        assert!(try_start_render_only(1), "0 から 1 に置ける");
-        assert_eq!(render_only_left(), 1);
-        set_fake(500, 1, 1, 3.0, 4.0);
-        let s0 = next_seq();
-        poison_slot(s0);
-        let calls0 = calls();
-        call_with_regs(fake_on_tick_addr());
-        assert_eq!(load(&AFTER)[0], 3, "on_tick が 3 を返していない");
-        assert_eq!(render_only_left(), 0, "RENDER_ONLY_LEFT を減らしていない");
-        let s = snap_of(s0);
-        assert!(s.render_only_mark(), "印 +52 が 1 でない");
-        assert_eq!(s.rec.sup_frame, 500, "頭（this の欄）が書かれていない");
-        assert_eq!(calls(), calls0 + 1, "回数を数えていない");
-        let after = load(&AFTER);
-        assert_eq!(after[3], REG_EBX, "ebx を保っていない");
-        assert_eq!(after[4], fake_this_addr(), "esi を保っていない");
-        assert_eq!(after[6], REG_EBP, "ebp を保っていない");
-        assert_eq!(
-            after[7],
-            PRE_ESP.load(Ordering::SeqCst),
-            "esp を保っていない"
-        );
-        set_render_only_exit(0);
-    }
-
-    #[test]
     fn match_entry_passes_everything_through() {
         let _g = lock();
         prepare(0);
@@ -1096,92 +1017,26 @@ mod tests {
         crate::script_win::NET_ON.store(0, Ordering::SeqCst);
     }
 
+    /// tick kの後の描画の記録には k + 1 を書く（`shots::H_DRAW_SEQ`も同じ値）。
     #[test]
-    fn no_render_only_when_left_zero_or_exit_zero() {
-        let _g = lock();
-        prepare(0);
-        set_render_only_exit(fake_exit_addr());
-        assert_eq!(render_only_left(), 0);
-        let s0 = next_seq();
-        poison_slot(s0);
-        set_fake(1, 1, 1, 1.0, 2.0);
-        call_with_regs(fake_on_tick_addr());
-        assert_eq!(load(&AFTER)[0], 1, "残り 0 なのに 3 を返した");
-        assert!(
-            !snap_of(s0).render_only_mark(),
-            "残り 0 なのに印を 1 にした"
-        );
-        set_render_only_exit(0);
-        assert!(try_start_render_only(3));
-        let s1 = next_seq();
-        poison_slot(s1);
-        call_with_regs(fake_on_tick_addr());
-        assert_eq!(load(&AFTER)[0], 1, "出口 0 なのに 3 を返した");
-        assert!(
-            !snap_of(s1).render_only_mark(),
-            "出口 0 なのに印を 1 にした"
-        );
-        assert_eq!(render_only_left(), 3, "出口 0 なのに残りを減らした");
-        RENDER_ONLY_LEFT.store(0, Ordering::SeqCst);
-    }
-
-    #[test]
-    fn draw_after_tick_carries_draw_tag_after_tick() {
+    fn a_draw_after_tick_k_is_tagged_k_plus_one() {
         use crate::draw::{
             DrawRead, draw_entry_address, draw_next_seq, read_draw_slot, set_draw_trampoline,
         };
-        use crate::render_only::draw_tag_after_tick;
         let _g = lock();
+        prepare(0);
         set_draw_trampoline(seen_target_addr());
-        for render_only in [false, true] {
-            prepare(0);
-            if render_only {
-                set_render_only_exit(fake_exit_addr());
-                assert!(try_start_render_only(1));
-            }
-            set_fake(7, 1, 1, 1.0, 2.0);
-            let k = next_seq();
-            call_with_regs(fake_on_tick_addr());
-            let want = if render_only { 3 } else { 1 };
-            assert_eq!(
-                load(&AFTER)[0],
-                want,
-                "通った経路が違う（render_only={render_only}）"
-            );
-            assert_eq!(snap_of(k).render_only_mark(), render_only);
-
-            let d = draw_next_seq();
-            call_with_regs(draw_entry_address());
-            let rec = match read_draw_slot(d) {
-                DrawRead::Record(r) => r,
-                other => panic!("描画の記録が採れない: {other:?}"),
-            };
-            assert_eq!(
-                rec.tick_seq,
-                draw_tag_after_tick(k),
-                "描画が書いた番号が draw_tag_after_tick(k) と違う（render_only={render_only}）"
-            );
-            assert_ne!(
-                rec.tick_seq, k,
-                "tick の番号 k そのままで引ける形になっている"
-            );
-        }
-        set_render_only_exit(0);
-        RENDER_ONLY_LEFT.store(0, Ordering::SeqCst);
+        set_fake(7, 1, 1, 1.0, 2.0);
+        let k = next_seq();
+        call_with_regs(fake_on_tick_addr());
+        let d = draw_next_seq();
+        call_with_regs(draw_entry_address());
+        let rec = match read_draw_slot(d) {
+            DrawRead::Record(r) => r,
+            other => panic!("描画の記録が採れない: {other:?}"),
+        };
+        assert_eq!(rec.tick_seq, k.wrapping_add(1));
         set_draw_trampoline(0);
-    }
-
-    #[test]
-    fn try_start_render_only_only_when_zero() {
-        let _g = lock();
-        RENDER_ONLY_LEFT.store(0, Ordering::SeqCst);
-        assert!(try_start_render_only(5));
-        assert!(!try_start_render_only(2), "残りがあるのに置けた");
-        assert_eq!(render_only_left(), 5);
-        RENDER_ONLY_LEFT.store(0, Ordering::SeqCst);
-        assert!(try_start_render_only(2));
-        assert_eq!(render_only_left(), 2);
-        RENDER_ONLY_LEFT.store(0, Ordering::SeqCst);
     }
 
     #[test]

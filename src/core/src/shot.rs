@@ -1,29 +1,28 @@
-//! D3D8のバックバッファの画素（B,G,R,Xなどの並び）→ RGB8への変換と、PNGへの符号化。
-//!
-//! 32bitはB,G,R,Xの並び。16bitはR5G6B5 / X1R5G5B5 / A1R5G5B5の並びとビットの広げ方で変換する。
-//! ゲームのメモリには触らない（渡されたバイト列を読むだけ）。
+//! スクリーンショットの変換。D3D8のバックバッファの画素をRGB8にしてPNGへ符号化する。
+//! 渡されたバイト列を読むだけでゲームのメモリには触らない。
 //! ゲームスレッドの外の読み取りのスレッドで呼ぶのでヒープを使ってよい。
-//! どんなバイト列・大きさを渡されてもパニックしない（添字は`get`・掛け算は`checked_mul`）。
+//! どんなバイト列・大きさを渡されてもパニックしない（添字は`get`、掛け算は`checked_mul`）。
 
 use std::fmt;
 
-/// D3DFORMATの値（D3D8の定数）。バックバッファとして読み取り可能な形式だけを挙げる。ほかは撮らず形式の番号を記録する。
+/// バックバッファの画素の形式（D3DFORMATの値）。変換できるのはこの5つだけ。ほかは撮らず形式の番号を記録する。
 pub const D3DFMT_A8R8G8B8: u32 = 21;
 pub const D3DFMT_X8R8G8B8: u32 = 22;
 pub const D3DFMT_R5G6B5: u32 = 23;
 pub const D3DFMT_X1R5G5B5: u32 = 24;
 pub const D3DFMT_A1R5G5B5: u32 = 25;
 
-/// 変換・符号化ができなかった理由。ゲームのメモリの壊れ方やD3D8の想定外の返り値をそのまま反映し、直さずに返す。
+/// 変換・符号化ができなかった理由。
+/// 渡された値は直さずにそのまま載せる。ゲームのメモリやD3D8の返した値がおかしいことをログで分かるようにするため。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ShotError {
-    /// 読み取り可能な形式（上の5つ）のどれでもない。
+    /// 変換できる5つの形式のどれでもない。
     UnknownFormat { format: u32 },
     /// 幅か高さが0。
     ZeroSize { width: u32, height: u32 },
-    /// `pitch`が1行ぶん（`width * bytes_per_pixel`）に満たない。
+    /// `pitch`が1行分（`width * bytes_per_pixel`）に満たない。
     PitchTooSmall { pitch: u32, needed: u32 },
-    /// `data`が`(height-1)*pitch + 1行ぶん`に満たない。
+    /// `data`が`(height-1)*pitch + 1行分`に満たない。
     DataTooShort { needed: usize, got: usize },
     /// 大きさの計算（`width * height * 3`など）が`usize`（32bit）の範囲を超える。
     Overflow,
@@ -66,7 +65,7 @@ impl fmt::Display for ShotError {
     }
 }
 
-/// 形式ごとの1画素のバイト数。読み取れない形式は`None`。
+/// 形式ごとの1画素のバイト数。変換できない形式は`None`。
 pub fn bytes_per_pixel(format: u32) -> Option<u32> {
     match format {
         D3DFMT_A8R8G8B8 | D3DFMT_X8R8G8B8 => Some(4),
@@ -75,12 +74,12 @@ pub fn bytes_per_pixel(format: u32) -> Option<u32> {
     }
 }
 
-/// 5ビットの値を8ビットへ広げる（`(v<<3)|(v>>2)`）。
+/// 5ビットの値を8ビットへ広げる。上位のビットを下位にも入れて最大値の31を255にする。
 fn expand5(v: u16) -> u8 {
     ((v << 3) | (v >> 2)) as u8
 }
 
-/// 6ビットの値を8ビットへ広げる（`(v<<2)|(v>>4)`）。
+/// 6ビットの値を8ビットへ広げる。上位のビットを下位にも入れて最大値の63を255にする。
 fn expand6(v: u16) -> u8 {
     ((v << 2) | (v >> 4)) as u8
 }
@@ -88,7 +87,7 @@ fn expand6(v: u16) -> u8 {
 /// 1画素（形式ごとの生バイト列）をRGB8の3バイトへ変換する。`px`は`bytes_per_pixel(format)`の長さぴったり。
 fn pixel_to_rgb(format: u32, px: &[u8]) -> Option<[u8; 3]> {
     match format {
-        // メモリ上はB,G,R,X（小さい端の0xXXRRGGBB）の並び。
+        // メモリ上はB,G,R,Xの順（値はリトルエンディアンの0xXXRRGGBB）。
         D3DFMT_A8R8G8B8 | D3DFMT_X8R8G8B8 => {
             let b = *px.first()?;
             let g = *px.get(1)?;
@@ -113,8 +112,8 @@ fn pixel_to_rgb(format: u32, px: &[u8]) -> Option<[u8; 3]> {
     }
 }
 
-/// バックバッファの生バイト列（`data`。行`i`は`data[i*pitch ..][.. width*bpp]`）をRGB8へ変換する。
-/// 出力は上の行から`width*height*3`バイト。
+/// バックバッファの画素`data`をRGB8へ変換する。出力は上の行から`width*height*3`バイト。
+/// `pitch`は`data`の1行のバイト数。行の終わりに詰め物があると`width*bpp`より大きくなる。
 pub fn to_rgb(
     format: u32,
     width: u32,
@@ -133,8 +132,7 @@ pub fn to_rgb(
             needed: row_needed,
         });
     }
-    // 最後の行だけはpitchの詰め物まで要らない（1行ぶんで足りる）。
-    // そのため必要な長さは`(height-1)*pitch + row_needed`。
+    // 最後の行には詰め物がなくてもよいので`height*pitch`バイトは求めない。
     let full_rows = height - 1; // height != 0 を上で検証済み
     let required = (full_rows as usize)
         .checked_mul(pitch as usize)
@@ -154,7 +152,7 @@ pub fn to_rgb(
     let mut rgb = Vec::with_capacity(out_len);
 
     for y in 0..height {
-        // 理屈のうえではあふれないが、添字と同じく検証してから使うため`checked_mul`を通す。
+        // 長さは上で調べたのであふれないはずだが、念のため`checked_mul`を通す。
         let row_start = (y as usize)
             .checked_mul(pitch as usize)
             .ok_or(ShotError::Overflow)?;
@@ -203,7 +201,6 @@ pub fn encode_png(width: u32, height: u32, rgb: &[u8]) -> Result<Vec<u8>, ShotEr
 
     let mut buf: Vec<u8> = Vec::new();
     {
-        // `&mut Vec<u8>`は`Write`なので符号化が終われば`buf`の所有権が戻る。
         let mut encoder = png::Encoder::new(&mut buf, width, height);
         encoder.set_color(png::ColorType::Rgb);
         encoder.set_depth(png::BitDepth::Eight);

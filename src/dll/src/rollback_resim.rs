@@ -1,73 +1,37 @@
-//! 進め直しを1回の描画の中で行う形の判断（pure。unsafe無し）。走査の呼び方と、進め直しの間に捨てる・戻す出力（SE・BGM・文字の数）の手順を持つ。
-//! Win32・ゲームのメモリ・入口のアセンブリは`rollback_win.rs`。
+//! rollbackの進め直しの間の音と文字の扱いと、更新の走査の戻り値の分け方。ゲームのメモリの読み書きは`OutputMem`に任せる（本物は`rollback_win.rs`）。
 //!
-//! 本物のrollbackは1フレームの中でk tickを進め直す。
-//! do_frameの走査`0x42C700`（`0x42DCA9`のcall）を、書き戻しのあったフレームだけk回呼ぶ。
-//! 途中の回を描かない形でも k = 1・8・60 でD1とD2が一致するかを見る。
-//! 手順（1フレームの中。ゲームのスレッドで）:
-//! 1. 走査を1回呼ぶ（普段はこれだけで戻り値をそのまま返す）。
-//!    書き戻しのフレームでは、この回の入力の地点で`Probe`がD1をコピーしてSを書き戻し、記録した1個目の入力ワードをfeedする。
-//! 2. 走査の後に`Probe`へ「あと何回呼ぶか」を聞く（`take_owed`）。
-//!    呼ぶ回が残っていれば、回と回の間（走査の外。臨界区間の外）で走査を呼び直す。
-//!    最後の回の前に途中の回が積んだSE・BGM・文字の数を戻す。
-//!    回の入力の地点では記録した入力ワードを順にfeedする。
-//! 3. 途中の回が1を返したら打ち切る。
-//!    普通のマッチの走査はノード数 ≥ 2を返す。1は「3を返すノードで抜けた」= 場面の切替・読み込み・一時停止・描画だけの出口。0と負の値はdo_frameが`0x430230`を呼んで描画へ進まずに抜ける値。
-//!    残りは次のフレームから実時間で続ける。
+//! 普段のフレームでは更新の走査が追加した出力をdo_frameが使い切る。進め直しの更新では鳴らしも描きもしないので溜まる:
+//! - SE・BGM: 走査の後に1フレームに1回だけ鳴らす（`0x42DCB5 call 0x43F1F0`）
+//! - 文字の数: 描画の後に0へ戻す（`0x00431611 call 0x430220`）。戻さないと古い数字が重なって描かれ、256本を超えた分は捨てられる
 //!
-//! 出力: 走査の外のdo_frameは1フレームに1回しかSE・BGMを鳴らさず（`0x42DCB5 call 0x43F1F0`）、描画で文字の数を0に戻す（`0x00431611 call 0x430220`）。
-//! 途中の回は描画も鳴らしもしないので積んだ出力が溜まる。
-//! SE（`SoundManager +0x620`・`+0x650`）は最後の回の前にidを −1・回数を0にする。
-//! BGMの命令（`+0x1F88`から 0x10C × 31）と文字の数（`AsciiManager +0x8264`）は、進め直しの前（D1の点）にバックアップして戻す。
-//! 文字の数を戻さないと古い数字が重なり、256本を超えた分は捨てられる。
-//! ゲームのスレッドに確保・ロック・パニックを持ち込まない（`SavedOutputs`は固定長。`run_scan`は`ScanIo`の呼び出しだけ）。
+//! 進め直しの間の流れ:
+//! 1. 始める前の出力を記録し（`capture_full`）、SEの待ち行列を空にする
+//! 2. 1 tick更新するたびに追加されたSEを読んで仕分け（`sort_resim_se`）、待ち行列を空にする
+//! 3. 終わったら出力を記録した値へ戻す（`restore_full`）
+//! 4. 進め直しで初めて起きたSEだけを追加し直す（`flush_se`）。次のdo_frameが鳴らす
+//!
+//! 下の説明の語: 生きたtick = 画面に出る更新（`TickKind::Live`）、確定の回・予測の回 = 進め直しの更新（`TickKind::Confirmed`・`TickKind::Predicted`）。
+//! ゲームのスレッドで動くので本ログの文を作る関数のほかは確保・ロック・パニックを使わない（`FullOutputs`は固定長）。
 #![forbid(unsafe_code)]
 
-use crate::rollback_probe::{Outcome, TrialRecord};
 use crate::th09_addr::{
     ASCII_COUNT, SE_ID_CUTIN, SE_ID_CUTIN_SPELL, SE_ID_HIT, SE_ID_LAST_LIFE, SND_BGM_QUEUE,
     SND_BGM_SLOT_BYTES, SND_BGM_SLOTS, SND_SE_COUNTS, SND_SE_IDS, SND_SE_MAX_COUNT,
     SND_SE_PAN_SLOT_BYTES, SND_SE_PANS, SND_SE_SLOTS, SOUND_MANAGER,
 };
 
-/// 進め直しの形。既定は`Realtime`（`resim`を書かないiniは今までどおり動く）。
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum ResimMode {
-    /// 実時間のkフレーム（描画つき）。
-    #[default]
-    Realtime,
-    /// 1回の描画の中で走査をk回。
-    Frame,
-}
-
-impl ResimMode {
-    pub fn name(self) -> &'static str {
-        match self {
-            ResimMode::Realtime => "realtime",
-            ResimMode::Frame => "frame",
-        }
-    }
-
-    pub fn parse(v: &str) -> Result<ResimMode, String> {
-        match v {
-            "realtime" => Ok(ResimMode::Realtime),
-            "frame" => Ok(ResimMode::Frame),
-            _ => Err(format!(
-                "resim の値 {v:?} は realtime か frame にしてください"
-            )),
-        }
-    }
-}
-
+/// 更新の走査`0x42C700`（do_frameの`0x42DCA9`のcall）の戻り値のうち余分な更新をやめるもの。普通のマッチではノードの数（2以上）が返る。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ScanAbort {
-    /// 1（ノードの `3` = 抜ける）。
+    /// 1 = 3を返したノードで走査が止まった。場面の切替・読み込み・一時停止・描画だけのフレームで起きる。
     One,
-    /// 0（ノードの`4`。do_frameは`0x430230`を呼んで1を返し、描画へ進まない）。
+    /// 0 = 4を返したノードで走査が止まった。do_frameは`0x430230`を呼んで1を返し、描画へ進まない。
     Zero,
+    /// 負の値。ゲームが返すのは−1（5を返したノードで走査が止まった）。do_frameは`0x430230`を呼んで2を返し、描画へ進まない。
     Negative,
 }
 
+/// 観戦者の早送りとリプレイの高速再生が、余分な更新をやめる戻り値かどうかを見る。`None`なら続けてよい。
 pub fn abort_of(ret: i32) -> Option<ScanAbort> {
     match ret {
         1 => Some(ScanAbort::One),
@@ -77,48 +41,10 @@ pub fn abort_of(ret: i32) -> Option<ScanAbort> {
     }
 }
 
-pub trait ScanIo {
-    fn call_scan(&mut self) -> i32;
-    /// このフレームであと何回呼ぶか。書き戻しのフレームだけ`Some(k − 1)`（k = 1 は`Some(0)`: 追加は無いが最初の回の記録は取る）。ほかは`None`。`call_scan`の後に1回だけ呼ぶ。
-    fn take_owed(&mut self) -> Option<u32>;
-    fn before_last_call(&mut self);
-    fn after_call(&mut self, index: u32, ret: i32);
-    fn aborted(&mut self, index: u32, why: ScanAbort);
-}
-
-/// do_frameの走査のcallの代わり。
-/// 普段は`call_scan` 1回と`take_owed` 1回で戻り値をそのまま返す。
-/// 書き戻しのフレームは`1 + owed`回呼ぶ。途中の回が打ち切りの値を返したらその値をそのまま返して残りを呼ばない。
-pub fn run_scan(io: &mut dyn ScanIo) -> i32 {
-    let mut ret = io.call_scan();
-    let Some(owed) = io.take_owed() else {
-        return ret;
-    };
-    io.after_call(0, ret);
-    if let Some(why) = abort_of(ret) {
-        io.aborted(0, why);
-        return ret;
-    }
-    let mut done = 0u32;
-    while done < owed {
-        if done + 1 == owed {
-            io.before_last_call();
-        }
-        ret = io.call_scan();
-        done += 1;
-        io.after_call(done, ret);
-        if let Some(why) = abort_of(ret) {
-            io.aborted(done, why);
-            return ret;
-        }
-    }
-    ret
-}
-
 pub const BGM_WORDS: usize = (SND_BGM_SLOT_BYTES * SND_BGM_SLOTS / 4) as usize;
 const _: () = assert!(SND_BGM_SLOT_BYTES.is_multiple_of(4));
 
-/// 出力を読み書きしてよい範囲`[始まり, 終わり)`（SEのidと回数 / BGMの待ち行列 / 文字の数）。本物の読み書き（`rollback_win::RawOutputs`）はこの外を断る。
+/// 読み書きしてよい範囲`[始まり, 終わり)`。順にSEのidと回数・BGMの待ち行列・文字の数。本物の読み書き（`rollback_win::RawOutputs`）はこの外を断る。
 pub const OUTPUT_RANGES: [(u32, u32); 3] = [
     (
         SOUND_MANAGER + SND_SE_IDS,
@@ -138,7 +64,7 @@ pub fn output_addr_allowed(addr: u32) -> bool {
             .any(|&(s, e)| s <= addr && addr.checked_add(4).is_some_and(|x| x <= e))
 }
 
-/// 読むだけの範囲: SEのパンのフィールド`[+0x680, +0x680 + 12 × 0x200)`。進め直しの回が積んだSEのパンをバックアップするため。書かない（idと回数を空にすればパンは消える）。
+/// 読むだけの範囲。SEのパン`[+0x680, +0x680 + 12 × 0x200)`。idと回数を空にすればパンは使われないので書かなくてよい。
 pub const OUTPUT_READ_RANGES: [(u32, u32); 1] = [(
     SOUND_MANAGER + SND_SE_PANS,
     SOUND_MANAGER + SND_SE_PANS + SND_SE_SLOTS * SND_SE_PAN_SLOT_BYTES,
@@ -157,68 +83,15 @@ pub trait OutputMem {
     fn write_u32(&mut self, addr: u32, v: u32) -> bool;
 }
 
-#[derive(Clone, Copy)]
-pub struct SavedOutputs {
-    pub ascii_count: u32,
-    pub bgm: [u32; BGM_WORDS],
-    /// 全部読めてバックアップしたかどうか（読めなかったら戻さない。一部だけ戻すと壊れた状態を作る）。
-    pub valid: bool,
-}
-
-impl SavedOutputs {
-    pub const EMPTY: SavedOutputs = SavedOutputs {
-        ascii_count: 0,
-        bgm: [0; BGM_WORDS],
-        valid: false,
-    };
-}
-
-pub fn capture_outputs(mem: &mut dyn OutputMem, out: &mut SavedOutputs) -> bool {
-    out.valid = false;
-    let Some(count) = mem.read_u32(ASCII_COUNT) else {
-        return false;
-    };
-    for (i, w) in out.bgm.iter_mut().enumerate() {
-        match mem.read_u32(SOUND_MANAGER + SND_BGM_QUEUE + i as u32 * 4) {
-            Some(v) => *w = v,
-            None => return false,
-        }
-    }
-    out.ascii_count = count;
-    out.valid = true;
-    true
-}
-
-/// 最後の回の前に出力を戻す: SEのidを −1・回数を0に、BGMの待ち行列と文字の数をバックアップの値へ。バックアップが無効なら何も書かずfalseを返す。trueを返すのは全部書けたときだけ。
-pub fn apply_outputs(mem: &mut dyn OutputMem, saved: &SavedOutputs) -> bool {
-    if !saved.valid {
-        return false;
-    }
-    let mut ok = true;
-    for i in 0..SND_SE_SLOTS {
-        ok &= mem.write_u32(SOUND_MANAGER + SND_SE_IDS + i * 4, u32::MAX);
-        ok &= mem.write_u32(SOUND_MANAGER + SND_SE_COUNTS + i * 4, 0);
-    }
-    for (i, &w) in saved.bgm.iter().enumerate() {
-        ok &= mem.write_u32(SOUND_MANAGER + SND_BGM_QUEUE + i as u32 * 4, w);
-    }
-    ok &= mem.write_u32(ASCII_COUNT, saved.ascii_count);
-    ok
-}
-
-// ---- 進め直しの全部の回の後に進め直しの前の値へ戻す ----
-//
-// `apply_outputs`は「1回のdo_frameの中で本物の走査の後に鳴らす」形の規則。
-// Presentの後の進め直しは全部が追加の回なので進め直しの回の出力は全部捨てる。
-// そして進め直しの前の値（SEのidと回数も含む）へそのまま戻す。
-// バックアップする所は`OUTPUT_RANGES`の3つだけ。
-/// 進め直しの前にバックアップする物（固定長。約8.4 KB）。
+// ---- 進め直しの前の出力を記録して、後で戻す ----
+/// 進め直しの前の出力（固定長。約8.4 KB）。進め直しの更新は全部が余分な更新なのでその間の出力は全部捨ててこの値へ戻す。
 #[derive(Clone, Copy)]
 pub struct FullOutputs {
     pub se_ids: [u32; SND_SE_SLOTS as usize],
     pub se_counts: [u32; SND_SE_SLOTS as usize],
     pub bgm: [u32; BGM_WORDS],
     pub ascii_count: u32,
+    /// 全部読めたかどうか。falseなら`restore_full`は何も書かない。
     pub valid: bool,
 }
 
@@ -279,32 +152,34 @@ pub fn restore_full(mem: &mut dyn OutputMem, saved: &FullOutputs) -> bool {
 
 // ---- 進め直しで初めて起きたSEを遅れて鳴らす ----
 //
-// `restore_full`は進め直しの回が積んだSEを全部捨てる。
-// 予測が外れると「相手の入力の変わり目で起きるイベント」（カットイン・被弾）は生きたtickでは起きない（予測は相手の直前の確定の入力ワードの繰り返し）。
-// そのイベントは進め直しの確定の回で初めて起きる。そのためSEは一度も鳴らずに消えていた。
-// 直し: フレームごとに「鳴らした（積まれた）SEのidの集合」を覚える。
-// 進め直しのtickごとに積まれたSEを読んで空にし、前後2フレームのどこにも無いidだけを`restore_full`の後に積み直す。
-// 次のdo_frameの`0x43F1F0`が鳴らす。
-/// SEのidを追える上限（ビット集合の大きさ）。
-/// ゲームの表は id < 0x86 のはず（`0x43E2F0`が`+0x408 + id × 4`を書き、`+0x620`の手前の0x218 Bが表の大きさ）。
-/// 越えたidは追わず（積み直さず）数える。
+// 予測は相手の直前の入力の繰り返し。そのため相手の入力が変わって起きること（カットイン・被弾）は生きたtickでは起きず、進め直しの確定の回で初めて起きる。
+// `restore_full`は進め直しの間のSEを全部捨てるのでそのままではこれらの音が一度も鳴らない。
+// そこで鳴らしたSEのidをフレームごとに覚えておき、前後2フレームのどこでも鳴らしていないidだけを`restore_full`の後に追加し直す。
+// 前後のフレームも見るのは予測と確定で起きるフレームが少しずれたときに二重に鳴らさないため。
+/// 追えるSEのidの上限（`SeRing`の1フレーム分のビットの数）。これ以上のidは追加し直さずに数だけ数える。
+/// ゲームのidは0x86未満のはず。`0x43E2F0`が`+0x408 + id × 4`へ書き、`+0x620`の手前まで0x218 Bしかないため。
 pub const SE_ID_LIMIT: u32 = 192;
-/// フレームごとの記録のリングの長さ。巻き戻しの幅（N − F ≤ `MAX_AHEAD` = 16）に前後2フレームを足しても足りる大きさ。
+/// `SeRing`に残すフレームの数。
 pub const SE_RING: usize = 32;
+/// 同じ音とみなすフレームのずれ（前後）。
 pub const SE_NEAR: u32 = 2;
+// 巻き戻しの幅（N − F ≤ `MAX_AHEAD`）に前後`SE_NEAR`フレームを足してもリングの中で枠が重ならない。
+const _: () = assert!(SE_RING > higanr_core::rollback::MAX_AHEAD as usize + 2 * SE_NEAR as usize);
+/// 1回の進め直しで追加し直せるSEの数。
 pub const SE_PENDING_CAP: usize = 32;
 
-/// 被弾音（`SE_ID_HIT`・`SE_ID_LAST_LIFE`。iniの`rollback_hit_se`）とカットインの音（`SE_ID_CUTIN`・`SE_ID_CUTIN_SPELL`。iniの`rollback_cutin_se`）の鳴らし方。
-/// 予測で進めたtickのイベントは確定で起きなかったり位置がずれたりしうる。
-/// 鳴らした音は取り消せないので鳴る前に待つ。
-/// delay方式には予測が無いので効かない。
+/// 被弾音とカットインの音をいつ鳴らすか。
+/// - 被弾音（iniの`rollback_hit_se`）: `SE_ID_HIT`・`SE_ID_LAST_LIFE`
+/// - カットインの音（iniの`rollback_cutin_se`）: `SE_ID_CUTIN`・`SE_ID_CUTIN_SPELL`
+///
+/// 予測で進めたtickで起きたことは確定すると起きなかったり位置がずれたりする。鳴らした音は取り消せないので確定するまで待つことができる。
+/// delay方式には予測がないので効かない。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum SeTiming {
-    /// 確定したtickの音だけを即座に鳴らす。
-    /// 未確定のtickの音は確定の回で初めて出たときに積み直して鳴らす。
+    /// 確定したtickの音だけをすぐ鳴らす。未確定のtickの音は鳴らさず、確定の回で起きたら遅れて鳴らす。
     #[default]
     Confirmed,
-    /// 今までどおり生きたtickの音を即座に鳴らす（予測が外れても取り消せない）。
+    /// 未確定の生きたtickの音もすぐ鳴らす。予測が外れても取り消せない。
     Live,
 }
 
@@ -336,7 +211,7 @@ pub const fn is_cutin_se(id: u32) -> bool {
     id == SE_ID_CUTIN || id == SE_ID_CUTIN_SPELL
 }
 
-/// 被弾音とカットインの音それぞれの鳴らし方。待たせるのは`Confirmed`の側のidだけ。ほかのSEはいつでも今までどおり。
+/// 被弾音とカットインの音それぞれの鳴らし方。ほかのSEは設定によらず`Live`と同じに鳴らす。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct SeHold {
     pub hit: SeTiming,
@@ -344,7 +219,7 @@ pub struct SeHold {
 }
 
 impl SeHold {
-    /// 未確定のtickが積んだ`id`を確定の回まで鳴らさずに待たせるかどうか。
+    /// 未確定のtickで起きた`id`を、鳴らさずに確定の回まで待たせるかどうか。
     pub const fn waits(self, id: u32) -> bool {
         (is_hit_se(id) && matches!(self.hit, SeTiming::Confirmed))
             || (is_cutin_se(id) && matches!(self.cutin, SeTiming::Confirmed))
@@ -361,11 +236,14 @@ pub struct SeEvent {
     pub pan: i32,
 }
 
+/// SEの待ち行列を読んだ結果。`ev`と`count`は先頭の`n`個だけが有効。
 #[derive(Debug, Clone, Copy)]
 pub struct SeQueue {
     pub n: usize,
     pub ev: [SeEvent; SND_SE_SLOTS as usize],
+    /// 同じidが追加された回数。
     pub count: [u32; SND_SE_SLOTS as usize],
+    /// 全部読めたかどうか。falseなら読めた所までが入っている。
     pub ok: bool,
 }
 
@@ -404,7 +282,8 @@ impl SeQueue {
     }
 }
 
-/// SEの待ち行列を読む（書かない）。空き枠（idが負）か12枠で止める（鳴らす`0x43F1F0`も最初の空き枠で止めるので読み落としは無い）。パンは回数個の平均（ゲームが使うのと同じ`sum / count`）。
+/// SEの待ち行列を読む（書かない）。最初の空き枠（idが負）か12枠で止める。鳴らす`0x43F1F0`も最初の空き枠で止まるので読み落とさない。
+/// パンは回数分の平均にする。ゲームも同じ平均（`sum / count`）で鳴らす。
 pub fn read_se_queue(mem: &mut dyn OutputMem) -> SeQueue {
     let mut q = SeQueue::EMPTY;
     for slot in 0..SND_SE_SLOTS {
@@ -451,8 +330,8 @@ pub fn clear_se_queue(mem: &mut dyn OutputMem) -> bool {
     ok
 }
 
-/// フレームごとのSEのidの集合のリング（確保なし）。
-/// フレーム番号をタグにして、タグが違う枠は空とみなす（マッチが変わるとフレーム番号が0に戻るので`clear`で捨てる）。
+/// フレームごとのSEのidの集合。リングバッファでタグのフレーム番号が違う枠は空とみなす。
+/// マッチが変わるとフレーム番号が0に戻るので前のマッチの分は`clear`で捨てる。
 #[derive(Clone, Copy)]
 struct SeRing {
     frame: [Option<u32>; SE_RING],
@@ -506,6 +385,8 @@ impl SeRing {
         (from..=to).any(|f| self.has(f, id))
     }
 
+    /// 前後`near`フレームから`id`を近い順に探し、最初に見つけた1つを消す。
+    /// 戻り値: 見つかったかどうか。
     fn take_near(&mut self, frame: u32, id: u32, near: u32) -> bool {
         for d in 0..=near {
             for f in [frame.saturating_sub(d), frame.saturating_add(d)] {
@@ -526,11 +407,13 @@ impl SeRing {
     }
 }
 
-/// フレームごとの「鳴らした（積まれた）SEのidの集合」と、被弾音を確定まで待たせた（鳴らさずに待ち行列から抜いた）idの集合。確保なし。`clear`で両方を捨てる。
+/// どのフレームでどのSEを鳴らしたかの記録と、確定の回と突き合わせる音の記録。
 #[derive(Clone, Copy)]
 pub struct SePlayed {
+    /// 鳴らした（待ち行列に追加された）SE。
     sounded: SeRing,
-    /// 生きたtickが積んだが確定まで鳴らさずに待たせた被弾音。確定の回が同じイベントを見つけたら消す。消えずに残ったものが「確定では起きなかった被弾音」（幻）。
+    /// 未確定のtickで起きて、確定の回とまだ突き合わせていない音。確定するまで待たせた音と、`SeTiming::Live`で鳴らした被弾音が入る。
+    /// 確定の回で同じ音が起きたら消す。消えずに残ったものが、確定では起きなかった音（幻）。
     held: SeRing,
 }
 
@@ -561,11 +444,12 @@ impl SePlayed {
     }
 }
 
+/// 進め直しの後に追加し直すSEと、それが起きたフレーム。
 #[derive(Clone, Copy)]
 pub struct SePending {
     n: usize,
     ev: [(SeEvent, u32); SE_PENDING_CAP],
-    /// この進め直しで更新した一番新しいフレーム（遅れ = `top + 1 − frame` を測るのに使う）。
+    /// この進め直しで更新した一番新しいフレーム。遅れ（`top + 1 − frame`）を測るのに使う。
     top: u32,
 }
 
@@ -593,50 +477,60 @@ impl SePending {
     }
 }
 
+/// 本ログに出すSEの数。1つのtickの1つのidを1と数える（同じtickに何回追加されても1）。
+/// `cutin`はカットイン（0xE）、`spell`はスペルカードのカットイン（0x35）だけの数。
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct SeStats {
+    /// 生きたtickで鳴らした数。確定まで待たせた音は含めない。
     pub live_ids: u32,
     pub live_cutin: u32,
     pub live_spell: u32,
-    /// 進め直しのtickで積まれたSEの数（id × tick）。下の4つの和 ＋ 追えなかったid。確定まで待たせる音（被弾音・カットインの音）の予測の回の分は数えない（確定の回で数える）。
+    /// 進め直しのtickで起きた数。確定まで待たせる音は予測の回では数えずに確定の回で数える。
     pub resim_ids: u32,
-    /// 進め直しで初めて出た（前後2フレームのどこにも無かった）SEの数と、うちカットイン（0xE）・スペルカードのカットイン（0x35）。
+    /// 進め直しで初めて起きた（前後2フレームのどこでも鳴らしていなかった）数。
     pub new_ids: u32,
     pub new_cutin: u32,
     pub new_spell: u32,
+    /// 前後2フレームで鳴らしてあったので追加し直さなかった数。
     pub suppressed: u32,
+    /// 進め直しの後に追加し直した数。
     pub replayed: u32,
     pub replayed_cutin: u32,
     pub replayed_spell: u32,
+    /// 追加し直したSEの遅れ（フレーム）の合計と最大。
     pub late_sum: u64,
     pub late_max: u32,
+    /// ゲームの関数の先頭のバイト列が合わず、追加できなかった数。
     pub refused: u32,
+    /// `SePending`に入りきらなかったか、出力を元へ戻せなかったので捨てた数。
     pub dropped: u32,
+    /// 待ち行列を読めなかったか、空にできなかった回数。
     pub unreadable: u32,
+    /// idが`SE_ID_LIMIT`以上で覚えられなかった数。
     pub untracked: u32,
     pub hit_mode: SeTiming,
     pub cutin_mode: SeTiming,
-    /// カットインの音（0xE・0x35）で確定まで待たせた数と、確定の回で対応が付いた数。どちらも1つの枠（id × tick）を1と数える（回数個の積みも1）。
-    /// 遅れて積み直した数は `replayed_cutin` + `replayed_spell`。
+    /// カットインの音（0xE・0x35）のうち確定まで待たせた数と、確定の回で同じ音が見つかった数。
     pub cutin_waited: u32,
     pub cutin_matched: u32,
-    /// 遅れて積み直したカットインの音だけの遅れ（`late_sum` / `late_max`と同じ定義）。
+    /// カットインの音だけの遅れ（`late_sum` / `late_max`と同じ数え方）。
     pub cutin_late_sum: u64,
     pub cutin_late_max: u32,
-    /// 被弾音: 未確定の生きたtickが積んだので確定まで鳴らさずに待たせた数（`SeTiming::Confirmed`のときだけ増える。`live_ids`にはこの分を数えない）。
+    /// 被弾音のうち未確定の生きたtickで起きて確定まで待たせた数。`SeTiming::Confirmed`のときだけ増える。
     pub hit_waited: u32,
-    /// 確定の回が同じイベント（前後2フレーム）を出して、待たせたものと対応が付いた数。待たせた数との差が確定では起きなかった被弾音（幻）。
+    /// そのうち確定の回の前後2フレームで同じ音が見つかった数。待たせた数との差が、確定では起きなかった被弾音（幻）。
     pub hit_matched: u32,
-    /// 遅れて積み直した被弾音の数（`replayed`のうち`is_hit_se`）。待たせたものに対応が付かなかった分は予測では起きず確定で初めて起きた被弾。
+    /// 追加し直した被弾音の数（`replayed`の内訳）。待たせた音に対応しない分は予測では起きず確定の回で初めて起きた被弾。
     pub replayed_hit: u32,
-    /// `SeTiming::Live`のときだけ増える。予測のうちに鳴らした被弾音の数: 未確定の生きたtickが積んだ分と、進め直しの予測の回で初めて出て記録に積めた分。
-    /// 記録が溢れて積めなかった分は鳴らないので数えない。確定の回の突き合わせ（`hit_live_matched`）が枠ごとなので、1つの枠（id × tick）を1と数える。
+    /// 予測のうちに鳴らした被弾音の数。`SeTiming::Live`のときだけ増える。
+    /// 未確定の生きたtickで起きた分と、進め直しの予測の回で初めて起きた分を数える。`SePending`に入りきらなかった分は鳴らないので数えない。
     pub hit_live_sounded: u32,
-    /// 上のうち、確定の回が同じイベント（前後2フレーム）を出して対応が付いた数。鳴らした数との差が、鳴ったのに確定では起きなかった被弾音（幻）。
+    /// そのうち確定の回の前後2フレームで同じ音が見つかった数。鳴らした数との差が、鳴ったのに確定では起きなかった被弾音（幻）。
     pub hit_live_matched: u32,
 }
 
-/// 生きたtick（`pre` = 走査の前、`post` = 走査の後の待ち行列）で積まれたSEを`frame`の記録に足す。走査の前に積まれていた分（直前の進め直しが遅れて積み直したもの）は含めない。
+/// 生きたtick`frame`で追加されたSEを、鳴らしたものとして覚える。`pre`は走査の前、`post`は走査の後の待ち行列。
+/// 走査の前からあった分（直前の進め直しが追加し直したSE）は含めない。
 pub fn note_live_se(
     played: &mut SePlayed,
     stats: &mut SeStats,
@@ -647,7 +541,7 @@ pub fn note_live_se(
     if !post.ok {
         stats.unreadable = stats.unreadable.saturating_add(1);
     }
-    // 走査の前が読めなかったときは後の分を全部このtickのものとみなす。
+    // 走査の前を読めなかったら後の分を全部このtickのものとみなす。
     let before = if pre.ok { *pre } else { SeQueue::EMPTY };
     for (e, c) in post.events() {
         if c > before.count_of(e.id) {
@@ -664,10 +558,9 @@ pub fn note_live_se(
     }
 }
 
-/// 未確定の生きたtick（`frame`）が積んだ音のうち`hold.waits`のidを、確定まで鳴らさずに待たせる。
-/// 走査で増えた分を引いた残りの待ち行列を返す（呼び手がゲームの待ち行列をこの残りへ書き直す）。
-/// 待たせた音は`played`の待ちの記録に足し、鳴った記録（`add`）には足さない。
-/// 走査の前に積まれていた分は引かない。引くものが無い・読めなかったらNone。
+/// 未確定の生きたtick`frame`で追加されたSEのうち`hold.waits`のidを鳴らさずに確定の回まで待たせる。
+/// 待たせた音は`played`の`held`に覚える。鳴らした記録（`sounded`）には入れない。走査の前からあった分は待たせない。
+/// 戻り値: 待たせる音を除いた待ち行列。呼び手はゲームの待ち行列をこの内容に書き直す。待たせる音がないときと読めなかったときは`None`。
 pub fn hold_se(
     played: &mut SePlayed,
     stats: &mut SeStats,
@@ -684,14 +577,16 @@ pub fn hold_se(
     for (e, c) in post.events() {
         let before = pre.count_of(e.id);
         let (keep, pan) = if hold.waits(e.id) && c > before {
+            // 確定の回との突き合わせはidごとなので何回追加されても1と数える。
             if is_hit_se(e.id) {
-                held_hit = held_hit.saturating_add(c - before);
+                held_hit = held_hit.saturating_add(1);
             } else {
                 held_cutin = held_cutin.saturating_add(1);
             }
             if !played.hold(frame, e.id) {
                 stats.untracked = stats.untracked.saturating_add(1);
             }
+            // 残すのは走査の前からあった分だけなのでパンも走査の前の値にする。
             let pan = pre
                 .events()
                 .find(|(p, _)| p.id == e.id)
@@ -712,10 +607,8 @@ pub fn hold_se(
     Some(rest)
 }
 
-/// `SeTiming::Live`で未確定の生きたtickが積んだ被弾音を、待たせずに鳴らす。
-/// 確定の回と突き合わせる記録にだけ覚える。
-/// 確定の回が同じイベントを出せば`sort_resim_se`が消して`hit_live_matched`に数える。
-/// 残ったものが鳴ったのに確定では起きなかった被弾音。固定長の加算だけで確保しない。
+/// `SeTiming::Live`のとき未確定の生きたtickで鳴らした被弾音を`played`の`held`に覚える。待ち行列は変えない。
+/// 後で`sort_resim_se`が確定の回と突き合わせ、鳴ったのに確定では起きなかった被弾音を数えられるようにする。
 pub fn note_live_hit(
     played: &mut SePlayed,
     stats: &mut SeStats,
@@ -737,14 +630,11 @@ pub fn note_live_hit(
     }
 }
 
-/// 進め直しのtick（`frame`）が積んだSE（`q`。空にする前に読んだもの）を仕分ける。
-/// 前後2フレームのどこにも無いidは新しいので記録に足し、積み直しの列に載せる。あるidは抑える。
-///
-/// `hold.waits`のid（被弾音・カットインの音。`Confirmed`の側）は予測の回（`confirmed`が偽）では鳴らさず記録にも足さない。
-/// 確定の回で出たものは未確定の生きたtickが待たせたものの前後2フレームにあれば対応を付ける。
-/// ずれて対応が付かなくても鳴るのは確定の回の1回だけ。
-/// `hold.hit`が`Live`で予測の回に初めて出た被弾音は、記録に積めたときだけ`hit_live_sounded`に数える。
-/// そのとき確定の回と突き合わせる記録にも覚える。
+/// 進め直しのtick`frame`で追加されたSEを、追加し直すものと捨てるものに分ける。`q`は待ち行列を空にする前に読んだもの。`confirmed`は確定の回かどうか。
+/// - 前後2フレームのどこかで鳴らしたidは捨てる。鳴らしていないidは`pending`に入れ、鳴らしたものとして覚える
+/// - `hold.waits`のidは予測の回では鳴らさず覚えもしない。確定の回で分ける
+/// - 確定の回の被弾音とカットインの音は前後2フレームで待たせた（または鳴らした）音があれば突き合わせ済みにする。待たせた音はずれて見つからなくても確定の回の1回だけ鳴る
+/// - `hold.hit`が`Live`なら予測の回で初めて起きて`pending`に入った被弾音を`held`にも覚える
 pub fn sort_resim_se(
     played: &mut SePlayed,
     pending: &mut SePending,
@@ -759,7 +649,7 @@ pub fn sort_resim_se(
     }
     pending.top = pending.top.max(frame);
     for (e, _) in q.events() {
-        // 予測の回の待たせる音は新しい／抑えたのどちらにも数えない（確定の回で数える）ので`resim_ids`にも足さない。
+        // 確定の回で数えるので予測の回では`resim_ids`にも足さない。
         if hold.waits(e.id) && !confirmed {
             continue;
         }
@@ -791,8 +681,7 @@ pub fn sort_resim_se(
             SE_ID_CUTIN_SPELL => stats.new_spell = stats.new_spell.saturating_add(1),
             _ => {}
         }
-        // `Live`の予測の回で初めて出た被弾音は、積めたのでこのあと積み直されて実際に鳴る。
-        // 積めなかった分は鳴らないので数えず、確定の回と突き合わせる記録にも覚えない。
+        // `pending`に入った音は後で追加し直して鳴らすので数える。入らなかった音は鳴らないので確定の回と突き合わせる記録にも入れない。
         if !pending.push(e, frame) {
             stats.dropped = stats.dropped.saturating_add(1);
         } else if hold.hit == SeTiming::Live && !confirmed && is_hit_se(e.id) {
@@ -805,6 +694,8 @@ pub fn sort_resim_se(
     }
 }
 
+/// 進め直しの後に`pending`のSEを起きた順に追加し直す。`restore_full`で出力を戻した後に呼ぶ。
+/// `push`はSEを1つ追加する関数。戻り値は追加できたかどうか。
 pub fn flush_se(
     pending: &mut SePending,
     stats: &mut SeStats,
@@ -835,6 +726,7 @@ pub fn flush_se(
     pending.clear();
 }
 
+/// `pending`のSEを鳴らさずに捨てる。出力を元へ戻せず、待ち行列の中身が分からないときに使う。
 pub fn drop_pending_se(pending: &mut SePending, stats: &mut SeStats) {
     stats.dropped = stats
         .dropped
@@ -842,6 +734,7 @@ pub fn drop_pending_se(pending: &mut SePending, stats: &mut SeStats) {
     pending.clear();
 }
 
+/// アドレス`base`からのバイト列が`head`と同じかどうか。
 pub fn code_head_matches(base: u32, head: &[u8], read: &mut dyn FnMut(u32) -> Option<u32>) -> bool {
     head.chunks(4).enumerate().all(|(i, want)| {
         let at = base.wrapping_add(i as u32 * 4);
@@ -910,15 +803,15 @@ pub fn se_summary_line(s: &SeStats) -> String {
     )
 }
 
-/// 走査の戻り値の分け方。
+/// rollbackが見る走査の戻り値の分け方。早送り用の`abort_of`と違い、1は普通の更新として扱う。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ScanRet {
     Normal,
-    /// 1（ノードが3を返して抜けた）。
+    /// 1（3を返したノードで走査が止まった）。
     /// 一時停止の間はGameManager（優先度2）が3を返すので止まっているtickもここに入る。
-    /// 入力の地点（優先度0）は走っているので普通のtickとして進め直せる。
+    /// 入力の地点（優先度0）はその前に走っているので普通のtickとして進め直せる。
     Stopped,
-    /// 0か負の値（ノードの4 / 5。do_frameは`0x430230`を呼んで描画へ進まずに抜ける）。異常として扱う。そのtickは予測に使わない。
+    /// 0か負の値（4か5を返したノードで走査が止まった）。do_frameは`0x430230`を呼び、描画へ進まない。異常として扱い、そのtickは予測に使わない。
     Abnormal,
 }
 
@@ -930,270 +823,9 @@ pub fn scan_ret_class(ret: i32) -> ScanRet {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub struct ResimRec {
-    pub frame: bool,
-    pub calls: u32,
-    pub total_us: u32,
-    pub max_us: u32,
-    pub first_us: u32,
-    pub abort: Option<ScanAbort>,
-    pub scene_req: u32,
-    pub outputs_restored: Option<bool>,
-}
-
-pub const MAX_SAMPLES: usize = 4096;
-
-/// サンプルの分位（小さい方から数えて`p`分の1の位置。サンプルが0個なら`None`）。`p`は0〜100。順位は`ceil(p / 100 × n)`番目（p50の偶数個は下側の中央）。
-pub fn percentile(sorted: &[u32], p: u32) -> Option<u32> {
-    if sorted.is_empty() {
-        return None;
-    }
-    let n = sorted.len();
-    let rank = (n * p as usize).div_ceil(100).clamp(1, n);
-    sorted.get(rank - 1).copied()
-}
-
-fn us_ms(us: u32) -> String {
-    format!("{:.2}", f64::from(us) / 1000.0)
-}
-
-pub fn trial_line(r: &ResimRec) -> Option<String> {
-    if !r.frame {
-        return None;
-    }
-    let abort = match r.abort {
-        None => "打ち切りなし".to_string(),
-        Some(a) => format!("打ち切り（{}）", abort_text(a)),
-    };
-    let out = match r.outputs_restored {
-        None => "出力は戻していない",
-        Some(true) => "SE・BGM・文字の数を最後の回の前に戻した",
-        Some(false) => "出力を戻せなかった",
-    };
-    Some(format!(
-        "巻き戻し:   フレームの中の進め直し: 追加の走査 {} 回（計 {} ms・最大 {} ms）、最初の回 {} ms（書き戻しを含む）。{abort}。{out}。進め直しの後で場面の要求が立っていた回 {}",
-        r.calls,
-        us_ms(r.total_us),
-        us_ms(r.max_us),
-        us_ms(r.first_us),
-        r.scene_req
-    ))
-}
-
-fn abort_text(a: ScanAbort) -> &'static str {
-    match a {
-        ScanAbort::One => "走査が 1 を返した = ノードが 3 を返した",
-        ScanAbort::Zero => "走査が 0 を返した",
-        ScanAbort::Negative => "走査が負の値を返した",
-    }
-}
-
-/// 終わりの集計（本ログ）。`samples`は追加の回1回ずつの時間（マイクロ秒）。`dropped`は領域が足りずに落とした数。フレームの形の回が1つも無ければ空。
-pub fn summary_lines(rs: &[TrialRecord], samples: &[u32], dropped: u32) -> Vec<String> {
-    let mut v = Vec::new();
-    let frames: Vec<&TrialRecord> = rs.iter().filter(|r| r.resim.frame).collect();
-    if frames.is_empty() {
-        return v;
-    }
-    let count = |f: &dyn Fn(&TrialRecord) -> bool| frames.iter().filter(|r| f(r)).count();
-    let done = count(&|r| r.n > 0);
-    v.push(format!(
-        "巻き戻し（フレームの形）: 記録 {} 件のうち、書き戻しまで進んだ回 {}（一致 {} / 違い {}）。追加の走査を呼んだ回 {}（k = 1 は追加が 0 回）",
-        frames.len(),
-        done,
-        count(&|r| r.outcome == Outcome::Match),
-        count(&|r| r.outcome == Outcome::Mismatch),
-        count(&|r| r.resim.calls > 0)
-    ));
-    let aborted = |a: ScanAbort| count(&|r| r.resim.abort == Some(a));
-    v.push(format!(
-        "巻き戻し（フレームの形）: 打ち切り {} 回（走査が 1 を返した {} / 0 を返した {} / 負の値 {}）、最後の回の前に出力を戻せた回 {} / 戻せなかった回 {}、進め直しの後で場面の要求が立っていた回 {}（延べ {}）",
-        count(&|r| r.resim.abort.is_some()),
-        aborted(ScanAbort::One),
-        aborted(ScanAbort::Zero),
-        aborted(ScanAbort::Negative),
-        count(&|r| r.resim.outputs_restored == Some(true)),
-        count(&|r| r.resim.outputs_restored == Some(false)),
-        count(&|r| r.resim.scene_req > 0),
-        frames.iter().map(|r| u64::from(r.resim.scene_req)).sum::<u64>()
-    ));
-    let mut s = samples.to_vec();
-    s.sort_unstable();
-    match (percentile(&s, 50), percentile(&s, 99), s.last()) {
-        (Some(p50), Some(p99), Some(&max)) => v.push(format!(
-            "巻き戻し（フレームの形）: 追加の走査 1 回ごとの時間（n = {}、落とした標本 {dropped}）: p50 {} ms / p99 {} ms / 最大 {} ms（QPC）",
-            s.len(),
-            us_ms(p50),
-            us_ms(p99),
-            us_ms(max)
-        )),
-        _ => v.push(format!(
-            "巻き戻し（フレームの形）: 追加の走査の時間の標本が 0 個（n = 0。k = 1 だけか、書き戻しまで進めなかった。落とした標本 {dropped}）"
-        )),
-    }
-    let firsts: Vec<u32> = frames
-        .iter()
-        .filter(|r| r.n > 0)
-        .map(|r| r.resim.first_us)
-        .collect();
-    if let Some(max) = firsts.iter().max() {
-        v.push(format!(
-            "巻き戻し（フレームの形）: 最初の回（書き戻しと 1 個目の入力ワードを含む）の時間（n = {}）: 平均 {} ms / 最大 {} ms",
-            firsts.len(),
-            us_ms((firsts.iter().map(|&x| u64::from(x)).sum::<u64>() / firsts.len() as u64) as u32),
-            us_ms(*max)
-        ));
-    }
-    v
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    struct FakeScan {
-        rets: Vec<i32>,
-        owed: Option<u32>,
-        ev: Vec<Ev>,
-        calls: u32,
-        taken: u32,
-    }
-
-    #[derive(Debug, Clone, PartialEq, Eq)]
-    enum Ev {
-        Call(u32),
-        Owed,
-        BeforeLast,
-        After(u32, i32),
-        Aborted(u32, ScanAbort),
-    }
-
-    impl FakeScan {
-        fn new(owed: Option<u32>, rets: &[i32]) -> Self {
-            FakeScan {
-                rets: rets.to_vec(),
-                owed,
-                ev: Vec::new(),
-                calls: 0,
-                taken: 0,
-            }
-        }
-    }
-
-    impl ScanIo for FakeScan {
-        fn call_scan(&mut self) -> i32 {
-            let i = self.calls;
-            self.calls += 1;
-            self.ev.push(Ev::Call(i));
-            *self.rets.get(i as usize).or(self.rets.last()).unwrap_or(&7)
-        }
-        fn take_owed(&mut self) -> Option<u32> {
-            self.ev.push(Ev::Owed);
-            self.taken += 1;
-            self.owed
-        }
-        fn before_last_call(&mut self) {
-            self.ev.push(Ev::BeforeLast);
-        }
-        fn after_call(&mut self, index: u32, ret: i32) {
-            self.ev.push(Ev::After(index, ret));
-        }
-        fn aborted(&mut self, index: u32, why: ScanAbort) {
-            self.ev.push(Ev::Aborted(index, why));
-        }
-    }
-
-    #[test]
-    fn a_normal_frame_calls_the_scan_once_and_returns_its_value() {
-        for r in [0, 1, -1, 2, 40, i32::MAX] {
-            let mut io = FakeScan::new(None, &[r]);
-            assert_eq!(run_scan(&mut io), r);
-            assert_eq!(io.calls, 1, "ret {r}");
-            assert_eq!(io.ev, vec![Ev::Call(0), Ev::Owed], "ret {r}");
-        }
-    }
-
-    #[test]
-    fn a_resim_frame_without_extra_calls_only_records_the_first() {
-        let mut io = FakeScan::new(Some(0), &[9, 9]);
-        assert_eq!(run_scan(&mut io), 9);
-        assert_eq!(io.ev, vec![Ev::Call(0), Ev::Owed, Ev::After(0, 9)]);
-        let mut io = FakeScan::new(Some(0), &[1, 9]);
-        assert_eq!(run_scan(&mut io), 1);
-        assert_eq!(
-            io.ev,
-            vec![
-                Ev::Call(0),
-                Ev::Owed,
-                Ev::After(0, 1),
-                Ev::Aborted(0, ScanAbort::One)
-            ]
-        );
-    }
-
-    #[test]
-    fn a_resim_frame_calls_n_plus_one_times_and_restores_before_the_last() {
-        for owed in [1u32, 2, 7, 59] {
-            let rets: Vec<i32> = (0..=owed as i32).map(|i| 10 + i).collect();
-            let mut io = FakeScan::new(Some(owed), &rets);
-            let got = run_scan(&mut io);
-            assert_eq!(got, 10 + owed as i32, "最後の回の戻り値");
-            assert_eq!(io.calls, owed + 1, "owed {owed}");
-            let mut want = vec![Ev::Call(0), Ev::Owed, Ev::After(0, 10)];
-            for i in 1..=owed {
-                if i == owed {
-                    want.push(Ev::BeforeLast);
-                }
-                want.push(Ev::Call(i));
-                want.push(Ev::After(i, 10 + i as i32));
-            }
-            assert_eq!(io.ev, want, "owed {owed}");
-            assert_eq!(
-                io.ev.iter().filter(|e| **e == Ev::BeforeLast).count(),
-                1,
-                "戻すのは 1 回だけ"
-            );
-        }
-    }
-
-    #[test]
-    fn an_abort_value_stops_the_loop_and_is_returned_as_it_is() {
-        for (bad, why) in [
-            (1, ScanAbort::One),
-            (0, ScanAbort::Zero),
-            (-1, ScanAbort::Negative),
-        ] {
-            let mut io = FakeScan::new(Some(5), &[9, bad, 9, 9, 9, 9]);
-            assert_eq!(run_scan(&mut io), bad);
-            assert_eq!(io.calls, 2, "{bad}: 打ち切った後も呼んだ");
-            assert_eq!(
-                io.ev,
-                vec![
-                    Ev::Call(0),
-                    Ev::Owed,
-                    Ev::After(0, 9),
-                    Ev::Call(1),
-                    Ev::After(1, bad),
-                    Ev::Aborted(1, why)
-                ],
-                "{bad}"
-            );
-            let mut io = FakeScan::new(Some(3), &[bad, 9]);
-            assert_eq!(run_scan(&mut io), bad);
-            assert_eq!(io.calls, 1);
-            assert_eq!(io.ev.last(), Some(&Ev::Aborted(0, why)));
-            let mut io = FakeScan::new(Some(2), &[9, 9, bad]);
-            assert_eq!(run_scan(&mut io), bad);
-            assert_eq!(io.calls, 3);
-            assert!(io.ev.contains(&Ev::BeforeLast));
-            assert_eq!(io.ev.last(), Some(&Ev::Aborted(2, why)));
-        }
-        let mut io = FakeScan::new(Some(2), &[2, 2, 2]);
-        assert_eq!(run_scan(&mut io), 2);
-        assert_eq!(io.calls, 3);
-        assert!(!io.ev.iter().any(|e| matches!(e, Ev::Aborted(..))));
-    }
 
     #[test]
     fn abort_values_are_classified() {
@@ -1270,39 +902,6 @@ mod tests {
     }
 
     #[test]
-    fn outputs_are_restored_from_the_copy_and_se_is_cleared() {
-        let mut m = before();
-        let mut saved = SavedOutputs::EMPTY;
-        assert!(capture_outputs(&mut m, &mut saved));
-        assert!(saved.valid);
-        assert_eq!(saved.ascii_count, 3);
-        dirty(&mut m);
-        let pan = SOUND_MANAGER + 0x680;
-        m.w.insert(pan, 0x77);
-        m.w.insert(SOUND_MANAGER + 0x408, 0x66);
-        m.writes = 0;
-        assert!(apply_outputs(&mut m, &saved));
-        for i in 0..SND_SE_SLOTS {
-            assert_eq!(
-                m.get(SOUND_MANAGER + SND_SE_IDS + i * 4),
-                u32::MAX,
-                "id {i}"
-            );
-            assert_eq!(m.get(SOUND_MANAGER + SND_SE_COUNTS + i * 4), 0, "回数 {i}");
-        }
-        let bgm = SOUND_MANAGER + SND_BGM_QUEUE;
-        assert_eq!(m.get(bgm), 0x11);
-        assert_eq!(m.get(bgm + 8), 0x22);
-        assert_eq!(m.get(bgm + SND_BGM_SLOT_BYTES), 0x33);
-        assert_eq!(m.get(bgm + SND_BGM_SLOT_BYTES * SND_BGM_SLOTS - 4), 0x44);
-        assert_eq!(m.get(ASCII_COUNT), 3);
-        assert_eq!(m.get(pan), 0x77, "パンの欄は触らない");
-        assert_eq!(m.get(SOUND_MANAGER + 0x408), 0x66, "+0x408 は触らない");
-        assert_eq!(m.writes, SND_SE_SLOTS * 2 + BGM_WORDS as u32 + 1);
-        assert_eq!(BGM_WORDS, 2077);
-    }
-
-    #[test]
     fn full_outputs_return_every_field_to_the_value_before() {
         let mut m = before();
         let mut saved = FullOutputs::EMPTY;
@@ -1338,16 +937,43 @@ mod tests {
         let bgm = SOUND_MANAGER + SND_BGM_QUEUE;
         assert_eq!(m.get(bgm), 0x11);
         assert_eq!(m.get(bgm + 8), 0x22);
+        assert_eq!(m.get(bgm + SND_BGM_SLOT_BYTES), 0x33);
         assert_eq!(m.get(bgm + SND_BGM_SLOT_BYTES * SND_BGM_SLOTS - 4), 0x44);
         assert_eq!(m.get(ASCII_COUNT), 3);
         assert_eq!((m.get(pan), m.get(SOUND_MANAGER + 0x408)), (0x77, 0x66));
         assert_eq!(m.writes, SND_SE_SLOTS * 2 + BGM_WORDS as u32 + 1);
-        let mut m = before();
-        m.deny_read = Some(SOUND_MANAGER + SND_SE_COUNTS + 11 * 4);
-        let mut s = FullOutputs::EMPTY;
-        assert!(!capture_full(&mut m, &mut s));
-        assert!(!restore_full(&mut m, &s));
-        assert_eq!(m.writes, 0);
+    }
+
+    #[test]
+    fn full_outputs_that_were_not_all_read_are_not_put_back_and_a_failed_write_is_reported() {
+        let bgm = SOUND_MANAGER + SND_BGM_QUEUE;
+        for bad in [
+            SOUND_MANAGER + SND_SE_IDS,
+            SOUND_MANAGER + SND_SE_COUNTS + 11 * 4,
+            bgm,
+            bgm + 4 * 2076,
+            ASCII_COUNT,
+        ] {
+            let mut m = before();
+            m.deny_read = Some(bad);
+            let mut s = FullOutputs::EMPTY;
+            s.valid = true;
+            assert!(!capture_full(&mut m, &mut s), "{bad:08X}");
+            assert!(!restore_full(&mut m, &s), "{bad:08X}");
+            assert_eq!(m.writes, 0, "{bad:08X}");
+        }
+        let mut saved = FullOutputs::EMPTY;
+        assert!(capture_full(&mut before(), &mut saved));
+        for bad in [
+            SOUND_MANAGER + SND_SE_IDS + 4,
+            SOUND_MANAGER + SND_SE_COUNTS,
+            bgm + 4 * 2000,
+            ASCII_COUNT,
+        ] {
+            let mut m = before();
+            m.deny_write = Some(bad);
+            assert!(!restore_full(&mut m, &saved), "{bad:08X}");
+        }
     }
 
     #[test]
@@ -1359,38 +985,6 @@ mod tests {
         assert_eq!(scan_ret_class(0), ScanRet::Abnormal);
         assert_eq!(scan_ret_class(-1), ScanRet::Abnormal);
         assert_eq!(scan_ret_class(i32::MIN), ScanRet::Abnormal);
-    }
-
-    #[test]
-    fn a_failed_capture_writes_nothing_and_a_failed_write_is_reported() {
-        let mut m = before();
-        let mut saved = SavedOutputs::EMPTY;
-        assert!(!apply_outputs(&mut m, &saved));
-        assert_eq!(m.writes, 0);
-        for bad in [
-            SOUND_MANAGER + SND_BGM_QUEUE + 100 * 4,
-            SOUND_MANAGER + SND_BGM_QUEUE,
-            ASCII_COUNT,
-        ] {
-            let mut m = before();
-            m.deny_read = Some(bad);
-            let mut s = SavedOutputs::EMPTY;
-            s.valid = true;
-            assert!(!capture_outputs(&mut m, &mut s), "{bad:08X}");
-            assert!(!s.valid, "読めなかったのに有効: {bad:08X}");
-            assert!(!apply_outputs(&mut m, &s));
-            assert_eq!(m.writes, 0);
-        }
-        assert!(capture_outputs(&mut m, &mut saved));
-        for bad in [
-            SOUND_MANAGER + SND_SE_IDS + 4,
-            SOUND_MANAGER + SND_BGM_QUEUE + 4 * 2000,
-            ASCII_COUNT,
-        ] {
-            let mut m2 = before();
-            m2.deny_write = Some(bad);
-            assert!(!apply_outputs(&mut m2, &saved), "{bad:08X}");
-        }
     }
 
     #[test]
@@ -1407,177 +1001,6 @@ mod tests {
         assert!(!output_addr_allowed(u32::MAX - 3), "32 ビットの端");
         let words: Vec<u32> = OUTPUT_RANGES.iter().map(|&(s, e)| (e - s) / 4).collect();
         assert_eq!(words, [24, 2077, 1]);
-    }
-
-    /// 「最後の回の前に戻す」が最後の回の積んだ物を消さず、途中の回の積んだ物だけを消すことを検証する。
-    struct MemScan<'a> {
-        mem: &'a mut FakeMem,
-        saved: SavedOutputs,
-        owed: u32,
-        calls: u32,
-    }
-
-    impl ScanIo for MemScan<'_> {
-        fn call_scan(&mut self) -> i32 {
-            let i = self.calls;
-            self.calls += 1;
-            self.mem
-                .w
-                .insert(SOUND_MANAGER + SND_SE_IDS + i * 4, 100 + i);
-            self.mem.w.insert(SOUND_MANAGER + SND_SE_COUNTS + i * 4, 1);
-            let n = self.mem.get(ASCII_COUNT);
-            self.mem.w.insert(ASCII_COUNT, n + 5);
-            9
-        }
-        fn take_owed(&mut self) -> Option<u32> {
-            Some(self.owed)
-        }
-        fn before_last_call(&mut self) {
-            assert!(apply_outputs(self.mem, &self.saved));
-        }
-        fn after_call(&mut self, _: u32, _: i32) {}
-        fn aborted(&mut self, _: u32, _: ScanAbort) {}
-    }
-
-    #[test]
-    fn only_the_last_call_keeps_its_se_and_text() {
-        for owed in [1u32, 2, 4] {
-            let mut m = before();
-            let mut saved = SavedOutputs::EMPTY;
-            assert!(capture_outputs(&mut m, &mut saved));
-            let mut io = MemScan {
-                mem: &mut m,
-                saved,
-                owed,
-                calls: 0,
-            };
-            assert_eq!(run_scan(&mut io), 9);
-            let last = owed; // 最後の回の番号（0始まり）
-            for i in 0..SND_SE_SLOTS.min(owed + 1) {
-                let id = m.get(SOUND_MANAGER + SND_SE_IDS + i * 4);
-                let cnt = m.get(SOUND_MANAGER + SND_SE_COUNTS + i * 4);
-                if i == last {
-                    assert_eq!(
-                        (id, cnt),
-                        (100 + i, 1),
-                        "最後の回の SE が消えた（owed {owed}）"
-                    );
-                } else {
-                    assert_eq!(
-                        (id, cnt),
-                        (u32::MAX, 0),
-                        "枠 {i} に途中の回の SE が残る（owed {owed}）"
-                    );
-                }
-            }
-            assert_eq!(m.get(ASCII_COUNT), 3 + 5, "owed {owed}");
-            assert_eq!(m.get(SOUND_MANAGER + SND_BGM_QUEUE), 0x11);
-        }
-    }
-
-    #[test]
-    fn percentile_uses_the_nearest_rank() {
-        assert_eq!(percentile(&[], 50), None);
-        assert_eq!(percentile(&[7], 50), Some(7));
-        assert_eq!(percentile(&[7], 99), Some(7));
-        let v: Vec<u32> = (1..=100).collect();
-        assert_eq!(percentile(&v, 50), Some(50));
-        assert_eq!(percentile(&v, 99), Some(99));
-        assert_eq!(percentile(&v, 100), Some(100));
-        assert_eq!(percentile(&v, 0), Some(1));
-        let w = [10, 20, 30, 40];
-        assert_eq!(percentile(&w, 50), Some(20));
-        assert_eq!(percentile(&w, 75), Some(30));
-        assert_eq!(percentile(&w, 99), Some(40));
-    }
-
-    #[test]
-    fn summary_reports_counts_with_n_and_stays_silent_for_realtime() {
-        let mut a = TrialRecord::EMPTY;
-        a.n = 32;
-        a.outcome = Outcome::Match;
-        a.resim = ResimRec {
-            frame: true,
-            calls: 7,
-            total_us: 2100,
-            max_us: 400,
-            first_us: 1800,
-            abort: None,
-            scene_req: 0,
-            outputs_restored: Some(true),
-        };
-        let mut b = a;
-        b.outcome = Outcome::Mismatch;
-        b.resim.abort = Some(ScanAbort::One);
-        b.resim.scene_req = 2;
-        b.resim.outputs_restored = None;
-        let mut c = TrialRecord::EMPTY;
-        c.resim.frame = true; // 捨てた回（書き戻していない）
-        let realtime = TrialRecord::EMPTY;
-        assert!(summary_lines(&[realtime, realtime], &[1, 2], 0).is_empty());
-        let v = summary_lines(&[a, b, c, realtime], &[100, 200, 300, 400, 5000], 3);
-        let text = v.join("\n");
-        assert!(
-            text.contains("記録 3 件のうち、書き戻しまで進んだ回 2（一致 1 / 違い 1）"),
-            "{text}"
-        );
-        assert!(
-            text.contains("打ち切り 1 回（走査が 1 を返した 1 / 0 を返した 0 / 負の値 0）"),
-            "{text}"
-        );
-        assert!(text.contains("戻せた回 1 / 戻せなかった回 0"), "{text}");
-        assert!(
-            text.contains("場面の要求が立っていた回 1（延べ 2）"),
-            "{text}"
-        );
-        assert!(
-            text.contains("n = 5、落とした標本 3）: p50 0.30 ms / p99 5.00 ms / 最大 5.00 ms"),
-            "{text}"
-        );
-        let none = summary_lines(&[a], &[], 0).join("\n");
-        assert!(none.contains("標本が 0 個（n = 0"), "{none}");
-    }
-
-    #[test]
-    fn a_trial_line_only_for_the_frame_form() {
-        assert_eq!(trial_line(&ResimRec::default()), None);
-        let mut r = ResimRec {
-            frame: true,
-            calls: 59,
-            total_us: 30_000,
-            max_us: 900,
-            first_us: 2500,
-            abort: None,
-            scene_req: 0,
-            outputs_restored: Some(true),
-        };
-        let l = trial_line(&r).unwrap();
-        assert!(
-            l.contains("追加の走査 59 回（計 30.00 ms・最大 0.90 ms）"),
-            "{l}"
-        );
-        assert!(
-            l.contains("打ち切りなし") && l.contains("最後の回の前に戻した"),
-            "{l}"
-        );
-        r.abort = Some(ScanAbort::Zero);
-        r.outputs_restored = None;
-        let l = trial_line(&r).unwrap();
-        assert!(
-            l.contains("打ち切り（走査が 0 を返した）") && l.contains("出力は戻していない"),
-            "{l}"
-        );
-    }
-
-    #[test]
-    fn resim_values_are_read_strictly() {
-        assert_eq!(ResimMode::parse("realtime"), Ok(ResimMode::Realtime));
-        assert_eq!(ResimMode::parse("frame"), Ok(ResimMode::Frame));
-        for bad in ["", "Frame", "FRAME", "real", "1", "frame "] {
-            assert!(ResimMode::parse(bad).is_err(), "{bad:?}");
-        }
-        assert_eq!(ResimMode::default(), ResimMode::Realtime);
-        assert_eq!(ResimMode::Frame.name(), "frame");
     }
 
     struct SeMem(std::collections::HashMap<u32, u32>);
@@ -2069,6 +1492,25 @@ mod tests {
     }
 
     #[test]
+    fn a_hit_queued_twice_in_one_tick_leaves_nothing_unmatched() {
+        let mut played = SePlayed::EMPTY;
+        let mut pending = SePending::EMPTY;
+        let mut s = SeStats::default();
+        let mut post = q_of(&[SE_ID_HIT]);
+        post.count[0] = 2;
+        let hold = hit_only(SeTiming::Confirmed);
+        let rest = hold_se(&mut played, &mut s, 50, &SeQueue::EMPTY, &post, hold).expect("抜く");
+        assert_eq!(rest.n, 0, "待たせた音が待ち行列に残った");
+        sort_resim_se(&mut played, &mut pending, &mut s, 50, &post, hold, true);
+        assert_eq!((s.hit_waited, s.hit_matched), (1, 1), "{s:?}");
+        let l = se_summary_line(&s);
+        assert!(
+            l.contains("確定まで待った 1・うち確定の回で見つかった 1・見つからず鳴らさなかった（確定では起きなかった。走り終わりの未確定の分を含む） 0・"),
+            "{l}"
+        );
+    }
+
+    #[test]
     fn holding_hits_subtracts_only_what_the_scan_added() {
         let mut played = SePlayed::EMPTY;
         let mut s = SeStats::default();
@@ -2096,7 +1538,7 @@ mod tests {
             vec![(7, -5, 1), (4, 33, 1), (SE_ID_CUTIN, 0, 1)],
             "前からあった分とほかの SE だけが残る"
         );
-        assert_eq!(s.hit_waited, 3, "走査が足した 2 + 1");
+        assert_eq!(s.hit_waited, 2, "idごとに1（4は2回分でも1）");
         assert!(!played.has_near(50, 4, 0) && !played.has_near(50, 0x30, 0));
         assert!(played.take_held_near(50, 4, 0) && played.take_held_near(50, 0x30, 0));
         let mut fresh = SePlayed::EMPTY;

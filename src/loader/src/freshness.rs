@@ -1,13 +1,14 @@
-//! 開発の形で`build\bin\`の成果物がソースより古ければ起動を断る（建て直さずに古いDLLで実機を起動する取り違えを止める）。
-//! 開発の形 = このexeが`<R>\build\bin\`にあり、`<R>\Cargo.toml`と`<R>\src\`があるとき。配布する形では何も調べない。
-//! 比べるソースはcargoが成果物の隣に書くdep-info（`<出力>.d`）から取り、相手は成果物の更新時刻とする。
-//! dep-infoが無い・読めない・崩れているときは**断る**（通すと「ソース0本 ⇒ 新しいものは無い」で合格し、ガードが効かなくなる）。
-//! 抜け道の引数は作らない。古い成果物で起動したいときは`build\bin\`の外へコピーする。
+//! 古いDLLやexeのまま実機で試す取り違えを防ぐ。`build\bin\`の成果物がソースより古ければ起動を断る。
+//! 調べるのは開発の環境だけ。このexeが`<R>\build\bin\`にあり、`<R>\Cargo.toml`と`<R>\src\`があれば開発の環境とみなす。
+//!
+//! 成果物の更新時刻をソースの更新時刻と比べる。ソースの一覧はcargoが出力の隣に書くdep-info（`<出力>.d`）から取る。
+//! dep-infoがない・読めない・形が崩れているときも断る。通すと「新しいソースは0本」と同じ扱いになり、古い成果物を見逃すため。
+//! この検査を飛ばす引数はない。古い成果物で起動したいときは`build\bin\`の外へコピーする。
 
 use std::path::{Path, PathBuf};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime};
 
-/// `<R>`からreleaseの出力まで（`.cargo\config.toml`のtargetとbuild.batの`RELDIR`に合わせる）。
+/// `<R>`からcargoの出力までのフォルダ。`.cargo\config.toml`のtargetとbuild.batの`RELDIR`に合わせる。
 const RELEASE_DIR: [&str; 3] = ["target", "i686-pc-windows-msvc", "release"];
 /// DLLのdep-info（`[lib] name = "higanrtool"`による）。
 const DLL_DEP_INFO: &str = "higanrtool.d";
@@ -23,9 +24,9 @@ pub(crate) enum Verdict {
 
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum Stale {
-    /// dep-infoが無い・読めない・形が崩れている。
+    /// dep-infoがない・読めない・形が崩れている。
     DepInfo { path: PathBuf, why: String },
-    /// 比べる相手の成果物の時刻が読めない。
+    /// 成果物の更新時刻が読めない。
     Artifact { path: PathBuf, why: String },
     /// dep-infoに載っているソースが成果物より新しい。
     Source {
@@ -37,7 +38,7 @@ pub(crate) enum Stale {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Violation {
-    /// cargoも作り直すので新しいのと同じに扱う。
+    /// ソースがないか読めない。cargoも建て直すので新しいときと同じに扱う。
     Missing(PathBuf),
     Newer(PathBuf, SystemTime),
 }
@@ -49,7 +50,7 @@ pub(crate) enum DepInfoError {
     NoTarget(usize),
 }
 
-/// `<R>\build\bin\<exe>`の形でなければ`None`。大文字小文字は区別しない。
+/// `exe`が`<R>\build\bin\`にあるときの`<R>`。ほかの場所ならNone。大文字小文字は区別しない。
 fn root_of(exe: &Path) -> Option<&Path> {
     let bin = exe.parent()?;
     let build = bin.parent()?;
@@ -65,8 +66,9 @@ fn root_of(exe: &Path) -> Option<&Path> {
     }
 }
 
-/// dep-info（Makefileの規則の形）を読み、全部の規則の入力を返す。続き行・複数の規則・`#`行・CRLFを読む。
-/// パスの空白は`\ `、ドライブ文字の`C:\`は区切りにならない。
+/// dep-infoに載っているソースの一覧を返す。形はMakefileの規則（`出力: ソース ソース …`）。
+/// 規則が複数あれば全部のソースを集める。行末の`\`による続き・`#`の行・CRLFも読める。
+/// パスの中の空白は`\ `と書かれている。`C:\`の`:`は区切りとみなさない。
 pub(crate) fn parse_dep_info(text: &str) -> Result<Vec<PathBuf>, DepInfoError> {
     let mut deps = Vec::new();
     let mut rules = 0usize;
@@ -137,7 +139,8 @@ fn split_words(line: &str) -> Vec<String> {
     words
 }
 
-/// 建て直しが要る理由を1つ返す。時刻が読めないソースがあればそれを先に返す。無ければ成果物より真に新しいもののうちいちばん新しいものを返す（同じ時刻は通す）。
+/// 建て直しが要る理由を1つ返す。要らなければNone。
+/// 時刻が読めないソースがあればそれを返す。なければ成果物より新しいソースのうち最も新しいものを返す。同じ時刻は新しいとみなさない。
 pub(crate) fn newest_violation(
     artifact: SystemTime,
     sources: &[(PathBuf, Option<SystemTime>)],
@@ -193,7 +196,7 @@ fn check_one(root: &Path, artifact: &Path, dep_info: &Path) -> Result<(), Stale>
         path: artifact.to_path_buf(),
         why: e.to_string(),
     })?;
-    // 相対パスは`<R>`基準に直す（`build.dep-info-basedir`を指定したときの形）。
+    // `build.dep-info-basedir`を指定するとdep-infoのパスが相対になる。`<R>`からのパスとして読む。
     let sources: Vec<(PathBuf, Option<SystemTime>)> = deps
         .into_iter()
         .map(|p| if p.is_absolute() { p } else { root.join(p) })
@@ -252,40 +255,18 @@ pub(crate) fn describe(s: &Stale) -> String {
     }
 }
 
-/// UTCのまま出す（時差を引くにはWin32が要り、比べるのは同じ時計なので読み違えない）。
+/// UTCのまま出す。現地の時刻に直すにはWin32が要る。並べて比べる時刻が全部UTCなので読み違えない。
 fn fmt_utc(t: SystemTime) -> String {
-    let secs = t
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0);
-    let days = (secs / 86_400) as i64;
-    let rem = secs % 86_400;
-    let (y, m, d) = civil_from_days(days);
-    format!(
-        "{y:04}-{m:02}-{d:02} {:02}:{:02}:{:02} UTC",
-        rem / 3600,
-        rem / 60 % 60,
-        rem % 60
-    )
-}
-
-fn civil_from_days(z: i64) -> (i64, u32, u32) {
-    let z = z + 719_468;
-    let era = z.div_euclid(146_097);
-    let doe = z.rem_euclid(146_097);
-    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let d = (doy - (153 * mp + 2) / 5 + 1) as u32;
-    let m = (if mp < 10 { mp + 3 } else { mp - 9 }) as u32;
-    let y = yoe + era * 400 + i64::from(m <= 2);
-    (y, m, d)
+    let (y, m, d, hour, min, sec) = higanr_core::log_days::utc_parts(t);
+    format!("{y:04}-{m:02}-{d:02} {hour:02}:{min:02}:{sec:02} UTC")
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_dir::temp_dir;
     use std::fs::File;
+    use std::time::UNIX_EPOCH;
 
     fn t(secs: u64) -> SystemTime {
         UNIX_EPOCH + Duration::from_secs(1_790_000_000 + secs)
@@ -414,14 +395,7 @@ mod tests {
 
     impl Tree {
         fn new(tag: &str) -> Tree {
-            let nanos = SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .unwrap()
-                .as_nanos();
-            let top = std::env::temp_dir().join(format!(
-                "HiganRTool_freshness_{tag}_{}_{nanos}",
-                std::process::id()
-            ));
+            let top = temp_dir(tag);
             let root = top.join("R dir");
             for d in [
                 "src/core/src",

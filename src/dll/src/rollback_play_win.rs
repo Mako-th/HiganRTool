@@ -1,16 +1,13 @@
-//! Win32とゲームのメモリの層（unsafeはここと`rollback_win.rs`）。判断は`rollback_play.rs`（pure）。
-//! 確保の入口のアセンブリ・DLLの領域・コピーの方法・走査のラッパーは`rollback_win.rs`と共用する。
-//! 入口の関数は`arm`以外どれもゲームのスレッドから呼ぶ:
-//! - `arm`: 読み取りのスレッドから、入力のフックを書いた後に1回呼ぶ。rollbackを望んだ実行でだけ書き込む（`rollback_play::install_wanted`）。
-//! - [`with_play`]はコンテナ（`PlayState`と本物の`PlayMem`）を貸す。
-//!   走査のラッパー（`0x0042DCA9`）のフックとPresentの後のフックは、この中で`NetPlay`のrollbackの経路（`netplay/rollback.rs`）を呼ぶ。
-//!   ステートマシンは`Connected`の中にあり、外から`&mut`で借りられない。そのためpureな経路がコンテナを借りて進める。
-//! - [`input_hook`]（入力の地点`0x0043112D`の入口から）: `Some(r)`なら入口へ`r`を返す（1 = feedした / 2 = 描画だけ）。`None`なら従来の経路。
-//!   feedのフックはローカル入力を読まず、InputManagerの3本へ書き込む。自分のワードは走査のラッパーのフックが1フレームに1回だけ読む。
-//! - [`resim_active`]は進め直しの走査の中かどうかを返す（`_ticks.csv`の記録・ペースの時刻の取得・台本の時計が見るフラグ）。
-//!   `stub.rs`の入口のアセンブリも`RESIM_TICK`を直接見る。
-//! - [`with_game_fpu`]は進め直しの間のx87の制御ワードをゲームの値にする。
-//! - カウントと食い違い: [`publish_summary`]（ゲームのスレッド）/ [`summary_text`]（読み取りのスレッド）。
+//! rollbackの処理のうちWin32とゲームのメモリを直接触る部分。いつ何をするかは`rollback_play.rs`が決める。
+//! 確保の入口のアセンブリ・DLLの領域・コピーのしかたは`rollback_win.rs`にある。
+//!
+//! 流れ:
+//! 1. 設置（[`arm`]）: 読み取りのスレッドが入力のフックを書いた後に1回呼ぶ。rollbackの入口を書く実行（`rollback_play::install_wanted`）でなければ何も書かない
+//! 2. 走査のラッパーのフック（更新の走査のcall`0x0042DCA9`）: [`with_play`]で状態を借りてステートマシンを進める。1フレーム更新するたびに`run_scan`が入力ワードを`ORDER`などに置いてゲームの走査を呼ぶ
+//! 3. 入力の地点（`0x0043112D`。走査の中）: [`input_hook`]が置かれた入力ワードを受け取ってゲームに渡す
+//! 4. Presentの後のフック: [`with_play`]と[`with_game_fpu`]の中で巻き戻しと進め直しをする
+//!
+//! 2〜4と[`publish_summary`]はゲームのスレッドで動く。[`summary_text`]は読み取りのスレッドから呼ぶ。
 
 #[cfg(not(target_arch = "x86"))]
 compile_error!(
@@ -27,16 +24,16 @@ use higanr_core::render_reset::{self, Field as ResetField, Refused};
 use higanr_core::rollback::{Mode, Stats as CoreStats};
 use windows_sys::Win32::System::Performance::QueryPerformanceFrequency;
 
-use crate::alloc_count::ALLOC_MAIN_TID;
+use crate::alloc_sites::ALLOC_MAIN_TID;
 use crate::detour::DetourEnv;
 use crate::log_mode::detail_out;
-use crate::menu::MemRead;
-use crate::menu_win::OwnProcess;
+use crate::menu_watch::MemRead;
+use crate::menu_watch_win::OwnProcess;
+use crate::rollback_layout::{Layout, Region, Tables};
 use crate::rollback_play::{
     self, BODY_WORDS, Fault, NODE_WORDS, Order, OutCounts, PlayHooks, PlayMem, PlayState,
     PlayStats, SUP_FIELDS, ScanRun,
 };
-use crate::rollback_probe::{Layout, Region, Tables};
 use crate::rollback_resim::{code_head_matches, output_addr_allowed};
 use crate::rollback_win::{
     self, GameCell, RB_HELD_UNTRACKED, RB_HOLD_FREES, RB_OUT_ALLOCS, RB_OUT_FREES,
@@ -48,10 +45,10 @@ use crate::th09_addr::{
     SOUND_MANAGER, UPDATE_REGISTRY,
 };
 
-/// SEを積む`0x43E2F0`（thiscall: ecx = SoundManager・引数 (id, パン)・`ret $0x8`）。
+/// SEを待ち行列に追加するゲームの関数`0x43E2F0`の型（thiscall）。thisはSoundManager、引数は (id, パン)。
 type SeFn = unsafe extern "thiscall" fn(u32, u32, i32);
 
-/// アドレス`f`のthiscallの関数を`(this, id, pan)`で呼ぶ（検査が偽の関数で引数の並びをチェックするためにアドレスを引数にした）。
+/// アドレス`f`のSEの関数を呼ぶ。アドレスを引数にしたのは検査が偽の関数で引数の並びを調べるため。
 ///
 /// # Safety
 /// `f`はthiscallで ecx = this・スタックの引数2つ（`id`, `pan`）・`ret $0x8`の関数の入口であること。
@@ -64,46 +61,49 @@ unsafe fn call_se_fn(f: u32, this: u32, id: u32, pan: i32) {
     }
 }
 
-/// SEを1つ積む（ゲームの`0x43E2F0`。進め直しの積み直しと選択画面での相手のカーソルの音）。
-/// ゲームのスレッドのうちゲームの更新の外（入力の地点・Presentの後）からだけ呼ぶ。
-/// 呼ぶ先の先頭25バイトを実バイトと照合し、合わなければ何も呼ばずにfalseを返す。
+/// SEを1つ追加する（ゲームの`0x43E2F0`を呼ぶ）。進め直しで初めて起きた音や選択画面の相手のカーソルの音に使う。
+/// ゲームのスレッドでゲームの更新の外（入力の地点・Presentの後）からだけ呼ぶ。
+/// 戻り値: 呼んだかどうか。関数の先頭25バイトが期待と違えば呼ばない。
 pub(crate) fn push_se_checked(id: u32, pan: i32) -> bool {
-    // `OwnProcess`の例外を出さない読み取り。
+    // `OwnProcess`は読めないアドレスでも例外を出さずに`None`を返す。
     if !code_head_matches(SE_PUSH_FN, &SE_PUSH_HEAD, &mut |a| OwnProcess.u32_at(a)) {
         return false;
     }
-    // SAFETY: `SE_PUSH_FN`はSEを積む`0x43E2F0`。先頭25バイトを上で実バイトと照合した。
-    // thiscallで ecx = SoundManager（`SOUND_MANAGER`。th09.exeの .data）。
-    // スタックの引数は (id, パン)の2つで、`ret $0x8`により関数自身が取り除く。
-    // これはゲーム自身の呼び出し`0x00404081 mov $0x4dc698,%ecx` → `0x00404086 call 0x43e2f0`・`0x004247DA` → `0x004247DF`と同じ。
-    // ebx・esi・edi・ebpはpush / popで戻す。eax・ecx・edxは壊してよい（thiscall）。
-    // 触るのはSoundManagerの`+0x620`〜`+0x1E80`と`+0x408 + id × 4`だけ（枠が12を越えるなら何も書かずに戻る）。
-    // 呼び手はゲームのスレッド。ゲームの更新は走っていない。
+    // SAFETY: 呼ぶのはSEを追加する`0x43E2F0`。先頭25バイトを上で実バイトと照合した。
+    // 呼び方はゲーム自身（`0x00404081 mov $0x4dc698,%ecx` → `0x00404086 call 0x43e2f0`、`0x004247DA` → `0x004247DF`）と同じthiscall。
+    // ecx = SoundManager（`SOUND_MANAGER`。th09.exeの .data）。引数は (id, パン)の2つで関数自身が`ret $0x8`で取り除く。
+    // ebx・esi・edi・ebpは関数がpush / popで戻す。eax・ecx・edxは壊れてよい（thiscall）。
+    // 関数が触るのはSoundManagerの`+0x620`〜`+0x1E80`と`+0x408 + id × 4`だけ。空きの枠が12個の中になければ何も書かずに戻る。
+    // ゲームのスレッドで呼ぶ。ゲームの更新は走っていない。
     unsafe { call_se_fn(SE_PUSH_FN, SOUND_MANAGER, id, pan) };
     true
 }
 
-/// 1なら設置が全部済んでいる。このとき入口の関数がコンテナに触ってよい。
+/// 設置が全部済んだかどうか（1 = 済んだ）。1の間だけ`PLAY`に触ってよい。
 static PLAY_ARMED: AtomicU32 = AtomicU32::new(0);
 
-/// コンテナ（ゲームのスレッドだけが触る。`arm`が`PLAY_ARMED`を立てる前に1回だけ設定する）。
+/// rollbackの状態。ゲームのスレッドだけが触る。`arm`が`PLAY_ARMED`を1にする前に1回だけ設定する。
 struct PlayBox {
     st: PlayState,
+    /// 状態のコピーを置くバッファの先頭アドレス。
     snap_buf: u32,
+    /// QPC（`QueryPerformanceCounter`）が1秒に進む数。
     qpf: u64,
 }
 static PLAY: GameCell<PlayBox> = GameCell(core::cell::UnsafeCell::new(None));
 
-// 走査の中の入力の地点への指示（`RealPlayMem::run_scan`が書き込み、`input_hook`が1回だけ取る）。
-// どちらもゲームのスレッドで動く。アトミック変数にするのは`static`にするため。
-/// 0 = 指示なし / 1 = feed / 2 = 描画だけ。
+// 走査の中の入力の地点への指示。`run_scan`が走査を呼ぶ前に置き、`input_hook`が1回だけ取る。
+// どちらもゲームのスレッドで動く。アトミック変数なのは`static`に置くため。
+/// 0 = 指示なし、1 = 入力ワードをゲームに渡す、2 = 描画だけのフレームにする。
 static ORDER: AtomicU32 = AtomicU32::new(0);
-/// feedのワード（下位16ビットがp1・上位がp2）と`[2]`のワード（マッチの終わりの選択の出力）。
+/// ゲームに渡す入力ワード。下位16ビット = p1、上位16ビット = p2。
 static ORDER_WORDS: AtomicU32 = AtomicU32::new(0);
+/// 3つ目のInputManager（`[2]`）に渡すワード。ふだんは p1 | p2。マッチ終了時のメニューの間は選択の処理（`end_pick`）が決める。
 static ORDER_WORD2: AtomicU32 = AtomicU32::new(0);
-/// 指示を取ったかどうか。
+/// 入力の地点が指示を取ったかどうか。取らなければその更新は指示した入力で進んでいない。
 static ORDER_TAKEN: AtomicU32 = AtomicU32::new(0);
-/// 1なら進め直しの走査の中（`resim_active`）。`stub::input_wait_entry`のアセンブリが`cmp dword ptr [..], 0`で直接見る。
+/// 余分な更新の走査の中かどうか（1 = 中）。余分な更新はrollbackの進め直し・観戦者の早送り・リプレイの高速再生の3つ。
+/// `stub::input_wait_entry`のアセンブリが`cmp dword ptr [..], 0`で直接読む。
 pub(crate) static RESIM_TICK: AtomicU32 = AtomicU32::new(0);
 
 const ORDER_FEED: u32 = 1;
@@ -113,7 +113,7 @@ pub fn armed() -> bool {
     PLAY_ARMED.load(Ordering::Acquire) != 0
 }
 
-/// 進め直しの走査の中かどうか（`_ticks.csv`の記録・ペースの時刻の取得・台本の時計はこの間は積まない）。
+/// 余分な更新の走査の中かどうか。この間はtickの記録（`_ticks.csv`）とペースの時刻を記録せず、台本の時計も進めない。
 pub fn resim_active() -> bool {
     RESIM_TICK.load(Ordering::Relaxed) != 0
 }
@@ -122,24 +122,24 @@ fn play_box() -> Option<&'static mut PlayBox> {
     if !armed() || PANICKED.load(Ordering::Acquire) != 0 {
         return None;
     }
-    // SAFETY: `PLAY_ARMED`をAcquireで1と読んだので`arm`が設定したコンテナが見える。
-    // 触るのはゲームのスレッドだけ。入口の関数は入れ子にならない（`input_hook`はコンテナに触らない）。
+    // SAFETY: `PLAY_ARMED`をAcquireで1と読んだので`arm`が設定した`PLAY`の中身が見える。
+    // 触るのはゲームのスレッドだけ。入口の関数は入れ子にならない（`input_hook`は`PLAY`に触らない）。
     unsafe { (*PLAY.0.get()).as_mut() }
 }
 
-// ---- ゲームの側の本物 ----
+// ---- ゲームのメモリの操作（`PlayMem`） ----
 
-/// .data（`IMAGE_DATA_START`〜`IMAGE_DATA_END`）かDLLの領域の中の4バイトなら直に読む。ほかはシステムコールで読む。
+/// ゲームのメモリを4バイト読む。.data（`IMAGE_DATA_START`〜`IMAGE_DATA_END`）とDLLの領域は直接読む。ほかはシステムコールで読む。
 pub(crate) fn read_fast(addr: u32) -> Option<u32> {
     let in_data =
         addr >= IMAGE_DATA_START && addr.checked_add(4).is_some_and(|e| e <= IMAGE_DATA_END);
     let in_arena =
         rollback_win::in_arena(addr) && addr.checked_add(3).is_some_and(rollback_win::in_arena);
     if in_data || in_arena {
-        // SAFETY: .dataはth09.exeのセクションで、起動から終了までコミット済みの読み書き可能なページ。
+        // SAFETY: .dataはth09.exeのセクションで起動から終了までコミット済みの読み書き可能なページ。
         // DLLの領域は`rollback_win::place_play_arena`がVirtualAllocで確保し、プロセスが終わるまで返さないページ。
-        // どちらも4バイトが丸ごと中にあることを上でチェックした。
-        // 読むのはゲームのスレッド。書き手も同じスレッド。
+        // 4バイトが全部どちらかの中にあることを上でチェックした。
+        // 読むのはゲームのスレッド。書くのも同じスレッド。
         return Some(unsafe { (addr as usize as *const u32).read_unaligned() });
     }
     OwnProcess.u32_at(addr)
@@ -187,7 +187,7 @@ impl PlayMem for RealPlayMem {
         // SAFETY: `[snap_buf + buf_off, + len)`はコピーのバッファの中にある。
         // バッファは`arm`が`buffer_bytes()`バイト以上をVirtualAllocで確保し、プロセスが終わるまで返さない。
         // 範囲の表では`buf_off + cap ≤ buffer_bytes`と`len ≤ cap`が成り立つ。
-        // 触るのはゲームのスレッドだけで、このバッファへの参照はほかに無い。ゲームのメモリではなくコピーの中。
+        // 触るのはゲームのスレッドだけで、このバッファへの参照はほかにない。ゲームのメモリではなくコピーの中。
         let block = unsafe {
             core::slice::from_raw_parts_mut((self.snap_buf + r.buf_off) as usize as *mut u8, len)
         };
@@ -204,7 +204,7 @@ impl PlayMem for RealPlayMem {
 
     fn run_scan(&mut self, order: Order, resim: bool) -> ScanRun {
         if !rollback_win::scan_hooked() {
-            // 走査のcallを書き込んでいない。元の飛び先が無いので呼ばない。
+            // 走査のcallを書き換えていないと元の走査のアドレスが分からないので呼ばない。
             return ScanRun {
                 ret: 1,
                 consumed: false,
@@ -229,16 +229,13 @@ impl PlayMem for RealPlayMem {
     }
 
     fn now_us(&mut self) -> u64 {
-        if self.qpf == 0 {
-            return 0;
-        }
-        (u128::from(rollback_win::qpc()) * 1_000_000 / u128::from(self.qpf)) as u64
+        higanr_core::pacing::ticks_to_us_floor(rollback_win::qpc(), self.qpf)
     }
 
     fn set_redirect(&mut self, on: bool) {
         RB_REDIRECT.store(u32::from(on), Ordering::SeqCst);
         if !on {
-            // マッチを動かさなくなった（場面の終わり・食い違い・ネットワークの終わり）。もう書き戻しは来ない。
+            // rollbackでマッチを動かすのをやめた（場面の終わり・食い違い・ネットワークの終わり）。この後に書き戻しは来ない。
             RB_PENDING.store(0, Ordering::SeqCst);
             rollback_win::clear_stray_bodies();
         }
@@ -306,11 +303,10 @@ impl PlayMem for RealPlayMem {
         if !rollback_win::is_rw(addr, len) {
             return false;
         }
-        // SAFETY: 書き込むのは、コピーのときに2本の列をたどって記録したノード（コピーの範囲の外）の0x20 Bだけ。中身もコピーのときの値。
+        // SAFETY: 書くのはコピーを取るときに更新と描画のリストをたどって記録したノードの0x20 Bだけ。ノードはコピーの範囲の外にあり、書く値もコピーを取ったときのもの。
         // コピーから書き戻しまでに走る更新は確定していないtickだけ。
-        // その間の前からあるブロックの解放はCRTへ渡していない（`RB_HOLD_FREES`）ので、ノードはまだ確保されたまま。
-        // 監視の外の解放は、実機ではすべてBGMの通知`0x43F890`（呼び手`0x43F8D7` / `0x43F99C`）だった。
-        // そのアドレスは記録したノードとは別だった（その経路を全部洗い出したわけではない）。
+        // その間は前からあるブロックの解放をCRTへ渡さない（`RB_HOLD_FREES`）のでノードはまだ確保されたまま。
+        // 監視の外でも解放は起きる。実機で見た分はすべてBGMの通知`0x43F890`（呼び手`0x43F8D7` / `0x43F99C`）で記録したノードとは別のアドレスだった（その経路を全部洗い出したわけではない）。
         // ページは上の`is_rw`でチェックした。ゲームのスレッドから呼ぶ。ゲームは動いていない。
         unsafe {
             core::ptr::copy_nonoverlapping(w.as_ptr(), addr as usize as *mut u32, NODE_WORDS)
@@ -334,26 +330,6 @@ impl PlayMem for RealPlayMem {
         crate::end_outline_win::shadow()
     }
 
-    fn read_strided(&mut self, base: u32, stride: u32, out: &mut [u32]) -> bool {
-        let Some(n) = u32::try_from(out.len()).ok().filter(|&n| n != 0) else {
-            return true;
-        };
-        // 読むワードがすべて`[base, base + span)`の中にある（最後のワードの終わりまで）。
-        let Some(span) = (n - 1).checked_mul(stride).and_then(|d| d.checked_add(4)) else {
-            return false;
-        };
-        if !rollback_win::is_rw(base, span) {
-            return false;
-        }
-        for (i, o) in out.iter_mut().enumerate() {
-            let a = base + i as u32 * stride;
-            // SAFETY: `[base, base + span)`が読み書き可能なページの中にあることを上の`is_rw`でチェックした。`a + 4 ≤ base + span`（i < n）。
-            // 読むだけ。書き手も同じスレッド（ゲームは動いていない）。
-            *o = unsafe { (a as usize as *const u32).read_unaligned() };
-        }
-        true
-    }
-
     fn read_body(&mut self, addr: u32) -> Option<[u32; BODY_WORDS]> {
         let len = (BODY_WORDS * 4) as u32;
         if !rollback_win::is_rw(addr, len) {
@@ -373,12 +349,12 @@ impl PlayMem for RealPlayMem {
         if !rollback_win::is_rw(addr, len) {
             return false;
         }
-        // SAFETY: 書き込むのは、コピーのときにScreenEffectのノードのthisとして記録した本体の0x38 Bだけ。
-        // 記録したのは`0x422D20`（`push 0x38` → operator new。他に作る所は無い）が作った本体。
-        // 戻りのフィールド（+0x08 / +0x0Cがノードを指す）でその本体だと検証した。大きさは決め打ち。
-        // 呼び手（`GameWindow::restore`）は書く前に`body_freed`が偽であることをチェックしている。
-        // これは、コピーの後に監視の外でCRTへ解放を渡していないという意味（書き戻し待ちの前の期間も`rb_body_free`がフラグを立てる）。
-        // 予測のtickの解放はCRTへ渡さず保留する（`RB_HOLD_FREES`）ので、ブロックはまだ確保されたまま。
+        // SAFETY: 書くのはコピーを取るときにScreenEffectのノードのthisとして記録した本体の0x38 Bだけ。
+        // 本体を作るのは`0x422D20`（`push 0x38` → operator new）だけなので大きさは決まっている。
+        // 記録するときに本体の+0x08 / +0x0Cがそのノードを指していることを検証した。
+        // 呼び手（`GameWindow::restore`）は書く前に`body_freed`がfalseなことをチェックしている。
+        // falseはコピーの後に監視の外でCRTへ解放を渡していないという意味（予測のtickを走らせる前の解放も`rb_body_free`が記録する）。
+        // 予測のtickの解放はCRTへ渡さず保留する（`RB_HOLD_FREES`）のでブロックはまだ確保されたまま。
         // ページは上の`is_rw`でチェックした。ゲームのスレッドで呼ぶ。ゲームは動いていない。
         unsafe {
             core::ptr::copy_nonoverlapping(w.as_ptr(), addr as usize as *mut u32, BODY_WORDS)
@@ -389,9 +365,9 @@ impl PlayMem for RealPlayMem {
 
 // ---- 入口の関数 ----
 
-/// コンテナを貸して`f`を呼ぶ。設置していないときとパニックの後は`None`。`f`の中でパニックしたら、コンテナを閉じてから呼び手へ投げ直す。
-/// コンテナを閉じるとは、確保の向け先・監視・指示を戻して以後の入口を開かないこと。
-/// 投げ直したパニックは走査のラッパーとPresentのフックが受ける。
+/// rollbackの状態（`PlayState`）とゲームのメモリの操作を貸して`f`を呼ぶ。設置していないときとパニックの後は`f`を呼ばずに`None`を返す。
+/// ステートマシンは`Connected`の中にあって外から`&mut`で借りられない。そのためステートマシンを持つ側がこの関数で状態を借りて進める。
+/// `f`がパニックしたら`panicked`で後始末し、同じパニックを投げ直す。投げ直したパニックは走査のラッパーとPresentのフックが受ける。
 pub fn with_play<R>(f: impl FnOnce(&mut PlayState, &mut dyn PlayMem) -> R) -> Option<R> {
     let pb = play_box()?;
     let mut mem = RealPlayMem {
@@ -407,10 +383,9 @@ pub fn with_play<R>(f: impl FnOnce(&mut PlayState, &mut dyn PlayMem) -> R) -> Op
     }
 }
 
-/// 入力の地点の入口から呼ぶ（走査の中）。
-/// 指示があれば取って、feedしたら1・描画だけなら2を返す。無ければ`None`。
-/// `feed`はローカル入力を読まず、InputManagerの3本へ (p1, p2, `[2]`のワード)を書き込む関数。
-/// 自分の入力ワードは走査のラッパーのフックが1フレームに1回だけ読む。
+/// 走査の中の入力の地点から呼ぶ。`run_scan`の指示を1回だけ取る。
+/// `feed`は3つのInputManagerに (p1, p2, `[2]`のワード)を書く関数。キーボードは読まない。自分の入力は走査のラッパーのフックが1フレームに1回だけ読んである。
+/// 戻り値: `Some(1)` = 入力ワードをゲームに渡した、`Some(2)` = 描画だけのフレームにする、`None` = 指示がない（呼び手はrollbackを使わない経路へ進む）
 pub fn input_hook(feed: &mut dyn FnMut(u16, u16, u16)) -> Option<u32> {
     match ORDER.swap(0, Ordering::Relaxed) {
         ORDER_FEED => {
@@ -428,10 +403,9 @@ pub fn input_hook(feed: &mut dyn FnMut(u16, u16, u16)) -> Option<u32> {
     }
 }
 
-/// x87の制御ワードをゲームが前提にする値（`GAME_FPU_CW`）にして`f`を呼び、終わったら元へ戻す。
-/// Presentの後はD3D8の呼び出しの後なので、制御ワードが更新の中と同じとは限らない。
-/// 進め直しは更新を何度も再現するので、制御ワードが違うと両者の状態が食い違う。
-/// 保留中の例外は無い。
+/// x87の制御ワードをゲームの計算が前提にする値（`GAME_FPU_CW`）にして`f`を呼び、終わったら元に戻す。
+/// Presentの後はD3D8を呼んだ後なので制御ワードが更新の中と同じとは限らない。違うまま進め直すと計算の結果が変わり、2台の状態が食い違う。
+/// 呼ぶ時点で保留中のx87の例外はない。
 pub fn with_game_fpu<R>(f: impl FnOnce() -> R) -> R {
     let mut old: u16 = 0;
     // SAFETY: `fnstcw`は制御ワードを2バイトの変数に書き込むだけ（待機も例外のチェックもしない）。書き込む先は自分のスタックの`old`。
@@ -453,7 +427,7 @@ pub fn with_game_fpu<R>(f: impl FnOnce() -> R) -> R {
     r
 }
 
-/// パニックを受けたときの後始末: 確保の向け先と監視と指示を戻し、以後は入口を開かない（`play_box`が`None`を返す）。
+/// パニックの後始末。確保の向け先・監視・指示を元に戻し、以後は`PLAY`を貸さない（`play_box`が`None`を返す）。
 fn panicked() {
     RB_REDIRECT.store(0, Ordering::SeqCst);
     RB_WATCH.store(0, Ordering::SeqCst);
@@ -466,8 +440,8 @@ fn panicked() {
 
 static PANICKED: AtomicU32 = AtomicU32::new(0);
 
-/// カウントと食い違いのコピー（ゲームのスレッドが`publish_summary`で書き込み、読み取りのスレッドが`summary_text`で読む）。
-/// ゲームのスレッドは`try_lock`だけでロックを取る（待たない）。
+/// 本ログに書く統計と食い違いのコピー。ゲームのスレッドが`publish_summary`で書き、読み取りのスレッドが`summary_text`で読む。
+/// ゲームのスレッドは`try_lock`だけを使う（待たない）。
 static SUMMARY: Mutex<Option<Summary>> = Mutex::new(None);
 
 /// `SUMMARY`の中身。`core`はrollbackのステートマシンのカウント。
@@ -484,9 +458,9 @@ struct Summary {
     core: Option<CoreStats>,
 }
 
-/// カウントと食い違いとrollbackのステートマシンのカウント`core`を、読み取りのスレッドが読み取り可能な場所へコピーする。
-/// ゲームのスレッドから、数フレームに1回と場面の終わりと食い違いのときに呼ぶ。ロックが取れなければ何もしない。
-/// `core`が`None`のときは前にコピーした値を残す。ここで確保しない。
+/// 今の統計と食い違いを`SUMMARY`へコピーする。ゲームのスレッドから、決まったフレーム数ごとと場面の終わり・食い違いのときに呼ぶ。
+/// ロックが取れなければ何もしない。確保もしない。
+/// `core`はrollbackのステートマシンのカウント。`None`なら前にコピーした値を残す。
 pub fn publish_summary(core: Option<CoreStats>) {
     let Some(pb) = play_box() else {
         return;
@@ -504,9 +478,13 @@ pub fn publish_summary(core: Option<CoreStats>) {
     }
 }
 
-/// 本ログの文（読み取りのスレッドから）。一度もコピーしていなければ`None`。パニックを受けた後は食い違いを`Panicked`にする。
+/// 本ログに書く文。読み取りのスレッドから呼ぶ。まだ一度もコピーしていなければ`None`。
 pub fn summary_text() -> Option<String> {
     let s = SUMMARY.lock().ok().and_then(|g| *g)?;
+    Some(summary_of(&s))
+}
+
+fn summary_of(s: &Summary) -> String {
     let fault = if PANICKED.load(Ordering::Acquire) != 0 {
         Some(Fault::Panicked)
     } else {
@@ -520,7 +498,7 @@ pub fn summary_text() -> Option<String> {
         ));
     }
     if let Some(d) = &s.place_diag {
-        // 範囲の名前は製品の経路の表（`PlayState::new`に渡したものと同じ`Tables::th09_play`）から取得する。
+        // 範囲の名前は`PlayState::new`に渡したものと同じ表（`Tables::th09_play`）から取得する。
         lines.push(format!(
             "巻き戻し（製品の処理フロー）: アドレスが変わった範囲 {}",
             d.text(&Tables::th09_play())
@@ -535,10 +513,11 @@ pub fn summary_text() -> Option<String> {
         RB_OUT_UNTRACKED.load(Ordering::Relaxed),
         &stray.0[..stray.1],
     ));
+    lines.push(rollback_play::arena_line(&rollback_win::arena_use()));
     if let Some(c) = &s.core {
         lines.extend(rollback_play::core_stats_lines(c));
     }
-    Some(lines.join("\n"))
+    lines.join("\n")
 }
 
 // ---- 設置 ----
@@ -560,9 +539,9 @@ impl PlayHooks for RealHooks {
     }
 }
 
-/// 走査のcallだけを書き込む（確保の入口と領域は要らない）。`Ok(true)`は書いた、`Ok(false)`はすでに書いてあった。
-/// 余分な更新は文字数のフィールド（`ASCII_COUNT`）を直接読み書きする（`ff_read_ascii`）ので、このフィールドが読み書き可能なページかどうかを書く前に検証する。
-/// 書き方と照合は`rollback_play::install_scan_call`。
+/// 更新の走査のcallだけを書き換える。確保の入口とDLLの領域は使わない。
+/// 余分な更新は文字の数（`ASCII_COUNT`）を直接読み書きするので書き換える前にそのページが読み書き可能かどうかを調べる。
+/// 戻り値: `Ok(true)` = 書き換えた、`Ok(false)` = すでに書き換えてあった
 pub fn arm_scan_call(
     hook_env: &mut dyn crate::hook::HookEnv,
     forbidden: &[AddrRange],
@@ -581,12 +560,10 @@ pub fn arm_scan_call(
     rollback_play::install_scan_call(hook_env, &mut RealHooks, forbidden, out).map(|()| true)
 }
 
-/// 観戦者の実行で、早送りのために走査のcallだけを書き込む。
-/// 確保の入口と領域は要らない（観戦者は巻き戻さない）。判断と書き方は`arm_scan_call`。
-/// 呼ぶのは観戦者のネットワークを開くときの2か所（起動時の`RealScriptHost::arm_rollback`の観戦者の実行と、ゲーム内のメニューの観戦で「ルームマッチ」を開くスレッド）。
-/// 走査のcallを書くのはこの観戦者の実行のほか、rollbackの設置とリプレイの高速再生（再生中にSkipを押したとき）。
-/// delay方式の対戦だけのプロセスはリプレイの高速再生を使わない限り書かない。
-/// 走査のcallが既に書かれていれば何もしない。書き込んだか既に書かれていればtrueを返す。
+/// 観戦者の早送りのために更新の走査のcallだけを書き換える。観戦者は巻き戻さないので確保の入口とDLLの領域は要らない。
+/// 呼ぶのは観戦者の実行を起動したとき（`arm_rollback`）と、ゲーム内のメニューから観戦者のネットワークを開くとき。
+/// 同じcallはrollbackの設置とリプレイの高速再生（再生中にSkipを押したとき）も書き換える。
+/// 戻り値: 走査のcallが書き換わっているかどうか（前から書き換えてあった場合もtrue）。
 pub fn arm_watch_scan(
     hook_env: &mut dyn crate::hook::HookEnv,
     forbidden: &[AddrRange],
@@ -611,13 +588,12 @@ pub fn arm_watch_scan(
     }
 }
 
-/// DLLの領域の既定の大きさ（16 MiB。マッチの112秒まで足りた）。
+/// DLLの領域の既定の大きさ（16 MiB）。112秒のマッチまで足りることを測った。
 pub const DEFAULT_ARENA_BYTES: u32 = 16 << 20;
 
-/// 設置（読み取りのスレッドで1回。入力のフックを書いた後）。
-/// `wish`はiniの望むモード（rollbackを望まなければ1バイトも書かない）。
-/// 巻き戻しの実験の仕組み（`[rollback_probe]`）・`[alloc_count]`とは同じ入口を使う。そのため並べて有効にせず、呼び手がどちらか1つだけを有効にする。
-/// 書き込めたらtrueを返す。
+/// rollbackの入口を全部書く。読み取りのスレッドが入力のフックを書いた後に1回呼ぶ。
+/// `wish`が`Rollback`でなければ1バイトも書かない。
+/// 戻り値: 入口を全部書けたかどうか。
 pub fn arm(
     wish: Mode,
     arena_bytes: u32,
@@ -629,14 +605,14 @@ pub fn arm(
     if !rollback_play::install_wanted(wish) {
         let _ = writeln!(
             detail_out(out),
-            "巻き戻し（製品の処理フロー）: rollback を望んでいない実行（delay 方式）なので何も書きません"
+            "巻き戻し（製品の処理フロー）: delay 方式の観戦者なので何も書きません"
         );
         return false;
     }
-    if armed() || rollback_win::armed() {
+    if armed() {
         let _ = writeln!(
             out,
-            "巻き戻し（製品の処理フロー）: もう入っているか、E1 の実験の入口が入っているので入れません。"
+            "巻き戻し（製品の処理フロー）: もう入っているので入れません。"
         );
         return false;
     }
@@ -661,8 +637,8 @@ pub fn arm(
         );
         return false;
     };
-    // 描画が消すフィールド: 描画の後の値を作る命令が想定のバイト列かどうかを、本物を読むだけで検証する。
-    // 違えば表を使わない。巻き戻しは有効にする。色が残る不具合が戻るだけで、コピーと書き戻しの正しさには関わらない。
+    // 描画が消すフィールドを置き換える表は描画の命令が想定のバイト列のときだけ使う（ここでは読むだけ）。
+    // 違っても巻き戻しは有効にする。カットインの色が残る不具合が出るだけでコピーと書き戻しの正しさには関わらない。
     let made = match rollback_play::render_reset_code_matches(RENDER_RESETS, &mut |a| {
         OwnProcess.u32_at(a)
     }) {
@@ -704,7 +680,7 @@ pub fn arm(
     // SAFETY: 書く先は自分の変数。
     unsafe { QueryPerformanceFrequency(&mut qpf) };
     let regions = st.plan().n;
-    // SAFETY: 設定するのはここの1回だけ。まだ`PLAY_ARMED`を立てていないのでゲームのスレッドはコンテナに触らない。
+    // SAFETY: 設定するのはここの1回だけ。まだ`PLAY_ARMED`が0なのでゲームのスレッドは`PLAY`に触らない。
     unsafe {
         *PLAY.0.get() = Some(PlayBox {
             st,
@@ -715,7 +691,7 @@ pub fn arm(
     ALLOC_MAIN_TID.store(tid, Ordering::SeqCst);
     let _ = writeln!(
         detail_out(out),
-        "巻き戻し（製品の処理フロー）: 領域 0x{base:08X}（{} MiB）、コピー用の領域 {buf_bytes} バイト × 1、範囲 {regions} 個（更新の列のつなぎ 0x40 B と陣の背景の VM の配列 2 本を含み、fps の計測の 6 語は書き戻しません）",
+        "巻き戻し（製品の処理フロー）: 領域 0x{base:08X}（{} MiB）、コピー用の領域 {buf_bytes} バイト × 1、範囲 {regions} 個（更新のリストのつなぎ 0x40 B と陣の背景の VM の配列 2 本を含み、fps の計測の 6 ワードは書き戻しません）",
         arena_bytes >> 20
     );
     let r = rollback_play::install_play(wish, hook_env, &mut RealHooks, forbidden, out);
@@ -824,6 +800,37 @@ mod tests {
             qpf: 0,
         };
         assert!(!m.push_se(0x0E, 0), "ゲームでないプロセスで積んだ");
+    }
+
+    #[test]
+    fn the_summary_carries_one_arena_line_and_keeps_the_other_lines() {
+        let s = Summary {
+            play: PlayStats::default(),
+            fault: None,
+            list_diag: None,
+            place_diag: None,
+            changed_nodes: (
+                [rollback_play::ChangedNode::default(); rollback_play::CHANGED_KINDS],
+                0,
+            ),
+            core: Some(CoreStats::default()),
+        };
+        let t = summary_of(&s);
+        let arena = |l: &&str| l.contains("専用メモリ");
+        assert_eq!(t.lines().filter(arena).count(), 1, "{t}");
+        let rest: Vec<&str> = t.lines().filter(|l| !arena(l)).collect();
+        let mut want = rollback_play::summary_lines(&s.play, None);
+        want.extend(rollback_play::hold_lines(
+            &s.changed_nodes.0,
+            0,
+            0,
+            0,
+            0,
+            &[],
+        ));
+        want.extend(rollback_play::core_stats_lines(&CoreStats::default()));
+        assert_eq!(rest.len(), want.len(), "{t}");
+        assert!(t.lines().all(|l| l.starts_with("巻き戻し（")), "{t}");
     }
 
     #[test]

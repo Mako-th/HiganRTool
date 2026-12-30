@@ -1,6 +1,6 @@
-//! 検査だけの偽物: 本物の花映塚の代わりに`rollback_play::PlayMem`を実装する偽のゲーム（`FakeGame`）。
-//! 偽のゲームの状態はワードのアドレス → 値の表で持つ。
-//! コピーは範囲の中のワードだけをコピーする。`rollback_play`と`netplay/rollback.rs`の検査が使う。
+//! 検査用の偽のゲーム（`FakeGame`）。本物の花映塚の代わりに`rollback_play::PlayMem`を実装する。
+//! ゲームのメモリは「ワードのアドレス → 値」の表（`mem`）で持つ。コピーは範囲の中のワードだけを取っておく。
+//! `rollback_play`と`netplay/rollback.rs`の検査が使う。
 #![forbid(unsafe_code)]
 
 use std::collections::BTreeMap;
@@ -9,8 +9,8 @@ use higanr_core::end_pick::model::EndMenu;
 use higanr_core::end_pick::{Note, Show};
 use higanr_core::render_reset::{self, Field as ResetField, Refused};
 
+use crate::rollback_layout::{Layout, Region, RegionKind, Tables};
 use crate::rollback_play::{Order, OutCounts, PlayMem, PlayState, SUP_FIELDS, ScanRun};
-use crate::rollback_probe::{Layout, Region, RegionKind, Tables};
 use crate::th09_addr::{
     ASCII_COUNT, EFFECT_ARRAY_COUNT, EFFECT_ARRAY_EXTRA, EFFECT_ARRAY_PTR, FPS_BASE_MS, FPS_DRAWS,
     FPS_SHOWN, RNG_ADDR, RNG_COUNT, ROLLBACK_BLOCKS, ROLLBACK_EFFECT_ARRAYS, SND_BGM_QUEUE,
@@ -23,14 +23,15 @@ use crate::th09_addr::{
     END_MENU, INPUT_MANAGERS, MATCH_END_MENU, MENU_OBJ_FRAMES, MENU_OBJ_STATE, PAUSE,
 };
 
-/// 終わりのメニューが閉じるときに書く次の要求（再戦`0x00435A24`の10・キャラを変更`0x00435A08`の1・リプレイを保存して終了`0x00435A40`の6）。
+/// マッチ終了時のメニューが閉じるときに書く次の場面の要求。順に再戦（10、`0x00435A24`）・キャラを変更（1、`0x00435A08`）・リプレイを保存して終了（6、`0x00435A40`）。
 pub(crate) const END_MENU_REQS: [u32; 3] = [10, 1, 6];
 
-/// 偽のDLLの領域（アドレスは検査の中だけの値。偽のゲームは領域の中身をワードの表で持つ）。
+/// 偽のDLLの領域。アドレスは検査の中だけの値で中身も`mem`に入る。
 pub(crate) const ARENA_BASE: u32 = 0x2000_0000;
 pub(crate) const ARENA_BYTES: u32 = 1 << 20;
+/// 偽のゲームの状態のアドレス。1 tickごとに前の値と入力から計算し直す。
 pub(crate) const STATE: u32 = 0x004A_8000;
-/// 列の並びに入るがコピーの範囲の外にあるワード（Supervisorの中。コピーの外の節のリンクの代わり）。
+/// リストの並びの計算に入るが、コピーの範囲の外にあるワード（Supervisorの中）。コピーの外のノードのつなぎの代わりに使う。
 pub(crate) const LIST_OUTSIDE: u32 = SUPERVISOR + 0x10;
 
 pub(crate) struct FakeGame {
@@ -43,7 +44,7 @@ pub(crate) struct FakeGame {
     pub(crate) watch_on_calls: u32,
     pub(crate) copy_outs: u32,
     pub(crate) copy_ins: u32,
-    /// 走査を呼んだ順（指図・進め直しの回か）。
+    /// 走査を呼んだ順の (指示, 進め直しの回かどうか)。
     pub(crate) scans: Vec<(Order, bool)>,
     pub(crate) writes: Vec<(u32, u32)>,
     pub(crate) counts: OutCounts,
@@ -51,73 +52,77 @@ pub(crate) struct FakeGame {
     pub(crate) now: u64,
     pub(crate) ret: i32,
     pub(crate) consume: bool,
-    /// p2がこの値のtickで次の場面の要求を立てる・列の並びを変える・外のブロックを取る。
+    /// p2がこの値のtickで次の場面の要求を立てる。
     pub(crate) scene_on_p2: Option<u16>,
-    /// 数えたtick（`RNG_COUNT`。進め直しで戻る）がこの数の倍数になるtickで次の場面の要求を立てる（対戦の両側で同じtickになる）。
+    /// 更新の数（`RNG_COUNT`。進め直しで戻る）がこの数の倍数になるtickで次の場面の要求を立てる。対戦の両側で同じtickになる。
     pub(crate) scene_every_ticks: Option<u32>,
+    /// p2がこの値のtickでリストの並びを変える。
     pub(crate) list_on_p2: Option<u16>,
+    /// p2がこの値のtickで監視の間なら領域の外のブロックを確保する。
     pub(crate) alloc_on_p2: Option<u16>,
     pub(crate) se_in_resim: u32,
-    /// 列の並びを本物と同じ形（レジストリから次をたどる）で読む。偽なら簡単な形。
+    /// リストの並びを本物と同じくレジストリからたどって読むかどうか。falseなら簡単な計算にする。
     pub(crate) real_lists: bool,
-    /// 解放をCRTへ渡さなかったブロック・旗・節を書き戻した数・節の書き戻しを断るかどうか。
+    /// 解放をCRTへ渡さなかったブロック。
     pub(crate) held: Vec<u32>,
     pub(crate) hold_frees: bool,
     pub(crate) node_writes: u32,
+    /// ノードの書き戻しを断るかどうか。
     pub(crate) refuse_node_writes: bool,
+    /// 走査を呼んだ時点の`hold_frees`の記録。
     pub(crate) hold_in_scans: Vec<bool>,
     pub(crate) pending_sets: u32,
-    /// コピーのときにバックアップしたScreenEffectの本体のアドレス・監視していないときにCRTへ解放が渡った本体・本体を書き戻した数・本体の書き戻しを断るかどうか。
+    /// コピーのときに記録したScreenEffectの本体と、監視の外で解放がCRTへ渡った本体のアドレス。
     pub(crate) stray_bodies: Vec<u32>,
     pub(crate) freed_bodies: Vec<u32>,
     pub(crate) body_writes: u32,
     pub(crate) refuse_body_writes: bool,
     pub(crate) body_reads: u32,
-    /// Stageの色のパターンの真似（`th09_addr::STAGE_TINT`の注の本物の形）。
-    /// p2がこの値のtickでスペルカードの始まりの形（1PのStageにパターン1・2Pにパターン2、残り`TINT_TICKS`）を立てる。
-    /// 更新（feedの走査）はパターンが0でないStageの色を書く。
-    /// 残りが尽きたらパターンを0にする。
-    /// 描画は色を描画の後の値に戻す。`None`ならStageのフィールドに触らない。
+    /// p2がこの値のtickでスペルカードの始まりの背景の色のパターンを立てる（1P側にパターン1、2P側にパターン2。長さは`TINT_TICKS`）。`None`なら色のフィールドに触らない。
+    /// 本物の動きは`th09_addr::STAGE_TINT`にある。更新はパターンが0でない間だけ色を書き、残りが尽きたらパターンを0にする。描画は色を描画の後の値に戻す。
     pub(crate) tint_on_p2: Option<u16>,
     pub(crate) reset_calls: u32,
-    /// fpsの計測`0x4316B0`の真似。
-    /// 描画のたびに描画の回数を1足し、基準の時刻から500 ms以上ならfpsを計算し直して丸めた値を`FPS_SHOWN`に書く。
-    /// 時刻は描画の回数 × 50 / 3 ms（60 fps）。偽ならfpsのフィールドに触らない。
+    /// fpsの計測（本物は`0x4316B0`）をまねるかどうか。falseならfpsのフィールドに触らない。
+    /// 描画のたびに描画の回数を1足し、基準の時刻から500 ms以上経ったらfpsを計算して丸めた値を`FPS_SHOWN`に書く。
+    /// 時刻は描画の回数 × 50 / 3 ms（60 fps）。
     pub(crate) fps_model: bool,
     pub(crate) draws: u32,
-    /// 毎tickに`s & 0x3F`のidのSEを積む雑音（既定true）。SEの検査はfalseにして決まったイベントだけを積む。
+    /// 毎tickにid`s & 0x3F`のSEを追加するかどうか（既定はtrue）。SEの検査ではfalseにして、決まったSEだけを追加する。
     pub(crate) se_noise: bool,
-    /// 相手の入力ワード（p2）が前のtickから変わったtickに`id + (p2 & 0xF)`のSEを積む（状態は`STATE + 8`に持つので書き戻しで戻る）。
-    /// 自分の入力ワード（p1）が変わったtickにも同じように積む（`STATE + 4`）。
-    /// 予測は相手の直前の入力ワードの繰り返しなので、相手の変わり目のイベントは予測では起きず、進め直しの確定の回で初めて起きる。
+    /// p2が前のtickから変わったtickに、`値 + (p2 & 0xF)`のidのSEを追加する。前のp2は`STATE + 8`に持つので書き戻しで戻る。
+    /// 予測は相手の直前の入力の繰り返しなのでこのSEは予測では起きず、進め直しの確定の回で初めて起きる。
     pub(crate) se_p2_change: Option<u32>,
+    /// 同じことをp1でする。前のp1は`STATE + 4`に持つ。
     pub(crate) se_p1_change: Option<u32>,
-    /// p2がこの値のtickでSEを積む（状態を持たない）。
+    /// p2が1つ目の値のtickで2つ目の値をidとするSEを追加する。
     pub(crate) se_p2_eq: Option<(u16, u32)>,
-    /// `push_se`（遅れて積み直し）で積んだ (id, パン)の列。`se_refuse`が真なら先頭のバイト列が合わない本物と同じに断る。
+    /// `push_se`で追加した (id, パン)の列。
     pub(crate) se_pushed: Vec<(u32, i32)>,
+    /// `push_se`を断るかどうか。関数の先頭のバイト列が合わない場合の代わり。
     pub(crate) se_refuse: bool,
-    /// 鳴らした（`play_and_draw`が待ち行列を空にした）SEの記録: (何回目のdo_frameか, id, 回数)。
+    /// `play_and_draw`で鳴らしたSE: (何回目のdo_frameか, id, 回数)。
     pub(crate) se_log: Vec<(u32, u32, u32)>,
     pub(crate) se_draws: u32,
-    /// 読めないアドレス（`read_u32`が`None`を返す。出力のバックアップを取れなかった進め直しの形）。
+    /// `read_u32`が`None`を返すアドレス。進め直しの前の出力を記録できない場合を作る。
     pub(crate) deny_read: Option<u32>,
-    /// マッチ終了時のメニューの模型（`higanr_core::end_pick::model`）。数えたtickがこの値のtickの後にメニューを出す。
-    /// 状態と数え・印・`[2]`の前のワードは本物と同じアドレスのワードに持つ（コピーの範囲の中なので書き戻しで戻る）。
-    /// 閉じたら決定済みの項目の次の要求を立てる。`None`なら触らない。
+    /// 更新の数がこの値のtickの後にマッチ終了時のメニュー（`higanr_core::end_pick::model`）を出す。`None`なら触らない。
+    /// メニューの状態・表示の印・`[2]`の前のワードは本物と同じアドレスに持つ。コピーの範囲の中なので書き戻しで戻る。
+    /// メニューが閉じたら決定済みの項目の次の要求を立てる。
     pub(crate) end_open_at: Option<u32>,
-    /// feedの走査ごとの (数えたtick, p1, p2, `[2]`のワード)。後の走査が同じtickを上書きするので最後に残った行が確定の行。
+    /// 入力を渡した走査ごとの (更新の数, p1, p2, `[2]`のワード)。進め直すと同じtickの行がまた増えるので確定した行は同じtickの最後の行。
     pub(crate) feeds: Vec<(u32, u16, u16, u16)>,
-    /// メニューが閉じた走査の (数えたtick, 決定済みの項目)（予測の走査を含む）・本ログへの通知・画面へ渡したもの。
+    /// メニューが閉じた走査の (更新の数, 決定済みの項目)。予測の走査も含む。
     pub(crate) end_closes: Vec<(u32, u8)>,
+    /// 本ログへの通知。
     pub(crate) end_notes: Vec<(u16, Note, u32)>,
+    /// 画面へ渡した表示。
     pub(crate) end_shows: Vec<Show>,
 }
 
-/// 偽のゲームの陣の背景のVMの配列のアドレス（陣ごと。検査の中だけの値）。
+/// 背景のVMの配列のアドレス（サイドごと）。検査の中だけの値。
 pub(crate) const BG_ARRAY: [u32; 2] = [0x0E00_0000, 0x0E10_0000];
 
-/// 偽のゲームのスペルカードのパターンの長さ（本物`0x404161 mov $0x1e`）。
+/// 背景の色のパターンが続くtick数（本物は`0x404161 mov $0x1e`）。
 pub(crate) const TINT_TICKS: u32 = 0x1E;
 
 impl FakeGame {
@@ -202,7 +207,7 @@ impl FakeGame {
         }
     }
 
-    /// 終わりのメニューの模型の1フレーム（feedの走査の中。`tick`はこの走査の前の数えたtick）。
+    /// マッチ終了時のメニューの模型を1フレーム進める。`tick`はこの走査の前の更新の数。
     fn end_menu_tick(&mut self, tick: u32, w2: u16) {
         let im2 = INPUT_MANAGERS[2];
         let pressed = w2 & !(self.get(im2) as u16);
@@ -226,7 +231,7 @@ impl FakeGame {
         self.mem.insert(END_MENU + MENU_OBJ_FRAMES, m.frames);
     }
 
-    /// 数えたtickごとの最後のfeed（確定した行）。
+    /// 同じtickの行のうち最後の行（確定した入力）だけを並べる。
     pub(crate) fn final_feeds(&self) -> Vec<(u32, u16, u16, u16)> {
         let mut last: BTreeMap<u32, (u16, u16, u16)> = BTreeMap::new();
         for &(t, p1, p2, w2) in &self.feeds {
@@ -237,8 +242,9 @@ impl FakeGame {
             .collect()
     }
 
-    /// SEを1つ積む（本物の`0x43E2F0`の形: 同じidの枠があれば回数を増やしてパンを足し、無ければ最初の空き枠へid・パン・回数1。
-    /// 回数が0x80以上なら足さない。12枠が埋まっていれば捨てる）。
+    /// SEを1つ追加する。本物の`0x43E2F0`と同じ動きにする:
+    /// - 同じidの枠があれば回数を1増やしてパンを足す。回数が0x80以上なら足さない
+    /// - なければ最初の空き枠に入れる。12枠が埋まっていれば捨てる
     pub(crate) fn se_queue_push(&mut self, id: u32, pan: i32) {
         for slot in 0..SND_SE_SLOTS {
             let id_at = SOUND_MANAGER + SND_SE_IDS + slot * 4;
@@ -305,7 +311,7 @@ impl FakeGame {
         self.se_log.iter().map(|&(_, id, _)| id).collect()
     }
 
-    /// 両陣のStageに陣の背景のVMの配列（`n`本。どれも動いている —— 今の命令が0でない）を用意する（本物は読み込みが用意する）。
+    /// 両サイドに背景のVMの配列（`n`本）を用意する。どのVMも動いている（今の命令が0でない）ことにする。本物では読み込みのときに用意される。
     pub(crate) fn set_bg(&mut self, n: u32) {
         for (side, &arr) in BG_ARRAY.iter().enumerate() {
             let s = self.stage(side);
@@ -323,9 +329,8 @@ impl FakeGame {
         self.get(BG_ARRAY[side] + i * VM_BYTES + VM_CLOCK)
     }
 
-    /// 更新`Stage::on_tick 0x402350` → `0x4011D0`の真似（feedの走査の中）。
-    /// 用意したVMの時計を1進める（run_vmの末尾`0x4393A1`）。
-    /// 本数はStageのフィールドから読む（コピーの書き戻しで戻った値で回る）。
+    /// 背景の更新（本物は`Stage::on_tick 0x402350` → `0x4011D0`）。動いているVMの時計を1進める（本物はrun_vmの末尾`0x4393A1`）。
+    /// 本数はStageのフィールドから読むので書き戻した後は戻った本数で動く。
     fn bg_tick(&mut self) {
         for side in 0..2 {
             let s = self.stage(side);
@@ -342,7 +347,7 @@ impl FakeGame {
         }
     }
 
-    /// fpsの計測`0x4316B0`の真似（描画の中）。
+    /// fpsの計測（本物は`0x4316B0`）。描画のたびに呼ぶ。
     fn fps_draw(&mut self) {
         self.draws += 1;
         let now = self.draws * 50 / 3;
@@ -350,7 +355,7 @@ impl FakeGame {
         self.mem.insert(FPS_DRAWS, count);
         let base = self.get(FPS_BASE_MS);
         if now.wrapping_sub(base) >= 500 {
-            // `0x43171D cmp $0x1f4` → 回数 ÷ 経った秒を出し、0.5を足して切り捨てる（`0x4318B8` / `0x4318BE`）。
+            // 本物は`0x43171D cmp $0x1f4`で500 ms経ったかを見て、回数 ÷ 経った秒に0.5を足して切り捨てる（`0x4318B8` / `0x4318BE`）。
             let fps = (count * 1000 + (now - base) / 2) / (now - base);
             self.mem.insert(FPS_BASE_MS, now);
             self.mem.insert(FPS_DRAWS, 0);
@@ -371,8 +376,8 @@ impl FakeGame {
         self.get(ptr_at)
     }
 
-    /// do_frameが走査の後にSEとBGMを鳴らして空にし、描画で文字の数を0にする形。
-    /// Stageの色の真似が有効なら、描画`0x403680`と同じく色を描画の後の値に戻す。
+    /// do_frameの走査の後の部分。溜まったSEを鳴らして空にし、描画で文字の数を0にする。
+    /// 背景の色を使う検査では描画（本物は`0x403680`）と同じく色を描画の後の値に戻す。
     pub(crate) fn play_and_draw(&mut self) {
         self.se_draws += 1;
         let n = self.se_draws;
@@ -397,9 +402,9 @@ impl FakeGame {
         }
     }
 
-    /// 更新`Stage::on_tick 0x402350`の色の部分の真似。
-    /// `p2`が`tint_on_p2`ならパターンを立てる（スペルカードの始まり`0x403E50`の真似）。
-    /// 本物では更新の中で立つのでそのtickのStageの更新より前に立てる。本物の順は読んでいない。
+    /// 背景の色の更新（本物は`Stage::on_tick 0x402350`の一部）。
+    /// `p2`が`tint_on_p2`ならパターンを立てる（本物はスペルカードの始まり`0x403E50`）。
+    /// 本物でも更新の中で立つのでここではそのtickの色の更新より前に立てる。本物の順は読んでいない。
     fn tint_tick(&mut self, p2: u16) {
         let Some(trigger) = self.tint_on_p2 else {
             return;
@@ -485,8 +490,8 @@ impl PlayMem for FakeGame {
         self.mem.extend(s);
         self.arena_top = top;
     }
-    /// コピー（ワードの表）の範囲`r`の中をブロックのバイト列に組み直し、本物と同じ`render_reset::apply`を掛ける。
-    /// フィールドに掛かるワードだけをコピーへ戻す（偽のゲームのワードは4の倍数のアドレスに割り当てる）。
+    /// コピー（ワードの表）の範囲`r`をバイト列に組み直し、本物と同じ`render_reset::apply`で置き換える。
+    /// コピーへ戻すのは置き換えるフィールドのワードだけ（ワードのアドレスは4の倍数）。
     fn reset_in_snap(&mut self, r: &Region, fields: &[ResetField<'_>]) -> Result<u32, Refused> {
         self.reset_calls += 1;
         let len = r.len.min(r.cap);
@@ -523,9 +528,9 @@ impl PlayMem for FakeGame {
                 Some(m.get(&a).copied().unwrap_or(0))
             });
         }
-        let mut h = 0xCBF2_9CE4_8422_2325u64;
+        let mut h = higanr_core::digest::FNV_BASIS;
         for w in self.registry().into_iter().chain([self.get(LIST_OUTSIDE)]) {
-            h = (h ^ u64::from(w)).wrapping_mul(0x100_0000_01B3);
+            h = (h ^ u64::from(w)).wrapping_mul(higanr_core::digest::FNV_PRIME);
         }
         h
     }
@@ -545,7 +550,7 @@ impl PlayMem for FakeGame {
             self.mem.insert(STATE, s);
             self.mem.insert(RNG_ADDR, s & 0xFFFF);
             self.mem.insert(RNG_COUNT, self.get(RNG_COUNT) + 1);
-            // SE・BGM・文字の数を積む（本物は走査の中のSEの積み`0x43E2F0`・BGMの`0x43EE40`・文字の`0x4342A0`）。
+            // SE・BGM・文字を追加する。本物も走査の中で追加する（SEは`0x43E2F0`、BGMは`0x43EE40`、文字は`0x4342A0`）。
             if self.se_noise {
                 self.se_queue_push(s & 0x3F, 0);
             }
@@ -661,17 +666,17 @@ impl PlayMem for FakeGame {
         self.body_writes += 1;
         true
     }
-    /// 本物と同じ向き: バックアップした覚えが無い本体は「解放されていないとは言えない」ので真。
+    /// 記録していない本体は解放されていないと言い切れないのでtrue（本物と同じ）。
     fn body_freed(&mut self, addr: u32) -> bool {
         !self.stray_bodies.contains(&addr) || self.freed_bodies.contains(&addr)
     }
-    /// 本物と同じ向き: 先頭のバイト列が合わなければ（`se_refuse`）積まずにfalse。積めば待ち行列へ本物の形で積む。
     fn end_show(&mut self, show: &Show) {
         self.end_shows.push(*show);
     }
     fn end_note(&mut self, seg: u16, note: Note, frame: u32) {
         self.end_notes.push((seg, note, frame));
     }
+    /// `se_refuse`なら追加せずにfalseを返す。本物も関数の先頭のバイト列が合わなければ同じ。
     fn push_se(&mut self, id: u32, pan: i32) -> bool {
         if self.se_refuse {
             return false;

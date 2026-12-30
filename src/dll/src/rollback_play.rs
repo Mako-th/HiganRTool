@@ -1,24 +1,30 @@
-//! rollbackのモードの製品の経路の部品（pure。unsafe無し。Win32・ゲームのメモリ・入口のアセンブリは`rollback_play_win.rs`と`rollback_win.rs`）。
+//! rollbackのマッチを花映塚の上で進める。ゲームの状態のコピーと書き戻し・更新の実行・フックから呼ぶ手順を持つ。
+//! どのフレームをいつ更新するかは`higanr_core::rollback`のステートマシンが決める。ゲームのメモリとWin32は`PlayMem`の先（`rollback_play_win.rs`・`rollback_win.rs`）にある。
 //!
-//! - [`GameWindow`]は本物の花映塚のための`higanr_core::rollback::Window`。
-//!   次の処理を持つ。コピー（決まったブロック・`.data`の範囲・DLLの領域の使った所・更新の列のリンク（レジストリの先頭の2つの節0x40 B））・コピーのときのSupervisorの`+0x58C` / `+0x590`のバックアップ・書き戻し・更新だけを1回回すtick・進め直しの前後のSE・BGM・文字の数のバックアップと復元。
-//! - 入口の手順[`scan_point_with`] / [`post_present_with`]: ステートマシンを1フレーム進める。
-//!   ステートマシンは[`Machine`]のインターフェースの向こうにある（本物は`netplay/rollback.rs`の`NpMachine`。検査は`Rollback`そのもの）。
-//!   設置の手順[`install_play`]: 確保・解放の3入口とcallocと走査のcallを、期待バイト列が全部合ったときだけ書く。
-//! - 入力の地点はdo_frameの走査のcall `0x0042DCA9`の包み（走査の直前・走査の外）に設ける。
-//!   理由は次のとおり。花映塚の入力の地点`0x0043112D`は更新の走査の中（優先度0のSupervisor::on_tickの先頭）にある。そこから走査を呼び直すと再入する。またそのtickの残りは入口から戻った後に走るので、結果をその場で返せない。
-//!   1回のtickは「feedするワードを指図して走査を1回呼ぶ」。走査の中の入力の地点は指図されたワードをfeedするだけ（[`Order`]）。
-//!   待つフレームはワードを「描画だけ」にして走査を1回呼ぶ（入力の地点が描画だけの出口`0x431259`へ抜ける）。
-//!   走査のcallと入力の地点の間にあるのは、走査の臨界区間とSupervisorの先頭（`0x431116`の`+0x478 = 0`と`0x43111C`のNetworkManagerのチェック）だけ。同じフレームの数µs前（推定）。
-//! - 境目（`TickReport::boundary`）: 次のどれかが起きたとき。
-//!   次の場面の要求が立った（Supervisor `+0x590` ≠ `+0x58C`）・走査が0か負の値を返した（異常。1は一時停止のtickを含め普通）・入力の地点が指図の入力ワードを受け取らなかった・確定していないtickで更新の列か描画の列の並びが変わった（確定したtickの並びの変化は境目にしない。ラウンドの終わりは場面の終わりではない）。
-//!   書き戻しの後は並びがコピーのときと同じかを検証する。違えば[`Fault::ListNotRestored`]で止める。
-//! - 遅延: delay方式で走る間はこの層は何もしない（確保の向け先の変更と0埋めは[`redirect_wanted`]がrollbackのモードのときだけ有効にする）。
-//!   入口は対戦の実行なら望みによらず書く（[`install_wanted`]）。そのため確保1回あたり`cmp` / `je` / `jmp`の3命令と走査の包み1段が残る。
-//!   rollbackのモードで入力からPresentの間に足すのは、走査の包み1段と、tickごとの列の並びの読み（2回）と場面の要求の読み。
-//!   コピー・書き戻し・進め直しはPresentの後に行う。
+//! 主な部品:
+//! - `GameWindow`: ステートマシンから見たゲーム（`higanr_core::rollback::Window`の本物の実装）
+//! - `scan_point_with`: do_frameが更新の走査を呼ぶ所で1フレーム進める
+//! - `post_present_with`: 画面の差し替えの後にコピーか進め直しをする
+//! - `install_play`: 確保・解放の入口と走査のcallを書き換える。期待するバイト列が全部合ったときだけ書く
 //!
-//! ゲームのスレッドで走るので確保・ロック待ち・パニックしうる添字を持たない（バックアップの列は固定長。表は固定長の`Layout`）。
+//! このファイルで使う語:
+//! - 走査: ゲームが更新のリストのノードを順に呼ぶこと。1回で1 tick進む
+//! - 確定したtick: 2人の本物の入力で、前のフレームも全部確定した状態から進めたtick。ほかのtickは後で書き戻して進め直す
+//! - 領域: マッチの間の確保を割り当てるDLLのメモリ。中身を丸ごとコピーできる
+//! - 監視: 確定していないtickの間に領域の外の確保と解放を記録すること
+//!
+//! 1 tick更新するには渡す入力を[`Order`]で指示してから走査を1回呼ぶ。走査の中の入力の地点`0x0043112D`は指示されたワードをゲームへ渡すだけ。
+//! 更新せずに待つフレームでは「描画だけ」を指示する。入力の地点が描画だけの出口`0x431259`へ抜ける。
+//!
+//! ステートマシンは入力の地点ではなく、走査のcall `0x0042DCA9`を差し替えたラッパーの中で進める。
+//! 入力の地点は走査の中なので進め直しのために走査を呼ぶと再入になる。そのtickの残りは入口から戻った後に動くので結果もその場では分からない。
+//! ラッパーで入力を読む時刻は入力の地点で読むより数µs早いだけ（推定）。間にあるのは走査の臨界区間とSupervisorの先頭の処理（`0x431116`の`+0x478 = 0`と`0x43111C`のNetworkManagerのチェック）だけ。
+//!
+//! rollbackで入力からPresentまでに増える処理は走査のラッパー1層とtickの前後の読み取り（リストの並び・場面の要求など）。
+//! コピー・書き戻し・進め直しはふだんPresentの後にする。相手の入力を待っている間に届いたときだけ走査の前にする。
+//! delay方式のマッチではここは何もしない。
+//!
+//! 設置とログの文を作る関数のほかはゲームのスレッドで走る。確保・ロック待ち・パニックしうる添字を使わない。
 #![forbid(unsafe_code)]
 
 use std::io::Write;
@@ -34,18 +40,18 @@ use higanr_core::rollback::{
     After, CheckValues, Mode, Step, Tick, TickKind, TickReport, Wait, Window,
 };
 use higanr_core::wire::Check;
-// 検査のインターフェース（`RbMachine`・`scan_point`・`post_present`）だけが使う。
+// 検査用の`RbMachine`・`scan_point`・`post_present`だけが使う。
 #[cfg(test)]
 use higanr_core::rollback::Rollback;
 #[cfg(test)]
 use higanr_core::wire::Input;
 
-use crate::alloc_count::{AllocHost, AllocSettings, SITE_COUNT, SiteDetourEnv};
+use crate::alloc_sites::{EntryHost, SITE_COUNT, SiteDetourEnv};
 use crate::detour::{self, DetourEnv};
 use crate::hook;
 use crate::log_mode::detail_out;
 use crate::net_game::{CheckRead, read_check_values, read_end_view};
-use crate::rollback_probe::{
+use crate::rollback_layout::{
     Layout, LayoutError, LayoutIo, MAX_REGIONS, Region, RegionKind, Tables, fill_layout,
     vm_array_shape,
 };
@@ -57,100 +63,104 @@ use crate::rollback_resim::{
 };
 use crate::sites::{SiteDef, check_table, hex_bytes};
 use crate::th09_addr::{
-    ALLOC_SITES, BG_VM_MAX, CALLOC_SITES, FPS_DRAWS, FPS_SHOWN, RENDER_RESETS, RESIM_SITES,
-    ROLLBACK_VM_ARRAYS, SCREEN_EFFECT_BYTES, SCREEN_EFFECT_DRAW_NODE, SCREEN_EFFECT_UPDATE_NODE,
-    STAGE_BLOCKS, STAGE_TINT, STAGE_TINT_MODE, SUP_SCENE_CUR, SUP_SCENE_REQ, SUPERVISOR,
-    UPDATE_ARG, UPDATE_DRAW_HEAD, UPDATE_FN, UPDATE_NEXT, UPDATE_REGISTRY, VM_CLOCK, VM_CUR_INSTR,
-    is_screen_effect_fn,
+    ALLOC_SITES, BG_VM_MAX, CALLOC_SITES, RENDER_RESETS, RESIM_SITES, SCREEN_EFFECT_BYTES,
+    SCREEN_EFFECT_DRAW_NODE, SCREEN_EFFECT_UPDATE_NODE, SUP_SCENE_CUR, SUP_SCENE_REQ, SUPERVISOR,
+    UPDATE_ARG, UPDATE_DRAW_HEAD, UPDATE_FN, UPDATE_NEXT, UPDATE_REGISTRY, is_screen_effect_fn,
 };
 
-// マッチの終わりの選択は確定のtickでだけ決定を差し込む。
-// 決定から次の場面の要求までは`CLOSE_FRAMES`ある。
-// 予測の幅の上限がそれより短いと、要求を立てるtickを予測で進める時点で差し込んだtickがもう確定している。
+// マッチ終了時のメニューの決定は確定したtickでだけ差し込む。差し込んでから次の場面の要求が立つまで`CLOSE_FRAMES`フレームある。
+// 予測で先へ進める幅の上限がこれより短ければ、要求が立つtickを予測で進めるときには差し込んだtickがもう確定している。
 const _: () = assert!((higanr_core::rollback::MAX_AHEAD as u32) < CLOSE_FRAMES);
 
-/// マッチの中のゲームのスレッドの確保をDLLの領域へ向けるかどうか。rollbackのモードでステートマシンがマッチを動かしている間だけ向ける。
-/// 0埋めは領域の中の解放でだけ起きる。領域への割り当てはこれが開いている間だけなので、このガードが閉じていれば0埋めも起きない。
+/// ゲームのスレッドの確保をDLLの領域へ向けるかどうか。`controlled`はrollbackのステートマシンがマッチを動かしているかどうか。
+/// 解放のときに中身を0で埋めるのは領域のブロックだけ。一度もtrueにならなければ領域に割り当てないので0で埋める処理も起きない。
 pub fn redirect_wanted(mode: Mode, controlled: bool) -> bool {
     mode == Mode::Rollback && controlled
 }
 
-/// 確保・解放・calloc・走査のcallの入口を書くかどうか。呼び手が`Mode::Rollback`を渡した実行だけ書く。
-/// 対戦の実行は望みによらず`Rollback`を渡す（キャラセレクトのTabでrollbackへ替えられるように。入口を書いておかないと後からrollbackへは行けない）。
-/// 観戦者のdelay方式の実行だけ`Delay`を渡して1バイトも書かない。
-/// 入口は書いてあるが[`redirect_wanted`]が閉じたままの接続では、確保1回あたり`cmp` / `je` / `jmp`の3命令と走査の包み1段だけが残る（遅延の増分）。
+/// 確保・解放・calloc・走査のcallを書き換えるかどうか。`wish`が`Rollback`なら書き換える。
+/// 対戦ではiniの同期方式によらず`Rollback`を渡す。キャラセレクトのTabで後からrollbackに替えられるようにするため。`Delay`を渡すのは観戦者のdelay方式の実行だけ。
+/// 書き換えてもdelay方式のマッチで増える処理は確保1回あたり`cmp`・`je`・`jmp`の3命令と走査のラッパー1層だけ。
 pub fn install_wanted(wish: Mode) -> bool {
     wish == Mode::Rollback
 }
 
-/// 走査の中の入力の地点への指図（[`PlayMem::run_scan`]が出し、入力の地点の入口が1回だけ取る）。
+/// 走査の中の入力の地点への指示。[`PlayMem::run_scan`]が走査を呼ぶ前に出す。入力の地点が1回だけ取る。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Order {
-    /// 3本へfeedする（0にp1・1にp2・2に`w2`。台本の経路と同じ順）。
-    /// `w2`はマッチの終わりの選択の出力。メニューの外ではp1|p2。ローカル入力は読まない。
+    /// 更新する。InputManagerの3本の入力（`[0]` = 1P、`[1]` = 2P、`[2]` = 2人を合わせたもの）へ`p1`・`p2`・`w2`を渡す。ローカルの入力は読まない。
+    /// `w2`はマッチ終了時のメニューの間だけ`EndPick`が決めたワードになる。ほかは`p1 | p2`。
     Feed { p1: u16, p2: u16, w2: u16 },
-    /// 描画だけのフレーム（入力の地点が描画だけの出口へ抜ける）。
+    /// 更新しない。入力の地点が描画だけの出口へ抜ける。
     RenderOnly,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ScanRun {
+    /// 走査の戻り値。2以上 = 普通、1 = 途中で抜けた（一時停止など）、0と負 = 異常（`rollback_resim::scan_ret_class`）。
     pub ret: i32,
-    /// 入力の地点が指図を取ったかどうか（取らなければそのtickは指図の語で進んでいない）。
+    /// 入力の地点が指示を取ったかどうか。falseならそのtickは指示したワードで進んでいない。
     pub consumed: bool,
 }
 
-/// 監視の処理で数えた値（`rollback_win`の`RB_OUT_*`。どれも増えるだけなので差で使う）。
+/// 監視の間に起きた領域の外の確保と解放の数（`rollback_win`の`RB_OUT_*`）。増え続ける合計なので前後の差で使う。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct OutCounts {
-    /// DLLの領域へ向けなかったゲームのスレッドの確保（malloc・operator new・calloc）。
+    /// ゲームのスレッドの確保（malloc・operator new・calloc）のうち領域へ向けなかった数。
     pub allocs: u32,
-    /// 領域の外のブロックの解放のうち監視の間に生まれたブロックでないもの。
+    /// 監視の間に確保されたものではないブロックの解放。
     pub frees_old: u32,
-    /// 領域の外のブロックの解放のうち監視の間に生まれたブロック。
+    /// 監視の間に確保されたブロックの解放。
     pub frees_born: u32,
-    /// `frees_old`のうちCRTへ渡さなかった解放（`set_hold_frees`が開いている間）。
+    /// `frees_old`のうちCRTへ渡さず保留した数（`set_hold_frees`が有効な間）。
     pub frees_held: u32,
 }
 
-/// ゲームの側（本物は`rollback_play_win::RealPlayMem`。検査は偽物）。どれも確保しない・パニックしない。
+/// ゲームのメモリと関数の操作。本物は`rollback_play_win::RealPlayMem`で、検査では偽物を使う。ゲームのスレッドで呼ぶのでどれも確保せずパニックもしない。
 pub trait PlayMem {
     fn read_u32(&mut self, addr: u32) -> Option<u32>;
-    /// 4バイト書く。本物はSupervisorの`+0x58C` / `+0x590`と`rollback_resim::OUTPUT_RANGES`の中だけを書く。ほかは断る。
+    /// 4バイト書く。戻り値: 書けたかどうか。本物が書くのはSupervisorの`+0x58C`・`+0x590`と`rollback_resim::OUTPUT_RANGES`の中だけ。ほかは断る。
     fn write_u32(&mut self, addr: u32, v: u32) -> bool;
     fn check_rw(&mut self, addr: u32, len: u32) -> bool;
+    /// 領域の使った所の終わり（領域の先頭からのバイト数）。
     fn arena_top(&mut self) -> u32;
-    /// 範囲をコピーのバッファへコピーする（アロケータの状態を含む。`Layout`は`fill_layout`がアドレスを埋めたもの）。
+    /// 表`l`の範囲をコピーのバッファへコピーする。アロケータの状態も含む。`l`は`fill_layout`でアドレスを入れたもの。
     fn copy_out(&mut self, l: &Layout);
-    /// コピーのバッファから書き戻す（領域は`[0, コピーしたときの top)`を戻して、その先を今のtopまで0にする。アロケータの状態も戻す）。
+    /// コピーのバッファから書き戻す。アロケータの状態も戻す。
+    /// 領域はコピーしたときに使っていた所までを戻し、その先の今使っている所までを0で埋める。
     fn copy_in(&mut self, l: &Layout);
-    /// コピーのバッファの中の範囲`r`の先頭から`fields`のフィールドを描画の後の値に置き換える（コピーの中だけ。ゲームのメモリには書かない）。
-    /// 戻り値は置き換える前の値が違っていたフィールドの数（`higanr_core::render_reset::apply`）。
+    /// コピーのバッファの中で、範囲`r`の`fields`のフィールドを描画の後の値に置き換える（`higanr_core::render_reset::apply`）。ゲームのメモリには書かない。
+    /// 戻り値: 置き換えで値が変わったフィールドの数。
     fn reset_in_snap(&mut self, r: &Region, fields: &[ResetField<'_>]) -> Result<u32, Refused>;
+    /// 更新のリストと描画のリストの並びのダイジェスト（[`list_signature_with`]）。
     fn list_signature(&mut self) -> u64;
-    /// `list_signature`と同じ値を返し、節のアドレスの並びを`out`にバックアップする（使うのはコピーのときと書き戻しの後の並びのチェック）。並びを持たない偽物はバックアップを空にする。
+    /// `list_signature`と同じ値を返し、ノードのアドレスの並びを`out`に入れる。既定の実装は`out`を空にする（並びを持たない偽物用）。
     fn list_chain(&mut self, out: &mut ListChain) -> u64 {
         *out = ListChain::EMPTY;
         self.list_signature()
     }
-    /// 指図を出して走査を1回呼ぶ。`resim`は進め直しかどうか（ペースの入口とtickの記録を分けるフラグ）。
+    /// 指示を出して走査を1回呼ぶ。`resim`は進め直しかどうか。ペースの入口とtickの記録が進め直しのtickを除くために見る。
     fn run_scan(&mut self, order: Order, resim: bool) -> ScanRun;
     fn now_us(&mut self) -> u64;
+    /// ゲームのスレッドの確保を領域へ向けるかどうかを切り替える。
     fn set_redirect(&mut self, on: bool);
+    /// 監視を始める・止める。
     fn set_watch(&mut self, on: bool);
     fn out_counts(&mut self) -> OutCounts;
+    /// 監視の間に領域の外で確保され、まだ解放されていないブロックの数。
     fn born_len(&mut self) -> u32;
+    /// `born_len`の数と保留した解放の記録を空にする。コピーと書き戻しのたびに呼ぶ。
     fn clear_born(&mut self);
-    /// 予測のtick（監視の間）に起きる解放のうち前からある領域の外のブロックの解放をCRTへ渡さないかどうか（`RB_HOLD_FREES`）。監視と同時に開け閉めする。
+    /// 監視の間に、前からあった領域の外のブロックの解放をCRTへ渡さず保留するかどうか（`RB_HOLD_FREES`）。監視と同時に切り替える。
+    /// 予測のtickは書き戻されて進め直される。同じ解放がそこで本当に行われる。
     fn set_hold_frees(&mut self, _on: bool) {}
-    /// コピーの後に確定していないtickを走らせた（書き戻しが来る）ことを示すフラグを立てる。
-    /// `clear_born`（コピー・書き戻し）と向け先を閉じるときに倒れる。
-    /// 立っている間は監視の外で起きた領域の外の解放を数える（診断）。
+    /// コピーの後に確定していないtickを進めたという印を付ける。後で書き戻しが来ることを表す。
+    /// 印は`clear_born`と`set_redirect(false)`で消える。印がある間は監視の外で起きた領域の外の解放を数える（診断用）。
     fn set_pending(&mut self) {}
-    /// コピーのときのバックアップ: 確定したフレーム・範囲の外の節のアドレス・コピーの表のブロックのアドレス・バックアップしたScreenEffectの本体のアドレス。
-    /// 監視の外の解放が誰のものかを見分ける診断に使う。さらに、本体が監視の外で本当に解放されたかを[`PlayMem::body_freed`]が答えるための表でもある。
+    /// コピーしたときの情報を渡す。順に、確定したフレーム・範囲の外のノードのアドレス・コピーの表のブロックのアドレス・バックアップしたScreenEffectの本体のアドレス。
+    /// 監視の外で解放されたブロックが何だったかを調べる診断と[`PlayMem::body_freed`]の判定に使う。
     fn set_stray_refs(&mut self, _frame: u32, _nodes: &[u32], _blocks: &[u32], _bodies: &[u32]) {}
-    /// コピーの後に解放をCRTへ渡さなかったブロックかどうか（そのブロックはまだ確保されたままなので書き戻してよい）。
+    /// コピーの後に`addr`の解放を保留したかどうか。保留したブロックはまだ確保されたままなので書き戻してよい。
     fn freed_held(&mut self, _addr: u32) -> bool {
         false
     }
@@ -161,7 +171,7 @@ pub trait PlayMem {
         }
         Some(w)
     }
-    /// コピーの範囲の外の列の節1つ（0x20 B）を書き戻す（コピーのときにバックアップした節だけ）。書き込めなければfalse。
+    /// コピーの範囲の外のノード1つ（0x20 B）を書き戻す。コピーのときにバックアップしたノードにだけ使う。戻り値: 書けたかどうか。
     fn write_node(&mut self, _addr: u32, _w: &[u32; NODE_WORDS]) -> bool {
         false
     }
@@ -172,55 +182,39 @@ pub trait PlayMem {
         }
         Some(w)
     }
-    /// `out[i] = [base + i × stride]`（i < `out.len()`）を読む。陣の背景のVMの時計を測る入口が使う。1つでも読めなければfalse。
-    /// 本物は範囲のページを1回だけチェックして直接読む（CRTのブロックのワードをシステムコールで1ワードずつ読むとPresentの後に百回を超える）。
-    fn read_strided(&mut self, base: u32, stride: u32, out: &mut [u32]) -> bool {
-        for (i, o) in out.iter_mut().enumerate() {
-            let Some(a) = (i as u32)
-                .checked_mul(stride)
-                .and_then(|d| base.checked_add(d))
-            else {
-                return false;
-            };
-            match self.read_u32(a) {
-                Some(v) => *o = v,
-                None => return false,
-            }
-        }
-        true
-    }
-    /// SEを1つ積む（ゲームの`0x43E2F0`をthiscallで呼ぶ。進め直しで初めて起きたSEを遅れて鳴らすため）。
-    /// 呼ぶ前に呼び先の先頭のバイト列を照合する。合わなければ呼ばずにfalseを返す。既定は積まない。
+    /// SEを1つ待ち行列に積む（ゲームの`0x43E2F0`をthiscallで呼ぶ）。進め直しで初めて起きたSEを遅れて鳴らすときなどに使う。
+    /// 呼ぶ前に関数の先頭のバイト列を照合する。戻り値: 積む関数を呼べたかどうか。既定の実装は積まない。
     fn push_se(&mut self, _id: u32, _pan: i32) -> bool {
         false
     }
-    /// マッチの終わりの選択の縁取りと色の指示を画面へ渡す（生きたtickの後）。
+    /// マッチ終了時のメニューの縁取りと文字の色を画面へ渡す。`Live`のtickの後に呼ぶ。
     fn end_show(&mut self, _show: &Show) {}
-    /// マッチの終わりの選択のイベントを本ログへ記録する（確定のtick。確保しない）。
+    /// マッチ終了時のメニューのイベントを本ログへ渡す。確定したtickでだけ呼ぶ。確保しない。
     fn end_note(&mut self, _seg: u16, _note: Note, _frame: u32) {}
-    /// マッチの終わりの選択を影の動作にするかどうか（`[debug] end_pick = shadow`）。
+    /// マッチ終了時のメニューを記録だけの動作にするかどうか（`[debug] end_pick = shadow`）。trueなら入力を差し込まず、音と縁取りも出さない。
     fn end_shadow(&mut self) -> bool {
         false
     }
     fn write_body(&mut self, addr: u32, w: &[u32; BODY_WORDS]) -> bool;
-    /// コピーのときにバックアップしたScreenEffectの本体`addr`がコピーの後に監視の外で本当に解放された（CRTへ渡った）かどうか。
-    /// **分からなければ真を返す**（書き戻すと解放済みの所へ書くので、証明できないときは書かない側に倒す）。
+    /// バックアップしたScreenEffectの本体`addr`がコピーの後に監視の外でCRTへ解放されたかどうか。
+    /// 分からなければtrueを返す。falseと答えると解放済みかもしれない所へ呼び手が書いてしまうため。
     fn body_freed(&mut self, addr: u32) -> bool;
 }
 
-/// 描画が消すフィールドの1行（表は`th09_addr::RENDER_RESETS`）。コピーを取るたびにコピーの中のこのフィールドを`after`に置き換える（`higanr_core::render_reset`）。
+/// 描画が消すフィールドの1行（表は`th09_addr::RENDER_RESETS`）。更新が入れた値を描画が使い、使った後に`after`へ戻すフィールド。
+/// コピーのたびにコピーの中のこのフィールドを`after`に置き換える（理由は`GameWindow::reset_snap_fields`）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RbRenderReset {
     pub block: &'static str,
     pub offset: u32,
     pub after: &'static [u8],
-    /// `after`を作る描画の命令のアドレスとバイト列（照合だけ。書かない）。設置時に本物のバイト列と比べる。違えば表を使わない（[`render_reset_code_matches`]）。
+    /// `after`を書く描画の命令のアドレスとバイト列。設置時にゲームのコードと照合し、違えば表を使わない（[`render_reset_code_matches`]）。照合だけで書き換えない。
     pub code_at: u32,
     pub code: &'static [u8],
     pub source: &'static str,
 }
 
-/// 表の行の上限（`PlayState`の固定長の領域。越えると`PlayState::new`が断る）。
+/// 表の行の上限。`PlayState`が固定長の配列で持つので越えると`PlayState::new`が断る。
 pub const MAX_RENDER_RESETS: usize = 8;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -230,8 +224,8 @@ struct ResetRow {
     after: &'static [u8],
 }
 
-/// 表の各行の`code`が本物のゲームの`code_at`のバイト列と同じかどうか（設置時に読み取りのスレッドから1回呼ぶ。読むだけ）。
-/// 違う行か読み取れない行があれば、その行の名前を返す。
+/// 描画の命令が表の各行の`code`と同じかどうかを調べる。設置時に読み取りのスレッドから1回呼ぶ。読むだけ。
+/// 違う行か読めない行があればErrでその行の名前とアドレスを返す。
 pub fn render_reset_code_matches(
     rows: &[RbRenderReset],
     read: &mut dyn FnMut(u32) -> Option<u32>,
@@ -257,18 +251,17 @@ pub fn render_reset_code_matches(
     Ok(())
 }
 
-/// 列の節の語の数（0x20 B）。
+/// リストのノードのワード数（0x20 B）。
 pub const NODE_WORDS: usize = 8;
 pub const BODY_WORDS: usize = (SCREEN_EFFECT_BYTES / 4) as usize;
-/// コピーの範囲の外にあるScreenEffectの本体のうちコピーのときにバックアップする数の上限（同じ本体は1回だけ数える）。
+/// 1回のコピーでバックアップする範囲の外のScreenEffectの本体の数の上限。更新と描画のノードが指す同じ本体は1つと数える。
 pub const OUTSIDE_BODIES_CAP: usize = 16;
-/// コピーの範囲の外にある列の節のうちコピーのときにバックアップする数の上限（2本の列の合計）。
-/// 越えた分はバックアップせず、その数を本ログへ出す（書き戻しの後の並びのチェックが拾う）。
+/// 1回のコピーでバックアップする範囲の外のノードの数の上限（2本のリストの合計）。
+/// 越えた分はバックアップせずに数を本ログへ出す。戻らなければ書き戻した後の並びの比較で見つかる。
 pub const OUTSIDE_NODES_CAP: usize = 64;
 
-/// コピーの範囲の外にある列の節のバックアップ（コピーのとき。書き戻しの後にそのまま書き戻す）。
-/// 予測のtickで外された節は、フィールドが0にされて解放される。
-/// 解放は監視の間はCRTへ渡さないので、書き戻す先はまだ確保されている。
+/// コピーの範囲の外にあるノードのバックアップ。領域を使い始める前に作られたノードはCRTのブロックなので範囲に入らない。
+/// 予測のtickで外されたノードはフィールドが0にされて解放される。監視の間の解放は保留しているので書き戻す先はまだ確保されている。
 #[derive(Debug, Clone, Copy)]
 struct OutsideNodes {
     n: usize,
@@ -284,16 +277,16 @@ impl OutsideNodes {
     };
 }
 
-/// コピーの範囲の外にあるScreenEffectの本体のバックアップ（コピーのとき。書き戻しの後にそのまま書き戻す）。
-/// 後始末`0x422900`は本体の`+0x0C`を0にして本体を解放する。
-/// 予測のtickでは解放をCRTへ渡さずバックアップするので、書き戻す先はまだ確保されている。
-/// バックアップできなかった本体（上限を超えた・読み取れない・本体と思えない）は`missed`に数えて、書き戻しのときに止める（静かに続けない）。
+/// コピーの範囲の外にあるScreenEffect（フェードや画面の揺れ）の本体のバックアップ。
+/// 後始末`0x422900`は本体の`+0x0C`を0にして本体を解放する。ノードを戻してもこの値は戻らないので本体も書き戻す。
+/// 予測のtickの解放は保留しているので書き戻す先はまだ確保されている。
 #[derive(Debug, Clone, Copy)]
 struct OutsideBodies {
     n: usize,
     addr: [u32; OUTSIDE_BODIES_CAP],
     words: [[u32; BODY_WORDS]; OUTSIDE_BODIES_CAP],
-    /// バックアップできなかった本体の数とその最初のアドレス（アドレスが分からない形は0）。
+    /// バックアップできなかった本体の数と最初の1つのアドレス（分からなければ0）。上限を超えたか、読めないか、本体と確認できなかったもの。
+    /// 0でなければ書き戻しのときに止める。
     missed: u32,
     missed_first: u32,
 }
@@ -315,8 +308,12 @@ impl OutsideBodies {
     }
 }
 
-/// コピーの範囲の外の列の節のうち書き戻しのとき中身がコピーのときと違っていたものの種類と回数（診断。予測のtickで何が外れているかを見る）。
-/// 種類はコピーのときの`+0x00`優先度とフラグ・`+0x04`毎フレーム・`+0x0C`外すとき・`+0x1C` thisで分ける。
+/// 範囲の外のノードのうち書き戻すときに中身がコピーしたときと違っていたものの種類と回数。予測のtickで何が外れているかを見る診断用。
+/// `n`が回数。ほかはコピーしたときのノードの値:
+/// - `head`: `+0x00`（優先度とフラグ）
+/// - `on_tick`: `+0x04`（毎フレーム呼ぶ関数）
+/// - `on_remove`: `+0x0C`（外すときに呼ぶ関数）
+/// - `this`: `+0x1C`（関数に渡すthis）
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct ChangedNode {
     pub head: u32,
@@ -326,11 +323,11 @@ pub struct ChangedNode {
     pub n: u32,
 }
 
-/// `ChangedNode`をバックアップする種類の数（毎フレームの関数で分ける。越えた分は`changed_nodes_other`に数える）。
+/// 覚えておく`ChangedNode`の種類の数。越えた分は`changed_nodes_other`に数える。
 pub const CHANGED_KINDS: usize = 8;
 
-/// `addr`がコピーの範囲（`layout`のどれか）の中かどうか。
-/// VMの配列は今の長さだけを範囲とする。バッファの大きさ`cap`は上限の本数ぶんなので、配列の後ろのCRTのブロック（範囲の外の節やScreenEffectの本体でありうる）を「中」と見るとバックアップし損ねる。
+/// `addr`がコピーの範囲の中かどうか。
+/// VMの配列だけは`cap`を使わず今の長さで見る。`cap`は上限の本数分なので配列の後ろにある別のCRTのブロックまで「中」になる。それが範囲の外のノードやScreenEffectの本体だとバックアップし損ねる。
 fn in_layout(layout: &Layout, addr: u32) -> bool {
     layout.regions().iter().any(|r| {
         let span = match r.kind {
@@ -341,7 +338,7 @@ fn in_layout(layout: &Layout, addr: u32) -> bool {
     })
 }
 
-/// `PlayMem`を`LayoutIo`として渡す包み（範囲の表を埋める手順は`fill_layout`）。
+/// `PlayMem`を`fill_layout`へ`LayoutIo`として渡すためのラッパー。
 struct AsLayout<'a>(&'a mut dyn PlayMem);
 
 impl LayoutIo for AsLayout<'_> {
@@ -353,7 +350,7 @@ impl LayoutIo for AsLayout<'_> {
     }
 }
 
-/// `PlayMem`を`OutputMem`として渡す包み（読むのは`OUTPUT_RANGES`とSEのパンのフィールド。書くのは`OUTPUT_RANGES`だけ）。
+/// `PlayMem`を`OutputMem`として渡すためのラッパー。読めるのは`OUTPUT_RANGES`とSEのパンのフィールド、書けるのは`OUTPUT_RANGES`だけ。
 struct AsOutputs<'a>(&'a mut dyn PlayMem);
 
 impl OutputMem for AsOutputs<'_> {
@@ -368,26 +365,30 @@ impl OutputMem for AsOutputs<'_> {
     }
 }
 
-/// 更新の列と描画の列の並び（節のアドレス・関数・this）のダイジェスト。`read`は4バイトの読み取り関数。
-/// 更新の列はレジストリ`0x4ACFC8`の先頭の節から`+0x14`（次）でたどる。描画の列は`+0x20`の先頭の節からたどる。
+/// 更新のリストと描画のリストの並び（ノードのアドレス・関数・this）のダイジェスト。`read`は4バイトを読む関数。
+/// 更新のリストの先頭はレジストリ`0x4ACFC8`、描画のリストの先頭はその`+0x20`。次のノードは`+0x14`でたどる。
 pub fn list_signature_with(read: &mut dyn FnMut(u32) -> Option<u32>) -> u64 {
     list_walk_with(read, &mut |_, _, _| {})
 }
 
-/// 列の並びの節のアドレスのバックアップの枠（1本の列あたり。越えた分はバックアップしない —— 書き戻しの後の並びが違ったときの診断だけに使う）。
+/// `ListChain`に入れるノードの数の上限（リスト1本あたり）。越えた分は入れず、`ListChain::over`に数える。
 pub const CHAIN_CAP: usize = 128;
 
-/// 更新の列・描画の列の節のアドレスの並び（コピーのときのバックアップ。書き戻しの後の並びが違ったときにどの節から分かれたかを示す）。
+/// 更新のリスト（0）と描画のリスト（1）のノードのアドレスの並び。
+/// コピーのときに範囲の外のノードを探すのと書き戻した後に並びがどのノードから違うかを調べるのに使う。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ListChain {
     pub nodes: [[u32; CHAIN_CAP]; 2],
     pub lens: [u16; 2],
+    /// `CHAIN_CAP`を越えて入れなかったノードの数。2本の合計。
+    pub over: u32,
 }
 
 impl ListChain {
     pub const EMPTY: ListChain = ListChain {
         nodes: [[0; CHAIN_CAP]; 2],
         lens: [0; 2],
+        over: 0,
     };
 
     pub fn list(&self, list: usize) -> &[u32] {
@@ -396,18 +397,20 @@ impl ListChain {
     }
 }
 
-/// [`list_signature_with`]と同じダイジェストを作りながら、節のアドレスを`chain`にバックアップする。
+/// [`list_signature_with`]と同じ値を返し、ノードのアドレスを`chain`に入れる。
 pub fn list_chain_with(read: &mut dyn FnMut(u32) -> Option<u32>, chain: &mut ListChain) -> u64 {
     *chain = ListChain::EMPTY;
     list_walk_with(read, &mut |list, i, node| {
         if let Some(slot) = chain.nodes.get_mut(list).and_then(|a| a.get_mut(i)) {
             *slot = node;
             chain.lens[list & 1] = (i + 1) as u16;
+        } else {
+            chain.over += 1;
         }
     })
 }
 
-/// 2本の列を先頭から`+0x14`（次）でたどってダイジェストを作る。`on_node(列の番号, 列の中の位置, 節のアドレス)`を節ごとに呼ぶ。
+/// 2本のリストを先頭からたどってダイジェストを作る。ノードごとに`on_node(リストの番号, リストの中の位置, ノードのアドレス)`を呼ぶ。
 fn list_walk_with(
     read: &mut dyn FnMut(u32) -> Option<u32>,
     on_node: &mut dyn FnMut(usize, usize, u32),
@@ -437,43 +440,51 @@ fn list_walk_with(
     h
 }
 
-/// Supervisorの2つのフィールド（今の場面・次の場面の要求）。コピーの範囲の外（`0x4B30B0`〜`0x4B38B0`はコピーしない）なのでコピーのときにバックアップして書き戻しで戻す。
+/// Supervisorの今の場面と次の場面の要求。この2つのある`0x4B30B0`〜`0x4B38B0`はコピーしないので別に覚えて書き戻す。
 pub const SUP_FIELDS: [u32; 2] = [SUPERVISOR + SUP_SCENE_CUR, SUPERVISOR + SUP_SCENE_REQ];
 
-fn scene_pending(mem: &mut dyn PlayMem) -> bool {
-    match (mem.read_u32(SUP_FIELDS[1]), mem.read_u32(SUP_FIELDS[0])) {
+/// 場面の切り替えが要求されているかどうか（今の場面と次の場面の要求が違う）。読めなければtrue。進め直しや早送りが場面を越えて進まないようにするため。
+pub(crate) fn scene_pending_with(read: &mut dyn FnMut(u32) -> Option<u32>) -> bool {
+    match (read(SUP_FIELDS[1]), read(SUP_FIELDS[0])) {
         (Some(req), Some(cur)) => req != cur,
         _ => true,
     }
 }
 
-/// 以後このsegでrollbackを続けられない食い違い（入口は[`ScanFrame::Broken`]を返し、配線はマッチをやめる）。
+/// 試合中の場面かどうか（1人用も数える）。読めなければ`None`。
+/// 場面の切り替えが要求されている間（試合の終わり・再戦の作り直し）はfalse。
+pub(crate) fn match_scene_with(read: &mut dyn FnMut(u32) -> Option<u32>) -> Option<bool> {
+    let cur = read(SUP_FIELDS[0])?;
+    let req = read(SUP_FIELDS[1])?;
+    Some(cur == crate::netplay::SCENE_MATCH && req == cur)
+}
+
+/// rollbackを続けられなくなった理由。入口は[`ScanFrame::Broken`]を返し、呼び手はマッチをやめる。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Fault {
-    /// 範囲の表を埋められない（ポインタが0・読み取れない・EffectSysの形が違う・書き込めないページ）。
+    /// コピーする範囲の表を埋められない。ポインタが0・読めない・EffectSysの形が違う・書き込めないページのどれか。
     Layout(LayoutError),
-    /// コピーの後にブロック・要素の配列のアドレスが変わった（書き戻すと解放済みの所へ書く）。
+    /// コピーの後にブロックか配列のアドレスが変わった。書き戻すと解放済みの所へ書いてしまう。
     PlacesMoved,
-    /// 書き戻すコピーが無い・フレームが違う（ステートマシンとの食い違い）。
+    /// フレーム`want`のコピーがないので書き戻せない。ステートマシンとの食い違い。
     NoSnapshot { want: u32 },
-    /// Supervisorの2つのフィールドが読み取れない・書き込めない。
+    /// Supervisorの2つのフィールド（`SUP_FIELDS`）を読めないか書けない。
     Supervisor,
-    /// 書き戻した後の列の並びが、コピーしたときと違う（コピーの外の節のつなぎが戻らなかった）。
+    /// 書き戻した後のリストの並びがコピーしたときと違う。コピーの範囲の外のノードのつなぎが戻らなかった。
     ListNotRestored,
-    /// コピーの範囲の外の列の節を書き戻せなかった（ページが書き込めない）。後始末のフィールドなどが静かに失われるので止める。
+    /// コピーの範囲の外のノードを書き戻せない（書き込めないページ）。続けると後始末の関数などのフィールドが失われたままになる。
     NodeNotWritten { addr: u32 },
-    /// コピーのとき範囲の外のScreenEffectの本体をバックアップできなかった（上限を超えた・読み取れない・本体と思えない形）。
-    /// `addr`は分かれば本体のアドレスで、無ければ0。
-    /// 書き戻しのときその本体の`+0x0C`などが戻らず、解放済みの本体を描画の節が指す形になりうるので止める。
+    /// コピーのときに範囲の外のScreenEffectの本体をバックアップできなかった。`addr`は本体のアドレス（分からなければ0）。
+    /// 書き戻してもその本体の`+0x0C`などが戻らず、描画のノードが解放済みの本体を指したままになりうるので止める。
     BodyNotCaptured { addr: u32 },
-    /// バックアップしたScreenEffectの本体がコピーの後に監視の外で本当に解放された（CRTへ渡った）。または解放されていないと言い切れない。
-    /// 書き戻すと解放済みの所へ書くので、書かずに止める。
+    /// バックアップしたScreenEffectの本体がコピーの後に監視の外でCRTへ解放された。解放されていないと言い切れないときも含む。
+    /// 書き戻すと解放済みの所へ書くので書かずに止める。
     BodyFreed { addr: u32 },
-    /// バックアップしたScreenEffectの本体を書き戻せなかった（ページが書き込めない）。
+    /// バックアップしたScreenEffectの本体を書き戻せない（書き込めないページ）。
     BodyNotWritten { addr: u32 },
-    /// ステートマシンが更新したと言っているのに走査を呼んだ記録が無い。
+    /// ステートマシンは更新したと答えたのに走査を呼んだ記録がない。
     NoLiveRun,
-    /// 入口の中でパニックを受けた（本物の層が出す）。
+    /// 入口の中でパニックした（`rollback_play_win.rs`が使う）。
     Panicked,
 }
 
@@ -481,23 +492,25 @@ impl Fault {
     pub fn text(&self) -> String {
         match self {
             Fault::Layout(e) => format!("範囲の表を埋められない（{e:?}）"),
-            Fault::PlacesMoved => "コピーの後に塊か要素の配列のアドレスが変わった".to_string(),
+            Fault::PlacesMoved => {
+                "コピーの後にブロックか要素の配列のアドレスが変わった".to_string()
+            }
             Fault::NoSnapshot { want } => format!("フレーム {want} の写しが無い"),
             Fault::Supervisor => "Supervisor の場面の 2 欄を読めない・書けない".to_string(),
             Fault::ListNotRestored => {
                 "書き戻した後の更新の列・描画の列の並びが写したときと違う".to_string()
             }
             Fault::NodeNotWritten { addr } => {
-                format!("コピーの範囲の外の列の節 {addr:#010X} を書き戻せない")
+                format!("コピーの範囲の外のリストのノード {addr:#010X} を書き戻せない")
             }
             Fault::BodyNotCaptured { addr } => format!(
-                "コピーの範囲の外の ScreenEffect の本体 {addr:#010X} を控えられない（上限・読めない・本体と思えない形）"
+                "コピーの範囲の外の ScreenEffect の本体 {addr:#010X} をバックアップできない（上限・読めない・本体と思えない形）"
             ),
             Fault::BodyFreed { addr } => format!(
-                "控えた ScreenEffect の本体 {addr:#010X} が見張りの外で解放された（解放されていないと言い切れない）"
+                "バックアップした ScreenEffect の本体 {addr:#010X} が監視の外で解放された（解放されていないと言い切れない）"
             ),
             Fault::BodyNotWritten { addr } => {
-                format!("控えた ScreenEffect の本体 {addr:#010X} を書き戻せない")
+                format!("バックアップした ScreenEffect の本体 {addr:#010X} を書き戻せない")
             }
             Fault::NoLiveRun => "更新したと言われたのに走査を呼んでいない".to_string(),
             Fault::Panicked => "入口の中でパニックを受けた".to_string(),
@@ -537,48 +550,51 @@ impl Time {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct PlayStats {
-    /// 走査の包みを通ったフレーム・描画だけにしたフレーム。
+    /// `frames`: 走査のラッパーを通ったフレーム / `render_only`: そのうち描画だけにしたフレーム
     pub frames: u32,
     pub render_only: u32,
-    /// 本物のtick（入力の地点）・進め直しの確定の入力ワードのtick・予測の入力ワードのtick。
+    /// tickの数。`live_ticks`: 入力の地点での更新 / `resim_confirmed_ticks`: 進め直しの確定した更新 / `resim_predicted_ticks`: 進め直しのまだ確定しない更新
     pub live_ticks: u32,
     pub resim_confirmed_ticks: u32,
     pub resim_predicted_ticks: u32,
-    /// 確定していないtick（本物の予測のtick ＋ 進め直しの予測のtick）。
+    /// 確定していないtickの数。`Live`の分と進め直しの分の合計。
     pub unconfirmed_ticks: u32,
     pub saves: u32,
     pub restores: u32,
-    /// 範囲の表を埋め直した回数（マッチの初めとアドレスが変わったとき）。
+    /// コピーする範囲の表を埋め直した回数。マッチの初めとアドレスが変わったときに増える。
     pub layout_fills: u32,
-    /// コピー・書き戻し・進め直しのtick 1回・Presentの後の手順全体（進め直しがあったフレームだけ）の時間。
+    /// かかった時間。順に、コピー・書き戻し・進め直しの1 tick・Presentの後の処理全体（進め直しがあったフレームだけ）。
     pub save_time: Time,
     pub restore_time: Time,
     pub resim_tick_time: Time,
     pub resim_frame_time: Time,
-    /// 走査が1を返したtick（一時停止の間を含む）・0か負を返したtick・入力の地点が指図を取らなかったtick。
+    /// `stopped_ticks`: 走査が1を返したtick（一時停止の間を含む） / `abnormal_ticks`: 0か負の値を返したtick / `unfed_ticks`: 入力の地点が指示を取らなかったtick
     pub stopped_ticks: u32,
     pub abnormal_ticks: u32,
     pub unfed_ticks: u32,
-    /// 次の場面の要求が立ったtick・確定していないtickで列の並びが変わった数（境目にした）・確定したtickで変わった数。
+    /// `scene_ticks`: 次の場面の要求が立ったtick
+    /// `list_holds`: 確定していないtickでリストの並びが変わった数。先へ進めずに待つ / `list_changes_confirmed`: 確定したtickで並びが変わった数
     pub scene_ticks: u32,
     pub list_holds: u32,
     pub list_changes_confirmed: u32,
-    /// 予測の間（確定していないtickの中）の領域の外の確保・解放。
+    /// 確定していないtickの間に起きた領域の外の確保と解放（分け方は`OutCounts`）。
     pub pred_out_allocs: u32,
     pub pred_out_frees_old: u32,
     pub pred_out_frees_born: u32,
-    /// 書き戻しの時点で予測の間に生まれて生きていた領域の外のブロック（進め直しのたびに作り直すブロックの漏れの目安）。
+    /// 確定していないtickで確保され、書き戻すときにまだ解放されていなかった領域の外のブロックの合計。進め直しのたびに作り直されるので漏れの目安になる。
     pub pred_out_alive_at_restore: u32,
-    /// 予測の間に起きた解放のうち前からある領域の外のブロックの解放でCRTへ渡さなかったもの（確定の進め直しがもう一度解放する）。
+    /// 確定していないtickの間に保留した解放の数。確定の進め直しがもう一度解放する。
     pub pred_out_frees_held: u32,
-    /// コピーの範囲の外にあった列の節の数の最大（1回のコピーあたり）・バックアップの枠が足りなかった節・読み取れなかった節・書き戻せなかった節。
+    /// コピーの範囲の外のノード。`outside_nodes_max`: 1回のコピーでの数の最大 / `nodes_over`: 上限を越えてバックアップしなかった数 / `nodes_unreadable`: 読めなかった数 / `nodes_unwritten`: 書き戻せなかった数
     pub outside_nodes_max: u32,
     pub nodes_over: u32,
     pub nodes_unreadable: u32,
     pub nodes_unwritten: u32,
-    /// 範囲の外のScreenEffectの本体の数を次の順に並べる。
-    /// 1回のコピーでバックアップした数の最大・バックアップの枠が足りなかった本体・読み取れなかった本体（本体と思えない形を含む）。
-    /// さらに書き戻した本体（のべ）・うち中身がコピーのときと違っていた本体・書き戻せなかった本体・監視の外で解放されていて書かずに止めた本体。
+    /// リストの長さが`CHAIN_CAP`を越えたので調べなかったノードの数。1回のコピーでの最大。範囲の外にあればバックアップされていない。
+    pub chain_over_max: u32,
+    /// コピーの範囲の外のScreenEffectの本体。
+    /// `bodies_max`: 1回のコピーでバックアップした数の最大 / `bodies_over`: 上限を越えた数 / `bodies_unreadable`: 読めないか本体と確認できなかった数
+    /// `bodies_restored`: 書き戻した数の合計 / `bodies_changed`: 書き戻す前の中身がコピーしたときと違っていた数 / `bodies_unwritten`: 書き戻せなかった数 / `bodies_freed`: 監視の外で解放されていたので書かずに止めた数
     pub bodies_max: u32,
     pub bodies_over: u32,
     pub bodies_unreadable: u32,
@@ -586,124 +602,33 @@ pub struct PlayStats {
     pub bodies_changed: u32,
     pub bodies_unwritten: u32,
     pub bodies_freed: u32,
-    /// アドレスが動いたブロック・要素の配列のうち元の解放をバックアップしていたので元のアドレスへ書き戻した書き戻しの数。
+    /// ブロックか配列のアドレスが変わっていたが、元のブロックの解放を保留していたので元のアドレスへ書き戻した回数。
     pub places_moved_back: u32,
-    /// SE・BGM・文字の数をバックアップできなかった・戻せなかった進め直し。
+    /// SE・BGM・文字の数を覚えられなかった進め直しの数と戻せなかった進め直しの数。
     pub outputs_uncaptured: u32,
     pub outputs_unrestored: u32,
-    /// 自分のリングが溢れて取得できなかったフレーム（描画だけにした）。
+    /// 自分の入力のリングバッファが満杯で取得できず、描画だけにしたフレーム。
     pub capture_full: u32,
-    /// バックアップの列が溢れて落とした確定の入力ワード・CHECK。
+    /// `Queue`が満杯で捨てた確定の入力とCHECKの数。
     pub confirmed_dropped: u32,
     pub checks_dropped: u32,
-    /// 描画が消すフィールドの数を次の順に並べる。
-    /// 使っている表の行の数（設置で照合が合わなければ0）。
-    /// コピーの中で置き換える前の値が描画の後の値と違っていたフィールド（のべ。進め直しの途中のコピーに描画が消すはずの値が残っていた数）。
-    /// 置き換えを断ったフィールド（ブロックがコピーに無い・はみ出す。0の見込み）。
+    /// 描画が消すフィールドの置き換え（`RENDER_RESETS`）。
+    /// `reset_rows`: 使っている表の行の数（設置時に照合が合わなければ0）
+    /// `reset_changed`: 置き換えで値が変わった数の合計。描画が消すはずの値がコピーに残っていた数になる
+    /// `reset_refused`: 置き換えを断った数（ブロックがコピーにない・はみ出す）。0の見込み
     pub reset_rows: u32,
     pub reset_changed: u32,
     pub reset_refused: u32,
-    /// 書き戻しの直後に見たStageの数（書き戻し × 2陣。読み取れなかった陣は数えない）。
-    /// そのうち色のパターンが0なのに色の α が0でなかった数も数える（更新がもう書かないのに描画が色を掛け続ける形。カットインの赤い点滅・暗いまま。直した後は0の見込み）。
-    pub tint_checked: u32,
-    pub tint_stale: u32,
-    /// コピーのときに色の α が0でなかったStageの数（コピー × 2陣のうち。進め直しの途中にカットインの色が立っていたコピー）。
-    pub tint_at_save: u32,
-    /// 測る入口。どれもPresentの後の入口の始まり（コピー・書き戻しの前 = 描画した状態）で1回ずつ読む。
-    /// 測る値はfpsの表示の丸めた値`[0x4B36C8]`（i16）の分布（添字は[`fps_bucket`]。ヘッダは[`FPS_LABELS`]）・読んだ回数・値の和。
-    pub fps_hist: [u32; FPS_BUCKETS],
-    pub fps_n: u32,
-    pub fps_sum: i64,
-    /// 陣の背景（中の名前はStage）のVMの時計が前のPresentの後の入口から進んだtickの数の分布。
-    /// Present × 陣ごとに1つ数える。値は生きているVMのうち進みが0〜0x7FFFのものの最大。添字は[`bg_step_bucket`]。ヘッダは[`BG_STEP_LABELS`]。
-    /// delay方式と同じく1に集まるのが正しい形（描画1回に更新1回）。
-    /// 2以上は書き戻しの後の進め直しのtickが背景を先へ進めた署名。
-    pub bg_step: [u32; BG_STEP_BUCKETS],
-    pub bg_unreadable: u32,
-    /// 範囲の表を埋めたときに見た陣の背景のVMの本数の最大・上限（`BG_VM_MAX`）を越えてコピーしなかった陣（埋めた回 × 陣のうち）。
+    /// サイドの背景のVM。`bg_count_max`: 本数の最大 / `bg_over`: 本数が上限（`BG_VM_MAX`）を越えてコピーしなかった数。範囲の表を埋めるたびにサイドごとに数える
     pub bg_count_max: u32,
     pub bg_over: u32,
-    /// 書き戻しで陣の背景のVMの配列を書き戻した数（書き戻し × 陣のうち長さが0でなかったもの）。
+    /// 背景のVMの配列を書き戻した数。書き戻しのたびにサイドごとに数える（長さが0のサイドは除く）。
     pub bg_restored: u32,
-    /// 書き戻しの前後で描画の回数`[0x4B42CC]`が変わった書き戻し（fpsの計測のフィールドを書き戻した署名。直した後は0）と見た書き戻し。
-    pub fps_words_restored: u32,
-    pub fps_words_checked: u32,
-    /// 進め直しで初めて起きたSEを遅れて積み直す経路の集計（`rollback_resim::SeStats`）。
+    /// 進め直しで初めて起きたSEを積み直す処理の集計。
     pub se: SeStats,
 }
 
-/// fpsの表示の分布の枠の数とヘッダ（`fps_bucket`）。60の前後は1ずつ。離れた所は粗く分ける。
-pub const FPS_BUCKETS: usize = 15;
-pub const FPS_LABELS: [&str; FPS_BUCKETS] = [
-    "19 以下",
-    "20〜29",
-    "30〜39",
-    "40〜49",
-    "50〜54",
-    "55",
-    "56",
-    "57",
-    "58",
-    "59",
-    "60",
-    "61",
-    "62",
-    "63〜69",
-    "70 以上",
-];
-
-pub fn fps_bucket(v: i16) -> usize {
-    match v {
-        i16::MIN..=19 => 0,
-        20..=29 => 1,
-        30..=39 => 2,
-        40..=49 => 3,
-        50..=54 => 4,
-        55..=62 => (v - 50) as usize,
-        63..=69 => 13,
-        _ => 14,
-    }
-}
-
-/// 陣の背景のVMの時計の進みの分布の枠の数とヘッダ（`bg_step_bucket`）。
-pub const BG_STEP_BUCKETS: usize = 7;
-pub const BG_STEP_LABELS: [&str; BG_STEP_BUCKETS] = [
-    "0",
-    "1",
-    "2",
-    "3",
-    "4〜7",
-    "8 以上",
-    "進みを見られる VM が無い",
-];
-
-pub fn bg_step_bucket(step: Option<u32>) -> usize {
-    match step {
-        Some(s @ 0..=3) => s as usize,
-        Some(4..=7) => 4,
-        Some(_) => 5,
-        None => 6,
-    }
-}
-
-/// 陣の背景のVMの時計のバックアップ（陣ごと。前のPresentの後の入口で読んだ値）。
-#[derive(Debug, Clone, Copy)]
-struct BgWatch {
-    valid: bool,
-    addr: u32,
-    n: u32,
-    clocks: [u32; BG_VM_MAX as usize],
-}
-
-impl BgWatch {
-    const EMPTY: BgWatch = BgWatch {
-        valid: false,
-        addr: 0,
-        n: 0,
-        clocks: [0; BG_VM_MAX as usize],
-    };
-}
-
+/// 固定長の待ち行列。満杯のときの`push`は値を捨ててfalseを返す。
 #[derive(Debug, Clone, Copy)]
 pub struct Queue<T: Copy, const N: usize> {
     buf: [Option<T>; N],
@@ -756,39 +681,42 @@ impl<T: Copy, const N: usize> Default for Queue<T, N> {
     }
 }
 
-/// 確定した (frame, p1, p2)のバックアップの枠の数（1回の進め直しで確定するのはR ≤ 16フレームまで。配線が入口のたびに取り出す）。
+/// 確定した入力(frame, p1, p2)を溜める数。1回の進め直しで確定するのは最大16フレーム（Rの上限）。呼び手が入口のたびに取り出す。
 pub const CONFIRMED_CAP: usize = 64;
-/// CHECKのバックアップの枠の数（30フレームに1つ）。
+/// CHECKを溜める数。CHECKは30フレームに1つ。
 pub const CHECKS_CAP: usize = 8;
 
+/// コピーした状態のうちコピーのバッファに入らないもの。ブロック・`.data`・領域の中身は`copy_out`がバッファへコピーする。
 #[derive(Debug, Clone, Copy)]
 struct Snap {
     frame: u32,
-    /// コピーしたときの範囲の表（書き戻しはこのアドレスと長さで行う）。
+    /// コピーした範囲の表。書き戻しもこのアドレスと長さで行う。
     layout: Layout,
+    /// `SUP_FIELDS`の2つの値。
     sup: [u32; 2],
+    /// 2本のリストの並び。`list`はダイジェスト、`chain`はノードのアドレス。
     list: u64,
     chain: ListChain,
-    /// コピーの範囲の外にある列の節の中身（書き戻しの後に書き戻す）。
+    /// コピーの範囲の外にあるノードの中身。
     outside: OutsideNodes,
-    /// 上の節のうちScreenEffectのものが指すコピーの範囲の外の本体の中身（書き戻しの後に書き戻す）。
+    /// そのうちScreenEffectのノードが指す本体の中身（本体も範囲の外にあるもの）。
     bodies: OutsideBodies,
-    /// マッチの終わりの選択の状態（押した瞬間を取る前の語を含む。戻さないと進め直しで押した瞬間を二重に数える）。
+    /// マッチ終了時のメニューの状態。前のtickの入力も入っている。戻さないと進め直しでキーを押した瞬間を二重に数える。
     end: EndPick,
 }
 
-/// 書き戻した後の列の並びがコピーしたときと違った所（[`Fault::ListNotRestored`]の診断。本ログへ）。
+/// 書き戻した後のリストの並びがコピーしたときと違う所。[`Fault::ListNotRestored`]のときに本ログへ出す。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ListDiag {
-    /// 0 = 更新の列・1 = 描画の列。
+    /// 0 = 更新のリスト、1 = 描画のリスト。
     pub list: u8,
     pub index: u16,
-    /// 分かれる直前の節（この節の「次」が戻らなかった）。
+    /// 並びが分かれる直前のノード。このノードの「次」が戻らなかった。
     pub before: u32,
-    /// コピーしたときの次の節・今の次の節（列が終わっていれば0）。
+    /// `before`の次のノード。`want` = コピーしたとき、`got` = 今。リストが終わっていれば0。
     pub want: u32,
     pub got: u32,
-    /// `before`がコピーの範囲の中かどうか（中なら範囲の書き戻しで戻っているはず）。
+    /// `before`がコピーの範囲の中かどうか。中なら範囲の書き戻しで戻っているはず。
     pub before_in_snap: bool,
     pub want_len: u16,
     pub got_len: u16,
@@ -797,7 +725,7 @@ pub struct ListDiag {
 impl ListDiag {
     pub fn text(&self) -> String {
         format!(
-            "{}の列の {} 番目で分かれた: 直前の節 {:#010X}（コピーの範囲の{}）の次が 写したとき {:#010X} / 今 {:#010X}（節の数 写したとき {} / 今 {}）",
+            "{}のリストの {} 番目で分かれた: 直前のノード {:#010X}（コピーの範囲の{}）の次が 写したとき {:#010X} / 今 {:#010X}（ノードの数 写したとき {} / 今 {}）",
             if self.list == 0 { "更新" } else { "描画" },
             self.index,
             self.before,
@@ -810,7 +738,7 @@ impl ListDiag {
     }
 }
 
-/// コピーしたときと今の節の並びを比べて最初に分かれた所を返す（同じなら`None`。節のアドレスが同じで関数・thisだけ違うときも`None`）。
+/// コピーしたときと今の並びを比べて最初に違う所を返す。比べるのはノードのアドレスだけなので関数かthisだけが違うときは`None`になる。
 fn list_diverge(layout: &Layout, want: &ListChain, got: &ListChain) -> Option<ListDiag> {
     for list in 0..2 {
         let (w, g) = (want.list(list), got.list(list));
@@ -837,29 +765,32 @@ fn list_diverge(layout: &Layout, want: &ListChain, got: &ListChain) -> Option<Li
     None
 }
 
-/// 入力の地点の直前にステートマシンからコピーする値。
-/// `tick`が「確定した状態の上の本物の入力ワードのtickか」を決めるのに使う（ステートマシンの`live_tick`の`confirmed = 本物の語 && N == F`と同じ決め方）。
+/// ステートマシンからコピーした値。`tick`が「確定したtickかどうか」を決めるのに使う（`is_confirmed_tick`）。ステートマシンを呼ぶ直前に入れる。
+/// `remote_next`: 次に要る相手の入力の`apply_frame`。これより前は届いている / `delay`: このマッチの始まりのD
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 struct Hint {
     remote_next: u32,
     delay: u8,
 }
 
+/// rollbackのゲーム側の状態。静的変数に1つだけ置き、接続をまたいで使う。
 pub struct PlayState {
     tables: Tables,
+    /// `plan`: 範囲の表の形（ブロックと配列のアドレスは空） / `placed`: アドレスを入れた表。アドレスが変わるまで使い回す
     plan: Layout,
     placed: Option<Layout>,
     snap: Option<Snap>,
     outputs: FullOutputs,
-    /// フレームごとに鳴らした（積まれた）SEのidの集合（マッチの中のフレーム番号をキーにする。`begin_seg`で空にする）。
+    /// フレームごとの鳴らしたSEのid。キーはマッチの中のフレーム番号なので`begin_seg`で空にする。
     se_played: SePlayed,
     se_pending: SePending,
-    /// この進め直しのSEの経路が生きているかどうか（`resim_begin`でバックアップも空にもできたときだけ立てる。`resim_end`で倒す）。
+    /// 今の進め直しでSEを仕分けるかどうか。`resim_begin`で元の出力を覚えて待ち行列を空にできたときだけtrueにする。
     se_armed: bool,
-    /// 被弾音・カットインの音の鳴らし方（iniの`rollback_hit_se`・`rollback_cutin_se`。既定はどちらも確定まで待つ。`set_hit_se`・`set_cutin_se`で設定する）。
+    /// 被弾音とカットインの音をいつ鳴らすか（iniの`rollback_hit_se`・`rollback_cutin_se`）。既定はどちらも確定まで待つ。
     se_hold: SeHold,
     in_resim: bool,
     hint: Hint,
+    /// 確定の前線F。これより前のフレームは確定している。
     front: u32,
     last_live: Option<ScanRun>,
     fault: Option<Fault>,
@@ -867,18 +798,16 @@ pub struct PlayState {
     place_diag: Option<PlaceDiag>,
     changed_nodes: [ChangedNode; CHANGED_KINDS],
     changed_nodes_other: u32,
-    /// 確保の向け先を今開けているかどうか（`mem.set_redirect`に最後に渡した値）。
-    /// 変わるときだけ渡す。delay方式で開いたままの入口を毎フレーム叩かないため。
+    /// `mem.set_redirect`に最後に渡した値。変わるときだけ渡す。delay方式のマッチでは毎フレーム「閉じる」が来るため。
     redirect: bool,
     confirmed: Queue<(u32, u16, u16), CONFIRMED_CAP>,
     checks: Queue<Check, CHECKS_CAP>,
     stats: PlayStats,
     resets: [ResetRow; MAX_RENDER_RESETS],
     n_resets: usize,
-    stage_blocks: [u8; 2],
-    bg: [BgWatch; 2],
-    /// マッチの終わりの選択の状態（コピーと一緒にバックアップして書き戻しで戻す）。
-    /// ほかに本ログのマッチ・最後に画面へ渡したもの（生きたtickだけ）・最後の確定のtickの表示（確定のtickは戻らないので書き戻さない）も持つ。
+    /// マッチ終了時のメニュー。
+    /// `end_pick`: 2人の選択の状態。コピーに含めて書き戻しで戻す / `end_seg`: 本ログへ出すマッチの番号
+    /// `end_shown`: 最後に画面へ渡した表示 / `end_confirmed`: 最後の確定したtickの表示。確定したtickは戻らないので書き戻さない
     end_pick: EndPick,
     end_seg: u16,
     end_shown: Show,
@@ -886,13 +815,13 @@ pub struct PlayState {
 }
 
 impl PlayState {
-    /// `arena_base` / `arena_bytes`はDLLの領域（範囲の表の形を決める）。
+    /// `arena_base`・`arena_bytes`: DLLの領域のアドレスと大きさ
     pub fn new(tables: Tables, arena_base: u32, arena_bytes: u32) -> Result<PlayState, String> {
         Self::new_with_resets(tables, RENDER_RESETS, arena_base, arena_bytes)
     }
 
-    /// 描画が消すフィールドの表を渡して作る（設置で命令の照合が合わなかったときは空の表。検査は小さな表）。
-    /// 表の行のブロックが`tables`に無い・フィールドがブロックからはみ出す・行が多すぎるときは断る。ゲームのスレッドで断らずに済むよう、ここで1回だけ見る。
+    /// 描画が消すフィールドの表を指定して作る。設置時に命令の照合が合わなければ空の表を渡す。
+    /// 表のブロックが`tables`にない・フィールドがブロックからはみ出す・行が多すぎるときは断る。ゲームのスレッドで断らずに済むようにここで1回だけ調べる。
     pub fn new_with_resets(
         tables: Tables,
         resets: &'static [RbRenderReset],
@@ -905,7 +834,7 @@ impl PlayState {
                 .blocks
                 .iter()
                 .position(|b| b.name == name)
-                .ok_or_else(|| format!("塊 {name} がコピーの表にありません"))?;
+                .ok_or_else(|| format!("ブロック {name} がコピーの表にありません"))?;
             Ok((i as u8, tables.blocks[i].size))
         };
         if resets.len() > MAX_RENDER_RESETS {
@@ -940,7 +869,6 @@ impl PlayState {
                 after: r.after,
             };
         }
-        let stage_blocks = [block_of(STAGE_BLOCKS[0])?.0, block_of(STAGE_BLOCKS[1])?.0];
         let stats = PlayStats {
             reset_rows: resets.len() as u32,
             ..PlayStats::default()
@@ -970,8 +898,6 @@ impl PlayState {
             stats,
             resets: rows,
             n_resets: resets.len(),
-            stage_blocks,
-            bg: [BgWatch::EMPTY; 2],
             end_pick: EndPick::new(),
             end_seg: 0,
             end_shown: Show::NONE,
@@ -979,65 +905,9 @@ impl PlayState {
         })
     }
 
-    /// マッチの終わりの選択が本ログへ出すseg（配線が入口ごとに今のsegを渡す）。
+    /// マッチ終了時のメニューのイベントを本ログに出すときのマッチの番号。呼び手が入口ごとに今の番号を渡す。
     pub fn set_end_seg(&mut self, seg: u16) {
         self.end_seg = seg;
-    }
-
-    /// 測る入口（Presentの後の入口の始まり。コピー・書き戻しの前 = 描画した状態）: fpsの表示の丸めた値と陣の背景のVMの時計の前の回からの進みを数える。
-    /// 読むだけ。ゲームのメモリには書かない。確保しない。
-    fn sample_present(&mut self, mem: &mut dyn PlayMem) {
-        let s = &mut self.stats;
-        if let Some(w) = mem.read_u32(FPS_SHOWN) {
-            let v = w as u16 as i16;
-            s.fps_hist[fps_bucket(v)] = s.fps_hist[fps_bucket(v)].saturating_add(1);
-            s.fps_n = s.fps_n.saturating_add(1);
-            s.fps_sum = s.fps_sum.saturating_add(i64::from(v));
-        }
-        // 読む配列はコピーする表（`Tables::vm_arrays`）でなく本物の表から取得する。
-        // 測るのは「コピーしたかどうか」に関わらない背景の進みなので、コピーしない表（直す前の形）の実行でも同じ入口で比べられる。
-        let t = self.tables;
-        for (i, v) in ROLLBACK_VM_ARRAYS.iter().enumerate().take(self.bg.len()) {
-            let shape = vm_array_shape(&t, v, &mut AsLayout(&mut *mem), i as u8).ok();
-            let w = &mut self.bg[i];
-            let Some(shape) = shape.filter(|x| x.addr != 0 && x.count > 0) else {
-                w.valid = false;
-                continue;
-            };
-            let n = (shape.count as u32).min(BG_VM_MAX);
-            let mut clocks = [0u32; BG_VM_MAX as usize];
-            let mut instrs = [0u32; BG_VM_MAX as usize];
-            let ok = shape
-                .addr
-                .checked_add(VM_CLOCK)
-                .is_some_and(|b| mem.read_strided(b, v.elem, &mut clocks[..n as usize]))
-                && shape
-                    .addr
-                    .checked_add(VM_CUR_INSTR)
-                    .is_some_and(|b| mem.read_strided(b, v.elem, &mut instrs[..n as usize]));
-            let s = &mut self.stats;
-            if !ok {
-                s.bg_unreadable = s.bg_unreadable.saturating_add(1);
-                w.valid = false;
-                continue;
-            }
-            if w.valid && w.addr == shape.addr && w.n == n {
-                // 終わったVM（今の命令が0）は進まないので外す。台本の飛び（時刻を戻す）で負になったVMも外す。
-                let step = (0..n as usize)
-                    .filter(|&j| instrs[j] != 0)
-                    .map(|j| clocks[j].wrapping_sub(w.clocks[j]))
-                    .filter(|&d| d <= 0x7FFF)
-                    .max();
-                let b = bg_step_bucket(step);
-                s.bg_step[b] = s.bg_step[b].saturating_add(1);
-            }
-            *w = BgWatch {
-                valid: true,
-                addr: shape.addr,
-                n,
-                clocks,
-            };
-        }
     }
 
     fn note_vm_arrays(&mut self, mem: &mut dyn PlayMem) {
@@ -1053,8 +923,8 @@ impl PlayState {
         }
     }
 
-    /// 確保の向け先を開け閉めする（今と同じ値なら何もしない）。
-    /// 閉じるのはマッチを動かさなくなったtick（delay方式・場面の終わり・食い違い・ネットワークが終わった）。
+    /// 確保を領域へ向けるかどうかを切り替える。今と同じなら何もしない。
+    /// falseにするのはマッチを動かさなくなったとき（delay方式・場面の終わり・食い違い・ネットワークの終わり）。
     pub fn set_redirect(&mut self, mem: &mut dyn PlayMem, on: bool) {
         if self.redirect != on {
             mem.set_redirect(on);
@@ -1096,7 +966,7 @@ impl PlayState {
         self.place_diag
     }
 
-    /// 書き戻しのとき中身が変わっていた範囲の外の節の種類（数えた分だけ）と種類の枠に入らなかった数。接続を跨いで数える。
+    /// 書き戻すときに中身が変わっていた範囲の外のノードの種類と、種類の上限に入らなかった数。接続をまたいだ合計。
     pub fn changed_nodes(&self) -> ([ChangedNode; CHANGED_KINDS], u32) {
         (self.changed_nodes, self.changed_nodes_other)
     }
@@ -1129,14 +999,14 @@ impl PlayState {
         self.in_resim
     }
 
-    /// 入力の地点の直前にステートマシンからコピーしたそのマッチのD（`is_confirmed_tick`が穴埋めの判定に使う）。
-    /// ステートマシンの`seg_delay`と食い違うと「確定した状態の上の本物の入力ワード」の見分けがステートマシンとずれる。
+    /// `is_confirmed_tick`が使うマッチの始まりのD。ステートマシンの`seg_delay`と違うと確定したtickかどうかの判定がずれる。
     #[cfg(test)]
     pub fn hint_delay(&self) -> u8 {
         self.hint.delay
     }
 
-    /// 新しいマッチに入る（配線が`Rollback::begin_seg`と同時に呼ぶ）。コピーとアドレスの表を捨てて次のコピーで埋め直す。食い違いのフラグは残す（壊れた接続を続けない）。
+    /// 新しいマッチに入る。`Rollback::begin_seg`と同時に呼ぶ。コピーと範囲の表は捨てて次のコピーで作り直す。
+    /// `fault`は消さない。壊れた接続を続けないため。
     pub fn begin_seg(&mut self) {
         self.placed = None;
         self.snap = None;
@@ -1152,8 +1022,8 @@ impl PlayState {
         self.end_confirmed = Show::NONE;
     }
 
-    /// 新しい接続の最初の入口（配線が`rb_sync_seg`で1回だけ呼ぶ）。
-    /// `PlayState`は静的で接続を跨いで生き残る。そのため前の接続の食い違いのフラグと、取り出し残した確定の入力ワード・CHECKを捨てる（捨てないと2本目の接続がframe 0から`Broken`になる）。
+    /// 新しい接続の最初の入口で1回だけ呼ぶ。
+    /// `PlayState`は接続をまたいで残るので前の接続の`fault`と取り出し残した確定の入力・CHECKを捨てる。捨てないと次の接続がフレーム0から`Broken`になる。
     /// 集計（`PlayStats`）は残す。
     pub fn begin_conn(&mut self) {
         self.begin_seg();
@@ -1183,11 +1053,12 @@ impl PlayState {
     }
 }
 
-/// コピーのアドレスが今も同じかどうか（ブロックと要素の配列のポインタを読み直すだけ。ページのチェックはしない。1フレームに1回回すので軽くする）。
+/// コピーする範囲のアドレスが表と同じかどうか。1フレームに1回呼ぶのでポインタを読み直すだけにし、ページが書けるかは調べない。
 fn places_unchanged(l: &Layout, t: &Tables, mem: &mut dyn PlayMem) -> bool {
     first_moved(l, t, mem).is_none()
 }
 
+/// アドレスが変わった範囲。`now`は今のアドレス（読めないか形が違えば`None`）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PlaceDiag {
     pub kind: RegionKind,
@@ -1198,10 +1069,10 @@ pub struct PlaceDiag {
 impl PlaceDiag {
     pub fn text(&self, t: &Tables) -> String {
         let name = match self.kind {
-            RegionKind::Block(b) => t
-                .blocks
-                .get(b as usize)
-                .map_or_else(|| format!("塊 {b}"), |x| format!("塊 {}", x.name)),
+            RegionKind::Block(b) => t.blocks.get(b as usize).map_or_else(
+                || format!("ブロック {b}"),
+                |x| format!("ブロック {}", x.name),
+            ),
             RegionKind::Effect(e) => format!("要素の配列 {e}"),
             RegionKind::VmArray(v) => t.vm_arrays.get(v as usize).map_or_else(
                 || format!("VM の配列 {v}"),
@@ -1220,7 +1091,7 @@ fn first_moved(l: &Layout, t: &Tables, mem: &mut dyn PlayMem) -> Option<PlaceDia
     l.regions().iter().find_map(|r| region_moved(r, t, mem))
 }
 
-/// 範囲1つのアドレスがコピーの後に変わったかどうか（.data・領域・アロケータの状態はアドレスが変わらないので`None`）。
+/// 範囲1つのアドレスが変わっていれば前と今のアドレスを返す。`.data`・領域・アロケータの状態のアドレスは変わらないのでいつも`None`。
 fn region_moved(r: &Region, t: &Tables, mem: &mut dyn PlayMem) -> Option<PlaceDiag> {
     if let RegionKind::VmArray(v) = r.kind {
         let now = t
@@ -1268,11 +1139,13 @@ pub struct GameWindow<'a> {
 }
 
 impl GameWindow<'_> {
-    /// 2本の列の節のうちコピーの範囲の外にあるものの中身（0x20 B）をバックアップする（コピーのとき）。
+    /// 2本のリストのノードのうちコピーの範囲の外にあるものをバックアップする。
     ///
-    /// ScreenEffectの節（`+0x04`の関数で見分ける）のthis（`+0x1C`）がコピーの範囲の外なら、thisの本体（0x38 B）も同じ手順でバックアップする。
-    /// 同じ本体を指す更新の節と描画の節は1回だけバックアップする。
-    /// 後始末`0x422900`は範囲の外の本体の`+0x0C`を0にして解放する。節だけ戻しても本体のフィールドが戻らないので、確定の進め直しで節を外す処理が空振りして、描画の節が解放済みの本体を指したまま残る。
+    /// ScreenEffectのノード（`+0x04`の関数で見分ける）はthis（`+0x1C`）の本体（0x38 B）も範囲の外ならバックアップする。
+    /// ノードだけを戻すと次のことが起きるため:
+    /// 1. 予測のtickで後始末`0x422900`が動き、本体の`+0x0C`（描画のノード）を0にする
+    /// 2. ノードは書き戻されるが本体の`+0x0C`は0のまま
+    /// 3. 確定の進め直しで後始末がもう一度動く。`+0x0C`が0なので描画のノードを外せず、解放済みの本体を指したまま残る
     fn capture_outside_nodes(
         &mut self,
         layout: &Layout,
@@ -1283,7 +1156,7 @@ impl GameWindow<'_> {
         let mut seen = 0u32;
         for list in 0..2 {
             for &node in chain.list(list) {
-                // 範囲の中の節は範囲の書き戻しで戻る。節の先頭が範囲の外ならバックアップする（0x20 Bが範囲の境を跨ぐ節は無い見込み）。
+                // 範囲の中のノードは範囲の書き戻しで戻る。ノードの先頭だけで判定する（0x20 Bの途中で範囲の境をまたぐノードはない見込み）。
                 if node == 0 || in_layout(layout, node) {
                     continue;
                 }
@@ -1306,13 +1179,14 @@ impl GameWindow<'_> {
             }
         }
         self.st.stats.outside_nodes_max = self.st.stats.outside_nodes_max.max(seen);
+        self.st.stats.chain_over_max = self.st.stats.chain_over_max.max(chain.over);
         self.st.stats.bodies_max = self.st.stats.bodies_max.max(b.n as u32);
         (o, b)
     }
 
-    /// 範囲の外のScreenEffectの節`node`（`list` 0 = 更新の列・1 = 描画の列）のthis `body`の本体0x38 Bをバックアップする。
-    /// 本体の戻りのフィールド（更新の節は`+0x08`・描画の節は`+0x0C`）がこの節を指していなければ`0x422D20`が作った本体ではない。
-    /// 大きさを推測して書くと隣のブロックの先頭を壊すので、バックアップせず`missed`に数える。
+    /// ScreenEffectのノード`node`のthis `body`の本体をバックアップする。`list`は0 = 更新のリスト、1 = 描画のリスト。
+    /// 本体は自分のノードへのポインタを持つ（更新のノードは`+0x08`、描画のノードは`+0x0C`）。それが`node`でなければ`0x422D20`が作った本体ではない。
+    /// 大きさを推測して書くと隣のブロックの先頭を壊すのでバックアップせず`missed`に数える。
     fn capture_body(&mut self, b: &mut OutsideBodies, list: usize, node: u32, body: u32) {
         let back_off = if list == 0 {
             SCREEN_EFFECT_UPDATE_NODE
@@ -1345,7 +1219,7 @@ impl GameWindow<'_> {
         }
     }
 
-    /// コピーの後にアドレスが変わった範囲のうち元のアドレスの解放をCRTへ渡した・分からないもの（書き戻せない）。無ければ`None`。
+    /// コピーの後にアドレスが変わった範囲のうち元のブロックの解放を保留していないもの。解放済みかもしれないので書き戻せない。なければ`None`。
     fn moved_not_held(&mut self, layout: &Layout) -> Option<PlaceDiag> {
         let (t, mem) = (&self.st.tables, &mut *self.mem);
         for r in layout.regions() {
@@ -1358,6 +1232,7 @@ impl GameWindow<'_> {
         None
     }
 
+    /// コピーする範囲の表を返す。前の表のアドレスが変わっていなければ領域の長さだけを今の値にして使い回す。
     fn place(&mut self) -> Result<Layout, Fault> {
         let top = self.mem.arena_top();
         if let Some(mut l) = self.st.placed
@@ -1383,10 +1258,8 @@ impl GameWindow<'_> {
         self.mem.now_us().saturating_sub(t0)
     }
 
-    /// コピーの中の描画が消すフィールドを描画の後の値に置き換える（`copy_out`の直後）。
-    /// 進め直しの途中のコピーは描画を通らないので、更新が立てた値（Stageの色）が残っている。
-    /// 置き換えないと以後の書き戻しのたびにその値が戻る。
-    /// コピーの範囲のブロックごとに1回呼ぶだけ。確保・ロックはしない。
+    /// コピーの中にある「描画が消すフィールド」を描画の後の値に置き換える。`copy_out`の直後に呼ぶ。確保もロックもしない。
+    /// 進め直しの途中のコピーは描画を通っていないので更新が入れた値（Stageの色）が残っている。置き換えないと書き戻すたびにその値が戻る。
     fn reset_snap_fields(&mut self, layout: &Layout) {
         for row in self.st.resets.iter().take(self.st.n_resets) {
             let region = layout
@@ -1409,65 +1282,15 @@ impl GameWindow<'_> {
         }
     }
 
-    /// 両陣のStageの（色のパターン, 色の4 B）をゲームのメモリから読む（`layout`のブロックのアドレス。読み取れない陣は`None`）。
-    fn stage_tints(&mut self, layout: &Layout) -> [Option<(u32, u32)>; 2] {
-        let mut out = [None; 2];
-        for (slot, b) in out.iter_mut().zip(self.st.stage_blocks) {
-            let Some(base) = layout
-                .regions()
-                .iter()
-                .find(|r| r.kind == RegionKind::Block(b))
-                .map(|r| r.addr)
-            else {
-                continue;
-            };
-            let mode = base
-                .checked_add(STAGE_TINT_MODE)
-                .and_then(|a| self.mem.read_u32(a));
-            let tint = base
-                .checked_add(STAGE_TINT)
-                .and_then(|a| self.mem.read_u32(a));
-            if let (Some(mode), Some(tint)) = (mode, tint) {
-                *slot = Some((mode, tint));
-            }
-        }
-        out
-    }
-
-    /// コピーのときの集計（`copy_out`の直後）: 色の α が0でないStageの数。
-    /// Presentの後のコピーは描画の後なので必ず0になる。数えるのは進め直しの途中にカットインの色が立っていたコピーだけ（0ならこの実行は不具合の形を通っていない）。表を空にした実行でも数える。
-    fn note_tint_at_save(&mut self, layout: &Layout) {
-        for (_, tint) in self.stage_tints(layout).into_iter().flatten() {
-            if tint >> 24 != 0 {
-                let s = &mut self.st.stats;
-                s.tint_at_save = s.tint_at_save.saturating_add(1);
-            }
-        }
-    }
-
-    /// 書き戻しの直後のチェック: 両陣のStageで色のパターンが0（更新がもう色を書かない）なのに色の α が0でない（次の描画が色を掛ける）回数を数える。
-    /// 読むのはゲームのメモリ（書き戻した後の本物の値）の4ワードだけ。
-    fn check_stage_tint(&mut self, layout: &Layout) {
-        for (mode, tint) in self.stage_tints(layout).into_iter().flatten() {
-            let s = &mut self.st.stats;
-            s.tint_checked = s.tint_checked.saturating_add(1);
-            // α は4バイトの最上位（`+0x642F`。little endian）。
-            if mode == 0 && tint >> 24 != 0 {
-                s.tint_stale = s.tint_stale.saturating_add(1);
-            }
-        }
-    }
-
-    /// tickの後にそのtickが積んだSEを読む（走査の直後。`0x43F1F0`はまだ鳴らしていない）。
-    /// - 生きたtick: そのフレームの「鳴らしたSE」のバックアップに足す。待ち行列には触らない（次の`0x43F1F0`が鳴らす）。
-    /// - 進め直しのtick: 読んで空にする（次のtickが積んだ分だけを読めるように）。
-    ///   前後2フレームのどこにも無いidは積み直しの列へ追加する。
-    ///   積み直しは`resim_end`（書き戻した出力の後）。
+    /// tickが積んだSEを走査の直後に読む。待ち行列を鳴らすのは`0x43F1F0`。この時点ではまだ呼ばれていない。
+    /// - `Live`のtick: 積まれたidをそのフレームの鳴らした記録に足す。待ち行列は残し、次の`0x43F1F0`が鳴らす
+    /// - 進め直しのtick: 読んだら空にする。次のtickが積んだ分だけを読めるようにするため。前後2フレームの記録にないidは`resim_end`が積み直す
     ///
-    /// 被弾音（`rollback_resim::is_hit_se`）とカットインの音（`is_cutin_se`）は`se_hold`が`Confirmed`の側のときに次のようにする。
-    /// 未確定の生きたtick（`confirmed`が偽）が積んだ分は、待ち行列から抜いて鳴らさない（バックアップの`se_played`にも足さない）。
-    /// 確定のtickで初めて出たものとして積み直されて鳴る。
-    /// 進め直しの予測のtickで出た分も鳴らさない（`sort_resim_se`）。
+    /// 被弾音（`rollback_resim::is_hit_se`）とカットインの音（`is_cutin_se`）は`se_hold`が`Confirmed`なら確定するまで鳴らさない:
+    /// - 確定していない`Live`のtickの分は待ち行列から抜き、鳴らした記録にも足さない。確定のtickで初めて出たSEとして積み直されて鳴る
+    /// - 進め直しの予測のtickの分も鳴らさない（`sort_resim_se`）
+    ///
+    /// `pre`: 走査の前の待ち行列（`Live`のときだけ） / `confirmed`: 確定したtickかどうか
     fn note_se(&mut self, t: &Tick, pre: Option<&SeQueue>, confirmed: bool) {
         match (t.kind, pre) {
             (TickKind::Live, Some(pre)) => {
@@ -1489,7 +1312,7 @@ impl GameWindow<'_> {
                         }
                     }
                     if hold.hit == SeTiming::Live {
-                        // 被弾音が`live`: 待ち行列には触らず鳴らす。ただし確定のtickが同じ被弾音を出すかを数えるために覚える。
+                        // 被弾音の設定が`Live`なら待ち行列に触らず鳴らす。確定のtickでも同じ被弾音が出たかを数えるために記録だけする。
                         let st = &mut *self.st;
                         note_live_hit(&mut st.se_played, &mut st.stats.se, t.frame, pre, &post);
                     }
@@ -1504,8 +1327,8 @@ impl GameWindow<'_> {
             }
             (TickKind::Confirmed | TickKind::Predicted, _) if self.st.se_armed => {
                 let q = read_se_queue(&mut AsOutputs(&mut *self.mem));
-                // 読み取れたかどうかに関わらず空にする（残すと次のtickの分に混ざる）。
-                // 空にできなければこの進め直しのSEの経路は止める（`resim_end`の`restore_full`がバックアップの値へ戻す）。
+                // 読めなかったときも空にする。残すと次のtickの分に混ざる。
+                // 空にできなければこの進め直しではもうSEを仕分けない。待ち行列は`resim_end`の`restore_full`が元の値に戻す。
                 if !clear_se_queue(&mut AsOutputs(&mut *self.mem)) {
                     self.st.se_armed = false;
                 }
@@ -1524,9 +1347,9 @@ impl GameWindow<'_> {
         }
     }
 
-    /// 生きたtickの待ち行列を`rest`に書き直す（待たせる音を抜いた残り）。
-    /// パンのフィールドは書き込んでよい範囲の外（`output_addr_allowed`）なので、枠を詰めるにはゲーム自身の積む関数（`push_se`）で積み直す。
-    /// 具体的には待ち行列を空にして、残りを回数個ずつ積む（パンは平均。ゲームが鳴らすのも回数個の平均なので鳴り方は変わらない）。
+    /// `Live`のtickの待ち行列を`rest`（待たせる音を抜いた残り）に作り直す。
+    /// パンのフィールドは書いてよい範囲の外（`output_addr_allowed`）なので枠を直接詰められない。待ち行列を空にし、ゲームの積む関数（`push_se`）で残りを回数分ずつ積み直す。
+    /// パンには平均を渡す。ゲームも回数分の平均で鳴らすので鳴り方は変わらない。
     /// 積む関数の先頭のバイト列が合わなければ積めない。その分は`refused`に数える。
     fn rewrite_se_queue(&mut self, rest: &SeQueue) {
         if !clear_se_queue(&mut AsOutputs(&mut *self.mem)) {
@@ -1544,7 +1367,7 @@ impl GameWindow<'_> {
         }
     }
 
-    /// このtickが確定した状態の上の本物の入力ワードのtickかどうか（ステートマシンの`live_tick`と同じ決め方。進め直しの種類はそのまま）。
+    /// 確定したtickかどうか。`Live`のtickは相手の入力が本物で前のフレームが全部確定しているときだけtrue。ステートマシンの`live_tick`と同じ条件にする。
     fn is_confirmed_tick(&self, t: &Tick) -> bool {
         match t.kind {
             TickKind::Confirmed => true,
@@ -1579,8 +1402,7 @@ impl Window for GameWindow<'_> {
             return;
         };
         self.mem.copy_out(&layout);
-        // コピーした後にコピーの中の描画が消すフィールドを描画の後の値へ置き換える（コピーする前に置き換えても`copy_out`が上書きする）。
-        self.note_tint_at_save(&layout);
+        // コピーした後にコピーの中を直す。先に直しても`copy_out`が上書きする。
         self.reset_snap_fields(&layout);
         let mut chain = ListChain::EMPTY;
         let list = self.mem.list_chain(&mut chain);
@@ -1595,13 +1417,12 @@ impl Window for GameWindow<'_> {
             bodies,
             end: self.st.end_pick,
         });
-        // コピーの後に生まれた外のブロックだけを次の書き戻しで「予測の間に生まれて生きていた」と数える。
+        // ここから後に確保された外のブロックだけを次の書き戻しで`pred_out_alive_at_restore`に数える。
         self.mem.clear_born();
         let mut blocks = [0u32; MAX_REGIONS];
         let mut nb = 0;
         for r in layout.regions() {
-            // 領域（Arena）とアロケータの状態はCRTのブロックではない。ブロック・要素の配列・VMの配列・データの範囲の先頭だけバックアップする。
-            // コピーしないVMの配列はアドレス0なのでバックアップしない。
+            // 領域とアロケータの状態はCRTのブロックではないので除く。コピーしないVMの配列もアドレスが0なので除く。
             if !matches!(r.kind, RegionKind::Arena | RegionKind::ArenaState) && r.addr != 0 {
                 blocks[nb] = r.addr;
                 nb += 1;
@@ -1628,8 +1449,8 @@ impl Window for GameWindow<'_> {
             self.st.set_fault(Fault::NoSnapshot { want: frame });
             return;
         };
-        // アドレスが動いたブロック・要素の配列は元のアドレスの解放をCRTへ渡していなければ（`freed_held`）元のアドレスへ書き戻してよい。
-        // 予測の間に解放されて作り直された形で、元のアドレスを指すポインタは範囲の中で戻る。渡した・分からないものは書き戻さずに止める。
+        // 予測の間にブロックか配列が解放されて作り直されるとアドレスが変わる。元のブロックの解放を保留していれば元のアドレスへ書き戻してよい。元のアドレスを指すポインタも範囲の中で戻る。
+        // 解放をCRTへ渡したか、渡したかどうか分からないときは書き戻さずに止める。
         let moved = self.moved_not_held(&snap.layout);
         if let Some(d) = moved {
             if self.st.fault.is_none() {
@@ -1638,10 +1459,9 @@ impl Window for GameWindow<'_> {
             self.st.set_fault(Fault::PlacesMoved);
             return;
         }
-        // 範囲の外のScreenEffectの本体: 何かを書く前にチェックする。
-        // バックアップできなかった本体があると、その本体のフィールド（`+0x0C`など）が戻らず描画の節が解放済みの本体を指す形が残りうるので止める。
-        // バックアップした本体が監視の外で本当に解放されていれば、書き戻すと解放済みの所へ書くので書かずに止める。
-        // 予測の間の解放はCRTへ渡さずバックアップしている。渡したのは監視の外の経路だけ。
+        // 範囲の外のScreenEffectの本体は何かを書く前に調べて次のどちらかなら止める。
+        // - バックアップできなかった本体がある: 本体の`+0x0C`などが戻らず、描画のノードが解放済みの本体を指したまま残りうる
+        // - 本体が監視の外で解放された: 書き戻すと解放済みの所へ書く。監視の間の解放は保留しているのでCRTへ渡るのは監視の外だけ
         if snap.bodies.missed != 0 {
             self.st.set_fault(Fault::BodyNotCaptured {
                 addr: snap.bodies.missed_first,
@@ -1663,16 +1483,8 @@ impl Window for GameWindow<'_> {
             .pred_out_alive_at_restore
             .saturating_add(alive);
         self.mem.clear_born();
-        // fpsの計測のフィールドを書き戻していないかのチェック: 書き戻しの前後で描画の回数を読む（.dataの1ワードずつ）。
-        let draws_before = self.mem.read_u32(FPS_DRAWS);
         self.mem.copy_in(&snap.layout);
         let s = &mut self.st.stats;
-        if let (Some(a), Some(b)) = (draws_before, self.mem.read_u32(FPS_DRAWS)) {
-            s.fps_words_checked = s.fps_words_checked.saturating_add(1);
-            if a != b {
-                s.fps_words_restored = s.fps_words_restored.saturating_add(1);
-            }
-        }
         let bg = snap
             .layout
             .regions()
@@ -1680,17 +1492,17 @@ impl Window for GameWindow<'_> {
             .filter(|r| matches!(r.kind, RegionKind::VmArray(_)) && r.len != 0)
             .count() as u32;
         s.bg_restored = s.bg_restored.saturating_add(bg);
-        // Supervisorの2つのフィールドとリンク（レジストリはもう範囲の中で戻った）を戻す。
+        // Supervisorの2つのフィールドを戻す。リストの先頭（レジストリ）は範囲の書き戻しでもう戻っている。
         let ok = self.mem.write_u32(SUP_FIELDS[0], snap.sup[0])
             & self.mem.write_u32(SUP_FIELDS[1], snap.sup[1]);
         if !ok {
             self.st.set_fault(Fault::Supervisor);
             return;
         }
-        // コピーの範囲の外の列の節を書き戻す（予測のtickで外された節はフィールドが0のまま）。
+        // コピーの範囲の外のノードを書き戻す。予測のtickで外されたノードはフィールドが0になっている。
         let o = &snap.outside;
         for (addr, w) in o.addr.iter().zip(o.words.iter()).take(o.n) {
-            // 中身がコピーのときと違う節（予測のtickで外された・隣が挿さった）を種類ごとに数える（診断）。
+            // 中身が変わっていたノードを種類ごとに数える（診断用）。外されたノードのほか、隣にノードが足されたノードも変わる。
             if self.mem.read_node(*addr).is_some_and(|now| now != *w) {
                 self.st.note_changed_node(w);
             }
@@ -1712,6 +1524,7 @@ impl Window for GameWindow<'_> {
             }
             self.st.stats.bodies_restored = self.st.stats.bodies_restored.saturating_add(1);
         }
+        // 元のアドレスへ書き戻したのでポインタも元のアドレスに戻ったかを調べる。
         if moved_back {
             if let Some(d) = first_moved(&snap.layout, &self.st.tables, self.mem) {
                 if self.st.fault.is_none() {
@@ -1730,7 +1543,6 @@ impl Window for GameWindow<'_> {
             self.st.set_fault(Fault::ListNotRestored);
             return;
         }
-        self.check_stage_tint(&snap.layout);
         self.st.end_pick = snap.end;
         self.st.front = frame;
         self.st.stats.restores = self.st.stats.restores.saturating_add(1);
@@ -1738,9 +1550,14 @@ impl Window for GameWindow<'_> {
         self.st.stats.restore_time.add(dt);
     }
 
+    /// 戻り値の`boundary`は「この先をこのマッチの入力で進めてはいけないかどうか」。次のどれかでtrueにする:
+    /// - 次の場面の要求が立った（Supervisorの`+0x590`が`+0x58C`と違う）
+    /// - 走査が0か負の値を返した。1は一時停止のtickでも返るので含めない
+    /// - 入力の地点が指示したワードを取らなかった
+    /// - 確定していないtickで更新か描画のリストの並びが変わった。確定したtickの変化は含めない。ラウンドの終わりでも変わるが場面の終わりではないため
     fn tick(&mut self, t: Tick) -> TickReport {
         if self.st.fault.is_some() {
-            // 壊れた後は走査を呼ばない。境目としてステートマシンを止める（確定のtickなら場面の終わり。予測なら待ち）。
+            // 食い違いの後は走査を呼ばない。境目と答えてステートマシンを止める（確定のtickなら場面の終わり、予測なら待ちになる）。
             return TickReport { boundary: true };
         }
         let confirmed = self.is_confirmed_tick(&t);
@@ -1754,15 +1571,14 @@ impl Window for GameWindow<'_> {
             Some(c)
         };
         let sig0 = self.mem.list_signature();
-        // 生きたtickは走査の前の待ち行列も読む（直前の進め直しが遅れて積み直したSEをこのtickの分に数えないため）。
-        // 普段は空で読むのは1ワードだけ。
+        // `Live`のtickでは走査の前の待ち行列も読む。直前の進め直しが積み直したSEをこのtickの分に数えないため。
+        // ふだんは空なので読むのは1ワードだけ。
         let se_pre =
             (t.kind == TickKind::Live).then(|| read_se_queue(&mut AsOutputs(&mut *self.mem)));
-        // 相手の入力ワードもMATCH_SEND_MASKの外を落とす（`netplay::play`のdelay方式と同じ）。
-        // 外のビットは自分の側でも効く（P/Homeはゲームのフォルダへスクリーンショットを書く）。
-        // 自分の入力ワードは取るときに落としてある。
+        // 相手の入力も`MATCH_SEND_MASK`の外のビットを落とす（delay方式の`netplay::play`と同じ）。
+        // 残すと自分のゲームで効いてしまう。P・Homeならゲームのフォルダへスクリーンショットを書く。自分の入力は取得のときに落としてある。
         let (p1, p2) = (t.p1 & MATCH_SEND_MASK, t.p2 & MATCH_SEND_MASK);
-        // マッチの終わりの選択: 状態は書き戻しで戻る。差し込み・音・通知・縁取りは確定のtickだけ（予測のtickの分は書き戻しで消える）。
+        // マッチ終了時のメニュー。状態は書き戻しで戻る。差し込み・音・本ログ・縁取りは確定したtickだけにする。予測のtickの分は書き戻しで消えるため。
         let view = read_end_view(&mut |a| self.mem.read_u32(a));
         let pick = self.st.end_pick.step(view, p1, p2, confirmed);
         let shadow = self.mem.end_shadow();
@@ -1773,14 +1589,14 @@ impl Window for GameWindow<'_> {
             .run_scan(Order::Feed { p1, p2, w2 }, t.kind != TickKind::Live);
         let dt = self.elapsed(t0);
         if confirmed {
-            // リプレイの印のためにラウンドの境目をそのtickの値のまま読むのは確定した状態の上のtickだけ。
+            // ラウンドの境目の値をリプレイの印のために読む。確定したtickでだけ読む。
             crate::replay_save_win::on_confirmed_tick();
         }
         for n in pick.notes(shadow) {
             self.mem.end_note(self.st.end_seg, n, t.frame);
         }
         if !shadow {
-            // 積むのは走査の後・SEの読みの前（このtickが積んだSEとして、進め直しのtickは確定のtickのSEと同じ扱いになる）。
+            // 走査の後SEを読む前に積む。このtickが積んだSEになり、進め直しでも確定のtickのSEと同じ扱いになる。
             for se in pick.sounds() {
                 let (id, pan) = crate::th09_addr::end_menu_se(se);
                 self.mem.push_se(id, pan);
@@ -1788,7 +1604,7 @@ impl Window for GameWindow<'_> {
             if confirmed {
                 self.st.end_confirmed = pick.show;
             }
-            // 画面へ渡すのは確定のtickの表示だけ。生きたtickの後に渡す（自分の縁取りもカーソルの音と同じく相手の入力が届くまで動かさない）。
+            // 画面へ渡すのは確定したtickの表示だけ。自分の縁取りもカーソルの音と同じく相手の入力が届くまで動かさない。
             let show = self.st.end_confirmed;
             if t.kind == TickKind::Live && show != self.st.end_shown {
                 self.mem.end_show(&show);
@@ -1816,7 +1632,7 @@ impl Window for GameWindow<'_> {
                 .saturating_add(c1.frees_held.wrapping_sub(c0.frees_held));
         }
         let list_changed = self.mem.list_signature() != sig0;
-        let scene = scene_pending(self.mem);
+        let scene = scene_pending_with(&mut |a| self.mem.read_u32(a));
         let class = scan_ret_class(run.ret);
         let s = &mut self.st.stats;
         match t.kind {
@@ -1857,7 +1673,7 @@ impl Window for GameWindow<'_> {
     }
 
     fn check_values(&mut self) -> CheckValues {
-        // delay方式のCHECKと同じ関数（`net_game::read_check_values`。アドレスと読み方は1か所。どれも描画だけのフィールドに当たらない）。
+        // delay方式のCHECKと同じ関数で読む。どの値も描画だけが使うフィールドではない。
         struct Read<'a>(&'a mut dyn PlayMem);
         impl CheckRead for Read<'_> {
             fn data(&mut self, addr: u32) -> u32 {
@@ -1881,7 +1697,7 @@ impl Window for GameWindow<'_> {
         self.st.se_pending.clear();
         self.st.se_armed = false;
         if capture_full(&mut AsOutputs(self.mem), &mut self.st.outputs) {
-            // バックアップした後でSEの待ち行列を空にして始める（tickごとに「そのtickが積んだSE」だけを読むため。バックアップの値は`resim_end`が戻す）。
+            // 元の値を覚えたら待ち行列を空にする。tickごとに「そのtickが積んだSE」だけを読むため。元の値は`resim_end`が戻す。
             self.st.se_armed = clear_se_queue(&mut AsOutputs(self.mem));
         } else {
             self.st.stats.outputs_uncaptured = self.st.stats.outputs_uncaptured.saturating_add(1);
@@ -1889,7 +1705,7 @@ impl Window for GameWindow<'_> {
     }
 
     fn resim_end(&mut self) {
-        // 進め直しの間に出たSE・BGM・文字の数は全部捨てて、進め直しの前の値へ戻す。バックアップが無ければ書かない。
+        // 進め直しの間に出たSE・BGM・文字の数は全部捨てて、進め直しの前の値へ戻す。元の値を覚えられていなければ書かない。
         let restored = self.st.outputs.valid
             && if restore_full(&mut AsOutputs(self.mem), &self.st.outputs) {
                 true
@@ -1898,8 +1714,8 @@ impl Window for GameWindow<'_> {
                     self.st.stats.outputs_unrestored.saturating_add(1);
                 false
             };
-        // 戻した後に進め直しで初めて起きたSEを積み直す（次のdo_frameの`0x43F1F0`が鳴らす）。
-        // 戻せていなければ待ち行列の中身が分からないので積まない。
+        // 戻した後に進め直しで初めて起きたSEを積み直す。次のdo_frameの`0x43F1F0`が鳴らす。
+        // 戻せなかったときは待ち行列の中身が分からないので積まない。
         if restored {
             let mem = &mut *self.mem;
             let st = &mut *self.st;
@@ -1916,7 +1732,7 @@ impl Window for GameWindow<'_> {
 
     fn confirmed(&mut self, frame: u32, p1: u16, p2: u16) {
         self.st.front = frame.saturating_add(1);
-        // 観戦と記録へ渡す行はゲームへfeedした語と同じ（マスク後。観戦者の側で外のビットが効かないように）。
+        // 観戦と記録へ渡す入力もゲームへ渡したワードと同じくマスクする。観戦者のゲームでマスクの外のビットが効かないようにするため。
         if !self
             .st
             .confirmed
@@ -1933,37 +1749,34 @@ impl Window for GameWindow<'_> {
     }
 }
 
-/// 止まっている間に相手の入力ワードを待ってから、入力の地点をもう一度試してよい理由かどうか（待ちの予算の中で同じフレームの入力の地点を繰り返す形）。
-/// この判断はここ1か所（`scan_point_with`が使う）。`Wait`は理由で分けずに入力ワードを待つ理由だけをtrueにする。
+/// `input_point`が`why`で待ちを返したとき、相手の入力を待って同じフレームの中で呼び直してよいかどうか。
 ///
-/// 時刻合わせ（`Wait::Sync`）はfalseにする。自分が先にいるので描画だけの1フレームで待つ。相手の入力ワードを待つ待ちではない。
-/// 同じフレームの中で入力の地点を繰り返してはいけない。待った直後の同じNの呼び出しは更新まで進むので、予算つきの待ちの中で再試行すると時刻合わせの待ちが時間を取らなくなる。
+/// 時刻合わせ（`Wait::Sync`）はfalse。相手の入力を待っているのではなく、自分が先にいるので描画だけのフレームを1つ入れて遅らせるための待ち。
+/// 同じフレームの中で呼び直すと更新まで進んでしまい、遅らせたことにならない。
 pub fn retry_after_wait(why: Wait) -> bool {
     match why {
         Wait::Ahead | Wait::Boundary => true,
-        // 内部の食い違い（`Fault`）・取得がまだ（`NotCaptured`）は待たずに描画だけのフレームにする。
-        // 時刻合わせ（`Sync`）は相手の入力ワードを待つ待ちではない。同じフレームで試し直すと直後の呼び出しが更新まで進んで、待ちが時間を取らなくなる。
-        // 理由が増えたらここで決める（ワイルドカードを使わない）。
+        // 待たずに描画だけのフレームにする。理由が増えたときにここで決めるよう`_`を使わない。
         Wait::NotCaptured | Wait::Fault | Wait::Sync => false,
     }
 }
 
-/// ステートマシンのインターフェース。本物は`netplay`のrollbackの経路（`Connected`を包む）。検査は[`RbMachine`]。
-/// 経路が包む形にするのは、取得と同時にINPUTを送るのがセッションの仕事で、ステートマシン`Rollback`だけを外から`&mut`で借りるインターフェースが無いため。
-/// 入口の手順はこのインターフェースだけを通してステートマシンを進める。
+/// `scan_point_with`から見たステートマシン。本物は`netplay/rollback.rs`の`NpMachine`、検査では`RbMachine`。
+/// `Rollback`を直接受け取らないのは、入力の取得と同時にINPUTを送るのが`Connected`の仕事なため。外から`Rollback`だけを`&mut`で借りる手段もない。
 pub trait Machine {
     fn mode(&self) -> Mode;
     fn delay(&self) -> u8;
     fn remote_next(&self) -> u32;
     fn scene_ended(&self) -> bool;
     fn captured(&self) -> bool;
-    /// このフレームの自分の入力ワードを取ってすぐ送る（1フレームに1回）。溢れたら`Full`（読んだ入力ワードはインターフェースが持ち越す）。
+    /// このフレームの自分の入力を取ってすぐ送る。1フレームに1回。満杯なら`Full`を返し、読んだ入力は次の取得まで持ち越す。
     fn capture(&mut self) -> Result<(), CaptureError>;
-    /// `Rollback::input_point`。本物は待つときの再送もセッションがする。
+    /// `Rollback::input_point`を呼ぶ。本物は待つときの再送もここでする。
     fn input_point<W: Window>(&mut self, w: &mut W) -> Step;
-    /// 止まっている間に相手の入力ワードを待つかどうか。trueなら入力の地点をもう一度呼ぶ（待ちの予算を使い切った・ネットワークが終わったときはfalse）。既定は待たない。
-    /// 呼ばれるのは[`retry_after_wait`]がtrueの理由のときと、ゲストがマッチのDを知るまでの取得の待ち（`CaptureError::NoDelay`。`Wait::NotCaptured`で呼ぶ。trueなら取得をもう一度試す）のとき。
-    /// ほかの理由は待たずに描画だけのフレームにする。
+    /// 相手の入力を待つ。戻り値: もう一度試すかどうか。待ちの予算を使い切ったときとネットワークが終わったときはfalse。既定の実装は待たない。
+    /// 呼ばれるのは次の2つだけ:
+    /// - `input_point`が[`retry_after_wait`]がtrueになる理由で待ちを返したとき
+    /// - ゲストがマッチのDをまだ知らず、取得が`CaptureError::NoDelay`になったとき。`_why`は`Wait::NotCaptured`
     fn wait(&mut self, _why: Wait) -> bool {
         false
     }
@@ -1973,16 +1786,17 @@ pub trait Machine {
 pub enum ScanFrame {
     /// このフレームの走査を呼んだ（更新1回か描画だけ）。`ret`をdo_frameへ返す。
     Ran { ret: i32, step: Step },
-    /// 場面の境目が確定した。走査はまだ呼んでいない（配線は`begin_seg`を呼んでから走査を普段どおり1回呼ぶ）。
+    /// 場面の終わりが確定した。走査はまだ呼んでいない。呼び手が走査を普段どおり1回呼ぶ。
     SceneEnd,
-    /// 食い違いでrollbackを続けられない。走査はまだ呼んでいない（配線はマッチをやめてから走査を普段どおり1回呼ぶ）。
+    /// 食い違いでrollbackを続けられない。走査はまだ呼んでいない。呼び手はマッチをやめて走査を普段どおり1回呼ぶ。
     Broken(Fault),
 }
 
-/// 走査のcallの包み（`0x0042DCA9`）からrollbackのモードのマッチの間だけ呼ぶ。
-/// 処理の流れは、自分の入力ワードの取得（1フレームに1回）→ 送信 → ステートマシンの入力の地点（止まっていれば書き戻しと進め直しもここ）→ 本物のtickか描画だけのフレーム。
-/// 止まっている間に入力ワードを待つ理由（`Ahead` / `Boundary`）のときは、インターフェースが予算まで待つ（[`Machine::wait`]）。
-/// 届けばもう一度入力の地点で書き戻して進む（delay方式の「予算つきの待ち ＋ 描画だけのフレーム」と同じ）。
+/// rollbackのマッチを1フレーム進める。走査のcall（`0x0042DCA9`）のラッパーからrollbackのマッチの間だけ呼ぶ。
+/// 1. 自分の入力を取って送る（1フレームに1回）
+/// 2. ステートマシンの`input_point`を呼ぶ。更新できるときは中で走査を1回呼ぶ。止まっている間に相手の入力が届いていれば先に書き戻しと進め直しをする
+/// 3. 相手の入力を待つ理由（`Ahead`・`Boundary`）で止まったら、予算まで待って2をやり直す（[`Machine::wait`]）
+/// 4. それでも更新できなければ描画だけのフレームにする
 pub fn scan_point_with<M: Machine>(
     m: &mut M,
     st: &mut PlayState,
@@ -2000,8 +1814,8 @@ pub fn scan_point_with<M: Machine>(
     st.set_redirect(mem, redirect_wanted(m.mode(), true));
     if !m.captured() {
         let mut got = m.capture();
-        // ゲストがマッチのDをホストのINPUTで知るまで（`NoDelay`）は、インターフェースが予算まで待ってから同じフレームで取り直す。
-        // これは読み込みの終わりがホストより早いときの、マッチの始まりの1回だけの待ち。予算を使い切ったら描画だけのフレームにする。
+        // ゲストはホストのINPUTが届くまでマッチのDを知らない（`NoDelay`）。予算まで待って同じフレームで取り直し、届かなければ描画だけのフレームにする。
+        // 起きるのは読み込みがホストより早く終わったマッチの始まりだけ。
         while got == Err(CaptureError::NoDelay) && m.wait(Wait::NotCaptured) {
             got = m.capture();
         }
@@ -2034,7 +1848,7 @@ pub fn scan_point_with<M: Machine>(
             break step;
         }
         match step {
-            // 入力ワードを待つ理由のときだけインターフェースが待ってから同じフレームでもう一度試す（`retry_after_wait`）。
+            // 相手の入力を待つ理由のときだけ待ってから同じフレームでもう一度試す。
             Step::Wait(why) if retry_after_wait(why) && m.wait(why) => {}
             _ => break step,
         }
@@ -2052,7 +1866,6 @@ pub fn scan_point_with<M: Machine>(
                 ScanFrame::Broken(Fault::NoLiveRun)
             }
         },
-        // 待つ理由は分けずにどれも描画だけのフレームにする（今後`Wait`に理由が増えても同じ）。
         Step::Wait(_) => {
             let run = mem.run_scan(Order::RenderOnly, false);
             st.stats.render_only = st.stats.render_only.saturating_add(1);
@@ -2105,8 +1918,8 @@ impl Machine for RbMachine<'_> {
     }
 }
 
-/// [`scan_point_with`]を`Rollback`に直に掛ける形（検査用）。`local`は自分の入力ワードを読む関数（取得が要るフレームだけ呼ぶ）。
-/// `send`はINPUTを送る関数。
+/// 検査用。`Rollback`をそのまま渡して[`scan_point_with`]を呼ぶ。
+/// `local`: 自分の入力を読む関数（取得するフレームだけ呼ぶ） / `send`: INPUTを送る関数
 #[cfg(test)]
 pub fn scan_point(
     rb: &mut Rollback,
@@ -2124,9 +1937,9 @@ pub enum PostFrame {
     Broken(Fault),
 }
 
-/// Presentの後（Presentのラッパの中。描画の後）から呼ぶ。コピーする / Fを進める（書き戻し → 確定の入力ワードで更新 → コピー → 予測の入力ワードで更新）。
-/// delay方式ではステートマシンが何もしない。
-/// `hint`は (相手から次に要るapply_frame, D)。`run`はステートマシンの`post_present`（ウィンドウを受け取る）。
+/// Presentのラッパーから画面の差し替えの後に呼ぶ。ゲームの状態をコピーするか、届いた入力で進め直す（書き戻し → 確定の入力で更新 → コピー → 予測の入力で更新）。
+/// どちらをするかは`run`（ステートマシンの`post_present`）が決める。delay方式では何もしない。
+/// `hint`: (次に要る相手の入力の`apply_frame`, マッチの始まりのD)
 pub fn post_present_with(
     hint: (u32, u8),
     st: &mut PlayState,
@@ -2140,7 +1953,6 @@ pub fn post_present_with(
         remote_next: hint.0,
         delay: hint.1,
     };
-    st.sample_present(mem);
     let t0 = mem.now_us();
     let a = run(&mut GameWindow {
         mem: &mut *mem,
@@ -2195,7 +2007,7 @@ pub fn summary_lines(s: &PlayStats, fault: Option<Fault>) -> Vec<String> {
             s.resim_frame_time.n
         ),
         format!(
-            "巻き戻し（製品の処理フロー）: 予測の間の領域の外の確保 {}・解放（前からある塊 {}（うち CRT へ渡さなかった {}） / 予測の間に生まれた塊 {}）・書き戻しの時点で予測の間に生まれて生きていた外の塊 {}",
+            "巻き戻し（製品の処理フロー）: 予測の間の領域の外の確保 {}・解放（前からあるブロック {}（うち CRT へ渡さなかった {}） / 予測の間に生まれたブロック {}）・書き戻しの時点で予測の間に生まれて生きていた外のブロック {}",
             s.pred_out_allocs,
             s.pred_out_frees_old,
             s.pred_out_frees_held,
@@ -2203,15 +2015,16 @@ pub fn summary_lines(s: &PlayStats, fault: Option<Fault>) -> Vec<String> {
             s.pred_out_alive_at_restore
         ),
         format!(
-            "巻き戻し（製品の処理フロー）: コピーの範囲の外の列の節 1 回のコピーで最大 {}（控えの枠が足りなかった {}・読めなかった {}・書き戻せなかった {}）・アドレスが動いた塊を元のアドレスへ書き戻した書き戻し {}",
+            "巻き戻し（製品の処理フロー）: コピーの範囲の外のリストのノード 1 回のコピーで最大 {}（バックアップの枠が足りなかった {}・読めなかった {}・書き戻せなかった {}・リストの上限 {CHAIN_CAP} 個を越えて調べなかった {}）・アドレスが動いたブロックを元のアドレスへ書き戻した書き戻し {}",
             s.outside_nodes_max,
             s.nodes_over,
             s.nodes_unreadable,
             s.nodes_unwritten,
+            s.chain_over_max,
             s.places_moved_back
         ),
         format!(
-            "巻き戻し（製品の処理フロー）: 控えた ScreenEffect の本体（コピーの範囲の外。0x38 B）1 回のコピーで最大 {}・書き戻し {}（うち中身が違っていた {}）・控えの枠が足りなかった {}・読めなかった {}・書き戻せなかった {}・見張りの外で解放されていて止めた {}",
+            "巻き戻し（製品の処理フロー）: バックアップした ScreenEffect の本体（コピーの範囲の外。0x38 B）1 回のコピーで最大 {}・書き戻し {}（うち中身が違っていた {}）・バックアップの枠が足りなかった {}・読めなかった {}・書き戻せなかった {}・監視の外で解放されていて止めた {}",
             s.bodies_max,
             s.bodies_restored,
             s.bodies_changed,
@@ -2221,7 +2034,7 @@ pub fn summary_lines(s: &PlayStats, fault: Option<Fault>) -> Vec<String> {
             s.bodies_freed
         ),
         format!(
-            "巻き戻し（製品の処理フロー）: 境目 場面の要求 {}・確定していない tick の列の変化 {}（確定した tick の変化 {}）・走査が 1 {} / 0 か負 {}・語を取らなかった tick {}。SE ほかを控えられなかった {} / 戻せなかった {}。取得できなかったフレーム {}。落とした確定の語 {} / CHECK {}",
+            "巻き戻し（製品の処理フロー）: 境目 場面の要求 {}・確定していない tick のリストの変化 {}（確定した tick の変化 {}）・走査が 1 {} / 0 か負 {}・ワードを取らなかった tick {}。SE ほかを記録できなかった {} / 戻せなかった {}。取得できなかったフレーム {}。落とした確定のワード {} / CHECK {}",
             s.scene_ticks,
             s.list_holds,
             s.list_changes_confirmed,
@@ -2235,37 +2048,12 @@ pub fn summary_lines(s: &PlayStats, fault: Option<Fault>) -> Vec<String> {
             s.checks_dropped
         ),
         format!(
-            "巻き戻し（製品の処理フロー）: 描画が消す欄 表 {} 行・コピーの中で描画の後の値に置き換えた欄 {}（コピー {} 回 × {} 行のうち。断った {}）・コピーのときに Stage の色の α が 0 でなかった {}（コピー × 2 陣のうち。カットインの間のコピー）・書き戻しの直後に Stage の色が残っていた（模様 0 なのに α が 0 でない）{}（見た Stage {} のうち）",
-            s.reset_rows,
-            s.reset_changed,
-            s.saves,
-            s.reset_rows,
-            s.reset_refused,
-            s.tint_at_save,
-            s.tint_stale,
-            s.tint_checked
+            "巻き戻し（製品の処理フロー）: 描画が消す欄 表 {} 行・コピーの中で描画の後の値に置き換えた欄 {}（コピー {} 回 × {} 行のうち。断った {}）",
+            s.reset_rows, s.reset_changed, s.saves, s.reset_rows, s.reset_refused
         ),
         format!(
-            "巻き戻し（製品の処理フロー）: fps の表示（丸めた値 0x4B36C8。Present の後に読んだ {} 回の分布）: {}・平均 {}。書き戻しの前後で描画の回数 0x4B42CC が変わった書き戻し {}（見た {} のうち。fps の計測のフィールドを書き戻していなければ 0）。fps の表示の測りの差し替え: {}",
-            s.fps_n,
-            hist_text(&FPS_LABELS, &s.fps_hist),
-            if s.fps_n == 0 {
-                "—".to_string()
-            } else {
-                format!("{:.2}", s.fps_sum as f64 / f64::from(s.fps_n))
-            },
-            s.fps_words_restored,
-            s.fps_words_checked,
-            fps_replaced_text(crate::fps_win::replaced())
-        ),
-        format!(
-            "巻き戻し（製品の処理フロー）: 陣の背景（中の名前は Stage）の VM の時計が描画 1 回あたりに進んだ tick（Present × 陣ごとの最大。delay 方式と同じく 1 に集まるのが正しい形）: {}。読めなかった {}。VM の本数 最大 {}（写す上限 {}。越えて写さなかった陣 {}）・書き戻しで背景の VM を書き戻した {}（書き戻し × 陣のうち）",
-            hist_text(&BG_STEP_LABELS, &s.bg_step),
-            s.bg_unreadable,
-            s.bg_count_max,
-            BG_VM_MAX,
-            s.bg_over,
-            s.bg_restored
+            "巻き戻し（製品の処理フロー）: 陣の背景（中の名前は Stage）の VM の本数 最大 {}（写す上限 {}。越えて写さなかった陣 {}）・書き戻しで背景の VM を書き戻した {}（書き戻し × 陣のうち）",
+            s.bg_count_max, BG_VM_MAX, s.bg_over, s.bg_restored
         ),
         se_summary_line(&s.se),
         match fault {
@@ -2278,35 +2066,13 @@ pub fn summary_lines(s: &PlayStats, fault: Option<Fault>) -> Vec<String> {
     ]
 }
 
-/// 分布の文（数が0の枠は出さない。全部0なら「なし」。測れていないことを0件の分布に見せない）。
-/// 差し替え中はゲームの描画の回数を使わない。そのため`fps_words_restored`の0は測れていない。
-fn fps_replaced_text(on: bool) -> &'static str {
-    if on {
-        "有効（ゲームの描画の回数 0x4B42CC を使わないため、変わった書き戻しの数は測れていません）"
-    } else {
-        "無効"
-    }
-}
-
-fn hist_text(labels: &[&str], counts: &[u32]) -> String {
-    let parts: Vec<String> = labels
-        .iter()
-        .zip(counts)
-        .filter(|&(_, &n)| n != 0)
-        .map(|(l, n)| format!("{l}: {n}"))
-        .collect();
-    if parts.is_empty() {
-        "なし（読めた回が 0）".to_string()
-    } else {
-        parts.join(" / ")
-    }
-}
-
 pub const STRAY_REC_CAP: usize = 16;
 
+/// 監視の外で起きた領域の外の解放の記録（書き戻しを待っている間のもの）。
+/// `ptr`: 解放したアドレス / `flags`: それが何だったか（下の定数の組み合わせ） / `frame`: コピーしたフレーム
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct StrayRec {
-    /// 解放を呼んだ側の戻りアドレス（free `0x47B163`の呼び手。operator deleteは`jmp`なのでdeleteの呼び手と推定）。
+    /// free（`0x47B163`）を呼んだ所の戻りアドレス。operator deleteはfreeへ`jmp`するのでdeleteを呼んだ所になる（推定）。
     pub ret: u32,
     pub ptr: u32,
     pub flags: u32,
@@ -2314,19 +2080,61 @@ pub struct StrayRec {
 }
 
 impl StrayRec {
+    /// コピーの範囲の外のノード。
     pub const NODE: u32 = 1;
-    /// ポインタが予測の間にCRTへ渡さずバックアップした解放のアドレス（`freed_held`）。
+    /// 予測の間に解放を保留したブロック（`freed_held`）。
     pub const HELD: u32 = 2;
-    /// ポインタがコピーの表のブロック・要素の配列・データの範囲の先頭のアドレス。
+    /// コピーの表のブロック・配列・`.data`の範囲の先頭。
     pub const BLOCK: u32 = 4;
-    /// ポインタがコピーのときにバックアップしたScreenEffectの本体のアドレス。
-    /// これを監視の外で解放すると、書き戻しは[`Fault::BodyFreed`]で止まる。
+    /// バックアップしたScreenEffectの本体。監視の外で解放されると書き戻しは[`Fault::BodyFreed`]で止まる。
     pub const BODY: u32 = 8;
 }
 
-/// 解放のバックアップと範囲の外の節の本ログの文。
-/// `stray`は予測のtickの後・書き戻しの前に監視の外で起きたゲームのスレッドの領域の外の解放（0の見込み）。
-/// `held_untracked` / `out_untracked`はアドレスをバックアップできなかった解放・確保。
+/// 巻き戻し用の領域の使用量（起動時からの合計）。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ArenaUse {
+    /// 使った所の終わりの最大と領域の大きさ（バイト）。
+    pub top_max: u32,
+    pub size: u32,
+    /// 領域に入らずCRTへ回した確保の数。進め直しで繰り返した分も数える。
+    pub full: u32,
+    /// 領域のブロックを別のスレッドが解放しようとした数（ブロックは使用中のまま残る）。
+    pub foreign_frees: u32,
+    /// 領域のブロックの解放をアロケータが断った数（二重・途中のアドレス・壊れた先頭）。
+    pub bad_frees: u32,
+    /// 解放で中身を0で埋められなかった数。
+    pub unzeroed: u32,
+}
+
+/// 領域の使用量を本ログの1行にする。CRTへ回したブロックは書き戻されないので1回でもあれば知らせる。
+/// 断った解放と0で埋められなかった解放は0の見込みなので起きたときだけ書く。
+pub fn arena_line(u: &ArenaUse) -> String {
+    let mib = |b: u32| f64::from(b) / f64::from(1u32 << 20);
+    let broken = if u.bad_frees == 0 && u.unzeroed == 0 {
+        String::new()
+    } else {
+        format!(
+            "・断った解放 {} 回・0 で埋められなかった解放 {} 回",
+            u.bad_frees, u.unzeroed
+        )
+    };
+    format!(
+        "巻き戻し（製品の処理フロー）: 専用メモリ（起動時からの合計） 使用量の最大 {:.2} / {:.2} MiB・満杯で確保できなかった {} 回・別スレッドからの解放 {} 回{broken}{}",
+        mib(u.top_max),
+        mib(u.size),
+        u.full,
+        u.foreign_frees,
+        if u.full == 0 {
+            ""
+        } else {
+            "。専用メモリが不足しました。入らなかった分は巻き戻しの対象外です"
+        }
+    )
+}
+
+/// 監視の外の解放と、書き戻すときに中身が変わっていた範囲の外のノードを本ログの行にする。
+/// `stray`: 予測のtickの後で書き戻しの前に監視の外で起きた領域の外の解放の数（ゲームのスレッドの分）。BGMの通知`0x43F890`の解放もここに入る
+/// `held_untracked`・`out_untracked`: アドレスを記録できなかった解放と確保の数
 pub fn hold_lines(
     changed: &[ChangedNode],
     other: u32,
@@ -2336,7 +2144,7 @@ pub fn hold_lines(
     recs: &[StrayRec],
 ) -> Vec<String> {
     let mut v = vec![format!(
-        "巻き戻し（製品の処理フロー）: 予測の後・書き戻しの前に見張りの外で起きた領域の外の解放 {stray}・アドレスを控えられなかった解放 {held_untracked} / 確保 {out_untracked}"
+        "巻き戻し（製品の処理フロー）: 予測の後・書き戻しの前に監視の外で起きた領域の外の解放 {stray}・アドレスを記録できなかった解放 {held_untracked} / 確保 {out_untracked}"
     )];
     let yn = |r: &StrayRec, bit: u32| {
         if r.flags & bit != 0 {
@@ -2347,7 +2155,7 @@ pub fn hold_lines(
     };
     for (i, r) in recs.iter().enumerate() {
         v.push(format!(
-            "巻き戻し（製品の処理フロー）: 見張りの外の解放 {}件目: 呼び手 {:#010X}・ポインタ {:#010X}・範囲の外の節 {}・解放を控えたアドレス {}・コピーの表の塊 {}・ScreenEffect の本体 {}・コピーのフレーム {}",
+            "巻き戻し（製品の処理フロー）: 監視の外の解放 {}件目: 呼び手 {:#010X}・ポインタ {:#010X}・範囲の外のノード {}・解放を保留したアドレス {}・コピーの表のブロック {}・ScreenEffect の本体 {}・コピーのフレーム {}",
             i + 1,
             r.ret,
             r.ptr,
@@ -2370,7 +2178,7 @@ pub fn hold_lines(
         .collect();
     if !kinds.is_empty() || other != 0 {
         v.push(format!(
-            "巻き戻し（製品の処理フロー）: 書き戻しのとき中身が変わっていた範囲の外の節（コピーのときの値）: {}{}",
+            "巻き戻し（製品の処理フロー）: 書き戻しのとき中身が変わっていた範囲の外のノード（コピーのときの値）: {}{}",
             kinds.join(" / "),
             if other != 0 {
                 format!(" / ほか {other} 回")
@@ -2382,12 +2190,12 @@ pub fn hold_lines(
     v
 }
 
-/// rollbackのステートマシンの集計（`higanr_core::rollback::Stats`の全フィールド）の本ログの文。
-/// `PlayStats`（インターフェース側の集計）とは別の集計で、待ち・予測・進め直し・保留・食い違い（`faults`が0でなければバグ）を接続の合計で出す。
+/// ステートマシンの集計（`higanr_core::rollback::Stats`）を本ログの行にする。数は接続の合計。`PlayStats`はゲーム側の集計でこれとは別。
+/// `faults`が0でなければこのプログラムの不具合。
 pub fn core_stats_lines(c: &higanr_core::rollback::Stats) -> Vec<String> {
     vec![
         format!(
-            "巻き戻し（状態機械）: 入力の地点の更新 確定の状態の上の本物の語 {} / 相手の語は本物で状態は未確定 {} / 予測の語 {}。進め直し {}（うち入力の地点で行った分 {}）・その中の更新 確定 {} / 予測 {}。コピー {}・書き戻し {}",
+            "巻き戻し（状態機械）: 入力の地点の更新 確定の状態の上の本物のワード {} / 相手のワードは本物で状態は未確定 {} / 予測のワード {}。進め直し {}（うち入力の地点で行った分 {}）・その中の更新 確定 {} / 予測 {}。コピー {}・書き戻し {}",
             c.live_confirmed,
             c.live_unconfirmed_real,
             c.live_predicted,
@@ -2399,7 +2207,7 @@ pub fn core_stats_lines(c: &higanr_core::rollback::Stats) -> Vec<String> {
             c.restores
         ),
         format!(
-            "巻き戻し（状態機械）: 待ち 先に行き過ぎ {} / 境目 {} / 時刻合わせ {}（うち seg の頭の 300 フレーム以降 {}）。保留 立てた {}（場面の終わり {} / 消えて続けた {} / 立て直した {}）。捨てた tick {}・取得のやり直し {}・N − F の最大 {}・場面の境目 {}・同じフレームに違う語 {}・内部の食い違い {}",
+            "巻き戻し（状態機械）: 待ち 先に行き過ぎ {} / 境目 {} / 時刻合わせ {}（うち seg の頭の 300 フレーム以降 {}）。保留 立てた {}（場面の終わり {} / 消えて続けた {} / 立て直した {}）。捨てた tick {}・取得のやり直し {}・N − F の最大 {}・場面の境目 {}・同じフレームに違うワード {}・内部の食い違い {}",
             c.waits_ahead,
             c.waits_boundary,
             c.waits_sync,
@@ -2420,10 +2228,8 @@ pub fn core_stats_lines(c: &higanr_core::rollback::Stats) -> Vec<String> {
     ]
 }
 
-/// 時刻合わせの見積もりの行（`Stats`の`sync_*`）。
-/// 見積もり自体はマッチの終わりで捨てられるので、サンプルごとの平均の値を接続の合計で貯めたもの（平均・最大・最小）を出す。
-/// 単位はフレーム（正 = 自分が相手より先）。ステートマシンが貯めた値をそのまま割るだけ（式の原本は`higanr_core::rollback::sync_sample`）。
-/// 本ログの N − F の最大は上の行（`max_ahead_seen`）と並べて読む。
+/// 時刻合わせの見積もりの行。単位はフレーム（正 = 自分が相手より先）。計算の式は`higanr_core::rollback`の`sync_sample`。
+/// 見積もりはマッチの終わりで捨てられるのでサンプルごとの値を接続の間ずっと集計したものを出す。
 fn sync_lead_line(c: &higanr_core::rollback::Stats) -> String {
     use higanr_core::rollback::SYNC_UNIT;
     if c.sync_samples == 0 {
@@ -2440,8 +2246,8 @@ fn sync_lead_line(c: &higanr_core::rollback::Stats) -> String {
     )
 }
 
-/// 「segごとのD」の行: そのsegのDが決まった順に (seg番号 = D)を、新しい方から`SEG_D_LOG`個まで古い順に並べる。
-/// ゲストがD未定で取得を待った数も添える（segの始まりでホストのそのsegの最初のINPUTを待った分）。
+/// マッチごとの始まりのDの行。Dが決まった順に古い方から並べる。出すのは新しい`SEG_D_LOG`個まで。
+/// ゲストがDを知らずに取得を待った数（ホストのそのマッチの最初のINPUTを待った分）も添える。
 fn seg_d_line(c: &higanr_core::rollback::Stats) -> String {
     let n = (c.seg_d_count as usize).min(higanr_core::rollback::SEG_D_LOG);
     let start = if (c.seg_d_count as usize) > n {
@@ -2465,6 +2271,7 @@ fn seg_d_line(c: &higanr_core::rollback::Stats) -> String {
     )
 }
 
+// 確保・解放のフック地点の番号。callocのほかは`ALLOC_SITES`の行の番号。
 pub const SITE_MALLOC: usize = 2;
 pub const SITE_NEW: usize = 3;
 pub const SITE_FREE: usize = 4;
@@ -2472,11 +2279,11 @@ pub const SITE_CALLOC: usize = SITE_COUNT;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PlayInstall {
-    /// rollbackを望んでいない実行（何も書かない）。
+    /// rollbackを使わない実行なので何も書いていない。
     NotWanted,
-    /// 表の検査か照合に落ちた（1バイトも書いていない）。
+    /// 入口のアドレスがないか、表の検査かバイト列の照合に失敗した。1バイトも書いていない。
     Refused,
-    /// 書いた（malloc・new・free・calloc・走査のcallの順。途中の1つが書き込めなくても書き込めた所は残る）。
+    /// 書いた。順に、malloc・new・free・calloc・走査のcallを書けたかどうか。途中の1つが書けなくても書けた所は残る。
     Written([bool; 5]),
 }
 
@@ -2495,32 +2302,16 @@ pub trait PlayHooks {
 
 struct HooksHost<'a>(&'a mut dyn PlayHooks);
 
-impl AllocHost for HooksHost<'_> {
-    fn read_ini(&mut self) -> Result<Option<String>, String> {
-        Ok(None)
-    }
-    fn game_thread_id(&mut self) -> Option<u32> {
-        None
-    }
-    fn open_outputs(&mut self) -> Result<String, String> {
-        Ok(String::new())
-    }
-    fn prepare_counters(&mut self, _main_tid: u32) {}
+impl EntryHost for HooksHost<'_> {
     fn entry_address(&self, site: usize) -> u32 {
         self.0.entry(site)
     }
     fn set_trampoline(&mut self, site: usize, addr: u32) {
         self.0.set_trampoline(site, addr);
     }
-    fn start_writer(&mut self, _s: &AllocSettings, _i: [bool; SITE_COUNT]) -> Result<(), String> {
-        Ok(())
-    }
-    fn finish(&mut self) -> Option<Vec<String>> {
-        None
-    }
 }
 
-/// 書く地点の一覧（地点の番号・表の行）。並びは`PlayInstall::Written`の並び。
+/// 書き換える5か所。番号（走査のcallは`usize::MAX`）と表の行のペア。並びは`PlayInstall::Written`と同じ。
 fn play_sites() -> [(usize, &'static SiteDef); 5] {
     [
         (SITE_MALLOC, &ALLOC_SITES[SITE_MALLOC]),
@@ -2531,8 +2322,8 @@ fn play_sites() -> [(usize, &'static SiteDef); 5] {
     ]
 }
 
-/// rollbackを望んだ実行で5地点（確保・解放の3入口・calloc・走査のcall）を書く。
-/// 書くのは、表の検査と5地点の今のバイト列の照合が**全部**通ったときだけ（1つでも合わなければ1バイトも書かない）。
+/// 確保・解放の入口3つ・calloc・走査のcallの5か所を書き換える。
+/// 先に5か所全部の表の検査とバイト列の照合をし、1つでも合わなければ1バイトも書かない。
 pub fn install_play(
     wish: Mode,
     env: &mut dyn DetourEnv,
@@ -2594,7 +2385,7 @@ pub fn install_play(
             def.name, def.addr
         ));
     }
-    // 全部合ったときは詳細だけ。合わなかったときはどの地点かを簡潔にも残す。
+    // 全部合ったときは詳細なログにだけ出す。合わなければどの地点かが分かるように簡潔なログにも出す。
     {
         let o: &mut dyn Write = if all_match { &mut detail_out(out) } else { out };
         for l in &checks {
@@ -2618,7 +2409,7 @@ pub fn install_play(
             hook::write_report(out, def, &r);
             written[i] = r.written();
             if !written[i] {
-                // 元の飛び先は書く前に設定される。そのため書けなかったら戻す（走査のフックが設置済みと見えないように）。
+                // 元の飛び先は書く前に設定されるので書けなかったら0に戻す。残すと走査のcallが書き換え済みに見える。
                 hooks.set_scan_original(0);
             }
         } else {
@@ -2651,7 +2442,7 @@ pub fn install_play(
     PlayInstall::Written(written)
 }
 
-/// 走査のcallを書けなかった理由。本ログの簡潔な行に短い名詞で出す（詳しい文は詳細の行へ）。
+/// 走査のcallを書けなかった理由。簡潔なログには`noun`の短い語で出し、詳しい文は詳細なログに出す。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ScanFail {
     NoEntry,
@@ -2659,9 +2450,9 @@ pub enum ScanFail {
     Unreadable,
     Mismatch,
     Shape,
-    /// 止めたスレッドのEIPが範囲にあり続けた・スレッドを止められなかった・保護を変えられなかった。
+    /// 書き込めない。止めたスレッドのEIPが書く範囲にあり続けた・スレッドを止められなかった・ページの保護を変えられなかったのどれか。
     Write,
-    /// 文字の数のフィールドが読み書き可能なページでない。
+    /// 文字の数のフィールドが読み書きできるページにない。
     OutputPage,
 }
 
@@ -2679,12 +2470,10 @@ impl ScanFail {
     }
 }
 
-/// 走査のcall（`RESIM_SITES[0]`）の1地点だけを書く。観戦者の早送りとリプレイの高速再生が使う（確保・解放・callocの入口は書かない）。
-/// 走査のcallを書くのはrollbackの設置（`install_play`）・観戦者の実行・リプレイの高速再生（再生中にSkipを押したとき）。
-/// delay方式の対戦だけのプロセスはリプレイの高速再生を使わない限り書かない。
-/// 早送りも高速再生も走査の包みの中で余分に更新を回すだけ。マッチの方式（rollback / delay）とは関わらない。
-/// 書く前の照合は`install_call_hook_at`が止めた後の再読みまで含めて行い、合わなければ何も書かない。
-/// 書けなかったときは書く前に設定された元の飛び先を0へ戻す（走査のフックが設置済みと見えないように）。
+/// 走査のcall（`RESIM_SITES[0]`）だけを書き換える。確保・解放・callocの入口は書かない。
+/// 観戦者の早送りとリプレイの高速再生（再生中にSkipを押したとき）が使う。どちらも走査のラッパーの中で余分に更新するだけ。マッチの同期方式とは関わらない。
+/// 照合は`install_call_hook_at`がする。ほかのスレッドを止めた後にも読み直し、合わなければ何も書かない。
+/// 書けなかったときは先に設定された元の飛び先を0に戻す。残すと走査のcallが書き換え済みに見える。
 pub fn install_scan_call(
     env: &mut dyn hook::HookEnv,
     hooks: &mut dyn PlayHooks,
@@ -2729,24 +2518,25 @@ pub fn install_scan_call(
 
 #[cfg(test)]
 pub(crate) mod tests {
-    //! 偽のゲーム（`FakeGame`。ワードのアドレス → 値の表。コピーは範囲の中のワードだけをコピーする）と本物のステートマシン`Rollback`で、ウィンドウと入口の手順を検証する。
-    //! 設置は偽の命令の表（`FakeCode`）で検証する。
+    //! 偽のゲーム（`FakeGame`。アドレスとワードの表）と本物のステートマシン`Rollback`で`GameWindow`と入口の手順を検証する。
+    //! 設置は偽のコード（`MapCode`）で検証する。
     use super::*;
-    use crate::hook::{HookEnv, ThreadRef, WriteDone};
-    use crate::rollback_probe::{RbData, RbSkipKind, RegionKind};
+    use crate::hook::HookEnv;
+    use crate::rollback_layout::{RbData, RegionKind};
     use crate::rollback_resim::SE_NEAR;
     use crate::rollback_testkit::{
         ARENA_BASE, ARENA_BYTES, FakeGame, LIST_OUTSIDE, STATE, TINT_TICKS,
     };
+    use crate::test_code::MapCode;
     #[cfg(dev_assets)]
     use crate::th09_addr::ROLLBACK_EXCLUDED_CALLERS;
     use crate::th09_addr::{
-        ASCII_COUNT, FORBIDDEN, PACING_SITES, REGISTRY_TAIL_OBJ, ROLLBACK_BLOCKS, ROLLBACK_DATA,
-        ROLLBACK_PLAY_DATA, SE_ID_CUTIN, SE_ID_CUTIN_SPELL, SE_ID_HIT, SE_ID_LAST_LIFE, SITES,
-        SND_BGM_QUEUE, SND_SE_COUNTS, SND_SE_IDS, SOUND_MANAGER, STAGE_TINT_AFTER,
-        STAGE_TINT_RESET_AT, STAGE_TINT_RESET_CODE, UPDATE_REGISTRY_BYTES,
+        ASCII_COUNT, FORBIDDEN, FPS_BASE_MS, FPS_DRAWS, FPS_SHOWN, PACING_SITES, REGISTRY_TAIL_OBJ,
+        ROLLBACK_BLOCKS, ROLLBACK_DATA, ROLLBACK_PLAY_DATA, SE_ID_CUTIN, SE_ID_CUTIN_SPELL,
+        SE_ID_HIT, SE_ID_LAST_LIFE, SITES, SND_BGM_QUEUE, SND_SE_COUNTS, SND_SE_IDS, SOUND_MANAGER,
+        STAGE_TINT, STAGE_TINT_AFTER, STAGE_TINT_MODE, STAGE_TINT_RESET_AT, STAGE_TINT_RESET_CODE,
+        UPDATE_REGISTRY_BYTES,
     };
-    use crate::ticks::CopyRow;
     use higanr_core::rollback::Config;
     use higanr_core::wire::{MAX_WORDS, Seat};
     use std::collections::BTreeMap;
@@ -2754,7 +2544,7 @@ pub(crate) mod tests {
     #[cfg(dev_assets)]
     const NOTE: &str = include_str!("../../../analysis/notes/th09_rollback_E1.md");
 
-    /// 既存の検査は進め直しの仕組みをカットインの音で見ている。そのためカットインは今までどおり（live）にして始める。既定（確定まで待つ）は`the_default_waits_for_both_se_kinds`。
+    /// 進め直しの仕組みの検査はカットインの音を使うのでカットインを`Live`（すぐ鳴らす）にして始める。既定の動きの検査は`the_default_waits_for_both_se_kinds`。
     fn play_state_cutin_live() -> PlayState {
         let mut st = crate::rollback_testkit::play_state();
         st.set_cutin_se(SeTiming::Live);
@@ -3022,7 +2812,7 @@ pub(crate) mod tests {
             match mode {
                 Mode::Delay => {
                     assert_eq!(g.redirect_on_calls, 0, "delay 方式で確保の向け先を開いた");
-                    assert_eq!(g.watch_on_calls, 0, "delay 方式で見張りを立てた");
+                    assert_eq!(g.watch_on_calls, 0, "delay 方式で監視を立てた");
                     assert_eq!((g.copy_outs, g.copy_ins), (0, 0), "delay 方式でコピーした");
                     assert_eq!(st.stats().saves, 0);
                     assert!(
@@ -3039,7 +2829,7 @@ pub(crate) mod tests {
                         g.copy_outs > 0 && g.copy_ins > 0,
                         "rollback のモードで写していない"
                     );
-                    assert!(g.watch_on_calls > 0, "予測の間に見張りを立てていない");
+                    assert!(g.watch_on_calls > 0, "予測の間に監視を立てていない");
                 }
             }
         }
@@ -3090,7 +2880,7 @@ pub(crate) mod tests {
             );
         }
         assert!(FakeGame::in_regions(&placed, UPDATE_REGISTRY + 0x3C));
-        // レジストリの後ろの16 B（ファイルの読み込みの処理と見られる別の物）はコピーしない（持ち物のハンドルを書き戻さない）。
+        // レジストリの後ろの16 Bはリストではない（ファイルの読み込みの処理と見られる）。中のハンドルを書き戻さないようにコピーしない。
         assert!(!FakeGame::in_regions(&placed, REGISTRY_TAIL_OBJ));
         assert_eq!(
             g.get(REGISTRY_TAIL_OBJ + 8),
@@ -3099,10 +2889,19 @@ pub(crate) mod tests {
         );
     }
 
+    /// リストの先頭と背景のVMの配列をコピーしない表（対照）。
+    fn base_tables() -> Tables {
+        Tables {
+            data: ROLLBACK_DATA,
+            vm_arrays: &[],
+            ..Tables::th09_play()
+        }
+    }
+
     #[test]
     fn without_the_registry_row_the_list_mismatch_is_caught() {
         let mut g = FakeGame::new();
-        let mut st = PlayState::new(Tables::th09(), ARENA_BASE, ARENA_BYTES).unwrap();
+        let mut st = PlayState::new(base_tables(), ARENA_BASE, ARENA_BYTES).unwrap();
         {
             let mut w = GameWindow {
                 mem: &mut g,
@@ -3121,7 +2920,7 @@ pub(crate) mod tests {
         assert_eq!(
             g.get(UPDATE_REGISTRY + 0x14),
             0xDEAD,
-            "E1 の表でつなぎが戻った（対照が崩れた）"
+            "足す前の表でつなぎが戻った（対照が崩れた）"
         );
         assert_eq!(st.fault(), Some(Fault::ListNotRestored));
     }
@@ -3288,9 +3087,8 @@ pub(crate) mod tests {
             3,
             "進め直しの回が SE を積んでいない（検査の前提）"
         );
-        // 進め直しの間に積まれたSEは捨てて、進め直しの前の値へ戻す。
-        // ただし進め直しで初めて起きたSE（前後2フレームのどこにも無いid）だけは`resim_end`が戻した後に積み直す。
-        // それ以外（BGMの待ち行列・文字の数・進め直しの前に積まれていたSE（枠5のid 0x33・回数2））は進め直しの前のまま。
+        // 進め直しの間に積まれたSEは捨てて元の値へ戻し、進め直しで初めて起きたSEだけを`resim_end`が積み直す。
+        // BGMの待ち行列・文字の数・前から積まれていたSE（枠5のid 0x33・回数2）は進め直しの前のまま。
         let pushed: Vec<u32> = g.se_pushed.iter().map(|&(id, _)| id).collect();
         assert!(
             !pushed.is_empty(),
@@ -3346,17 +3144,16 @@ pub(crate) mod tests {
         assert_ne!(g.outputs(), before);
     }
 
-    /// D = 1・R = 8 のrollbackを`loops`フレーム回す（`frame` 1回 = 走査の包み → 鳴らす → Presentの後）。
-    /// `feed(rb, k)`はk回目の走査の前に相手の入力ワードを届ける関数。`local(k)`はk回目に取る自分の入力ワード。
-    /// 戻り値は実行し終わった後の (rb, st)。
+    /// D = 1・R = 8 のrollbackを`loops`フレーム進める（1フレーム = 走査のラッパー → 鳴らす → Presentの後）。
+    /// `feed(rb, k)`: k回目の走査の前に相手の入力を届ける関数 / `local(k)`: k回目に取る自分の入力
     fn run_late(
         g: &mut FakeGame,
         loops: u32,
         feed: &dyn Fn(&mut Rollback, u32),
         local: &dyn Fn(u32) -> u16,
     ) -> (Rollback, PlayState) {
-        // 偽の相手はackを自分のNのまま返し、ワードだけ3フレーム遅れて届ける（往路だけ遅いネットワーク）。
-        // この検査は予測・書き戻し・進め直しが毎フレーム起きる実行を見るので、時刻合わせは切る（時刻合わせの検査は`higanr_core`の`tests/rollback_sim.rs`）。
+        // 相手のackは自分のNと同じにし、入力だけを遅れて届ける（往路だけ遅いネットワーク）。
+        // 毎フレーム予測と進め直しが起きるように時刻合わせは切る。
         let mut rb = Rollback::new(Config::rollback(Seat::P1, 1, 8).with_time_sync(false));
         let mut st = play_state_cutin_live();
         rb.begin_seg(1);
@@ -3370,8 +3167,8 @@ pub(crate) mod tests {
         (rb, st)
     }
 
-    /// 相手の入力ワードを1ワードずつ3フレーム遅れて届ける（k回目にapply_frame k − 2 の入力ワード）。
-    /// 予測は直前の確定の入力ワードの繰り返しなので、変わり目は届いた次のtickで予測に入り、生きたtickでは本当の変わり目より2フレーム遅れて起きる。
+    /// 相手の入力を1ワードずつ3フレーム遅れて届ける（k回目に`apply_frame` k − 2 の入力）。
+    /// 予測は最後に届いた入力の繰り返しなので`Live`のtickでは入力の変わり目が本当より2フレーム遅れて現れる。
     fn feed_one_by_one(words: fn(u32) -> u16) -> impl Fn(&mut Rollback, u32) {
         move |rb, k| {
             if k >= 3 {
@@ -3382,8 +3179,8 @@ pub(crate) mod tests {
         }
     }
 
-    /// 相手の入力ワードを4ワードずつまとめて届ける（apply_frame 4j + 1〜4j + 4 を j × 4 + 6回目に。回線の揺れで1つ遅れた形）。
-    /// まとまりの中で変わって戻るワードは、予測（まとまりの最後のワードの繰り返し）には現れない。進め直しの確定のtickで初めて出る。
+    /// 相手の入力を4ワードずつまとめて届ける（`apply_frame` 4j + 1〜4j + 4 を 4j + 6回目に）。
+    /// まとまりの途中で変わって戻る入力は予測（最後のワードの繰り返し）には現れない。進め直しの確定のtickで初めて出る。
     fn feed_in_bursts(words: fn(u32) -> u16) -> impl Fn(&mut Rollback, u32) {
         move |rb, k| {
             if k >= 6 && (k - 6).is_multiple_of(4) {
@@ -3395,7 +3192,7 @@ pub(crate) mod tests {
         }
     }
 
-    /// 相手の入力ワードは10フレームごとに3 → 5 → 0と変わる（apply_frame 10・20・30が変わり目）。
+    /// 相手の入力は`apply_frame` 10・20・30で3 → 5 → 0と変わる。
     fn remote_steps(b: u32) -> u16 {
         match b {
             0..=9 => 0,
@@ -3405,8 +3202,7 @@ pub(crate) mod tests {
         }
     }
 
-    /// 相手の入力ワードは12フレームごとに1フレームだけ3になる（apply_frame 10・22・34）。
-    /// 4ワードずつのまとまり（9〜12・21〜24・33〜36）の中で上がって下がる。
+    /// 相手の入力は`apply_frame` 10・22・34の1フレームだけ3になる。どれも4ワードずつのまとまり（9〜12・21〜24・33〜36）の途中で上がって下がる。
     fn remote_pulses(b: u32) -> u16 {
         if matches!(b, 10 | 22 | 34) { 3 } else { 0 }
     }
@@ -3499,7 +3295,7 @@ pub(crate) mod tests {
         assert_eq!((se.new_ids, se.replayed, se.refused), (0, 0, 0), "{se:?}");
     }
 
-    /// 進め直し1回（ウィンドウを直に使う）: `ticks`の (種類, フレーム, p2)を順にtickして`resim_begin`と`resim_end`で挟む。
+    /// 進め直しを1回する。`ticks`の(種類, フレーム, p2)を順に更新する。
     fn resim_once(g: &mut FakeGame, st: &mut PlayState, ticks: &[(TickKind, u32, u16)]) {
         GameWindow { mem: g, st }.resim_begin();
         for &(kind, frame, p2) in ticks {
@@ -3531,7 +3327,7 @@ pub(crate) mod tests {
             ],
         );
         assert_eq!(calls() - c0, 2, "確定の tick の数だけ呼ぶ");
-        // 生きたtick: 相手の入力ワードが本物かつ確定した状態の上（frame == front）のときだけ確定。
+        // `Live`のtickは相手の入力が本物で frame == front のときだけ確定になる。
         st.hint.remote_next = 100;
         st.front = 30;
         let live = |g: &mut FakeGame, st: &mut PlayState, frame| {
@@ -3544,7 +3340,7 @@ pub(crate) mod tests {
         };
         let c1 = calls();
         live(&mut g, &mut st, 30);
-        assert_eq!(calls() - c1, 1, "確定した状態の上の本物の語");
+        assert_eq!(calls() - c1, 1, "確定した状態の上の本物のワード");
         live(&mut g, &mut st, 45);
         assert_eq!(calls() - c1, 1, "先の予測の状態の上の tick には呼ばない");
         st.hint.remote_next = 0;
@@ -3553,7 +3349,7 @@ pub(crate) mod tests {
         assert_eq!(
             calls() - c1,
             1,
-            "相手の語が本物でない（予測の語）tick には呼ばない"
+            "相手のワードが本物でない（予測のワード）tick には呼ばない"
         );
     }
 
@@ -3618,7 +3414,7 @@ pub(crate) mod tests {
             0,
             "積み直した分を生きた tick の分に数えた"
         );
-        g.se_queue_push(0x01, 0); // 後ろの枠に別のSEを足しても、読み方が詰まった枠の順に読むこと
+        g.se_queue_push(0x01, 0); // 後ろの枠に別のSEがあっても先頭の枠から順に読む
         resim_once(&mut g, &mut st, &[(TickKind::Confirmed, 31, 0x44)]);
         assert_eq!(st.stats().se.new_cutin, 1);
         let mut g = FakeGame::new();
@@ -4083,7 +3879,7 @@ pub(crate) mod tests {
         let mut st = play_state_cutin_live();
         g.se_queue_push(7, 10); // 走査の前からあるSE（7が2回。パンの平均15）
         g.se_queue_push(7, 20);
-        g.se_queue_push(SE_ID_HIT, 33); // 走査の前からある被弾音（遅れて積み直した確定の分。抜かない）
+        g.se_queue_push(SE_ID_HIT, 33); // 走査の前からある被弾音。確定した分なので抜かない
         let live = |g: &mut FakeGame, st: &mut PlayState| {
             GameWindow { mem: g, st }.tick(Tick {
                 frame: 30,
@@ -4421,8 +4217,8 @@ pub(crate) mod tests {
         let run = |hit: SeTiming, cutin: SeTiming| {
             let mut g = FakeGame::new();
             g.se_noise = false;
-            g.se_p2_change = Some(1); // 相手の語3でid 4（被弾音）
-            g.se_p1_change = Some(0x0E - 5); // 自分の語5でid 0xE（カットイン）
+            g.se_p2_change = Some(1); // 相手の入力3でid 4（被弾音）
+            g.se_p1_change = Some(0x0E - 5); // 自分の入力5でid 0xE（カットイン）
             let mut rb = Rollback::new(Config::rollback(Seat::P1, 1, 8).with_time_sync(false));
             let mut st = crate::rollback_testkit::play_state();
             st.set_hit_se(hit);
@@ -4503,6 +4299,17 @@ pub(crate) mod tests {
             .boundary
     }
 
+    /// 要求を読めないまま早送りや進め直しが場面を越えないように、読めなければ要求ありとみなす。
+    #[test]
+    fn a_scene_word_that_cannot_be_read_counts_as_a_pending_request() {
+        let pending = |cur: Option<u32>, req: Option<u32>| {
+            scene_pending_with(&mut |a| if a == SUP_FIELDS[0] { cur } else { req })
+        };
+        assert!(!pending(Some(2), Some(2)));
+        assert!(pending(Some(2), Some(9)));
+        assert!(pending(None, Some(2)) && pending(Some(2), None) && pending(None, None));
+    }
+
     #[test]
     fn boundaries_follow_the_scene_the_scan_and_unconfirmed_list_changes() {
         for ret in [2, 30, 1] {
@@ -4557,7 +4364,7 @@ pub(crate) mod tests {
         };
         assert!(
             !tick_with(&mut g, &mut st, TickKind::Live, 5, 4),
-            "前線の本物の語"
+            "前線の本物のワード"
         );
         assert!(
             tick_with(&mut g, &mut st, TickKind::Live, 6, 4),
@@ -4566,7 +4373,7 @@ pub(crate) mod tests {
         st.hint.remote_next = 5;
         assert!(
             tick_with(&mut g, &mut st, TickKind::Live, 5, 4),
-            "相手の語がまだ"
+            "相手のワードがまだ"
         );
         st.front = 0;
         st.hint.remote_next = 0;
@@ -4665,9 +4472,9 @@ pub(crate) mod tests {
         assert_eq!(
             reads - reads_before,
             1,
-            "待ちのフレームで自分の語を取り直した"
+            "待ちのフレームで自分のワードを取り直した"
         );
-        assert_eq!(sent.len() as u32, reads, "取った語ごとに 1 回送る");
+        assert_eq!(sent.len() as u32, reads, "取ったワードごとに 1 回送る");
         assert!(g.redirect);
         g.scene_on_p2 = Some(0x41);
         let inp = remote(&rb, 1, &[0x77]);
@@ -4695,7 +4502,7 @@ pub(crate) mod tests {
         let _ = post_present(&mut rb, &mut st, &mut g);
         let s = st.stats();
         assert_eq!((s.pred_out_allocs, s.pred_out_alive_at_restore), (3, 3));
-        assert!(!g.watch, "見張りを立てたまま");
+        assert!(!g.watch, "監視を立てたまま");
         assert_eq!(g.hold_in_scans.len(), 6, "予測 3 回 ＋ 確定の進め直し 3 回");
         assert_eq!(
             g.hold_in_scans,
@@ -4719,7 +4526,7 @@ pub(crate) mod tests {
             g.mem.insert(reg + UPDATE_NEXT, x);
             g.mem.insert(draw + UPDATE_NEXT, 0);
             for (node, prev, next, f) in [(x, reg, y, 0x0042_1111), (y, x, 0, 0x0042_2222)] {
-                g.mem.insert(node + 0x02, 1); // ヒープの節
+                g.mem.insert(node + 0x02, 1); // ヒープのノード
                 g.mem.insert(node + UPDATE_FN, f);
                 g.mem.insert(node + 0x0C, 0x0042_3333);
                 g.mem.insert(node + 0x10, prev);
@@ -4746,7 +4553,7 @@ pub(crate) mod tests {
         assert_eq!(
             st.stats().outside_nodes_max,
             2,
-            "範囲の外の節を数えていない"
+            "範囲の外のノードを数えていない"
         );
         unlink_x(&mut g);
         GameWindow {
@@ -4757,7 +4564,7 @@ pub(crate) mod tests {
         assert_eq!(st.fault(), None, "{:?}", st.list_diag());
         assert_eq!(g.node_writes, 2);
         let after: Vec<u32> = (0..16).map(|i| g.get(x + 4 * i)).collect();
-        assert_eq!(after, before, "外された節の欄が戻らない");
+        assert_eq!(after, before, "外されたノードの欄が戻らない");
         assert_eq!(
             (g.get(reg + UPDATE_NEXT), g.get(y + 0x10)),
             (x, x),
@@ -4798,8 +4605,8 @@ pub(crate) mod tests {
         assert_eq!(g.get(x + UPDATE_NEXT), 0, "書けないのに書いた");
     }
 
-    /// 更新の節`x`（fn = 種類5の更新`0x4224F0`）と描画の節`d`（fn = `0x422C10`）が同じ本体`body`（0x38 B。`+0x08`が`x`。`+0x0C`が`d`）を指す形を偽のゲームへ用意する。
-    /// 節も本体もコピーの範囲の外のヒープ。
+    /// ScreenEffect 1つを偽のゲームに置く。更新のノード`x`（種類5の更新`0x4224F0`）と描画のノード`d`（`0x422C10`）が同じ本体`body`を指す。
+    /// 本体の`+0x08`は`x`、`+0x0C`は`d`を指す。ノードも本体もコピーの範囲の外にある。
     fn screen_effect_scene(g: &mut FakeGame, x: u32, d: u32, body: u32) {
         let reg = UPDATE_REGISTRY;
         let draw = UPDATE_REGISTRY + UPDATE_DRAW_HEAD;
@@ -4825,8 +4632,8 @@ pub(crate) mod tests {
         (0..n as u32).map(|i| g.get(addr + 4 * i)).collect()
     }
 
-    /// 予測のtickが後始末`0x422900`を走らせた形を再現する。
-    /// `0x42B350`が節を列から外してフィールドを0にする。`0x422900`が本体の`+0x0C`を0にして、本体の解放はCRTへ渡さずバックアップする。
+    /// 予測のtickで後始末`0x422900`が動いた後の状態にする。
+    /// ノードはリストから外れてフィールドが0になり（`0x42B350`）、本体は`+0x0C`が0になる。本体の解放は保留されている。
     fn run_screen_effect_teardown(g: &mut FakeGame, x: u32, d: u32, body: u32) {
         let draw = UPDATE_REGISTRY + UPDATE_DRAW_HEAD;
         g.mem.insert(UPDATE_REGISTRY + UPDATE_NEXT, 0);
@@ -4871,7 +4678,7 @@ pub(crate) mod tests {
             before,
             "本体の 0x38 B が戻らない"
         );
-        assert_eq!(g.get(d + UPDATE_ARG), body, "描画の節が戻らない");
+        assert_eq!(g.get(d + UPDATE_ARG), body, "描画のノードが戻らない");
         let s = st.stats();
         assert_eq!(
             (s.bodies_restored, s.bodies_changed, g.body_writes),
@@ -4883,7 +4690,7 @@ pub(crate) mod tests {
         );
         let t = summary_lines(&s, None).join("\n");
         assert!(
-            t.contains("控えた ScreenEffect の本体（コピーの範囲の外。0x38 B）1 回のコピーで最大 1・書き戻し 1（うち中身が違っていた 1）"),
+            t.contains("バックアップした ScreenEffect の本体（コピーの範囲の外。0x38 B）1 回のコピーで最大 1・書き戻し 1（うち中身が違っていた 1）"),
             "{t}"
         );
     }
@@ -4965,6 +4772,31 @@ pub(crate) mod tests {
         );
         let mut g = FakeGame::new();
         assert!(g.body_freed(body));
+    }
+
+    #[test]
+    fn nodes_past_the_chain_cap_are_counted_and_logged() {
+        // リストの長さは先頭のノードを入れて数える。
+        for (n, over) in [(CHAIN_CAP as u32 - 1, 0), (CHAIN_CAP as u32 + 2, 3)] {
+            let mut g = FakeGame::new();
+            g.real_lists = true;
+            g.mem
+                .insert(UPDATE_REGISTRY + UPDATE_DRAW_HEAD + UPDATE_NEXT, 0);
+            let mut prev = UPDATE_REGISTRY;
+            for i in 0..n {
+                let node = 0x0BAB_0000 + i * 0x100;
+                g.mem.insert(prev + UPDATE_NEXT, node);
+                g.mem.insert(node + UPDATE_NEXT, 0);
+                prev = node;
+            }
+            let mut st = play_state_cutin_live();
+            GameWindow {
+                mem: &mut g,
+                st: &mut st,
+            }
+            .save(1);
+            assert_eq!(st.stats().chain_over_max, over, "{n} 個");
+        }
     }
 
     #[test]
@@ -5070,10 +4902,61 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn arena_line_states_the_use_and_warns_only_when_it_was_full() {
+        let u = ArenaUse {
+            top_max: (5 << 20) + (1 << 18),
+            size: 16 << 20,
+            full: 0,
+            foreign_frees: 4,
+            ..ArenaUse::default()
+        };
+        let head = "巻き戻し（製品の処理フロー）: 専用メモリ（起動時からの合計） 使用量の最大 5.25 / 16.00 MiB";
+        assert_eq!(
+            arena_line(&u),
+            format!("{head}・満杯で確保できなかった 0 回・別スレッドからの解放 4 回")
+        );
+        for full in [1, 7] {
+            assert_eq!(
+                arena_line(&ArenaUse { full, ..u }),
+                format!(
+                    "{head}・満杯で確保できなかった {full} 回・別スレッドからの解放 4 回。専用メモリが不足しました。入らなかった分は巻き戻しの対象外です"
+                )
+            );
+        }
+    }
+
+    #[test]
+    fn arena_line_adds_the_refused_and_unzeroed_frees_only_when_either_is_not_zero() {
+        let u = ArenaUse {
+            size: 16 << 20,
+            foreign_frees: 4,
+            ..ArenaUse::default()
+        };
+        assert!(!arena_line(&u).contains("断った解放"));
+        for (bad_frees, unzeroed, full) in [(3, 0, 0), (0, 5, 0), (3, 5, 0), (3, 5, 2)] {
+            let line = arena_line(&ArenaUse {
+                bad_frees,
+                unzeroed,
+                full,
+                ..u
+            });
+            let want = format!(
+                "・別スレッドからの解放 4 回・断った解放 {bad_frees} 回・0 で埋められなかった解放 {unzeroed} 回"
+            );
+            let (_, tail) = line.split_once(&want).unwrap_or_else(|| panic!("{line}"));
+            assert_eq!(tail.is_empty(), full == 0, "{line}");
+            assert!(
+                full == 0 || tail.starts_with("。専用メモリが不足しました"),
+                "{line}"
+            );
+        }
+    }
+
+    #[test]
     fn hold_lines_name_the_changed_nodes_and_stray_frees() {
         let quiet = hold_lines(&[ChangedNode::default(); CHANGED_KINDS], 0, 0, 0, 0, &[]);
         assert_eq!(quiet.len(), 1, "{quiet:?}");
-        assert!(quiet[0].contains("見張りの外で起きた領域の外の解放 0"));
+        assert!(quiet[0].contains("監視の外で起きた領域の外の解放 0"));
         let mut k = [ChangedNode::default(); CHANGED_KINDS];
         k[0] = ChangedNode {
             head: 0x0001_0005,
@@ -5096,15 +4979,15 @@ pub(crate) mod tests {
         };
         let t = hold_lines(&k, 2, 3, 4, 5, &[rec, body_rec]).join("\n");
         assert!(
-            t.contains("1件目: 呼び手 0x00412345・ポインタ 0x0BAB4000・範囲の外の節 はい・解放を控えたアドレス いいえ・コピーの表の塊 はい・ScreenEffect の本体 いいえ・コピーのフレーム 77"),
+            t.contains("1件目: 呼び手 0x00412345・ポインタ 0x0BAB4000・範囲の外のノード はい・解放を保留したアドレス いいえ・コピーの表のブロック はい・ScreenEffect の本体 いいえ・コピーのフレーム 77"),
             "控えの行が無い: {t}"
         );
         assert!(
-            t.contains("2件目: 呼び手 0x00422923・ポインタ 0x0BAC0000・範囲の外の節 いいえ・解放を控えたアドレス いいえ・コピーの表の塊 いいえ・ScreenEffect の本体 はい・コピーのフレーム 78"),
+            t.contains("2件目: 呼び手 0x00422923・ポインタ 0x0BAC0000・範囲の外のノード いいえ・解放を保留したアドレス いいえ・コピーの表のブロック いいえ・ScreenEffect の本体 はい・コピーのフレーム 78"),
             "本体の印が無い: {t}"
         );
         for want in [
-            "解放 3・アドレスを控えられなかった解放 4 / 確保 5",
+            "解放 3・アドレスを記録できなかった解放 4 / 確保 5",
             "毎フレーム 0x0041B9D0・外すとき 0x0041BA00・頭 0x00010005・this 0x0BAB1000 が 7 回",
             "ほか 2 回",
         ] {
@@ -5204,102 +5087,12 @@ pub(crate) mod tests {
         assert!(sec.contains(&format!("`0x{:08X}`〜`0x{:08X}`", shot.start, shot.end)));
     }
 
-    /// 偽の命令の表（`HookEnv`と`DetourEnv`）。スレッドは0本。
-    pub(crate) struct FakeCode {
-        pub(crate) mem: BTreeMap<u32, u8>,
-        pub(crate) writes: Vec<(u32, Vec<u8>)>,
-        next_tramp: u32,
-        /// このアドレスへの書き込みを失敗させる（書く前の照合は通り、書き込みだけが失敗する場面）。
-        pub(crate) fail_write_at: Option<u32>,
+    /// 書き換える5か所の期待するバイト列を置いた偽のコード。ほかのスレッドはない。
+    pub(crate) fn play_code() -> MapCode {
+        MapCode::new(play_sites().map(|(_, d)| d), 0, 0x1111_0000)
     }
 
-    impl FakeCode {
-        pub(crate) fn new() -> Self {
-            let mut mem = BTreeMap::new();
-            for (_, d) in play_sites() {
-                for (i, &b) in d.expected.iter().enumerate() {
-                    mem.insert(d.addr + i as u32, b);
-                }
-            }
-            FakeCode {
-                mem,
-                writes: Vec::new(),
-                next_tramp: 0x0090_0000,
-                fail_write_at: None,
-            }
-        }
-    }
-
-    impl HookEnv for FakeCode {
-        fn open_other_threads(&mut self) -> Result<Vec<ThreadRef>, u32> {
-            Ok(Vec::new())
-        }
-        fn suspend(&mut self, _t: ThreadRef) -> bool {
-            true
-        }
-        fn resume(&mut self, _t: ThreadRef) -> bool {
-            true
-        }
-        fn close(&mut self, _t: ThreadRef) {}
-        fn eip(&mut self, _t: ThreadRef) -> Option<u32> {
-            None
-        }
-        fn read_code(&mut self, addr: u32, buf: &mut [u8]) -> bool {
-            for (i, b) in buf.iter_mut().enumerate() {
-                match self.mem.get(&(addr + i as u32)) {
-                    Some(&v) => *b = v,
-                    None => return false,
-                }
-            }
-            true
-        }
-        fn write_code(&mut self, addr: u32, bytes: &[u8]) -> Result<WriteDone, u32> {
-            if self
-                .fail_write_at
-                .is_some_and(|a| a >= addr && a < addr + bytes.len() as u32)
-            {
-                return Err(5);
-            }
-            for (i, &b) in bytes.iter().enumerate() {
-                self.mem.insert(addr + i as u32, b);
-            }
-            self.writes.push((addr, bytes.to_vec()));
-            Ok(WriteDone {
-                protect_restored: true,
-                flushed: true,
-            })
-        }
-        fn set_original_target(&mut self, _t: u32) {
-            panic!("入力のフックの元の飛び先を触った");
-        }
-        fn set_window(&mut self, _a: u32) {
-            panic!("ウィンドウを触った");
-        }
-        fn set_copy_table(&mut self, _r: &[CopyRow]) {
-            panic!("コピーの表を触った");
-        }
-        fn set_render_only_exit(&mut self, _a: u32) {
-            panic!("出口を触った");
-        }
-        fn entry_address(&self) -> u32 {
-            0x1111_0000
-        }
-        fn match_entry_address(&self) -> u32 {
-            0x1111_1000
-        }
-        fn set_match_original(&mut self, _t: u32) {
-            panic!("開始のフックを触った");
-        }
-        fn sleep_ms(&mut self, _ms: u32) {}
-        fn now_ms(&self) -> u64 {
-            0
-        }
-        fn counter(&self) -> u32 {
-            0
-        }
-    }
-
-    impl DetourEnv for FakeCode {
+    impl DetourEnv for MapCode {
         fn alloc_trampoline(&mut self, _len: usize) -> Result<u32, u32> {
             self.next_tramp += 0x1000;
             Ok(self.next_tramp)
@@ -5346,7 +5139,7 @@ pub(crate) mod tests {
     }
 
     fn install(
-        f: &mut FakeCode,
+        f: &mut MapCode,
         h: &mut FakeHooks,
         wish: Mode,
         forbidden: &[AddrRange],
@@ -5358,7 +5151,7 @@ pub(crate) mod tests {
 
     #[test]
     fn install_writes_five_sites_through_their_own_entries() {
-        let mut f = FakeCode::new();
+        let mut f = play_code();
         let mut h = FakeHooks::default();
         let (r, log) = install(&mut f, &mut h, Mode::Rollback, FORBIDDEN);
         assert!(r.all_written(), "{log}");
@@ -5381,7 +5174,19 @@ pub(crate) mod tests {
                     "{}",
                     def.name
                 );
-                assert!(h.tramps.contains_key(&site), "{} のトランポリン", def.name);
+                let bytes = &f.writes[i].1;
+                assert_eq!(bytes.len(), def.expected.len(), "{}", def.name);
+                assert!(
+                    bytes[5..].iter().all(|&b| b == 0x90),
+                    "{} の残りが NOP でない: {bytes:02X?}",
+                    def.name
+                );
+                assert_eq!(
+                    h.tramps.get(&site),
+                    Some(&(0x0090_0000 + 0x1000 * (i as u32 + 1))),
+                    "{} のトランポリン",
+                    def.name
+                );
             }
         }
         assert!(h.tramps.contains_key(&SITE_CALLOC));
@@ -5394,7 +5199,7 @@ pub(crate) mod tests {
         for (i, (_, def)) in sites.iter().enumerate() {
             for pos in 0..def.expected.len() as u32 {
                 for unreadable in [false, true] {
-                    let mut f = FakeCode::new();
+                    let mut f = play_code();
                     let a = def.addr + pos;
                     if unreadable {
                         f.mem.remove(&a);
@@ -5423,13 +5228,13 @@ pub(crate) mod tests {
 
     #[test]
     fn install_refuses_delay_zero_entries_and_forbidden_ranges() {
-        let mut f = FakeCode::new();
+        let mut f = play_code();
         let mut h = FakeHooks::default();
         let (r, _) = install(&mut f, &mut h, Mode::Delay, FORBIDDEN);
         assert_eq!(r, PlayInstall::NotWanted);
         assert!(f.writes.is_empty() && h.tramps.is_empty());
 
-        let mut f = FakeCode::new();
+        let mut f = play_code();
         let mut h = FakeHooks {
             zero_entry: Some(SITE_CALLOC),
             ..FakeHooks::default()
@@ -5438,7 +5243,7 @@ pub(crate) mod tests {
         assert_eq!(r, PlayInstall::Refused);
         assert!(f.writes.is_empty());
 
-        let mut f = FakeCode::new();
+        let mut f = play_code();
         let mut h = FakeHooks::default();
         let c = &CALLOC_SITES[0];
         let forbidden = [AddrRange {
@@ -5450,7 +5255,7 @@ pub(crate) mod tests {
         assert!(f.writes.is_empty());
     }
 
-    pub(crate) fn scan_call_points_at_our_entry(f: &mut FakeCode) -> bool {
+    pub(crate) fn scan_call_points_at_our_entry(f: &mut MapCode) -> bool {
         let def = &RESIM_SITES[0];
         let mut head = [0u8; 5];
         assert!(f.read_code(def.addr, &mut head));
@@ -5459,7 +5264,7 @@ pub(crate) mod tests {
     }
 
     pub(crate) fn scan_call_written_after_setup(wish: Mode, watching: bool) -> (bool, usize) {
-        let mut f = FakeCode::new();
+        let mut f = play_code();
         let mut h = FakeHooks::default();
         let mut out = Vec::new();
         install_play(wish, &mut f, &mut h, FORBIDDEN, &mut out);
@@ -5474,7 +5279,7 @@ pub(crate) mod tests {
         let (placed, writes) = scan_call_written_after_setup(Mode::Delay, true);
         assert!(placed, "観戦者の delay の実行で走査の call が書かれない");
         assert_eq!(writes, 1, "走査の call の 1 地点だけのはず");
-        let mut f = FakeCode::new();
+        let mut f = play_code();
         let mut h = FakeHooks::default();
         let mut out = Vec::new();
         assert!(install_scan_call(&mut f, &mut h, FORBIDDEN, &mut out).is_ok());
@@ -5501,7 +5306,7 @@ pub(crate) mod tests {
         let def = &RESIM_SITES[0];
         for pos in 0..def.expected.len() as u32 {
             for unreadable in [false, true] {
-                let mut f = FakeCode::new();
+                let mut f = play_code();
                 let a = def.addr + pos;
                 if unreadable {
                     f.mem.remove(&a);
@@ -5529,7 +5334,7 @@ pub(crate) mod tests {
             start: def.addr + 1,
             end: def.addr + 2,
         }];
-        let mut f = FakeCode::new();
+        let mut f = play_code();
         let mut h = FakeHooks::default();
         assert_eq!(
             install_scan_call(&mut f, &mut h, &forbidden, &mut out),
@@ -5541,8 +5346,8 @@ pub(crate) mod tests {
     #[test]
     fn a_failed_scan_write_gives_back_the_original_target_so_the_call_does_not_look_installed() {
         let def = &RESIM_SITES[0];
-        // 観戦者・リプレイの高速再生の1地点だけの設置。
-        let mut f = FakeCode::new();
+        // 走査のcallだけの設置（観戦者・リプレイの高速再生）。
+        let mut f = play_code();
         f.fail_write_at = Some(def.addr + 1);
         let mut h = FakeHooks::default();
         let mut out = Vec::new();
@@ -5557,12 +5362,12 @@ pub(crate) mod tests {
             "書けなかったのに元の飛び先が残った"
         );
         // 書けたときは元の飛び先を残す（対照）。
-        let mut f = FakeCode::new();
+        let mut f = play_code();
         let mut h = FakeHooks::default();
         assert!(install_scan_call(&mut f, &mut h, FORBIDDEN, &mut out).is_ok());
         assert_eq!(h.scan_original, Some(0x0042_C700));
-        // rollbackの5地点の設置でも同じ。走査のcallだけが書けなかったとき。
-        let mut f = FakeCode::new();
+        // 5か所の設置で走査のcallだけが書けなかったとき。
+        let mut f = play_code();
         f.fail_write_at = Some(def.addr + 1);
         let mut h = FakeHooks::default();
         let (r, _) = install(&mut f, &mut h, Mode::Rollback, FORBIDDEN);
@@ -5591,13 +5396,12 @@ pub(crate) mod tests {
         assert!(q.is_empty());
     }
 
-    /// Stageの色の4 B（ゲームのメモリ）。
+    /// ゲームのメモリにあるStageの色（4 B）。
     fn tint_of(g: &FakeGame, side: usize) -> u32 {
         g.get(g.stage(side) + STAGE_TINT)
     }
 
-    /// 製品の作り方（`PlayState::new`。表は`RENDER_RESETS`）か、表を空にした直す前の形。
-    /// 直した側を表の中身で決めない（本物の表が空になったら直した側の検査が落ちるように）。
+    /// `fixed`がtrueなら製品と同じ`PlayState`、falseなら描画が消すフィールドの表を空にしたもの（対照）。
     fn state_for(fixed: bool) -> PlayState {
         if fixed {
             play_state_cutin_live()
@@ -5650,8 +5454,6 @@ pub(crate) mod tests {
             assert_eq!(g.get(s1 + STAGE_TINT + 4), 0x1234_5678);
             assert_eq!(g.get(s1 + STAGE_TINT - 4), 0x0BAD_F00D);
             assert_eq!(g.get(s1 + STAGE_TINT_MODE), 0);
-            assert_eq!(s.tint_checked, 2, "{s:?}");
-            assert_eq!(s.tint_at_save, 2, "{s:?}");
             if fixed {
                 assert_eq!(
                     (tint_of(&g, 0), tint_of(&g, 1)),
@@ -5659,25 +5461,9 @@ pub(crate) mod tests {
                     "書き戻しで更新の色が戻った"
                 );
                 assert_eq!((s.reset_rows, s.reset_changed, s.reset_refused), (2, 2, 0));
-                assert_eq!(s.tint_stale, 0);
             } else {
                 assert_eq!((tint_of(&g, 0), tint_of(&g, 1)), (RED, DARK));
                 assert_eq!((s.reset_rows, s.reset_changed), (0, 0));
-                assert_eq!(s.tint_stale, 2, "直していない形の色の残りを数えない");
-                g.mem.insert(s1 + STAGE_TINT, RED);
-                g.mem.insert(s1 + STAGE_TINT_MODE, 1);
-                g.mem.insert(s2 + STAGE_TINT, after);
-                {
-                    let mut w = GameWindow {
-                        mem: &mut g,
-                        st: &mut st,
-                    };
-                    w.save(8);
-                    w.restore(8);
-                }
-                let s2nd = st.stats();
-                assert_eq!(s2nd.tint_checked, 4);
-                assert_eq!(s2nd.tint_stale, 2, "模様の間の色を残りと数えた");
             }
         }
     }
@@ -5729,7 +5515,6 @@ pub(crate) mod tests {
             let s = st.stats();
             assert_eq!(st.fault(), None);
             assert!(s.restores > 100, "書き戻しが起きていない: {s:?}");
-            assert!(s.tint_at_save > 0, "{s:?}");
             assert!(
                 tinted_during > 0,
                 "模様が立っていない（検査の前提が崩れた）"
@@ -5740,7 +5525,6 @@ pub(crate) mod tests {
                     stale_draws, 0,
                     "模様の後も描画が色を掛けた（{late_frames} フレームのうち）"
                 );
-                assert_eq!(s.tint_stale, 0, "{s:?}");
                 assert!(
                     s.reset_changed > 0,
                     "コピーの中の色を 1 度も置き換えていない: {s:?}"
@@ -5751,12 +5535,7 @@ pub(crate) mod tests {
                     stale_draws > 0,
                     "表を空にしても色が残らない（不具合を再現できていない）"
                 );
-                assert!(
-                    s.tint_stale > 0,
-                    "直していない形の色の残りを数えない: {s:?}"
-                );
             }
-            assert_eq!(s.tint_checked, 2 * s.restores, "{s:?}");
         }
     }
 
@@ -5840,25 +5619,14 @@ pub(crate) mod tests {
             reset_rows: 2,
             reset_changed: 37,
             reset_refused: 5,
-            tint_checked: 66,
-            tint_stale: 9,
-            tint_at_save: 14,
             ..PlayStats::default()
         };
         let l = summary_lines(&s, Some(Fault::ListNotRestored)).join("\n");
         assert!(l.contains("予測の間の領域の外の確保 12"), "{l}");
-        assert!(l.contains("生きていた外の塊 3"), "{l}");
+        assert!(l.contains("生きていた外のブロック 3"), "{l}");
         assert!(l.contains("並びが写したときと違う"), "{l}");
         assert!(
             l.contains("描画の後の値に置き換えた欄 37（コピー 41 回 × 2 行のうち。断った 5）"),
-            "{l}"
-        );
-        assert!(
-            l.contains("α が 0 でない）9（見た Stage 66 のうち）"),
-            "{l}"
-        );
-        assert!(
-            l.contains("コピーのときに Stage の色の α が 0 でなかった 14（"),
             "{l}"
         );
     }
@@ -5900,9 +5668,9 @@ pub(crate) mod tests {
         };
         let l = core_stats_lines(&c).join("\n");
         for (label, v) in [
-            ("本物の語 101", 101),
+            ("本物のワード 101", 101),
             ("未確定 102", 102),
-            ("予測の語 103", 103),
+            ("予測のワード 103", 103),
             ("進め直し 104", 104),
             ("入力の地点で行った分 105", 105),
             ("確定 106", 106),
@@ -5921,7 +5689,7 @@ pub(crate) mod tests {
             ("取得のやり直し 118", 118),
             ("最大 119", 119),
             ("場面の境目 120", 120),
-            ("違う語 121", 121),
+            ("違うワード 121", 121),
             ("内部の食い違い 122", 122),
             ("取得を待った回 123", 123),
             ("18 個のうち新しい 16 個", 18),
@@ -5932,8 +5700,8 @@ pub(crate) mod tests {
         ] {
             assert!(l.contains(label), "{label}（欄の値 {v}）が文に無い: {l}");
         }
-        // リングバッファの並び: 18個決まっていれば次に上書きされる枠（18 % 16 = 2）が一番古い。古い順は枠2〜15に続けて枠0・1。
-        // フィールド`seg_d_log[i]`は seg = 100 + 枠の番号（上の組み立て）なので、並べ直しを間違えるとsegの順が崩れる。
+        // 18個入れたので次に上書きされる枠（18 % 16 = 2）が一番古い。古い順は枠2〜15、0、1。
+        // `seg_d_log[i]`のマッチの番号は100 + iにしてあるので並べ方を間違えると番号の順が崩れる。
         let want = "seg102=D2 seg103=D0 seg104=D1 seg105=D2 seg106=D0 seg107=D1 seg108=D2 seg109=D0 seg110=D1 seg111=D2 seg112=D0 seg113=D1 seg114=D2 seg115=D0 seg100=D0 seg101=D1";
         assert!(l.contains(want), "{l}");
         let none = core_stats_lines(&higanr_core::rollback::Stats::default()).join("\n");
@@ -5943,7 +5711,7 @@ pub(crate) mod tests {
 
     #[test]
     fn arming_for_delay_mode_writes_nothing_and_places_nothing() {
-        let mut env = FakeCode::new();
+        let mut env = play_code();
         let before = env.mem.clone();
         let mut out = Vec::new();
         let ok = crate::rollback_play_win::arm(
@@ -5967,6 +5735,38 @@ pub(crate) mod tests {
             "{}",
             String::from_utf8_lossy(&out)
         );
+    }
+
+    #[test]
+    fn arming_refuses_without_the_game_thread_or_the_output_pages() {
+        use crate::rollback_win::{TEST_OUTPUT_RANGES_NG, TEST_OUTPUT_RANGES_OK};
+        use core::sync::atomic::Ordering;
+        let _g = crate::stub::testkit::REAL_HOOK_TESTS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        for (tid, pages, why) in [
+            (None, true, "ID が取れない"),
+            (Some(1), false, "読み書きできるページでない"),
+        ] {
+            TEST_OUTPUT_RANGES_OK.store(pages, Ordering::SeqCst);
+            TEST_OUTPUT_RANGES_NG.store(!pages, Ordering::SeqCst);
+            let mut env = play_code();
+            let mut out = Vec::new();
+            let ok = crate::rollback_play_win::arm(
+                Mode::Rollback,
+                64 << 10,
+                &mut env,
+                FORBIDDEN,
+                tid,
+                &mut out,
+            );
+            TEST_OUTPUT_RANGES_OK.store(false, Ordering::SeqCst);
+            TEST_OUTPUT_RANGES_NG.store(false, Ordering::SeqCst);
+            let log = String::from_utf8(out).unwrap();
+            assert!(!ok && log.contains(why), "{log}");
+            assert!(env.writes.is_empty(), "{why}のに書いた");
+            assert!(!crate::rollback_play_win::armed());
+        }
     }
 
     #[test]
@@ -6100,7 +5900,7 @@ pub(crate) mod tests {
         assert_eq!(rows, vec![(3, 0x0135, 0x0134)]);
     }
 
-    /// 直す前の製品の経路の .dataの表（7行とリンク。`globals_c`がfpsの計測の6ワードを含む）。対照の実行だけが使う。
+    /// fpsの計測の6ワード（`globals_c`の中）も書き戻す`.data`の表。対照に使う。
     static OLD_PLAY_DATA: [RbData; 8] = [
         ROLLBACK_DATA[0],
         ROLLBACK_DATA[1],
@@ -6112,7 +5912,20 @@ pub(crate) mod tests {
         ROLLBACK_PLAY_DATA[7],
     ];
 
-    fn run_late_remote(st: &mut PlayState, g: &mut FakeGame, frames: u32) {
+    /// `run_late_remote`が`see`を呼ぶ時点。
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum Moment {
+        BeforeDraw,
+        AfterDraw,
+    }
+
+    /// 相手の入力が2フレーム遅れて届くマッチを進める。毎フレーム書き戻しが起きる。`see`は描画の直前と直後に呼ぶ。
+    fn run_late_remote(
+        st: &mut PlayState,
+        g: &mut FakeGame,
+        frames: u32,
+        see: &mut dyn FnMut(Moment, &FakeGame),
+    ) {
         let mut rb = Rollback::new(Config::rollback(Seat::P1, 1, 8).with_time_sync(false));
         for k in 0..frames {
             if k >= 3 {
@@ -6122,11 +5935,30 @@ pub(crate) mod tests {
             }
             let mut sent = 0u32;
             let _ = scan_point(&mut rb, st, g, &mut || (k as u16) & 7, &mut |_| sent += 1);
+            see(Moment::BeforeDraw, g);
             g.play_and_draw();
+            see(Moment::AfterDraw, g);
             let _ = post_present(&mut rb, st, g);
         }
     }
 
+    /// 描画1回ごとに背景のVMの時計が何tick進んだか。サイドごとに1つずつ入る。
+    fn bg_steps(st: &mut PlayState, g: &mut FakeGame, frames: u32) -> Vec<u32> {
+        let mut last: Option<[u32; 2]> = None;
+        let mut steps = Vec::new();
+        run_late_remote(st, g, frames, &mut |m, g| {
+            if m == Moment::AfterDraw {
+                let now = [0, 1].map(|side| g.bg_clock(side, 0));
+                if let Some(old) = last {
+                    steps.extend((0..2).map(|i| now[i].wrapping_sub(old[i])));
+                }
+                last = Some(now);
+            }
+        });
+        steps
+    }
+
+    /// fpsの計測のワードは描画だけが書くので書き戻しで変わってはいけない。描画の直後と次の描画の直前で同じになり、fpsの表示は60に集まる。
     #[test]
     fn fps_words_are_left_out_of_the_play_copy() {
         for fixed in [true, false] {
@@ -6145,30 +5977,36 @@ pub(crate) mod tests {
             };
             let mut g = FakeGame::new();
             g.fps_model = true;
-            run_late_remote(&mut st, &mut g, 300);
+            let mut shown = Vec::new();
+            let mut drawn: Option<[u32; 2]> = None;
+            let mut put_back = 0u32;
+            run_late_remote(&mut st, &mut g, 300, &mut |m, g| {
+                let words = [FPS_DRAWS, FPS_BASE_MS].map(|a| g.get(a));
+                match m {
+                    Moment::BeforeDraw => {
+                        put_back += u32::from(drawn.is_some_and(|w| w != words));
+                    }
+                    Moment::AfterDraw => {
+                        drawn = Some(words);
+                        shown.push(g.get(FPS_SHOWN));
+                    }
+                }
+            });
             let s = st.stats();
             assert_eq!(st.fault(), None);
             assert!(s.restores > 200, "書き戻しが起きていない: {s:?}");
-            assert_eq!(s.fps_words_checked, s.restores, "{s:?}");
-            assert_eq!(s.fps_n, 300, "Present の後に毎回読んでいない: {s:?}");
-            assert_eq!(s.fps_hist.iter().sum::<u32>(), s.fps_n);
-            let at_60 = s.fps_hist[fps_bucket(60)];
+            let at_60 = shown.iter().filter(|&&v| v == 60).count();
             if fixed {
-                assert_eq!(s.fps_words_restored, 0, "fps の計測の欄を書き戻した: {s:?}");
+                assert_eq!(put_back, 0, "fps の計測の欄を書き戻した");
                 assert!(
-                    at_60 >= s.fps_n - 31,
-                    "直した表で fps の表示が 60 に集まらない: {:?}",
-                    s.fps_hist
+                    at_60 >= shown.len() - 31,
+                    "直した表で fps の表示が 60 に集まらない: {shown:?}"
                 );
             } else {
+                assert!(put_back > 100, "直す前の表で書き戻しが見えない: {put_back}");
                 assert!(
-                    s.fps_words_restored > 100,
-                    "直す前の表で書き戻しを数えない: {s:?}"
-                );
-                assert!(
-                    at_60 < s.fps_n / 2,
-                    "直す前の表でも fps の表示が 60 のまま（不具合を再現できていない）: {:?}",
-                    s.fps_hist
+                    at_60 < shown.len() / 2,
+                    "直す前の表でも fps の表示が 60 のまま（不具合を再現できていない）: {shown:?}"
                 );
             }
         }
@@ -6176,19 +6014,8 @@ pub(crate) mod tests {
 
     #[test]
     fn the_play_copy_drops_exactly_the_fps_timing_words() {
-        use crate::th09_addr::{FPS_TIMING_END, FPS_TIMING_START, ROLLBACK_COMPARE_SKIPS};
+        use crate::th09_addr::{FPS_TIMING_END, FPS_TIMING_START};
         let covered = |rows: &[RbData], a: u32| rows.iter().any(|d| (d.start..d.end).contains(&a));
-        let fps = ROLLBACK_COMPARE_SKIPS
-            .iter()
-            .find(|s| s.name == "fps_timing")
-            .expect("比べの除外に fps_timing が無い");
-        assert_eq!(
-            fps.kind,
-            RbSkipKind::Range {
-                start: FPS_TIMING_START,
-                end: FPS_TIMING_END
-            }
-        );
         assert_eq!(
             (FPS_TIMING_START, FPS_TIMING_END),
             (0x004B_42B8, 0x004B_42D0)
@@ -6198,7 +6025,7 @@ pub(crate) mod tests {
             assert_eq!(
                 covered(ROLLBACK_DATA, a),
                 a >= FPS_TIMING_START,
-                "E1 の表 {a:#X}"
+                "足す前の表 {a:#X}"
             );
             assert_eq!(
                 covered(ROLLBACK_PLAY_DATA, a),
@@ -6210,11 +6037,11 @@ pub(crate) mod tests {
             .iter()
             .find(|d| d.name == "globals_c")
             .expect("globals_c");
-        let e1 = ROLLBACK_DATA
+        let base = ROLLBACK_DATA
             .iter()
             .find(|d| d.name == "globals_c")
             .unwrap();
-        assert_eq!((gc.start, gc.end), (FPS_TIMING_END, e1.end));
+        assert_eq!((gc.start, gc.end), (FPS_TIMING_END, base.end));
     }
 
     #[test]
@@ -6231,30 +6058,25 @@ pub(crate) mod tests {
             let mut st = PlayState::new(t, ARENA_BASE, ARENA_BYTES).unwrap();
             let mut g = FakeGame::new();
             g.set_bg(54);
-            run_late_remote(&mut st, &mut g, 240);
+            let steps = bg_steps(&mut st, &mut g, 240);
             let s = st.stats();
             assert_eq!(st.fault(), None, "{:?}", st.place_diag());
             assert!(s.restores > 150, "書き戻しが起きていない: {s:?}");
-            let fast: u32 = s.bg_step[bg_step_bucket(Some(2))..=bg_step_bucket(Some(8))]
-                .iter()
-                .sum();
-            assert_eq!(s.bg_step.iter().sum::<u32>(), 2 * 239, "{:?}", s.bg_step);
-            assert_eq!(s.bg_step[bg_step_bucket(None)], 0, "{:?}", s.bg_step);
+            assert_eq!(steps.len(), 2 * 239);
+            let fast = steps.iter().filter(|&&d| d >= 2).count();
             if fixed {
-                assert_eq!(
-                    fast, 0,
-                    "描画 1 回に背景が 2 tick 以上進んだ: {:?}",
-                    s.bg_step
+                assert_eq!(fast, 0, "描画 1 回に背景が 2 tick 以上進んだ: {steps:?}");
+                assert!(
+                    steps.iter().filter(|&&d| d == 1).count() > 2 * 200,
+                    "{steps:?}"
                 );
-                assert!(s.bg_step[1] > 2 * 200, "{:?}", s.bg_step);
                 assert_eq!(s.bg_restored, 2 * s.restores, "{s:?}");
                 assert_eq!(s.bg_count_max, 54);
                 assert_eq!(g.bg_clock(0, 0), g.bg_clock(1, 53));
             } else {
                 assert!(
                     fast > 100,
-                    "配列をコピーしなくても背景が速くならない: {:?}",
-                    s.bg_step
+                    "配列をコピーしなくても背景が速くならない: {steps:?}"
                 );
                 assert_eq!(s.bg_restored, 0);
             }
@@ -6292,14 +6114,14 @@ pub(crate) mod tests {
         let mut st = play_state_cutin_live();
         let mut g = FakeGame::new();
         g.set_bg(BG_VM_MAX + 1);
-        run_late_remote(&mut st, &mut g, 120);
+        let steps = bg_steps(&mut st, &mut g, 120);
         let s = st.stats();
         assert_eq!(st.fault(), None);
         assert!(s.restores > 50);
         assert_eq!(s.bg_restored, 0, "上限を越えた陣を書き戻した");
         assert_eq!(s.bg_over, 2 * s.layout_fills, "{s:?}");
         assert_eq!(s.bg_count_max, BG_VM_MAX + 1);
-        assert!(s.bg_step[bg_step_bucket(Some(2))..].iter().sum::<u32>() > 0);
+        assert!(steps.iter().any(|&d| d >= 2), "{steps:?}");
         let text = summary_lines(&s, None).join("\n");
         assert!(text.contains("越えて写さなかった陣 2"), "{text}");
     }
@@ -6307,7 +6129,7 @@ pub(crate) mod tests {
     #[test]
     fn the_play_layout_holds_two_background_arrays() {
         let play = Layout::plan(&Tables::th09_play(), ARENA_BASE, ARENA_BYTES).unwrap();
-        let e1 = Layout::plan(&Tables::th09(), ARENA_BASE, ARENA_BYTES).unwrap();
+        let base = Layout::plan(&base_tables(), ARENA_BASE, ARENA_BYTES).unwrap();
         let vms: Vec<&Region> = play
             .regions()
             .iter()
@@ -6317,13 +6139,14 @@ pub(crate) mod tests {
         assert!(vms.iter().all(|r| r.cap == BG_VM_MAX * 0x2A4));
         assert_eq!(play.n, MAX_REGIONS);
         assert!(
-            !e1.regions()
+            !base
+                .regions()
                 .iter()
                 .any(|r| matches!(r.kind, RegionKind::VmArray(_)))
         );
         assert_eq!(
             play.buffer_bytes(),
-            e1.buffer_bytes() + 0x40 + 2 * BG_VM_MAX * 0x2A4 - 0x18
+            base.buffer_bytes() + 0x40 + 2 * BG_VM_MAX * 0x2A4 - 0x18
         );
         let mut g = FakeGame::new();
         g.set_bg(3);
@@ -6364,47 +6187,12 @@ pub(crate) mod tests {
         assert!(d.text(&Tables::th09_play()).contains("p2_bgscroll"));
     }
 
-    #[test]
-    fn the_m8_7_lines_say_what_was_measured() {
-        let mut s = PlayStats::default();
-        let t = summary_lines(&s, None).join("\n");
-        assert!(
-            t.contains("fps の表示") && t.contains("なし（読めた回が 0）"),
-            "{t}"
-        );
-        s.fps_n = 3;
-        s.fps_sum = 179;
-        s.fps_hist[fps_bucket(60)] = 2;
-        s.fps_hist[fps_bucket(59)] = 1;
-        s.bg_step[1] = 5;
-        s.bg_step[bg_step_bucket(Some(9))] = 2;
-        s.fps_words_restored = 4;
-        s.fps_words_checked = 9;
-        let t = summary_lines(&s, None).join("\n");
-        for want in [
-            "59: 1 / 60: 2",
-            "平均 59.67",
-            "変わった書き戻し 4（見た 9 のうち",
-            "1: 5 / 8 以上: 2",
-            "fps の表示の測りの差し替え: 無効",
-        ] {
-            assert!(t.contains(want), "{want} が無い: {t}");
-        }
-        assert!(fps_replaced_text(true).starts_with("有効"));
-        assert!(fps_replaced_text(true).contains("測れていません"));
-        assert_eq!(fps_replaced_text(false), "無効");
-        assert_eq!(fps_bucket(-3), 0);
-        assert_eq!(fps_bucket(55), 5);
-        assert_eq!(fps_bucket(62), 12);
-        assert_eq!(fps_bucket(i16::MAX), FPS_BUCKETS - 1);
-        assert_eq!(FPS_LABELS[fps_bucket(60)], "60");
-    }
-
     #[cfg(dev_assets)]
     #[test]
     fn m8_7_values_appear_in_the_note() {
         use crate::th09_addr::{
-            FPS_DRAWS, FPS_TIMING_END, FPS_TIMING_START, STAGE_BG_VM_COUNT, STAGE_BG_VMS,
+            FPS_TIMING_END, FPS_TIMING_START, STAGE_BG_VM_COUNT, STAGE_BG_VMS, VM_CLOCK,
+            VM_CUR_INSTR,
         };
         let start = NOTE.find("## 31. ").expect("ノートに §31 が無い");
         let sec = &NOTE[start..];

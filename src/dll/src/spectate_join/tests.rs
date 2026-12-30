@@ -1,8 +1,8 @@
-//! 観戦者のルームの監視の処理（`spectate_join.rs`）の検査。ルーム名・名前・アドレス・秘密の乱数は合成の値だけ。
+//! 観戦者のルームの処理（`spectate_join.rs`）の検査。
+//! - ふだんの検査: `Runner::step`に仮の時刻を渡して直接呼び、状態・取りやめ・失敗の理由ごとのイベントを見る。サーバーには接続しない
+//! - サーバーに接続する検査: loopbackの偽サーバー（`net_room::fake`）と本物のWinHTTPを使い、実時間がかかるので`#[ignore]`にしてある。全件の検査が`--ignored`で走らせる
 //!
-//! ふだんの検査の実行: `Runner::step`を仮の時刻で直に回して状態の書き方・取りやめ・接続できない・失敗の理由ごとのイベントを見る（ルームサーバーへは接続しない）。
-//! 接続する検査はloopbackの偽サーバー（`net_room::fake`）と本物のWinHTTPで実時間に回すので`#[ignore]`にしてある（全件の検査の実行で`--ignored`を付けて走らせる）。
-//! 外へは接続しない（`127.0.0.1`と`Proxy::Direct`）。
+//! 外へは接続しない（`127.0.0.1`と`Proxy::Direct`）。ルーム名・名前・アドレス・秘密の乱数は合成の値だけ。
 use super::*;
 
 use std::net::SocketAddr;
@@ -21,7 +21,7 @@ use crate::net_room::fake::FakeServer;
 use crate::net_room::{Base, SubmitRefused};
 use crate::room_win::{Proxy, Timeouts};
 
-/// 観戦用のルームの監視の処理が使う静的な値（`RUN`・`ACTIVE`）に触る検査は1本ずつ走らせる。
+/// 静的変数`RUN`と`ACTIVE`に触る検査が取るロック。同時に走ると値を取り合う。
 pub(crate) static TEST_LOCK: Mutex<()> = Mutex::new(());
 
 pub(crate) fn reset_globals() {
@@ -29,8 +29,8 @@ pub(crate) fn reset_globals() {
     *ACTIVE.lock().unwrap_or_else(|e| e.into_inner()) = None;
 }
 
-/// 検査だけ: スレッドを作らずに「動いているルームのスレッド」を仮に登録する。数は`entered`を1にして返す。
-/// `TEST_LOCK`の下で呼び、後で`reset_globals`を呼ぶ。
+/// スレッドを作らずに「動いているスレッド」を登録する。数は`Entered`だけ1にする。
+/// `TEST_LOCK`を取ってから呼び、後で`reset_globals`を呼ぶ。
 pub(crate) fn plant_active_for_test() -> Arc<JoinShared> {
     let shared = Arc::new(JoinShared::default());
     shared.bump(Stat::Entered);
@@ -114,7 +114,7 @@ fn kit(base: &str) -> Kit {
     }
 }
 
-/// 観戦コードの経路の材料（クリップボードを読んだ結果`read`）。
+/// 観戦コードの経路の材料。`read`はクリップボードを読んだ結果。
 fn code_kit(read: Result<Option<String>, String>) -> Kit {
     let (mut jk, link, slot) = kit_parts("ws://127.0.0.1:9");
     jk.source = JoinSource::Code(read);
@@ -127,7 +127,7 @@ fn code_kit(read: Result<Option<String>, String>) -> Kit {
     }
 }
 
-/// ホストが書く観戦コード（種別3。候補はloopbackの1つ）。`build`を替えると別のビルドのコード。
+/// ホストが作る観戦コード（種別3）。`build`を変えると別のビルドのコードになる。
 fn watch_code(expires: u64, build: u32) -> String {
     code::write_with_build(
         &Code {
@@ -210,7 +210,7 @@ fn a_cancel_ends_the_wait_before_any_connection_and_tells_the_game_to_give_up() 
         (CodeState::Idle, Event::SpectateCancelled)
     );
     assert!(k.slot.gave_up(), "WatchPlay を終わらせていない");
-    assert_eq!(k.shared.counts().cancelled, 1);
+    assert_eq!(k.shared.counts()[Stat::Cancelled], 1);
     k.link.send(Cmd::SpectateCancel);
     k.runner.step(10, 0);
     assert_eq!(
@@ -226,17 +226,17 @@ fn once_watching_a_cancel_is_dropped_and_the_end_is_told() {
     k.runner.step(0, 0);
     assert_eq!(state_of(&k.link), (CodeState::SpectateIdle, Event::None));
     assert!(k.runner.conn.is_none());
-    assert_eq!(k.shared.counts().linked, 1);
+    assert_eq!(k.shared.counts()[Stat::Linked], 1);
     k.link.send(Cmd::SpectateCancel);
     k.runner.step(10, 0);
     assert!(!k.runner.is_done(), "観戦中の取りやめで切った");
-    assert_eq!(k.shared.counts().ignored_orders, 1);
+    assert_eq!(k.shared.counts()[Stat::IgnoredOrders], 1);
     assert!(!k.slot.gave_up());
     k.slot.mark_done();
     k.runner.step(20, 0);
     assert!(k.runner.is_done());
     assert_eq!(state_of(&k.link), (CodeState::Idle, Event::SpectateEnded));
-    assert_eq!(k.shared.counts().ended, 1);
+    assert_eq!(k.shared.counts()[Stat::Ended], 1);
     assert!(!k.slot.gave_up(), "終わりを取りやめと取り違えた");
 }
 
@@ -253,7 +253,7 @@ fn a_watch_that_ended_on_a_full_buffer_says_so_instead_of_finished() {
         state_of(&k.link),
         (CodeState::Idle, Event::SpectateBufferFull)
     );
-    assert_eq!(k.shared.counts().ended, 1);
+    assert_eq!(k.shared.counts()[Stat::Ended], 1);
 }
 
 #[test]
@@ -262,7 +262,7 @@ fn the_linked_count_tells_which_family_the_stream_came_over() {
     k.slot.mark_joined();
     k.runner.step(0, 0);
     let c = k.shared.counts();
-    assert_eq!((c.linked, c.linked_v6), (1, 0), "IPv4 の経路");
+    assert_eq!((c[Stat::Linked], c[Stat::LinkedV6]), (1, 0), "IPv4 の経路");
     assert!(
         c.text()
             .contains("接続した 1（うち IPv6 のアドレスで接続 0）")
@@ -272,15 +272,15 @@ fn the_linked_count_tells_which_family_the_stream_came_over() {
     k.slot.mark_joined();
     k.runner.step(0, 0);
     let c = k.shared.counts();
-    assert_eq!((c.linked, c.linked_v6), (1, 1), "IPv6 の経路");
+    assert_eq!((c[Stat::Linked], c[Stat::LinkedV6]), (1, 1), "IPv6 の経路");
     assert!(
         c.text()
             .contains("接続した 1（うち IPv6 のアドレスで接続 1）")
     );
 }
 
-/// 観戦コードの経路: 読み取れたらJOINを始めさせ（ルームへは接続しない）、ホストの名前を左上の材料に載せる。
-/// 答えが無ければ`CODE_LINK_TIMEOUT_MS`で「ホストに接続できませんでした」で終える。
+/// 観戦コードの経路はルームへ接続せずにJOINを始め、ホストの名前を状態に載せる。
+/// 答えがなければ`CODE_LINK_TIMEOUT_MS`で「ホストに接続できませんでした」で終える。
 #[test]
 fn a_watch_code_starts_the_join_without_a_room_and_gives_up_after_ten_seconds() {
     let now = 5_000_000u64;
@@ -298,7 +298,12 @@ fn a_watch_code_starts_the_join_without_a_room_and_gives_up_after_ten_seconds() 
     assert_eq!(units_text(&k.link.note().unwrap().name), "caster");
     let c = k.shared.counts();
     assert_eq!(
-        (c.by_code, c.codes_received, c.replies_sent, c.entered),
+        (
+            c[Stat::ByCode],
+            c[Stat::CodesReceived],
+            c[Stat::RepliesSent],
+            c[Stat::Entered]
+        ),
         (1, 1, 0, 0),
         "{c:?}"
     );
@@ -311,11 +316,11 @@ fn a_watch_code_starts_the_join_without_a_room_and_gives_up_after_ten_seconds() 
         (CodeState::Idle, Event::SpectateCodeNoLink)
     );
     assert!(k.slot.gave_up());
-    assert_eq!(k.shared.counts().link_timeout, 1);
+    assert_eq!(k.shared.counts()[Stat::LinkTimeout], 1);
     assert!(k.shared.line().contains("観戦コードでホストへ直に接続する"));
 }
 
-/// 観戦コードの経路でも、満員で断られ続けたなら「ホストに接続できませんでした」でなく満員の文で終える（期限切れの試みでも）。
+/// 満員で断られ続けたなら「ホストに接続できませんでした」ではなく満員の文で終える。期限の切れたコードでも同じ。
 #[test]
 fn a_watch_code_that_met_a_full_host_ends_with_the_full_sentence() {
     let now = 5_000_000u64;
@@ -331,11 +336,11 @@ fn a_watch_code_that_met_a_full_host_ends_with_the_full_sentence() {
             (CodeState::Idle, Event::SpectateCodeFull),
             "期限 {expires}"
         );
-        assert_eq!(k.shared.counts().full_before_join, 1);
+        assert_eq!(k.shared.counts()[Stat::FullBeforeJoin], 1);
     }
 }
 
-/// 接続した後に満員で断られて終えた観戦は満員の文で終える（溜めた記録の上限・ふつうの終わりとは別）。
+/// 接続した後に満員で断られたら満員の文で終える。ふつうの終わりや溜めた記録が上限に達した終わりとは別の文。
 #[test]
 fn a_watch_that_was_refused_full_after_joining_says_so_instead_of_finished() {
     let mut k = kit("ws://127.0.0.1:9");
@@ -349,10 +354,10 @@ fn a_watch_that_was_refused_full_after_joining_says_so_instead_of_finished() {
         state_of(&k.link),
         (CodeState::Idle, Event::SpectateFullEnded)
     );
-    assert_eq!(k.shared.counts().ended, 1);
+    assert_eq!(k.shared.counts()[Stat::Ended], 1);
 }
 
-/// 期限の切れた観戦コード: 時計のずれを見込んで接続しに行き、答えが無ければ期限切れの文で終える。答えが来れば観戦になる。
+/// 期限の切れた観戦コードでも時計のずれを見込んで接続しに行く。答えがなければ期限切れの文で終え、答えが来れば観戦を始める。
 #[test]
 fn an_expired_watch_code_still_tries_and_names_the_expiry_only_when_nobody_answers() {
     let now = 5_000_000u64;
@@ -360,7 +365,7 @@ fn an_expired_watch_code_still_tries_and_names_the_expiry_only_when_nobody_answe
     let mut k = code_kit(Ok(Some(text.clone())));
     k.runner.step(0, now);
     assert_ne!(k.slot.generation(), 0, "期限切れで繋ぎに行かなかった");
-    assert_eq!(k.shared.counts().expired_but_tried, 1);
+    assert_eq!(k.shared.counts()[Stat::ExpiredButTried], 1);
     k.runner.step(CODE_LINK_TIMEOUT_MS, now);
     assert_eq!(
         state_of(&k.link),
@@ -374,7 +379,7 @@ fn an_expired_watch_code_still_tries_and_names_the_expiry_only_when_nobody_answe
     assert!(!k.runner.is_done());
 }
 
-/// 観戦コードとして使えないものはJOINを始めずに理由ごとのイベントで終える（クリップボードが空・読み取れない・対戦のコード・壊れた・別のビルド・範囲の外）。
+/// 使えない観戦コードではJOINを始めず、理由ごとのイベントで終える。
 #[test]
 fn an_unusable_watch_code_ends_with_its_own_event_and_never_joins() {
     let now = 5_000_000u64;
@@ -430,7 +435,7 @@ fn an_unusable_watch_code_ends_with_its_own_event_and_never_joins() {
             Ok(Some(watch_code(now + 1_800, other_build))),
             Event::SpectateOtherBuild,
         ),
-        // 検査のiniの範囲（既定）の外の候補だけ。
+        // 設定の範囲の外にある候補だけのコード。
         ("範囲の外", Ok(Some(far)), Event::NoRoute),
     ];
     for (name, read, want) in cases {
@@ -464,7 +469,11 @@ fn a_watch_code_link_can_be_cancelled() {
         state_of(&k.link),
         (CodeState::Idle, Event::SpectateCancelled)
     );
-    assert_eq!(k.shared.counts().ignored_orders, 0, "起こした指示を数えた");
+    assert_eq!(
+        k.shared.counts()[Stat::IgnoredOrders],
+        0,
+        "起こした指示を数えた"
+    );
 }
 
 #[test]
@@ -479,7 +488,7 @@ fn a_link_that_never_answers_ends_as_no_link_at_the_timeout() {
     assert!(k.runner.is_done());
     assert_eq!(state_of(&k.link), (CodeState::Idle, Event::SpectateNoLink));
     assert!(k.slot.gave_up());
-    assert_eq!(k.shared.counts().link_timeout, 1);
+    assert_eq!(k.shared.counts()[Stat::LinkTimeout], 1);
 }
 
 #[test]
@@ -506,7 +515,11 @@ fn a_timeout_is_logged_as_unreached_unless_the_host_answered_full() {
         k.runner.step(5_000 + LINK_TIMEOUT_MS, 0);
         let c = k.shared.counts();
         assert_eq!(
-            (c.link_timeout, c.unreached, c.full_before_join),
+            (
+                c[Stat::LinkTimeout],
+                c[Stat::Unreached],
+                c[Stat::FullBeforeJoin]
+            ),
             (1, u32::from(!full), u32::from(full)),
             "満員の断り {full}"
         );
@@ -534,14 +547,17 @@ fn a_timeout_is_logged_as_unreached_unless_the_host_answered_full() {
             "{line}"
         );
     }
-    // 接続した観戦は届かなかった行を出さない。
+    // 接続できた観戦では「届かなかった」の行を出さない。
     let mut k = kit("ws://127.0.0.1:9");
     k.runner.replied_at = Some(5_000);
     k.slot.mark_joined();
     k.runner.step(5_100, 0);
     k.runner.step(5_000 + LINK_TIMEOUT_MS, 0);
     let c = k.shared.counts();
-    assert_eq!((c.linked, c.unreached, c.full_before_join), (1, 0, 0));
+    assert_eq!(
+        (c[Stat::Linked], c[Stat::Unreached], c[Stat::FullBeforeJoin]),
+        (1, 0, 0)
+    );
     assert!(!k.shared.line().contains("ホストに届かず"));
 }
 
@@ -668,7 +684,7 @@ fn every_failure_ends_with_its_own_event_and_gives_the_game_up() {
     assert!(k.runner.is_done());
     assert_eq!(state_of(&k.link), (CodeState::Idle, Event::SpectateGaveUp));
     assert!(k.slot.gave_up());
-    assert_eq!(k.shared.counts().gave_up, 1);
+    assert_eq!(k.shared.counts()[Stat::GaveUp], 1);
 }
 
 #[test]
@@ -684,7 +700,7 @@ fn the_counts_text_counts_each_kind_once_and_holds_no_name() {
         0,
         0,
     );
-    assert_eq!(k.shared.counts().entered, 1);
+    assert_eq!(k.shared.counts()[Stat::Entered], 1);
     assert_eq!(r.joiner.poll(0), Some(JoinerAction::Connect));
     r.on_event(
         RoomEv::Joined {
@@ -695,7 +711,10 @@ fn the_counts_text_counts_each_kind_once_and_holds_no_name() {
         0,
     );
     assert_eq!(
-        (k.shared.counts().entered, k.shared.counts().wrong_role),
+        (
+            k.shared.counts()[Stat::Entered],
+            k.shared.counts()[Stat::WrongRole]
+        ),
         (2, 1)
     );
     assert_eq!(r.joiner.poll(13_000), Some(JoinerAction::Connect));
@@ -706,7 +725,7 @@ fn the_counts_text_counts_each_kind_once_and_holds_no_name() {
     );
     r.refresh(13_001);
     let c = k.shared.counts();
-    assert_eq!(c.fail_unresponsive, 1, "二重に数えた: {c:?}");
+    assert_eq!(c[Stat::FailUnresponsive], 1, "二重に数えた: {c:?}");
     let t = c.text();
     assert!(t.contains("入った 2（役が逆で閉じて入り直した 1）"), "{t}");
     assert!(!t.to_lowercase().contains(NAME), "{t}");
@@ -721,7 +740,7 @@ fn a_transport_failure_reaches_the_log_line_as_text_without_the_room_name() {
     };
     let mut k = kit(&format!("ws://127.0.0.1:{port}"));
     let t0 = Instant::now();
-    while k.shared.counts().transport == 0 {
+    while k.shared.counts()[Stat::Transport] == 0 {
         assert!(t0.elapsed() < Duration::from_secs(10), "運びの記録が出ない");
         k.runner.step(t0.elapsed().as_millis() as u64, 0);
         std::thread::sleep(Duration::from_millis(10));
@@ -737,7 +756,7 @@ fn a_transport_failure_reaches_the_log_line_as_text_without_the_room_name() {
     );
     let kept = k.shared.notes.lock().unwrap().len();
     assert_eq!(kept, NOTES_MAX);
-    assert!(k.shared.counts().transport > NOTES_MAX as u32);
+    assert!(k.shared.counts()[Stat::Transport] > NOTES_MAX as u32);
 }
 
 #[test]
@@ -763,7 +782,7 @@ fn the_thread_ends_on_a_cancel_and_the_counts_survive_the_cleanup() {
     assert!(active_line().is_some_and(|l| l.contains("取りやめた 1")));
     let line = stop_and_join().expect("起こしたのに行を返さない");
     assert!(!finished(), "片づけた後も終わった印が残る");
-    // 最後の数は返り値で呼び手へ渡り（次の観戦で上書きされない）、ここには残らない（残すと節と全文で重なる）。
+    // 最後の数は戻り値で渡すだけ。ここにも残すと本ログに同じ行が2回出る。
     assert!(line.contains("取りやめた 1"), "{line}");
     assert_eq!(stats_text(), "", "片づけた後も数の行が残る");
     assert_eq!(active_line(), None);
@@ -780,8 +799,7 @@ struct FakeCaster {
 }
 
 impl FakeCaster {
-    /// 元の対戦のルーム名`origin`の観戦用のルームへサイドのチケットを付けて入り、役hostを取れるまで入り直す。
-    /// 観戦者が閉じた直後はサーバーが前の接続を後始末する前に役guestになりうる。
+    /// 元の対戦のルーム名`origin`の観戦用のルームにチケットを付けて入り、`host`の役になるまで入り直す。
     fn enter(srv: &FakeServer, origin: &RoomName, secret: &Secret, unix: u64) -> FakeCaster {
         let t0 = Instant::now();
         let spec_room = origin.spectate_of();
@@ -813,7 +831,7 @@ impl FakeCaster {
                         candidates: Candidates::from_addrs(&[caster_addr()]).unwrap(),
                         expires: unix + 1_800,
                     },
-                    // 配信する側の公開鍵（バージョン5。この検査は鍵の交換まで進まないのでどの値でもよい）。
+                    // 配信側の公開鍵。この検査は鍵の交換まで進まないのでどの値でもよい。
                     &[0x41; 32],
                 )
                 .unwrap();
@@ -865,8 +883,8 @@ fn a_spectator_that_arrives_first_closes_retries_then_meets_the_caster_and_repli
         std::thread::sleep(Duration::from_millis(10));
         assert!(t0.elapsed() < Duration::from_secs(30), "終わらない");
     };
-    // 配信する側がいない観戦用のルームはhostの役ではなく409 room_fullで断る（サイドのチケットを持つのは対戦を成立させた配信する側だけ）。
-    while k.shared.counts().fail_full == 0 {
+    // 配信側がいない観戦用のルームではサーバーが観戦者を409 room_fullで断る。`host`になれるのはチケットを持つ配信側だけ。
+    while k.shared.counts()[Stat::FailFull] == 0 {
         tick(&mut k, None, &mut now);
     }
     assert_eq!(
@@ -878,13 +896,17 @@ fn a_spectator_that_arrives_first_closes_retries_then_meets_the_caster_and_repli
     let mut caster = FakeCaster::enter(&srv, &origin, &secret, unix());
     assert!(caster.offered);
     now += 12_000;
-    while k.shared.counts().replies_sent == 0 {
+    while k.shared.counts()[Stat::RepliesSent] == 0 {
         tick(&mut k, Some(&mut caster), &mut now);
     }
     assert_eq!(k.slot.generation(), 1, "WatchSlot へ設定を置いていない");
     let c = k.shared.counts();
     assert_eq!(
-        (c.codes_received, c.wrong_role, c.fail_full),
+        (
+            c[Stat::CodesReceived],
+            c[Stat::WrongRole],
+            c[Stat::FailFull]
+        ),
         (1, 0, 1),
         "{c:?}"
     );
@@ -927,7 +949,7 @@ fn a_spectator_that_arrives_first_closes_retries_then_meets_the_caster_and_repli
     );
 }
 
-/// 観戦者のPCの時計がホストより10分遅れても進んでも、すぐ出した返答はホストの時計で期限内に読める（期限はホストのコードの期限）。
+/// 観戦者のPCの時計がホストと10分ずれていてもすぐ出した返答はホストの時計で期限内になる。返答の期限にはホストのコードの期限を使うため。
 #[test]
 #[ignore = "偽サーバーと本物の WinHTTP（loopback）で実時間に回す（数秒）。全件の回（build.bat）で --ignored で走る"]
 fn a_viewer_whose_clock_is_ten_minutes_off_sends_a_reply_the_caster_can_read() {
@@ -964,7 +986,7 @@ fn a_viewer_whose_clock_is_ten_minutes_off_sends_a_reply_the_caster_can_read() {
     }
 }
 
-/// 観戦を断るホスト（`spectate_refuse`）のルームへ先に入った観戦者と後から入った観戦者が、どちらも30分待たずに断りの文で終わる。
+/// 観戦を断るホストのルームでは先に来た観戦者も後から来た観戦者も30分待たずに断りの文で終わる。
 #[test]
 #[ignore = "偽サーバーと本物の WinHTTP（loopback）で実時間に回す（数秒）。全件の回（build.bat）で --ignored で走る"]
 fn a_spectator_of_a_refusing_host_ends_with_the_refusal_at_once() {
@@ -981,8 +1003,8 @@ fn a_spectator_of_a_refusing_host_ends_with_the_refusal_at_once() {
             assert!(t0.elapsed() < Duration::from_secs(40), "終わらない");
         };
         if spectator_first {
-            // 観戦者が先に入ると409 room_fullなので12秒後に入り直す。
-            while k.shared.counts().fail_full == 0 {
+            // 先に入ると409 room_fullで断られ、12秒後に入り直す。
+            while k.shared.counts()[Stat::FailFull] == 0 {
                 tick(&mut k, &mut now);
             }
         }
@@ -993,8 +1015,8 @@ fn a_spectator_of_a_refusing_host_ends_with_the_refusal_at_once() {
             srv.mint_ticket(&origin.spectate_of()),
         )
         .unwrap();
-        // 断りがサーバーに届くまで待つ（観戦者が先に入り直して役hostを取らないように）。
-        // 観戦者の接続が後始末される前に入ると断る側は役guestで`CASTER_WRONG_ROLE_MS`（5秒）待ってから入り直す。そのため上限に余裕を持たせる。
+        // 断りがサーバーに届くまで待つ。
+        // 断る側の役が`guest`になると`CASTER_WRONG_ROLE_MS`（5秒）待って入り直すのでその分の余裕を上限に入れる。
         let t1 = Instant::now();
         while srv.texts_matching(|t| t == higanr_core::room::REFUSE_TEXT) == 0 {
             assert!(t1.elapsed() < Duration::from_secs(15), "断りが届かない");
@@ -1020,7 +1042,11 @@ fn a_spectator_of_a_refusing_host_ends_with_the_refusal_at_once() {
         assert!(k.slot.gave_up(), "WatchPlay を終わらせていない");
         assert_eq!(k.slot.generation(), 0, "断られたのに設定を置いた");
         let c = k.shared.counts();
-        assert_eq!((c.fail_refused, c.codes_received), (1, 0), "{c:?}");
+        assert_eq!(
+            (c[Stat::FailRefused], c[Stat::CodesReceived]),
+            (1, 0),
+            "{c:?}"
+        );
         let r = refuser.finish();
         assert!(r.refused >= 1 && r.entered >= 1, "{r:?}");
     }
@@ -1079,7 +1105,11 @@ fn a_code_that_is_not_a_spectate_code_ends_as_a_bad_code_and_sends_no_reply() {
     assert!(k.slot.gave_up());
     let c = k.shared.counts();
     assert_eq!(
-        (c.codes_received, c.code_unreadable, c.replies_sent),
+        (
+            c[Stat::CodesReceived],
+            c[Stat::CodeUnreadable],
+            c[Stat::RepliesSent]
+        ),
         (1, 1, 0),
         "{c:?}"
     );

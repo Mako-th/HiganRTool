@@ -1,4 +1,4 @@
-//! 配布用のHiganRTool.dllにバージョン情報を付ける。
+//! 配布用のHiganRTool.dllにバージョン情報を付け、乱数のDLLを遅延読み込みにする。
 
 use higanr_build_res::{Artifact, FileKind, VersionInfo, emit};
 
@@ -16,8 +16,8 @@ fn main() {
     let target_os = std::env::var("CARGO_CFG_TARGET_OS").unwrap_or_default();
     let target_env = std::env::var("CARGO_CFG_TARGET_ENV").unwrap_or_default();
     if target_os == "windows" && target_env == "msvc" {
-        // stdのProcessPrng（bcryptprimitives.dll）の読み込みを最初の呼び出しまで遅らせる。古いWineでも読み込み時に失敗しないため。
-        // 遅延読み込みに失敗したときのフックはhiganr_prng_shim（win.rsのinstall_delay_load_hook!）。
+        // 標準ライブラリの乱数が使うProcessPrng（bcryptprimitives.dll）は最初に呼ばれるまで読み込まない。普通に読み込むと古いWineではHiganRTool.dllの読み込みが失敗する。
+        // 遅延読み込みに失敗したときの代わりの処理はhiganr_prng_shimが持つ（win.rsのinstall_delay_load_hook!で登録）。
         println!(
             "cargo:rustc-link-arg-cdylib=/DELAYLOAD:{}",
             higanr_prng_shim::PRNG_DLL

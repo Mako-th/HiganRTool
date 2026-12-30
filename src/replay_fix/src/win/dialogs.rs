@@ -1,11 +1,9 @@
-//! Windows標準の「ファイルを開く」（`.rpy`・複数選択）と「フォルダーの選択」（`IFileOpenDialog`）。
+//! Windows標準の「ファイルを開く」（`.rpy`の複数選択）と「フォルダーの選択」を出す。どちらも`IFileOpenDialog`を使う。
 //!
-//! `windows-sys`はCOMのインターフェースを呼び出すための型を持たない。
-//! そのため使うvtableは自分で宣言する（ローダーのフォルダ選びと同じ作り）。
-//! メソッドの並びはWindows SDK 10.0.26100.0の`shobjidl_core.h`のとおり。
-//! 0始まりでIUnknownが0〜2、`IModalWindow::Show`が3、`IFileDialog`は4〜26、`IFileOpenDialog::GetResults`が27。
-//! 間の使わないスロットは`usize`で埋める。
-//! x86のCOMはstdcall。
+//! `windows-sys`にはCOMのメソッドを呼ぶ型がないので使うインターフェースのvtableをここで宣言する（ローダーのフォルダ選びと同じ作り）。
+//! 並びはWindows SDK 10.0.26100.0の`shobjidl_core.h`のとおり。使わないメソッドは`usize`で場所だけ取る。
+//! 番号は0始まり。IUnknownが0〜2、`IModalWindow::Show`が3、`IFileDialog`が4〜26、`IFileOpenDialog::GetResults`が27。
+//! x86のCOMの呼び出し規約はstdcall（`extern "system"`）。
 
 use core::ffi::c_void;
 use std::ffi::OsString;
@@ -23,6 +21,8 @@ use windows_sys::Win32::UI::Shell::{
 };
 use windows_sys::core::GUID;
 
+use super::wide_nul;
+
 type Hresult = i32;
 
 /// `CLSID_FileOpenDialog`。
@@ -30,9 +30,9 @@ const CLSID_FILE_OPEN_DIALOG: GUID = GUID::from_u128(0xDC1C5A9C_E88A_4DDE_A5A1_6
 /// `IID_IFileOpenDialog`。
 const IID_IFILE_OPEN_DIALOG: GUID = GUID::from_u128(0xD57C7288_D4AD_4768_BE02_9D969532D960);
 
-/// 取り消しはこの値（`HRESULT_FROM_WIN32(ERROR_CANCELLED)`）で返る。
+/// ダイアログを取り消したときの`Show`の戻り値（`HRESULT_FROM_WIN32(ERROR_CANCELLED)`）。
 const HRESULT_CANCELLED: Hresult = 0x8007_04C7_u32 as i32;
-/// このスレッドのCOMが別の方式で初期化済み（そのまま使える）。
+/// このスレッドのCOMが別の方式で初期化済み。そのまま使えるが、初期化に成功していないので`CoUninitialize`は呼ばない。
 const RPC_E_CHANGED_MODE: Hresult = 0x8001_0106_u32 as i32;
 
 /// `COMDLG_FILTERSPEC`（`shtypes.h`）。
@@ -164,11 +164,7 @@ fn hr_text(what: &str, hr: Hresult) -> String {
     format!("{what}、HRESULT 0x{:08X}", hr as u32)
 }
 
-fn wide_nul(s: &str) -> Vec<u16> {
-    s.encode_utf16().chain(std::iter::once(0)).collect()
-}
-
-/// 出さずに用意するところまで（検査がウィンドウを出さずにvtableの並びをチェックするため）。
+/// ダイアログを作って設定する。表示はしない。検査がウィンドウを出さずにvtableの並びを調べられるように表示（`show`）と分けている。
 fn make_dialog(
     title: &str,
     extra_options: u32,
@@ -245,7 +241,7 @@ fn item_path(item: &Com<ItemVtbl>) -> Result<PathBuf, String> {
     Ok(path)
 }
 
-/// 出して閉じるまで待つ。取り消しは`Ok(false)`。
+/// ダイアログを表示して閉じられるまで待つ。戻り値: 選ばれたかどうか。取り消しは`Ok(false)`。
 fn show(dlg: &Com<DialogVtbl>, owner: *mut c_void) -> Result<bool, String> {
     // SAFETY: `dlg`は生きている。`owner`は呼び出し側のウィンドウ（nullでもよい）。Showは人が閉じるまで戻らない。
     let hr = unsafe { (dlg.vtbl().show)(dlg.raw, owner) };

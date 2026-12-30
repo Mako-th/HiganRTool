@@ -1,12 +1,13 @@
-//! 組み上がったものが動くかの検査。
-//! 同じプロセスに2つのpeer_simを2本のスレッドでloopbackに立て、ロス無し・決め打ちのロス・固定seedのロス（落とす・遅らせる・重ねる）で走らせる。
-//! 部品の検査は`higanr_core`の中にある。
-//! 合格の不変量は次のとおり。
-//! 両者が全部のsegを終える（接続 → 選択 → lockstep → BYE(終了)）。
-//! 両者の (seg, frame, 1P, 2P, delay)の列が一致し、ロス無しの走行の列とも一致する。
-//! 列の先頭（各segの最初の切替を使うまで）が、台本のワードから手で組み立てた参照と一致する。両者が同じ誤りをしても、ロスの有無で変わらない誤りでも落ちるようにするため。
-//! latencyの切替の要求が全部受け入れられ、壊し方が本当に効いている（落とした・遅らせた・重ねた数が0でない）。
-//! 選択の台本（`menu_*`）では次を見る。両者に入った押下の列が台本から手で書いた列と一致する。揃ったSELECTが模型の値になる。マッチの列が一致する（乱れの下でも）。模型に合わない押下ではBYE(取消)でやめる。
+//! peer_sim同士を対戦させる検査。同じプロセスの2本のスレッドで動かし、loopbackの本物のUDPで接続する。
+//! 送信は壊さない・決まった間隔で落とす・乱数（固定のseed）で落とす・遅らせる・重ねるの組み合わせで走らせる。
+//!
+//! 見ること:
+//! - 両者が接続 → 選択 → マッチ → BYE(終了)まで進む
+//! - 両者の (seg, frame, 1P, 2P, delay)の列が一致し、壊さない実行の列とも一致する
+//! - 列の先頭（各マッチで最初のディレイの切替を使うまで）が、`sim::word`から検査の側で計算した列と一致する。両者が同じ間違いをすると上の比較では見つからないため
+//! - ディレイの切替の要求が全部受け入れられる
+//! - 送信の壊し方が実際に効いている（落とした・遅らせた・重ねた数が0でない）
+//! - 選択の台本（`menu_*`）: 両者に適用された押下の列が手で書いた列と一致し、SELECTがモデルの値になる。モデルに合わない押下ではBYE(取消)でやめる
 
 use std::net::UdpSocket;
 use std::sync::OnceLock;
@@ -28,8 +29,8 @@ use peer_sim::menu_plan;
 use peer_sim::sim::{self, End, LatStep, Rec, Report, SimConfig, SimError};
 use peer_sim::stun_fake::StunFake;
 
-// 観戦の組み上がりの検査。`build.bat`が走らせる`--test loopback --ignored`に載せるため、このファイルの子モジュールにしてある。
-// `tests/`の直下に別のファイルを作ると、`build.bat`に足すまで回らない。
+// 観戦の検査。`build.bat`が走らせる`--test loopback --ignored`に含めるため、このファイルの子モジュールにする。
+// `tests/`の直下に別のファイルで置くと`build.bat`に足すまで走らない。
 #[path = "loopback/spectate.rs"]
 mod spectate;
 
@@ -38,9 +39,8 @@ const FRAMES: u32 = 150;
 const SEED_A: u64 = 0xA11CE;
 const SEED_B: u64 = 0xB0B;
 
-/// 台Aの設定。nonceが大きいのでホストで、サイドは2P。役割とサイドをわざと入れ違いにして、1P / 2Pの並べ違いが見えるようにする。
-/// 台Bの設定。ゲストで1P。
-/// 希望latencyは2と3なので、始めのdelayは3。
+/// Aの設定とBの設定。A = ホストで2P、B = ゲストで1P。役とサイドを逆にしてあるので1Pと2Pを取り違えると見つかる。
+/// 希望するディレイはAが2でBが3。大きい方の3で始まる。
 fn configs(fa: FaultConfig, fb: FaultConfig) -> (SimConfig, SimConfig, UdpSocket, UdpSocket) {
     let sa = UdpSocket::bind("127.0.0.1:0").expect("loopback に bind できる");
     let sb = UdpSocket::bind("127.0.0.1:0").expect("loopback に bind できる");
@@ -61,9 +61,9 @@ fn configs(fa: FaultConfig, fb: FaultConfig) -> (SimConfig, SimConfig, UdpSocket
         poll_ms: 1,
         segs: SEGS,
         frames_per_seg: FRAMES,
-        // 読み込みの長さを両者で違える。先に読み込みを終えた側のINPUTを相手が読み込み中に受ける形にする。
+        // 読み込みの長さを両者で変える。先に終えた側のINPUTを相手が読み込み中に受ける形になる。
         load_ms: 30,
-        // seg 0で3 → 5（増やす）。seg 1で5 → 1（減らす）。segをまたいでdelayを引き継ぐ形も通る。
+        // seg 0で3 → 5に増やし、seg 1で5 → 1に減らす。5が次のマッチへ引き継がれる形も通る。
         lat_script: vec![
             LatStep {
                 seg: 0,
@@ -108,7 +108,7 @@ fn run_pair(fa: FaultConfig, fb: FaultConfig) -> (Report, Report) {
     (ra, rb)
 }
 
-/// 両者が終え、列が一致し、切替が全部受け入れられたこと。
+/// 両者が最後まで終え、入力の列が一致し、ディレイの切替が全部受け入れられたことを調べる。
 fn assert_pair_ok(ra: &Report, rb: &Report, tag: &str) {
     for (r, who) in [(ra, "A"), (rb, "B")] {
         assert!(
@@ -150,10 +150,9 @@ fn assert_pair_ok(ra: &Report, rb: &Report, tag: &str) {
     }
 }
 
-/// 台本のワードから手で組み立てた参照と、各segの最初の切替を使うフレームまでを比べる。比べた数を返す。
-/// 切替を使うまではdelayがそのsegの始めの値dのまま。使ったフレームの後のdelayで見分ける。
-/// そのためフレームfのワードは capture_frame f − d で取ったもの（f < d なら両者とも0）。
-/// 切替を使うフレームそのもの（delayが変わった行）も、取ったのは古いdのときなので同じ式で比べられる。
+/// `sim::word`から計算した列と、各マッチの最初の切替を使うフレームまでを比べる。戻り値は比べたフレームの数。
+/// ディレイがdの間、フレームfで使うのはフレームf − dで取ったワード（f < d なら両者とも0）。
+/// 切替を使うフレーム（記録の`delay`が変わる行）のワードも古いdのときに取ったものなのでそこまで同じ式で比べられる。
 fn check_reference(recs: &[Rec]) -> usize {
     let mut checked = 0;
     let mut start = 3u8;
@@ -191,11 +190,11 @@ fn lossless_pair_finishes_and_matches_reference() {
     let (ra, rb) = baseline();
     assert_pair_ok(ra, rb, "ロス無し");
     let n = check_reference(&ra.recs);
-    // seg 0は切替を使う43フレーム目まで（40 + 3）。seg 1は65フレーム目まで（60 + 5）。
+    // seg 0はフレーム43（40 + 3）まで、seg 1はフレーム65（60 + 5）まで。
     assert_eq!(n, 44 + 66, "参照と比べた数");
     for (r, who) in [(ra, "A"), (rb, "B")] {
-        // CHECKはフレーム0, 30, 60, 90, 120のsegごとに5回（2 segで10回）。ロス無しなら全部比べる。
-        // 読み込みの短い側が次のsegのframe 0のCHECKを送ることがある。そのとき相手がまだ前のsegの最後の数フレームにいても、相手は seg + 1 の値として持っておく（`check.rs`）。
+        // CHECKは1マッチにつきフレーム0・30・60・90・120の5回。2マッチで10回。
+        // 読み込みの短い側が次のマッチのフレーム0のCHECKを送ったとき、相手がまだ前のマッチの最後にいることがある。相手はそれを次のマッチの値として取っておく（`check.rs`）ので数は減らない。
         assert_eq!(r.check_matches, 10, "{who}");
         assert_eq!(r.check_dropped, 0, "{who}");
         assert_eq!(r.end, End::Finished { peer_bye: true }, "{who}");
@@ -274,8 +273,8 @@ fn random_loss_seed_2_matches_lossless_run() {
     assert_eq!(ra.recs, baseline().0.recs, "ロス無しの走行と食い違う");
 }
 
-/// 付いていく側（`follow`）と、指定のフレーム数でsegを終える側（先に立つ側）を接続する。
-/// 先に立つ側はlatencyを切り替えない（付いていく形の条件。`sim.rs`のモジュールdoc）。
+/// 相手に付いていく側（`follow`）と、決まったフレーム数でマッチを終える側（先に進む側）を接続する。
+/// 先に進む側のディレイは切り替えない。減らす切替をマッチの終わりの近くですると付いていく側が先に進みすぎるため（`sim.rs`の`follow_play`）。
 fn run_follow(follower_is_host: bool, ff: FaultConfig, poll_ms: u32) -> (Report, Report) {
     let (mut lead, mut fol, sl, sf) = configs(FaultConfig::default(), ff);
     fol.poll_ms = poll_ms;
@@ -298,10 +297,9 @@ fn run_follow(follower_is_host: bool, ff: FaultConfig, poll_ms: u32) -> (Report,
     (rl, rf)
 }
 
-/// `follower_sends_drop`は付いていく側の送信を落とす実行。
-/// そのときは付いていく側のBYE(終了)が、最初の1通も先に立つ側のPINGへの返答（`LINGER_MS`の間の2〜3回）も全部落ちることがある。
-/// 全部落ちると先に立つ側は60秒の沈黙で`Finished { peer_bye: false }`になる。
-/// 付いていく側は相手のBYEを受けてから閉じるので、いつも`peer_bye: true`。
+/// `follower_sends_drop`: 付いていく側の送信を落とす実行かどうか。
+/// trueのときは付いていく側のBYE(終了)が全部失われることがある。最初の1通の後、先に進む側のPINGへの返答でも`LINGER_MS`の間に2〜3回送るがそれも落ちうる。
+/// そのとき先に進む側は60秒待って`Finished { peer_bye: false }`で終わる。付いていく側は相手のBYEを受けてから終えるのでいつも`peer_bye: true`。
 fn assert_follow_ok(rl: &Report, rf: &Report, tag: &str, follower_sends_drop: bool) {
     let sum = |r: &Report| peer_sim::record::summary(r);
     assert_eq!(
@@ -360,9 +358,8 @@ fn follower_ends_each_seg_where_the_leader_does() {
     assert!(rf.faults.dropped > 100, "{:?}", rf.faults);
 }
 
-/// 先に立つ側（自分の時計で進む。dllの役）と、付いていく側（`--follow`。実機の検証のpeer_simの役）をdelay 2で接続する。
-/// 付いていく側の送信を全部`one_way_ms`だけ遅らせる。
-/// 先に立つ側のstallは、付いていく側のワードが枠に間に合わなかった数。
+/// 先に進む側（DLLの代わり）と付いていく側（実機の検証でのpeer_simの役）をディレイ2で接続し、付いていく側の送信だけを`one_way_ms`遅らせる。
+/// 先に進む側のstallは、付いていく側の入力が枠に間に合わなかった数になる。
 fn run_lagging_follower(one_way_ms: u32) -> (Report, Report) {
     let (mut lead, mut fol, sl, sf) = configs(
         FaultConfig::default(),
@@ -390,7 +387,7 @@ fn run_lagging_follower(one_way_ms: u32) -> (Report, Report) {
 
 const LAG_FRAMES: u32 = 180;
 
-/// 一定の遅れの実行で両者が終え、列が一致し、両者のRTTが片道の遅れ`n` msを含むこと。
+/// 両者が最後まで終え、入力の列が一致し、両者のRTTが片道の遅れ`n` msを含むことを調べる。
 fn assert_lag_ok(rl: &Report, rf: &Report, n: u32) {
     let sum = |r: &Report| peer_sim::record::summary(r);
     for (r, who) in [(rl, "先"), (rf, "付")] {
@@ -401,9 +398,9 @@ fn assert_lag_ok(rl: &Report, rf: &Report, n: u32) {
             sum(r)
         );
         assert_eq!(r.delay_start, Some(2), "{n} ms {who}");
-        // RTTは片道の遅れ（付いていく側の送信）を1回だけ含む。先に立つ側のPINGへのPONGと、付いていく側のPINGが該当する。
-        // 上限は1 msごとの取り出しと送り出しの間隔の分で、枠は広めの60 msにしてある（別のビルドが走る負荷の下では30 msだと落ちた）。
-        // 遅れが両向きに掛かる壊れ方（RTTが2倍）は120 msの実行で捕まえる（240 msになり枠120〜180の外）。
+        // 遅れるのは付いていく側の送信だけなのでどちらから測ってもRTTには片道の遅れが1回だけ入る。
+        // 上の余裕の60 msは、1 msごとの受信と送信の間隔とほかのビルドが走るときの遅れの分。
+        // 両方向に遅れる不具合（RTTが2倍）は120 msの実行で見つかる（240 msは上限の180 msを越える）。
         let rtt = r.rtt_ms.expect("PONG が返った");
         assert!((n..=n + 60).contains(&rtt), "{n} ms {who}: RTT {rtt} ms");
     }
@@ -416,9 +413,8 @@ fn assert_lag_ok(rl: &Report, rf: &Report, n: u32) {
 #[test]
 #[ignore = "loopback の実時間の検査。全件の回（build.bat）で --ignored で走る"]
 fn one_way_delay_beyond_the_delay_window_stalls_the_leader() {
-    // 下: 付いていく側のワードは枠に間に合う。stallはOSのスレッドの起床の遅れの分だけ。枠は180フレームのうち30まで。
-    // 上の側（120 ms）は半分（90）以上を求める。そのため両者は離れている。
-    // 遅れが両向きに掛かる壊れ方はRTTの枠が捕まえる。
+    // 20 ms: 付いていく側の入力は枠に間に合う。stallはスレッドの起床が遅れた分だけなので180フレームのうち30まで許す。
+    // 120 msの側は4分の1（45）以上を求めるので両者は重ならない。
     let (rl, rf) = run_lagging_follower(20);
     assert_lag_ok(&rl, &rf, 20);
     assert!(
@@ -427,8 +423,7 @@ fn one_way_delay_beyond_the_delay_window_stalls_the_leader() {
         rl.stalls,
         peer_sim::record::summary(&rl)
     );
-    // 上: 4フレーム（delay 2 ＋ 2）ごとに120 ms以上かかるので枠の半分以上がstallする（実測で180フレームのうち180）。
-    // 下限は余裕を見て4分の1。
+    // 120 ms: 4フレーム（ディレイ2 + 2）進むごとに120 ms以上かかるので半分以上の枠がstallする。下限は余裕を見て4分の1。
     let (rl, rf) = run_lagging_follower(120);
     assert_lag_ok(&rl, &rf, 120);
     assert!(
@@ -467,8 +462,8 @@ fn pair_at_240_fps_plays_on_the_faster_frame() {
         assert_eq!(r.end, End::Finished { peer_bye: true }, "{who}\n{s}");
         assert_eq!(r.fps, 240);
         assert!(s.contains("★検査用: ペース 240 fps"), "{s}");
-        // 経過 = 接続と選択（数十ms）＋ マッチ ＋ 終わりの待ち（`LINGER_MS`）。
-        // マッチは240 fpsで2秒（stallで延びる）。60 fpsなら8秒。
+        // 経過 = 接続と選択（数十ms）+ マッチ + 終わりの待ち（`LINGER_MS`）。
+        // マッチの480フレームは240 fpsなら2秒、60 fpsなら8秒。stallがあると延びる。
         let play_ms = r.elapsed_ms.saturating_sub(sim::LINGER_MS);
         assert!(
             (2_000..6_000).contains(&play_ms),
@@ -484,7 +479,7 @@ fn pair_at_240_fps_plays_on_the_faster_frame() {
 #[ignore = "loopback の実時間の検査。全件の回（build.bat）で --ignored で走る"]
 fn run_refuses_non_loopback_peer_before_sending() {
     let (mut ca, _, sa, _sb) = configs(FaultConfig::default(), FaultConfig::default());
-    // 理由の文には、範囲の外なら範囲の名前（`run`は既定のloopback）を出し、意味の無いアドレスなら「どの範囲でも」と出す。
+    // 範囲の外のアドレスなら理由に範囲の名前が入る（`run`の範囲はloopback）。宛先に使えないアドレスなら「どのネットワークの範囲でも」と出る。
     for (p, why) in [
         ("192.0.2.1:9", "scope = loopback"),
         ("[::ffff:127.0.0.1]:9", "どのネットワークの範囲でも"),
@@ -497,8 +492,7 @@ fn run_refuses_non_loopback_peer_before_sending() {
             other => panic!("{p}: 断らなかった: {:?}", other.map(|r| r.end)),
         }
     }
-    // 対照: 同じ設定で宛先だけloopbackにすると断らない（ガードが全部を断っているのではない）。
-    // 相手がいないので接続できない。打ち切りを短くして実行を始めることだけを見る。
+    // 対照: 宛先だけをloopbackにすると断らない。相手がいないので接続はできない。実行が始まることだけを見る。
     ca.peer = "127.0.0.1:9".parse().unwrap();
     ca.max_ms = 50;
     let r = sim::run(&ca, sa).expect("loopback の宛先は断らない");
@@ -510,8 +504,7 @@ fn run_refuses_non_loopback_peer_before_sending() {
 #[test]
 #[ignore = "loopback の実時間の検査。全件の回（build.bat）で --ignored で走る"]
 fn peer_going_silent_after_connecting_ends_with_disconnect() {
-    // Bの送信を120通目の後から全部落とす（接続してマッチに入った後）。
-    // ロス無しの走行でBが送るのは全部で350通ほどで、接続と選択は数十通で済む。
+    // Bの送信を120通の後から全部落とす。接続と選択は数十通で済むのでマッチの途中になる。
     let fb = FaultConfig {
         drop_after: 120,
         ..FaultConfig::default()
@@ -580,8 +573,8 @@ B（{} ms）: {sb}",
 #[test]
 #[ignore = "loopback の実時間の検査。全件の回（build.bat）で --ignored で走る"]
 fn unanswered_peer_times_out_in_handshake() {
-    // BはAへ何も届けない（100%落とす）。Aは何も受けないので「1通も届かない」になる。
-    // BはAのHELLOを受けて役割を決めるが、返答が全部落ちるので「届いたが接続できない」になる。
+    // Bの送信を全部落とす。Aには1通も届かない（`NothingReceived`）。
+    // BにはAのHELLOが届くが、返答が落ちるので接続できない（`NoHandshake`）。
     let fb = FaultConfig {
         drop_pct: 100,
         ..FaultConfig::default()
@@ -666,18 +659,18 @@ fn deadline_sends_one_finished_bye_and_the_follower_closes() {
     cb.frames_per_seg = 5;
     cb.max_ms = 20_000;
     let stop = Arc::new(AtomicBool::new(false));
-    // バージョン5: BYEは封じたパケットなので、中継（ネットワーク）からは理由が読めない。
-    // ヘッダのtype（平文）で数えるだけにして、理由はBの終わり方（相手のBYE(終了)を受けて閉じた）で見る。
+    // BYEは暗号化されているので中継からは理由が読めない。ヘッダの平文の種類（15 = BYE）で数だけを数える。
+    // 理由はBが相手のBYE(終了)を受けて閉じたことで見る。
     let byes: Arc<Mutex<Vec<u8>>> = Arc::new(Mutex::new(Vec::new()));
     let relay_thread = {
         let (stop, byes) = (stop.clone(), byes.clone());
         thread::spawn(move || {
-            relay
-                .set_read_timeout(Some(std::time::Duration::from_millis(1)))
-                .unwrap();
+            // 時間切れつきの受信は、時間切れと同時に届いた1通を失う。待たずに読む。
+            relay.set_nonblocking(true).unwrap();
             let mut buf = [0u8; 2048];
             while !stop.load(Ordering::Relaxed) {
                 let Ok((n, from)) = relay.recv_from(&mut buf) else {
+                    thread::sleep(std::time::Duration::from_millis(1));
                     continue;
                 };
                 let bytes = &buf[..n];
@@ -718,10 +711,10 @@ fn deadline_sends_one_finished_bye_and_the_follower_closes() {
         "試合に入る前に打ち切った（検査の前提が崩れた）"
     );
     assert_eq!(byes.lock().unwrap().len(), 1, "A が出した BYE の数");
-    // Bは相手のBYE(終了)を受けて閉じた（60秒の沈黙で切れたのではない —— それなら`Dead`で63秒を越える）。
+    // Bが相手のBYE(終了)を受けて閉じたこと。BYEが届かなければ60秒待って`Dead`になる。
     assert_eq!(rb.end, End::Finished { peer_bye: true }, "{}", sum(&rb));
     assert!(rb.elapsed_ms < 9_000, "{}\n{}", rb.elapsed_ms, sum(&rb));
-    // 使ったフレームの列は短い方の長さまで一致する（打ち切りの時点で相手のワードがどこまで届いていたかで長さが違う）。
+    // 打ち切った時点でどこまで届いていたかで長さが違うので短い方の長さまでを比べる。
     let n = ra.recs.len().min(rb.recs.len());
     assert!(n > 0);
     assert_eq!(ra.recs[..n], rb.recs[..n], "列が食い違う");
@@ -729,17 +722,17 @@ fn deadline_sends_one_finished_bye_and_the_follower_closes() {
 
 // ================= fault matrix =================
 
-/// 攻撃者が送る不正な入力（1グループ）。`key`は本物の鍵（「本物のパケットを途中で書き換えた」形を作るためだけに使う）。
-/// 返すのは (宛先, 攻撃者のポートから送るか（falseは候補にないポートから）, バイト列, 種類)。
+/// 攻撃者が送る不正なパケットの1グループ。`key`は本物の鍵で、本物のパケットを途中で書き換えた形を作るためだけに使う。
+/// 返すのは (宛先, 攻撃者のポートから送るか（falseは候補にないポートから）, バイト列)。
 fn poison_set(
     key: &AuthKey,
     sid: u32,
     a: std::net::SocketAddr,
     b: std::net::SocketAddr,
 ) -> Vec<(std::net::SocketAddr, bool, Vec<u8>)> {
-    // バージョン5: 攻撃者は接続コードの秘密の乱数を知っていても、使い捨ての鍵（向きごとの鍵）は知らない。
-    // HMACつきのパケット（HELLO）は本物を作れるので、それを途中で書き換えた形を不正な入力にする。
-    // 封じるパケット（PING）は当て推量の鍵で封じる。
+    // 攻撃者は接続コードの秘密の乱数を知っているが、使い捨ての鍵（向きごとの鍵）は知らないとする。
+    // HMACのタグを付けるHELLOは本物を作れるのでそれを途中で書き換えたものを送る。
+    // 暗号化するPINGは適当な鍵で暗号化したものを送る。
     let mut buf = [0u8; MAX_DATAGRAM];
     let hello = Message::Hello(wire::Hello {
         proto_ver: wire::PROTO_VER,
@@ -861,8 +854,8 @@ fn fault_matrix_over_loopback_drops_poisons_and_matches_lossless_run() {
         "fault matrix: 毒 {rounds} 組 / 攻撃者のアドレスに届いた HELLO {} / A {a:?} / B {b:?}",
         hellos_at_atk.load(Ordering::Relaxed)
     );
-    // 走行が終わった後に届いた不正な入力は数えられないので、下限で見る（送ったグループの数の半分以上 —— 走行の長さの大半）。
-    // 種類ごとに、数えた先が取り違えられていないこと（例: 改ざんをdecode_errorsに数えていない）も見る。
+    // 実行が終わった後に届いた分は数えられないので送ったグループの半分以上を下限にする。
+    // 種類ごとに正しい所で数えたことも見る（改ざんを`decode_errors`に数えていないなど）。
     assert!(
         a.bad_tag >= 3 * rounds / 2,
         "A の bad_tag {a:?}（{rounds} 組）"
@@ -937,30 +930,29 @@ fn a_peer_behind_a_moved_port_connects_by_learning_the_source() {
 
 // ================= 選択の台本（`--menu`） =================
 //
-// 台Aはホスト1P、台Bはゲスト2P（dllがホスト1P、peer_simがゲスト2Pの実機の形）。
-// 両者とも選択の台本で押す。7 → 6（選択の外）→ 7 → 8 → 16を通ってから、指定のフレーム数のマッチ（lockstep）に入る。
+// A = ホストで1P、B = ゲストで2P。DLLがホスト、peer_simがゲストの実機の検証と同じ形。
+// 両者とも台本で選択する。画面は7（難易度）→ 6（選択の外）→ 7 → 8（キャラ）→ 16（マップ）と進み、その後マッチに入る。
 
 const MENU_HOST: &str = "\
-screen=7 press=cancel                    # step 0: 難易度の画面の取消で選択の外へ（両者とも）
+screen=7 press=cancel                    # step 1: 難易度の画面の取消で選択の外へ（両者とも）
 screen=8 word=RIGHT+X hold=5             # X は画面を移るビットなので落ち、RIGHT（0x80）だけが届く
-screen=8 wait=40 press=decide cursor=2   # step 2: 1P が決める
-screen=8 wait=10 press=cancel            # step 3: 決めた 1P の取り消し
-screen=8 press=decide cursor=7 shift=1   # step 4: 1P が決め直す
-screen=16 press=decide value=15          # step 6: マップ −2
+screen=8 wait=40 press=decide cursor=2   # step 4: 1P が決める
+screen=8 wait=10 press=cancel            # step 5: 決めた 1P の取り消し
+screen=8 press=decide cursor=7 shift=1   # step 6: 1P が決め直す
+screen=16 press=decide value=15          # step 9: マップ −2
 ";
 
 const MENU_GUEST: &str = "\
 screen=6 enter                           # 自分から次の選択に入る（ホストは Recv::PeerSelecting で付いてくる）
-screen=7 press=decide value=3            # step 1: 入った直後はホストがまだ来ていないので捨てられ、30 フレーム後に押し直す
+screen=7 press=decide value=3            # step 3: 入った直後はホストがまだ来ていないので捨てられ、30 フレーム後に押し直す
 screen=8 word=0x44 hold=5                # LEFT+SHIFT
-screen=8 wait=180 press=decide cursor=9  # step 5: 2P が決める（ホストの step 4 より十分後）
+screen=8 wait=180 press=decide cursor=9  # step 7: 2P が決める（ホストの step 6 より十分後）
 ";
 
-/// 両者に入るはずの押下の列 (step, kind, value, screen)。
-/// valueはプロトコルの行の形から手で書いた。キャラは bit0 = サイド、bit1 = Shift、bit2〜5 = カーソル。
-/// 合わせは、難易度がカーソル、マップが一覧の値。ホストのpeer_simが出す値は`menu_plan::SIM_ALIGN_*`。
-/// 難易度とマップの画面に入るたびに、その画面の最初の押下より先にホストの合わせが1つ入る。選択の外から入り直した7も、16へ移った後も同じ。
-/// キャラ選択（8）は合わせない。
+/// 両者に適用されるはずの押下の列 (step, kind, value, screen)。
+/// キャラの画面のvalueは bit0 = サイド、bit1 = Shift、bit2〜5 = カーソル。プロトコルの決まりから手で書いた。
+/// 合わせ（`Align`）のvalueは難易度ではカーソル、マップでは一覧の値。ホストのpeer_simは`menu_plan::SIM_ALIGN_*`を出す。
+/// 難易度とマップの画面では、入るたびに最初の押下より先に合わせが1つ入る。選択の外から入り直したときも同じ。キャラの画面（8）にはない。
 fn menu_expected_presses() -> Vec<(u16, StepKind, u8, u8)> {
     use StepKind::{Align as A, Cancel as C, Decide as D};
     vec![
@@ -988,9 +980,10 @@ fn run_menu_pair(fa: FaultConfig, fb: FaultConfig) -> (Report, Report) {
         c.segs = MENU_SEGS;
         c.frames_per_seg = MENU_FRAMES;
         c.load_ms = 0;
-        c.max_ms = 40_000;
+        // BYEが全部失われた側は60秒待って終わるので打ち切りはそれより長くする。
+        c.max_ms = 90_000;
     }
-    // 初期ライフを違えて相手のSELECTが自分のサイドの値として届いたかを見分ける。
+    // 初期ライフを変えて、相手のSELECTの値が正しいサイドに届いたかを見分ける。
     cb.life = 3;
     let pa = menu_plan::parse(MENU_HOST).expect("ホストの台本が読める");
     let pb = menu_plan::parse(MENU_GUEST).expect("ゲストの台本が読める");
@@ -1006,12 +999,21 @@ fn menu_baseline() -> &'static (Report, Report) {
     B.get_or_init(|| run_menu_pair(FaultConfig::default(), FaultConfig::default()))
 }
 
-fn assert_menu_ok(ra: &Report, rb: &Report, tag: &str) {
+/// `lossy`: 送信を落とす実行かどうか。trueなら、BYEが全部失われて片側だけが受信の途絶で終わるのは許す（両側ともは許さない）。
+fn assert_menu_ok(ra: &Report, rb: &Report, tag: &str, lossy: bool) {
+    assert!(
+        [ra, rb]
+            .iter()
+            .any(|r| matches!(r.end, End::Finished { peer_bye: true })),
+        "{tag}: 両側とも相手のBYEを受けずに終わった: {:?} / {:?}",
+        ra.end,
+        rb.end
+    );
     for (r, who) in [(ra, "A"), (rb, "B")] {
-        assert_eq!(
+        assert!(
+            matches!(r.end, End::Finished { peer_bye } if peer_bye || lossy),
+            "{tag} {who}: {:?}\n{}",
             r.end,
-            End::Finished { peer_bye: true },
-            "{tag} {who}\n{}",
             peer_sim::record::summary(r)
         );
     }
@@ -1025,7 +1027,7 @@ fn assert_menu_ok(ra: &Report, rb: &Report, tag: &str) {
     assert_eq!(got, menu_expected_presses(), "{tag}");
     assert_eq!(ra.presses, rb.presses, "{tag}: 両者の押下の列が違う");
 
-    // 揃ったSELECT。キャラはカーソル → キャラの表から手で調べた値: カーソル7 → 0x0E、カーソル9 → 0x07。違うキャラなので色はShiftのまま。
+    // キャラはカーソルの位置からゲームのキャラの表で調べた値（カーソル7 → 0x0E、カーソル9 → 0x07）。違うキャラなので色はShiftのまま。
     let aa = ra.agreed.expect("A の SELECT が揃った");
     let ab = rb.agreed.expect("B の SELECT が揃った");
     for ag in [&aa, &ab] {
@@ -1055,9 +1057,9 @@ fn assert_menu_ok(ra: &Report, rb: &Report, tag: &str) {
     assert_eq!((mb.done, mb.items), (4, 4), "{tag}");
     assert_eq!((ma.left_to_mode, mb.left_to_mode), (1, 1), "{tag}");
     assert_eq!((ma.selections, mb.selections), (2, 2), "{tag}");
-    // ゲストは画面の合わせが届いてから要求する。そのためホストがまだ来ていない間の要求が捨てられて押し直す形は起きない。
-    // 押し直しの数は見ない。マシンの負荷が高くてフレームが遅れると、ホストの押下が同じstepを先に取ってゲストの要求が捨てられることがある（ホストを採る決まり）。そのため数は実行ごとに変わる。
-    // 押し直しの働きは`menu_plan`の単体検査が見る。
+    // ゲストは画面の合わせが届いてから要求するのでホストがその画面に来る前の要求が捨てられることはない。
+    // それでもゲストの押し直しの数は調べない。PCの負荷が高いとホストの押下が同じstepを先に取り、ゲストの要求が捨てられることがあるため（重なればホストを採る）。
+    // 押し直しの動きは`menu_plan`の検査が見る。
     assert_eq!(ma.retries, 0, "{tag}: ホストは押し直しを数えない");
     for m in [ma, mb] {
         let md = m.model.expect("模型");
@@ -1077,8 +1079,7 @@ fn assert_menu_ok(ra: &Report, rb: &Report, tag: &str) {
             "{tag}"
         );
     }
-    // MENUのワード: キャラの画面は合わせないので、ゲストのワード（B）もホストのワード（A）も、1Pの決定（step 4）の前のstep 4の間に相手へ届く。
-    // 画面を移るビットは落ちている。
+    // 台本の`word=`で出したMENUのワードが、1Pが最初に決定する前（step 4の間）に相手へ届いていること。画面を移るビットは落ちている。
     assert!(
         ma.remote_words.contains(&(4, 0x44)),
         "{tag}: {:?}",
@@ -1109,14 +1110,14 @@ fn assert_menu_ok(ra: &Report, rb: &Report, tag: &str) {
 #[ignore = "loopback の実時間の検査。全件の回（build.bat）で --ignored で走る"]
 fn menu_plans_walk_7_8_16_and_play() {
     let (ra, rb) = menu_baseline();
-    assert_menu_ok(ra, rb, "ロス無し");
+    assert_menu_ok(ra, rb, "ロス無し", false);
 }
 
 #[test]
 #[ignore = "loopback の実時間の検査。全件の回（build.bat）で --ignored で走る"]
 fn menu_plans_under_random_loss_match_lossless_run() {
     let (ra, rb) = run_menu_pair(random_fault(3), random_fault(3003));
-    assert_menu_ok(&ra, &rb, "乱れ seed 3");
+    assert_menu_ok(&ra, &rb, "乱れ seed 3", true);
     let (ba, _) = menu_baseline();
     assert_eq!(ra.presses, ba.presses, "ロス無しの走行と押下の列が違う");
     assert_eq!(ra.agreed, ba.agreed, "ロス無しの走行と揃った値が違う");
@@ -1270,11 +1271,11 @@ fn jittered_one_way_delay_keeps_both_sequences_equal() {
     }
 }
 
-// ================= 遅延とロスを揺らす中継（`--shape`） =================
+// ================= 遅延とロスを作る中継（`--shape`） =================
 //
-// 本物の花映塚2台（dll同士）の間に挟む中継を、peer_sim 2本の間に挟んで試す。
-// 両者には乱れを掛けない。中継だけが向きごとに別の乱数で落とす・遅らせる・重ねる・一定の遅れを掛ける。
-// 両者は相手を中継のポート（`via_a` / `via_b`）として見る。
+// 本物の花映塚2台の間に挟む中継をpeer_sim 2つの間に挟んで試す。
+// peer_simの送信は壊さない。中継だけが、向きごとに別の乱数で落とす・遅らせる・重ねる。
+// 両者の宛先は中継のポート（`via_a`・`via_b`）になる。
 
 fn relay_faults(seed: u64) -> FaultConfig {
     FaultConfig {
@@ -1306,7 +1307,7 @@ fn run_pair_via_relay(
         b2a,
         max_sec: 120,
     };
-    // Aの相手は中継のA向けのポート、Bの相手はB向けのポート（dllのiniのpeerと同じ向き）。
+    // Aは中継のA向けのポートへ、BはB向けのポートへ送る（DLLのiniの`peer`と同じ向き）。
     ca.peer = args.via_a;
     cb.peer = args.via_b;
     let stop = Arc::new(AtomicBool::new(false));
@@ -1352,15 +1353,15 @@ fn relay_with_lag_and_loss_keeps_lockstep_and_checks_equal() {
             "{dir}: 乱れが効いていない {c:?}"
         );
         assert_eq!((c.foreign, c.send_errors), (0, 0), "{dir}: {c:?}");
-        // 出したコピーは「受けた − 落とした + 重ねた」を越えない（落とした通を出していれば越える）。
-        // 下側は、止めた時点で遅れの途中だったコピー（最後の数十msの送信）の分だけ少ない。
+        // 中継が送った数は「受けた − 落とした + 重ねた」を越えない。
+        // 止めたときに遅らせている途中だったパケットの分だけ少ないことがある。
         let expect = c.received - c.dropped + c.dupped;
         assert!(
             c.emitted <= expect && expect - c.emitted <= 15,
             "{dir}: 出した数が合わない（期待 {expect}）{c:?}"
         );
     }
-    // 中継が受けた通数は両者が送った通数とほぼ同じ（終わりの数msに相手の最後の送信を読み切らずに止まる分だけ少ない）。
+    // 中継が受けた数は両者が送った数とほぼ同じ。止める直前に届いた分を読み切らないので少しだけ少ないことがある。
     for (got, sent, who) in [
         (rr.a2b.received, ra.counts.sends, "A"),
         (rr.b2a.received, rb.counts.sends, "B"),
@@ -1401,11 +1402,11 @@ fn relay_dropping_only_b_to_a_leaves_a_deaf_and_b_unanswered() {
     );
 }
 
-// ================= rollback のモード（`--mode rollback`） =================
+// ================= rollback（`--mode rollback`） =================
 //
-// 取り決めでrollbackに決まった2本を、揺らぐ遅れとロスの中継（`--shape`）越しに接続する。
-// latencyの切替の台本は持たない（rollbackのモードでは切替を出さない）。
-// 確定した列は、同じワードのdelay方式（delay = D）の列と同じはず。
+// rollbackに決まった2つのpeer_simを、遅れとロスのある中継（`--shape`）越しに接続する。
+// ディレイの切替の台本は使わない（rollbackでは使えない）。
+// 確定した入力の列は、同じディレイのdelay方式の列と同じになるはず。
 
 fn run_mode_pair_via_relay(
     a2b: FaultConfig,
@@ -1463,8 +1464,8 @@ fn run_mode_pair_via_relay_sync(
     (ra, rb, rr)
 }
 
-/// delayがマッチの間ずっと`d`のままの実行の参照（台本のワードから手で組み立てる。切替が無いので全部の行を見る）。
-/// ホスト（A）は2P、ゲスト（B）は1P。フレームfのワードは capture_frame f − d で取ったもの（f < d なら0）。
+/// 記録の全部の行を、ディレイがずっと`d`のときの列（`sim::word`から計算する）と比べる。ホスト（A）は2P、ゲスト（B）は1P。
+/// フレームfで使うのはフレームf − dで取ったワード（f < d なら0）。
 fn assert_fixed_delay_reference(recs: &[Rec], d: u8, tag: &str) {
     let d32 = u32::from(d);
     let mut n = 0;
@@ -1497,8 +1498,8 @@ fn assert_fixed_delay_reference(recs: &[Rec], d: u8, tag: &str) {
 #[test]
 #[ignore = "loopback の実時間の検査。全件の回（build.bat）で --ignored で走る"]
 fn rollback_pair_over_a_jittering_relay_confirms_the_same_rows() {
-    // 向きごとに片道20 ms ＋ コピー1通ごとに0〜30 msの揺らぎ ＋ 2 %のロス（`relay_faults`）。
-    // D = 1（17 ms）より長い片道なので相手のワードはたいてい間に合わず予測で進む。
+    // 片道20 ms + パケットごとに0〜30 msの揺らぎ + 2 %のロス（`relay_faults`）。
+    // 片道がディレイの1フレーム（17 ms）より長いので相手の入力はたいてい間に合わず予測で進む。
     let (ra, rb, rr) = run_mode_pair_via_relay(
         relay_faults(21),
         relay_faults(22),
@@ -1527,9 +1528,9 @@ fn rollback_pair_over_a_jittering_relay_confirms_the_same_rows() {
             SEGS * FRAMES
         );
     }
-    // 予測と進め直しは、少なくとも片方で本当に起きた（揺らぎを掛けないと0のまま通る）。
-    // 両方ではない。読み込みの短いA（`configs`のload_ms 30と250）が先にsegに入り、Rまで先へ進んだまま停止と再開を繰り返しながら走る。そのためBにはAのワードがいつも先に届く。
-    // 時刻合わせで揃うが片道20 msは D = 1（17 ms）より長いので、揃った後も予測は残る。
+    // 予測と進め直しが少なくとも片方で起きたこと。遅れが効いていないと0のままになる。
+    // 両方では起きないことがある。Aは読み込みが短く先にマッチに入り、上限Rまで先に進んだまま止まっては進む。そのためBにはAの入力がいつも先に届く。
+    // 時刻合わせで進み具合が揃った後も、片道がディレイより長いので予測は残る。
     let (sa, sb) = (ra.rollback.unwrap(), rb.rollback.unwrap());
     assert!(
         sa.live_predicted + sb.live_predicted > 0
@@ -1608,33 +1609,36 @@ fn rollback_time_sync_lowers_the_early_starters_prediction_over_loopback() {
 
 #[test]
 #[ignore = "loopback の実時間の検査。全件の回（build.bat）で --ignored で走る"]
-fn rollback_wish_against_a_delay_peer_plays_delay() {
-    let (ra, rb, _) = run_mode_pair_via_relay(
-        FaultConfig::default(),
-        FaultConfig::default(),
-        ModeWish::rollback(1),
-        ModeWish::DELAY,
-    );
-    for (r, who) in [(&ra, "A"), (&rb, "B")] {
-        assert!(matches!(r.end, End::Finished { .. }), "{who}: {:?}", r.end);
-        assert_eq!(r.mode, Some(Mode::Delay), "{who}");
-        assert_eq!(r.delay_start, Some(3), "{who}: 希望 latency の大きい方");
-        assert_eq!(r.rollback, None, "{who}");
+fn one_rollback_wish_is_enough_whichever_side_it_comes_from() {
+    // Dはホスト（A）の値。delay方式を望んだホストも自分のDを名乗っている。
+    let host_default = ModeWish::DELAY.rollback_delay;
+    for (wa, wb, d) in [
+        (ModeWish::rollback(2), ModeWish::DELAY, 2),
+        (ModeWish::DELAY, ModeWish::rollback(4), host_default),
+    ] {
+        let (ra, rb, _) =
+            run_mode_pair_via_relay(FaultConfig::default(), FaultConfig::default(), wa, wb);
+        for (r, who) in [(&ra, "A"), (&rb, "B")] {
+            assert!(matches!(r.end, End::Finished { .. }), "{who}: {:?}", r.end);
+            assert_eq!(r.mode, Some(Mode::Rollback), "{who}");
+            assert_eq!(r.delay_start, Some(d), "{who}: D はホスト（A）の値");
+            assert_eq!(r.rollback.expect("rollback の数").faults, 0, "{who}");
+        }
+        assert_eq!(ra.recs, rb.recs);
+        assert_fixed_delay_reference(&ra.recs, d, "片方だけの rollback");
     }
-    assert_eq!(ra.recs, rb.recs);
-    assert_fixed_delay_reference(&ra.recs, 3, "delay に落ちた");
 }
 
-// ================= 付いていく形のrollbackのモード（`--follow --mode rollback`） =================
+// ================= 相手に付いていくrollback（`--follow --mode rollback`） =================
 //
-// segの長さを決める側（`--frames`。dllの役）と、付いていく側（`--follow`。実機の検証のpeer_simの役）が、両者ともrollbackを望んで接続する。
-// 壊すのは付いていく側の送信だけ。決める側から付いていく側への向きはdll → peer_simの向きで、delay方式の付いていく形の検査もそうしている。
+// マッチの長さを決める側（`--frames`。DLLの代わり）と付いていく側（`--follow`。実機の検証でのpeer_simの役）を、両者ともrollbackで接続する。
+// 壊すのは付いていく側の送信だけ。delay方式の付いていく検査も同じ。
 
 struct RbFollow {
-    /// 付いていく側をホストにするかどうか（役とサイドの入れ違い）。
+    /// 付いていく側をホストにするかどうか。
     follower_is_host: bool,
     lead_frames: u32,
-    /// 決める側の読み込みの長さ（次のsegのINPUTが最後のワードより後に届く間隔）。
+    /// 決める側のマッチの前の待ち（ms）。長いほど、最後の入力が届いてから次のマッチのINPUTが届くまでの間が空く。
     lead_load_ms: u32,
     ff: FaultConfig,
 }
@@ -1655,8 +1659,8 @@ fn run_rollback_follow(o: &RbFollow) -> (Report, Report) {
     if o.follower_is_host {
         std::mem::swap(&mut lead.role_nonce, &mut fol.role_nonce);
     }
-    // 決める側は時刻合わせを切る。先へ進めて（Rまで）予測させ、segの最後のフレームの更新が予測になる形を作る。
-    // そうでない実行では、決める側がsegの最後を待つ間に次のフレームを取る不具合を見逃す。
+    // 決める側は時刻合わせを切り、上限Rまで先に進ませる。マッチの最後のフレームが予測の更新になる。
+    // この形でないと、決める側が最後のフレームで待っている間に次のフレームの入力を取る不具合を見逃す。
     let lead_opts = sim::RunOpts {
         mode: ModeWish::rollback(1),
         time_sync: false,
@@ -1673,9 +1677,8 @@ fn run_rollback_follow(o: &RbFollow) -> (Report, Report) {
     (rl, rf)
 }
 
-/// 両者が終えること。確定の列が一致すること。確定の列が台本のワードから手で組んだ参照（D = 1。決める側 = A = 2P・SEED_A、付いていく側 = 1P・SEED_B）と一致すること。付いていく側が次のsegのINPUTで2回segを進めたこと。
-/// `lead_holds`は、決める側が「最後のフレームの更新を予測で進めて待ち、確定してsegを出た」数（`Stats::holds_ended`）の下限。
-/// この形の判定はここでは行わない。決める側のスレッドが約13 ms遅れると最後のフレームの待ちが出ない実行があるので、`run_rb_follow_until_shape`が実行し直しで行う（表明は緩めない）。
+/// 両者が最後まで終え、確定した列が一致し、`sim::word`から計算した列（ディレイ1）とも一致することを調べる。付いていく側が次のマッチのINPUTで2回進んだことも調べる。
+/// 決める側が最後のフレームを予測で更新して待ったかどうかはここでは調べない。決める側のスレッドが遅れるとその形にならない実行があるので`run_rb_follow_until_shape`が走らせ直して調べる。
 fn assert_rb_follow_ok(
     rl: &Report,
     rf: &Report,
@@ -1740,8 +1743,8 @@ fn assert_rb_follow_ok(
         "{tag}"
     );
     assert_eq!(rl.follow, None);
-    // CHECKはsegごとに30フレームおき（0, 30, …）。付いていく側のCHECKも確定の列から作るので全部合う。
-    // 数えるのは付いていく側だけ。決める側は、遅れて届く付いていく側の最後のCHECKを待たずに終えることがある。
+    // CHECKはマッチごとに30フレームおき。付いていく側は確定した列から作るので全部一致する。
+    // 数を調べるのは付いていく側だけ。決める側は、遅れて届く最後のCHECKを待たずに終えることがある。
     assert_eq!(
         rf.check_matches,
         RB_FOLLOW_SEGS * frames.div_ceil(30),
@@ -1762,9 +1765,8 @@ fn assert_rb_follow_ok(
 
 const RB_FOLLOW_ATTEMPTS: u32 = 3;
 
-/// `run_rollback_follow`を最大`RB_FOLLOW_ATTEMPTS`回走らせる。決める側が全部のsegの最後のフレームを予測で更新して待つ形（`holds_ended >= RB_FOLLOW_SEGS`）が出るまで繰り返す。
-/// 毎回の実行で`assert_rb_follow_ok`と`extra`（行の一致以外の表明）を全部チェックする。
-/// 3回とも足りなければ3回分のholds_* を出して落とす。
+/// 決める側が全部のマッチの最後のフレームを予測で更新して待つ形（`holds_ended >= RB_FOLLOW_SEGS`）になるまで、最大`RB_FOLLOW_ATTEMPTS`回走らせる。
+/// `assert_rb_follow_ok`と`extra`は毎回調べる。最後までその形にならなければ、各回の`holds_*`を出して失敗にする。
 fn run_rb_follow_until_shape(o: &RbFollow, tag: &str, extra: impl Fn(&Report, &Report)) {
     let mut seen: Vec<String> = Vec::new();
     for attempt in 1..=RB_FOLLOW_ATTEMPTS {
@@ -1789,7 +1791,7 @@ fn run_rb_follow_until_shape(o: &RbFollow, tag: &str, extra: impl Fn(&Report, &R
 #[test]
 #[ignore = "loopback の実時間の検査。全件の回（build.bat）で --ignored で走る"]
 fn rollback_follower_ends_each_seg_where_the_leader_does() {
-    // 片道40 msの遅れ（付いていく側の送信だけ）で決める側は相手のワードを待たずに先へ進み、segの最後を予測で更新する。
+    // 付いていく側の送信を片道40 ms遅らせる。決める側は相手の入力を待たずに先へ進み、マッチの最後を予測で更新する。
     let slow = FaultConfig {
         one_way_ms: 40,
         ..FaultConfig::default()

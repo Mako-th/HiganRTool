@@ -1,49 +1,51 @@
-//! マッチ終了時のメニュー（`0x004355F0`）を1P・2Pが別々に選ぶステートマシン（pure）。
-//! 2人のワードからメニューのキーを取り除き、各サイドの仮のカーソルと確定を持つ。
-//! 決まったらゲームのカーソルを決まった項目へ動かして決定を`[2]`に差し込む。
-//! 入力はサイド順の (p1, p2)と入力の地点で読んだメニューの状態だけ。
-//! そのため2台と観戦者で同じ列から同じ結果になる。
-//! 確保もパニックもしない（ゲームのスレッドで毎tick呼ぶ）。
+//! マッチ終了時のメニュー（`0x004355F0`）を1Pと2Pが別々に選べるようにする。
+//! ゲームのメニューは2人の入力を合わせたワード`[2]`で動く。そのままだと片方の決定で2人の行き先が決まってしまう。
+//! 1. `[2]`からメニューのキーを取り除いてサイドごとに仮のカーソルと確定を持つ
+//! 2. 2人とも確定したら下の方の項目に決まる。「リプレイを保存して終了」は1人が確定しただけで決まる。決まるまではキャンセルで確定を取り消せる。確定している間は上下で動かない
+//! 3. 決まったらゲームのカーソルをその項目へ動かし、決定のキーを`[2]`に差し込む
+//!
+//! 使うのは1P・2Pの順に並べた入力と入力の地点で読んだメニューの状態だけ。対戦の2台でも観戦者でも同じ入力の列から同じ結果になる。
+//! ゲームのスレッドで毎tick呼ぶので確保もパニックもしない。
 #![forbid(unsafe_code)]
 
-use crate::input_model::keys::{DOWN, UP, Z};
+use crate::input_model::keys::{DOWN, UP, X, Z};
 use crate::menu_model::DECIDE_BITS;
 use crate::return_flow::{CLOSE_FRAMES, MENU_READ_FRAMES, end_menu};
 
 pub mod model;
 
-/// 終わりのメニューが`[2]`の押した瞬間から読むキー（上`0x004356FB push $0x10`・下`0x00435720 push $0x20`・決定`0x00435745 push $0x1001`）。
+/// メニューが`[2]`の押した瞬間から読むキー（上`0x004356FB push $0x10`・下`0x00435720 push $0x20`・決定`0x00435745 push $0x1001`）。
 pub const MENU_KEYS: u16 = UP | DOWN | DECIDE_BITS;
-/// 項目の番号（ゲームの状態1・2・3から1を引いた値）。下の項目ほど優先する。
+/// 項目の番号（ゲームの状態1・2・3から1を引いた値）。2人が違う項目を確定したら大きい方に決まる。
 pub const REMATCH_ITEM: u8 = 0;
 pub const CHARA_ITEM: u8 = 1;
 pub const SAVE_ITEM: u8 = 2;
 const ITEMS: u8 = 3;
-/// 決定の後の状態（4・5・6）は決定した項目の状態に3を足した値（`0x0043577F` / `0x004358CD` / `0x004359ED`）。
+/// 決定した後のゲームの状態（4・5・6）の先頭。決定した項目の状態に3を足した値になる（`0x0043577F` / `0x004358CD` / `0x004359ED`）。
 const DECIDED_BASE: u32 = end_menu::SAVE + 1;
 
-/// サイドの印がある項目の色と、印の無い項目・決定の後の点滅で消えている間の色。
-/// ゲーム自身の「選択中」と「非選択」の色（`0x00435684 movl $0xffffffff,0x1f8(%esi)` / `0x00435672 mov $0xff505050,%eax`）。
-/// α はゲームのVMの値のまま使う。
+/// 項目の文字の色（RGB）。どちらかのサイドの印がある項目は`RGB_LIT`。印のない項目と点滅で消えている間は`RGB_DIM`。
+/// ゲーム自身の「選択中」と「非選択」の色と同じ（`0x00435684 movl $0xffffffff,0x1f8(%esi)` / `0x00435672 mov $0xff505050,%eax`）。
+/// 不透明度（α）はゲームの値のまま変えない。
 pub const RGB_LIT: u32 = 0x00FF_FFFF;
 pub const RGB_DIM: u32 = 0x0050_5050;
-/// 決定の後の点滅の1区間のフレーム数。決定のtickから 消える → 点く → 消える → 点く の順（決定から次の場面まで`CLOSE_FRAMES`）。
+/// 決定した後の点滅が切り替わるまでのフレーム数。消える → 点く → 消える → 点く の順。`CLOSE_FRAMES`後に次の場面へ移るまでに終わる。
 pub const BLINK_FRAMES: u32 = 5;
 const _: () = assert!(BLINK_FRAMES * 4 <= CLOSE_FRAMES);
 
-/// 入力の地点で読んだ終わりのメニュー。
+/// 入力の地点で読んだメニューの状態。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct View {
-    /// `MATCH_END_MENU`（`0x4A7ECE`）が0でない。
+    /// メニューが出ているかどうか（`MATCH_END_MENU` `0x4A7ECE`が0以外）。
     pub shown: bool,
-    /// 一時停止のバイト（`0x4A7ECC`）が0でない。一時停止の間も終わりのメニューは更新される（`0x00435BB3` → `0x00435BCB`）。
+    /// 一時停止中かどうか（`0x4A7ECC`が0以外）。一時停止中もゲームはこのメニューを更新する（`0x00435BB3` → `0x00435BCB`）。
     pub paused: bool,
-    /// メニューの状態`+0x00`とフレームの数え`+0x04`（`shown`のときだけ意味がある）。
+    /// メニューの状態（`+0x00`）とフレームのカウンタ（`+0x04`）。`shown`がtrueのときだけ意味がある。
     pub state: u32,
     pub frames: u32,
 }
 
-/// サイドごとの縁取りの印。
+/// サイドごとの縁取りの印。値は項目の番号。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum Mark {
     #[default]
@@ -52,15 +54,15 @@ pub enum Mark {
     Confirmed(u8),
 }
 
-/// 項目の文字の色の指示。
+/// 項目の文字の色の決め方。色は`item_rgb`が返す。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum Paint {
     /// ゲームの色のまま。
     #[default]
     Game,
-    /// 選択中: どちらかのサイドの印がある項目は`RGB_LIT`。ほかは`RGB_DIM`。
+    /// 選択中。どちらかのサイドの印がある項目は`RGB_LIT`。ほかは`RGB_DIM`。
     Choosing,
-    /// 決定の後: この項目を点滅させる。ほかは`Choosing`と同じ。
+    /// 決定した後。この項目を点滅させる。ほかは`Choosing`と同じ。
     Decided(u8),
 }
 
@@ -85,27 +87,27 @@ pub enum Se {
     Cursor,
     /// サイドが項目を確定した。
     Decide,
-    /// 確定済みのサイドが上下で確定をとりやめた。
+    /// 確定していたサイドがキャンセルを押して確定を取り消した。
     Cancel,
 }
 
 /// 1 tickの出力。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct Out {
-    /// ゲームの`[2]`へfeedするワード（`[0]`・`[1]`はサイドのワードのまま）。
+    /// ゲームの`[2]`に渡すワード。`[0]`と`[1]`には各サイドのワードをそのまま渡す。
     pub word2: u16,
     pub show: Show,
-    /// このtickに鳴らす音の数（確定のtickだけ）。
-    /// カーソル: 仮のカーソルが動いたサイドの数（とりやめたサイドは数えない）。
-    /// 決定: 確定したサイドの数（その確定でメニューが決まったtickは0。差し込んだ決定でゲーム自身が鳴らす）。
-    /// とりやめ: 確定をとりやめたサイドの数。
+    /// このtickに鳴らす音の数。rollbackの予測のtickでは0。
+    /// `cursor_se`: 仮のカーソルが動いたサイドの数（確定を取り消したサイドは数えない）
+    /// `decide_se`: 確定したサイドの数。それで項目が決まったtickは0（差し込んだ決定のキーでゲーム自身が鳴らすため）
+    /// `cancel_se`: 確定を取り消したサイドの数
     pub cursor_se: u8,
     pub decide_se: u8,
     pub cancel_se: u8,
-    /// このtickに決まった項目（確定のtickだけ）。
+    /// このtickに決まった項目。予測のtickでは`None`。
     pub decided: Option<u8>,
-    /// このtickにサイドごとに確定した項目（確定のtickだけ）。
-    /// 影の動作の本ログが使う。影の動作ではゲームが最初の決定で閉じるので決まる前に終わる。
+    /// このtickに各サイドが確定した項目。予測のtickでは`None`。
+    /// 記録だけの動作（`[debug] end_pick = shadow`）の本ログに使う。その動作ではゲームが最初の決定でメニューを閉じるので`decided`が出ないことがある。
     pub confirms: [Option<u8>; 2],
 }
 
@@ -129,7 +131,7 @@ impl Out {
             .chain(n(self.cancel_se, Se::Cancel))
     }
 
-    /// 本ログへ渡すイベント（サイドごとの確定は影の動作のときだけ）。
+    /// 本ログへ渡すイベント。サイドごとの確定は記録だけの動作（`shadow`）のときだけ含める。
     pub fn notes(&self, shadow: bool) -> impl Iterator<Item = Note> {
         let seats = self
             .confirms
@@ -148,12 +150,12 @@ impl Out {
 /// ステートマシンの状態。`Copy`なのでrollbackのコピーにそのまま含められる。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct EndPick {
-    /// サイドごとの前のtickのワード（押した瞬間を取るため。メニューの外でも毎tick更新する）。
+    /// サイドごとの前のtickのワード。押した瞬間を取るために使う。メニューが出ていない間も毎tick更新する。
     prev: [u16; 2],
     cursor: [u8; 2],
     confirmed: [Option<u8>; 2],
     decided: Option<u8>,
-    /// 前のtickに`[2]`へ差し込んだキー（同じキーを続けて押すときは1 tick離す）。
+    /// 前のtickに`[2]`へ差し込んだキー。ゲームは押した瞬間だけを見るので同じキーを続けて差し込むときは1 tick離す。
     last_press: u16,
 }
 
@@ -168,8 +170,8 @@ impl EndPick {
         }
     }
 
-    /// 1 tick進める。`confirmed_tick`はそのtickの (p1, p2)が両者とも確定しているかどうか。
-    /// rollbackの予測のtickは偽になる。偽のtickは差し込みを始めず音も知らせも出さない。
+    /// 1 tick進める。`confirmed_tick`はこのtickの2人の入力が確定しているかどうか（rollbackの予測のtickではfalse）。
+    /// falseのtickではキーを差し込まない。音もイベントも出さない。
     pub fn step(&mut self, v: View, p1: u16, p2: u16, confirmed_tick: bool) -> Out {
         let edges = [p1 & !self.prev[0], p2 & !self.prev[1]];
         self.prev = [p1, p2];
@@ -184,7 +186,7 @@ impl EndPick {
                 ..Out::default()
             };
         }
-        // ゲームが人のキーを読む状態と同じ門（一時停止の間は扱わない）。数えは閉じた後も20のまま残るので状態と一緒に見る。
+        // ゲームがキーを読む条件と同じ。ただし一時停止中は扱わない。カウンタはメニューが閉じた後も20のまま残るので状態と一緒に見る。
         let reading = !v.paused
             && (end_menu::REMATCH..=end_menu::SAVE).contains(&v.state)
             && v.frames >= MENU_READ_FRAMES;
@@ -242,12 +244,22 @@ impl EndPick {
         }
     }
 
-    /// 1サイドの押した瞬間を扱う。ゲームと同じ順（上 → 下。下が後に書く。決定はそのtickの頭の項目）。仮のカーソルが動いたかどうかを返す。
+    /// 1つのサイドが押したキーを処理する。戻り値: 仮のカーソルが動いたか確定を取り消したかどうか
+    /// 順番はゲームに合わせる。上と下を同時に押したら下になる。決定と同時なら動かす前の項目で確定する。
+    /// 確定している間に効くのはキャンセルだけ。カーソルは確定した項目に残る。同時に押した上下も無視する。
+    /// キャンセルはXだけを読む。Escは一時停止を開くため。確定していなければ何もしない。
     fn seat_keys(&mut self, seat: usize, e: u16) -> bool {
         let head = self.cursor[seat];
         if e & DECIDE_BITS != 0 {
             self.confirmed[seat] = Some(head);
             return false;
+        }
+        if self.confirmed[seat].is_some() {
+            let cancel = e & X != 0;
+            if cancel {
+                self.confirmed[seat] = None;
+            }
+            return cancel;
         }
         let mut c = head;
         if e & UP != 0 {
@@ -256,15 +268,12 @@ impl EndPick {
         if e & DOWN != 0 {
             c = (head + 1) % ITEMS;
         }
-        if c == head {
-            return false;
-        }
         self.cursor[seat] = c;
-        self.confirmed[seat] = None;
-        true
+        c != head
     }
 
-    /// どちらかが「リプレイを保存して終了」を確定していればその項目。2人とも確定していれば下の項目。
+    /// 決まった項目。まだ決まらなければ`None`。
+    /// どちらかが「リプレイを保存して終了」を確定していればその項目。2人とも確定していれば下の方の項目。
     fn verdict(&self) -> Option<u8> {
         if self.confirmed.contains(&Some(SAVE_ITEM)) {
             return Some(SAVE_ITEM);
@@ -276,7 +285,7 @@ impl EndPick {
     }
 }
 
-/// ゲームのカーソル（状態1〜3）から項目`t`へ向かう1手。着いていれば決定。項目は循環するのでどこからでも1手で着く。
+/// ゲームのカーソル（状態1〜3）を項目`t`へ動かすキー。もう`t`にいれば決定のキー。3項目が循環するのでどこからでも1回で着く。
 fn toward(state: u32, t: u8) -> u16 {
     let s = (state - end_menu::REMATCH) as u8;
     if s == t {
@@ -288,9 +297,8 @@ fn toward(state: u32, t: u8) -> u16 {
     }
 }
 
-/// 項目`item`の文字のRGB（`None`ならゲームの色のまま）。
-/// `since`は`Paint::Decided`になってからのフレーム数。
-/// `marked`はどちらかのサイドの印がその項目にあるかどうか。
+/// 項目`item`の文字の色（RGB）。`None`ならゲームの色のまま。
+/// `since`: `Paint::Decided`になってからのフレーム数 / `marked`: どちらかのサイドの印がその項目にあるかどうか
 pub fn item_rgb(paint: Paint, item: u8, since: u32, marked: bool) -> Option<u32> {
     match paint {
         Paint::Game => None,

@@ -1,23 +1,29 @@
-//! 配布用のiniの雛形を土台に今のiniの値を移して新しい形のiniを作る（pure。ファイルは触らない）。
-//! 更新で増えたキーや説明を、利用者が変えた値を残したまま古いiniに追加するためのもの。
+//! 更新した後に利用者のiniを新しい雛形（配布用の`HiganRTool.ini`）の形に作り直す。増えたキーと説明を足し、利用者が変えた値は残す。
+//! 文字列を作るだけでファイルは触らない。
 //!
-//! - 今のiniで行として書かれているキー（節とキーは`ini`と同じ扱い。大文字・小文字を区別しない）は、雛形の同じキーの行に今の値で書き込む。雛形で注になっている行（`; key = v`）は注を外してから書き込む。
-//! - 雛形に無いキーはその節の最後のキーの行の後ろへ残す（節も無ければ末尾に節ごと）。値は消さない。雛形の`; [window]`のようにヘッダごと注の節は、今のiniにその節のキーがあればヘッダの注を外す。
-//! - 注は雛形のものになる（今のiniにあった注は残らない）。改行は雛形に合わせる。値の中身は見ない。
-//! - 値が既知の古い配布用のini（`OLD_TEMPLATES`）の同じ節・キーの値と同じなら利用者が変えていない既定値とみなす。その値は移さず新しい雛形の値にする（新しいバージョンで既定値を変えても既存の利用者が古い既定値のままにならないように）。
-//!   比べるのは`ini`の読み手が返す形（前後の空白と行末の注を除く。大文字・小文字は区別する）。古い雛形で注だった行は比べない。
-//! - 読めない行（`ini::parse_lenient`が捨てる行）があるときと、作った結果を読み直して値が合わないキーがあるときは`Upgraded::is_safe`を偽にする。
+//! 今のiniに書かれているキーごとに上から順に決める（カテゴリとキーの大文字・小文字は区別しない）:
+//! 1. 値が前に配布したini（`OLD_TEMPLATES`）と同じ: 利用者は変えていないとみなして雛形の行のままにする。値を移すと新しいバージョンで既定値を変えても古い値が残り続けるため
+//! 2. 名前を替えたキー（`RENAMED`）: 新しいキーと値に読み替えて3へ進む
+//! 3. 雛形に同じキーの行がある: その行に値を書く。コメントアウトされた行（`; key = v`）なら`;`を外す
+//! 4. 雛形にない: そのカテゴリの最後のキーの後ろに足す。カテゴリもなければ末尾にカテゴリごと足す
+//!
+//! - 雛形でヘッダごとコメントアウトされたカテゴリ（`; [window]`）は、今のiniにそのカテゴリのキーがあればヘッダの`;`も外す
+//! - 説明のコメントと改行は雛形のものになる。今のiniにあったコメントは残らない
+//! - 1で比べる値は`ini`で読んだ形（前後の空白と行末のコメントを除く）。大文字・小文字は区別する。古い雛形でコメントアウトされていた行は比べない
+//! - 値が正しいかどうかは見ない
+//! - 今のiniに読めない行があるか、作ったiniを読み直して値が合わなければ`Upgraded::is_safe`がfalseになる。呼び手はiniを書き換えない
 
 #![forbid(unsafe_code)]
 
 use std::collections::{BTreeMap, HashSet};
 
-use crate::ini::{self, Ini, strip_comment};
+use crate::ini::{
+    self, Ini, LineKind, classify, eol_of, header_name, key_of, name_ok, strip_comment,
+};
 
-/// これまでに配布したバージョンの配布用ini（値の比べ先）。
-/// 配布用のzipを作るときにそのバージョンの`scripts/dist/HiganRTool.ini`を`ini_templates/`へ足す。
-/// さらにここへ1行足す（足し忘れは`every_old_template_file_is_listed`が落とす）。
-pub const OLD_TEMPLATES: [&str; 8] = [
+/// これまでに配布したバージョンの配布用ini。利用者が値を変えたかどうかを見分けるのに使う。
+/// 新しいバージョンを配布するときはそのバージョンの`scripts/dist/HiganRTool.ini`を`ini_templates/`へコピーしてここに1行足す。
+pub const OLD_TEMPLATES: [&str; 9] = [
     include_str!("ini_templates/v1.0.0.ini"),
     include_str!("ini_templates/v1.1.0.ini"),
     include_str!("ini_templates/v1.1.1.ini"),
@@ -26,10 +32,11 @@ pub const OLD_TEMPLATES: [&str; 8] = [
     include_str!("ini_templates/v1.2.2.ini"),
     include_str!("ini_templates/v1.3.0.ini"),
     include_str!("ini_templates/v1.3.1.ini"),
+    include_str!("ini_templates/v1.3.2.ini"),
 ];
 
-/// 名前を替えたキー: (節, 古いキー, 新しいキー, 値の読み替え)。表に無い値はそのまま移す（読めない値ならdllがその行を使わない）。
-/// 今のiniに新しいキーもあれば新しいキーの値を使い、古いキーは移さない。
+/// 名前を替えたキー: (カテゴリ, 古いキー, 新しいキー, 値の読み替えの表)。表にない値はそのまま移す（読めない値ならDLLがその行を使わない）。
+/// 今のiniに新しいキーもあれば新しいキーの値を使い、古いキーは捨てる。
 pub type Renamed = (
     &'static str,
     &'static str,
@@ -37,7 +44,7 @@ pub type Renamed = (
     &'static [(&'static str, &'static str)],
 );
 
-/// `ff_max`（1表示あたりの更新の数n）は`ff_fps`の60 × nに読み替える（下限の120を割る値は120）。
+/// `ff_max`（1回の表示で進める更新の数n）は`ff_fps`（1秒あたりの更新の数）の60 × nに読み替える。`ff_fps`の下限は120なのでn = 1も120にする。
 pub const RENAMED: [Renamed; 2] = [
     (
         "pacing",
@@ -70,7 +77,7 @@ pub const RENAMED: [Renamed; 2] = [
     ),
 ];
 
-/// `entry`の古いキーを新しいキーと値に読み替える。名前を替えたキーでなければそのまま。
+/// 名前を替えたキーなら新しいキーと値に読み替える。ほかはそのまま返す。
 fn renamed(entry: (String, String, String)) -> (String, String, String) {
     let (section, key, value) = entry;
     match RENAMED
@@ -88,7 +95,7 @@ fn renamed(entry: (String, String, String)) -> (String, String, String) {
     }
 }
 
-/// 節とキー（どちらも小文字）。値は持たない（名前・ゲームのパスを文に出さないため）。
+/// 画面に出すためのキーの名前（カテゴリもキーも小文字）。値にはプレイヤー名やゲームのパスが入りうるので持たない。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct KeyRef {
     pub section: String,
@@ -96,7 +103,7 @@ pub struct KeyRef {
 }
 
 impl KeyRef {
-    /// `[section] key`（名前の無い節は`key`だけ）。
+    /// 画面に出す形。`[section] key`か、名前のないカテゴリなら`key`だけ。
     pub fn shown(&self) -> String {
         if self.section.is_empty() {
             self.key.clone()
@@ -110,15 +117,17 @@ impl KeyRef {
 pub struct Upgraded {
     /// 新しいiniの全文（BOMなし）。
     pub text: String,
-    /// 雛形のキーの行に値を移したもの（今のiniに書かれていた順）。
+    /// 雛形のキーの行に値を移したキー（今のiniに書かれていた順）。
     pub kept: Vec<KeyRef>,
-    /// 雛形に無く、節の末尾などへ残したもの。
+    /// 雛形になかったのでカテゴリの後ろか末尾に足したキー。
     pub carried: Vec<KeyRef>,
-    /// 値が古い配布用iniの既定値のままだったので移さず新しい雛形の値にしたもの。
+    /// 値が古い既定値のままだったので移さなかったキー。
     pub defaulted: Vec<KeyRef>,
+    /// 新しい名前のキーが違う値で書かれていたので捨てた古い名前のキー（`RENAMED`）。
+    pub superseded: Vec<KeyRef>,
     /// 今のiniの読めない行の番号（1から）。
     pub unreadable: Vec<usize>,
-    /// 作った結果を読み直すと値が合わないキー。
+    /// 作ったiniを読み直すと値が合わないキー。
     pub lost: Vec<KeyRef>,
 }
 
@@ -130,12 +139,12 @@ impl Upgraded {
 }
 
 enum Kind {
-    /// 読めるヘッダ。
+    /// `[名前]`の行。
     Header,
-    /// 注になっているヘッダ（`; [window]`）。雛形に同じ名前のヘッダが無いものだけ。
+    /// コメントアウトされたヘッダ（`; [window]`）。雛形に同じ名前の本物のヘッダがあれば`Other`にする。
     CommentedHeader,
     Key(String),
-    /// 注になっているキーの行（`; key = v`）。
+    /// コメントアウトされたキーの行（`; key = v`）。
     CommentedKey(String),
     Other,
 }
@@ -143,56 +152,40 @@ enum Kind {
 struct Line {
     text: String,
     kind: Kind,
-    /// この行が属する節（ヘッダの行はその節）。注のヘッダの下はその名前の節に数える。
+    /// この行が属するカテゴリ。ヘッダの行とその下の行はそのヘッダのカテゴリに数える。コメントアウトされたヘッダでも同じ。
     section: String,
 }
 
-fn header_name(t: &str) -> Option<String> {
-    t.strip_prefix('[')?
-        .strip_suffix(']')
-        .map(str::trim)
-        .filter(|n| !n.is_empty())
-        .map(str::to_ascii_lowercase)
-}
-
-fn is_key_name(k: &str) -> bool {
-    !k.is_empty()
-        && k.bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
-}
-
-fn classify(template: &str) -> Vec<Line> {
+fn template_lines(template: &str) -> Vec<Line> {
     let texts: Vec<&str> = template.lines().collect();
     let real: HashSet<String> = texts.iter().filter_map(|l| header_name(l.trim())).collect();
     let mut section = String::new();
     let mut out = Vec::new();
     for text in texts {
         let t = text.trim();
-        let kind = if let Some(name) = header_name(t) {
-            section = name;
-            Kind::Header
-        } else if let Some(name) = t
+        let commented_header = t
             .strip_prefix(';')
             .and_then(|r| header_name(r.trim()))
-            .filter(|n| !real.contains(n))
-        {
-            section = name;
-            Kind::CommentedHeader
-        } else if t.is_empty() || t.starts_with(';') || t.starts_with('#') {
-            match t
-                .strip_prefix(';')
-                .and_then(|r| r.trim_start().split_once('='))
-                .map(|(k, _)| k.trim())
-                .filter(|k| is_key_name(k))
-            {
-                Some(k) => Kind::CommentedKey(k.to_ascii_lowercase()),
-                None => Kind::Other,
+            .filter(|n| !real.contains(n));
+        let kind = match classify(t) {
+            LineKind::Header(name) => {
+                section = name;
+                Kind::Header
             }
-        } else {
-            match t.split_once('=') {
-                Some((k, _)) if !k.trim().is_empty() => Kind::Key(k.trim().to_ascii_lowercase()),
-                _ => Kind::Other,
-            }
+            LineKind::Blank => match commented_header {
+                Some(name) => {
+                    section = name;
+                    Kind::CommentedHeader
+                }
+                None => t
+                    .strip_prefix(';')
+                    .and_then(|r| r.trim_start().split_once('='))
+                    .map(|(k, _)| k.trim())
+                    .filter(|k| name_ok(k))
+                    .map_or(Kind::Other, |k| Kind::CommentedKey(k.to_ascii_lowercase())),
+            },
+            // `[`で始まる壊れた行も`=`があればキーの行に数える。
+            _ => key_of(t).map_or(Kind::Other, Kind::Key),
         };
         out.push(Line {
             text: text.to_string(),
@@ -203,7 +196,7 @@ fn classify(template: &str) -> Vec<Line> {
     out
 }
 
-/// `key = 値 ; 注`の値を`value`にする。キーの書き方と後ろの注は残す。
+/// `key = 値 ; コメント`の値を`value`に替える。キーの書き方と後ろのコメントは残す。
 fn with_value(line: &str, value: &str) -> String {
     let Some(eq) = line.find('=') else {
         return line.to_string();
@@ -228,14 +221,6 @@ fn key_line(key: &str, value: &str) -> String {
     with_value(&format!("{key} ="), value)
 }
 
-fn eol_of(template: &str) -> &'static str {
-    match template.find('\n') {
-        Some(i) if i > 0 && template.as_bytes()[i - 1] == b'\r' => "\r\n",
-        Some(_) => "\n",
-        None => "\r\n",
-    }
-}
-
 fn find_line(lines: &[Line], section: &str, key: &str, commented: bool) -> Option<usize> {
     lines.iter().position(|l| {
         l.section == section
@@ -247,7 +232,8 @@ fn find_line(lines: &[Line], section: &str, key: &str, commented: bool) -> Optio
     })
 }
 
-/// 節の最後のキーの行（なければヘッダの行）。名前の無い節は最初のヘッダより前の最後の空でない行。
+/// 雛形にないキーを足す位置。返した行の後ろに足す。
+/// カテゴリの最後のキーの行。キーがなければヘッダの行。名前のないカテゴリでは最初のヘッダより前の最後の空でない行。
 fn anchor(lines: &[Line], section: &str) -> Option<usize> {
     lines.iter().rposition(|l| {
         l.section == section
@@ -259,7 +245,7 @@ fn anchor(lines: &[Line], section: &str) -> Option<usize> {
     })
 }
 
-/// (節, キー, 値)を書かれた順に。名前の無い節が先頭。
+/// iniの中身を(カテゴリ, キー, 値)で書かれた順に並べる。名前のないカテゴリが先頭。
 fn entries_of(ini: &Ini) -> Vec<(String, String, String)> {
     let mut entries = Vec::new();
     for section in std::iter::once("").chain(ini.sections().iter().map(String::as_str)) {
@@ -271,24 +257,24 @@ fn entries_of(ini: &Ini) -> Vec<(String, String, String)> {
     entries
 }
 
-/// 雛形の行`key = 値 ; 注`の値（`ini`の読み手と同じ形）。
+/// `key = 値 ; コメント`の行の値。`ini`で読んだときと同じ形。
 fn line_value(line: &str) -> &str {
     line.split_once('=')
         .map_or("", |(_, rest)| strip_comment(rest.trim()))
 }
 
-/// `template`の形に`user`（今のiniの全文）の値を移す。古い雛形との比べはしない。
+/// `template`の形に`user`（今のiniの全文）の値を移す。古い雛形とは比べない。
 pub fn upgrade(template: &str, user: &str) -> Upgraded {
     upgrade_over(template, user, &[])
 }
 
-/// `upgrade`にこれまでに配布したバージョンの配布用ini（`OLD_TEMPLATES`）との比べを足したもの。更新の本番はこちら。
+/// `upgrade`にこれまでに配布したini（`OLD_TEMPLATES`）との比較を足したもの。更新で使うのはこちら。
 pub fn upgrade_known(template: &str, user: &str) -> Upgraded {
     upgrade_over(template, user, &OLD_TEMPLATES)
 }
 
-/// `old_templates`のどれかの同じ節・キーの値と同じ値は利用者が変えていない既定値として移さない。
-/// ただし新しい雛形の行の値も同じなら移しても同じなので普通に移す（`kept`）。
+/// `old_templates`のどれかと同じ値のキーは移さずに`defaulted`へ入れる。
+/// 新しい雛形の値も同じなら結果は変わらないので普通に移す（`kept`）。
 pub fn upgrade_over(template: &str, user: &str, old_templates: &[&str]) -> Upgraded {
     let lenient = ini::parse_lenient(user);
     let old_defaults: HashSet<(String, String, String)> = old_templates
@@ -296,8 +282,9 @@ pub fn upgrade_over(template: &str, user: &str, old_templates: &[&str]) -> Upgra
         .flat_map(|t| entries_of(&ini::parse_lenient(t).ini))
         .collect();
 
-    let mut lines = classify(template);
+    let mut lines = template_lines(template);
     let mut defaulted = Vec::new();
+    let mut superseded = Vec::new();
     let mut entries: Vec<(String, String, String)> = Vec::new();
     let all = entries_of(&lenient.ini);
     for entry in all.iter().cloned() {
@@ -310,15 +297,23 @@ pub fn upgrade_over(template: &str, user: &str, old_templates: &[&str]) -> Upgra
             });
             continue;
         }
-        let is_old = entry.1 != renamed(entry.clone()).1;
+        let old_key = entry.1.clone();
         let entry = renamed(entry);
-        if is_old && all.iter().any(|e| e.0 == entry.0 && e.1 == entry.1) {
+        if old_key != entry.1
+            && let Some(new) = all.iter().find(|e| e.0 == entry.0 && e.1 == entry.1)
+        {
+            if new.2 != entry.2 {
+                superseded.push(KeyRef {
+                    section: entry.0,
+                    key: old_key,
+                });
+            }
             continue;
         }
         entries.push(entry);
     }
 
-    // 注のヘッダの節に今のiniのキーがあればヘッダの注を外す。
+    // カテゴリのヘッダがコメントアウトされていて今のiniにそのカテゴリのキーがあればヘッダの`;`を外す。
     for line in &mut lines {
         if matches!(line.kind, Kind::CommentedHeader) && entries.iter().any(|e| e.0 == line.section)
         {
@@ -381,7 +376,7 @@ pub fn upgrade_over(template: &str, user: &str, old_templates: &[&str]) -> Upgra
         out.push(format!("[{name}]"));
         out.extend(texts);
     }
-    let eol = eol_of(template);
+    let eol = eol_of(template.as_bytes());
     let mut text = out.join(eol);
     if !out.is_empty() && (appended || template.ends_with('\n')) {
         text.push_str(eol);
@@ -401,6 +396,7 @@ pub fn upgrade_over(template: &str, user: &str, old_templates: &[&str]) -> Upgra
         kept,
         carried,
         defaulted,
+        superseded,
         unreadable: lenient.dropped,
         lost,
     }
@@ -501,10 +497,10 @@ lang = auto
         assert_eq!(got.get("ui", "extra"), Some("2"));
         assert_eq!(got.get("mine", "foo"), Some("bar"));
         assert_eq!(got.get("mine", "baz"), Some("1"));
-        // 節の最後のキーの行（注の行を除く）の後ろ。
+        // カテゴリの最後のキーの行（コメントアウトされた行を除く）の後ろ。
         assert!(r.text.contains("delay = auto\nold_key = x\n"), "{}", r.text);
         assert!(r.text.contains("lang = auto\nextra = 2\n"), "{}", r.text);
-        // 雛形に無い節は末尾に節ごと。
+        // 雛形にないカテゴリは末尾にカテゴリごと。
         assert!(
             r.text.ends_with("\n\n[mine]\nfoo = bar\nbaz = 1\n"),
             "{}",
@@ -538,12 +534,12 @@ lang = auto
         );
         assert_eq!(r.kept, vec![who("window", "width")]);
 
-        // 利用者が持っていなければ注のまま。
+        // 利用者が持っていなければコメントアウトのまま。
         let r = upgrade(T, "[ui]\nlang = ja\n");
         assert!(r.text.contains("\n; [window]\n"), "{}", r.text);
         assert!(!ini::parse(&r.text).unwrap().has_section("window"));
 
-        // 雛形に無いキーだけでも節を開く。その節の最後の行の後ろへ足す。
+        // 雛形にないキーだけでもカテゴリを開く。そのカテゴリの最後の行の後ろへ足す。
         let r = upgrade(T, "[window]\nfoo = 1\n");
         assert!(r.is_safe(), "{r:?}");
         assert!(
@@ -553,7 +549,7 @@ lang = auto
             r.text
         );
         assert_eq!(r.carried, vec![who("window", "foo")]);
-        // ほかの節のキーが注の節の下へ入らない。
+        // ほかのカテゴリのキーがコメントアウトされたカテゴリの下へ入らない。
         let r = upgrade(T, "[window]\nwidth = 1\n[ui]\nextra = 2\n");
         let got = ini::parse(&r.text).unwrap();
         assert_eq!(got.get("ui", "extra"), Some("2"));
@@ -667,7 +663,7 @@ lang = auto
             r.text,
             "[a]\nk = 9\nj = 2\n; m = y\nc = 6\nq = 7\n[b]\nz = 6\n; [w]\n; width = 2\n"
         );
-        // kとzは新しい値。mは新しい雛形で注なので注のまま。jは新旧とも2なので普通に移した扱い。
+        // kとzは新しい雛形の値になる。mは新しい雛形でコメントアウトされているのでそのまま。jは新旧とも2なので普通に移した扱い。
         assert_eq!(
             r.defaulted,
             vec![who("a", "k"), who("a", "m"), who("b", "z")]
@@ -686,7 +682,7 @@ lang = auto
         assert_eq!(got.get("b", "z"), Some("50"));
         assert_eq!(got.get("a", "new"), Some("1"));
         assert!(r.defaulted.is_empty(), "{r:?}");
-        // 古い雛形に無いcは新しい雛形の値6と違えば利用者の値。
+        // 古い雛形にないcは新しい雛形の値6と違えば利用者の値。
         let r = over("[a]\nc = 5\n");
         assert_eq!(ini::parse(&r.text).unwrap().get("a", "c"), Some("5"));
         assert!(r.defaulted.is_empty(), "{r:?}");
@@ -699,7 +695,7 @@ lang = auto
         assert!(r.defaulted.is_empty(), "{r:?}");
     }
 
-    // 値の大文字小文字は読み手が保つので区別する（変えた値を消さない）。
+    // 値の大文字・小文字を区別する。区別しないと利用者が変えた値を既定値とみなして消してしまう。
     #[test]
     fn values_are_compared_in_the_form_the_ini_reader_returns() {
         let r = over("[A]\nK =   1   ; 自分の注\n");
@@ -758,7 +754,7 @@ lang = auto
         assert!(r.defaulted.is_empty(), "{r:?}");
     }
 
-    // リプレイ再生の速さの2キー: 古いiniには行が無いので足され、利用者が書いた値は残る。
+    // リプレイ再生の速さの2キー: 古いiniには行がないので足され、利用者が書いた値は残る。
     #[test]
     fn the_replay_fps_keys_are_added_to_older_inis_and_keep_a_users_values() {
         let dist = crate::ini_store::dist_ini_text();
@@ -780,7 +776,7 @@ lang = auto
             assert_eq!(got.get("pacing", "replay_skip_fps"), Some("240"), "{i}");
             assert_eq!(got.get("pacing", "replay_slow_fps"), Some("30"), "{i}");
         }
-        // v1.2.1までの雛形に行が無いこと（無ければ上は「足された」ことの検査になる）。
+        // v1.2.1の雛形に行がないことを先に見る。あると下は足されたことの検査にならない。
         assert!(!OLD_TEMPLATES[4].contains("replay_skip_fps"));
         let user =
             OLD_TEMPLATES[4].replace("\nvsync = off\n", "\nvsync = on\nreplay_slow_fps = 45\n");
@@ -821,6 +817,11 @@ lang = auto
         }
         let both = "[pacing]\nauto_window = b-spin\nwait = passive\n";
         let r = upgrade_known(&dist, both);
+        assert_eq!(r.superseded, vec![who("pacing", "auto_window")], "{r:?}");
+        // 読み替えた値が同じなら失うものはないので知らせない。
+        let same = "[pacing]\nauto_window = b-spin\nwait = active\n";
+        let s = upgrade_known(&dist, same);
+        assert!(s.superseded.is_empty(), "{s:?}");
         let got = ini::parse(&r.text).unwrap();
         assert_eq!(got.get("pacing", "wait"), Some("passive"));
         assert_eq!(got.get("pacing", "auto_window"), None);
@@ -902,7 +903,7 @@ lang = auto
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let p = dir.join("HiganRTool.ini");
-        // iniが無ければ作らない。
+        // iniがなければ作らない。
         assert!(ini_store::rewrite(&p, |_| Some("x".into())).is_err());
         assert!(!p.exists());
         // Shift_JISのiniは値を読んでUTF-8で書く。

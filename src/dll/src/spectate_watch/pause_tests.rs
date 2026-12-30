@@ -1,13 +1,12 @@
 //! マッチの中の一時停止（`pause.rs`）・マッチの外のEsc・照合の検査。
-//! ポーズのメニュー（`0x00434740`）とGameManagerの模型（`Model`）を、ホストのゲームと観戦者のゲームに1つずつ持たせる。
-//! 模型の振る舞いは逆アセンブルと実機の検証のとおり:
-//! - 優先度1のポーズのメニューが先に走る。先頭で`[2]+0x06`にEscがあれば状態3へ移る（すでに状態3なら何もしない）。Qがあれば状態8へ移る。
-//!   状態3で数えが20以上なら閉じる。状態8で数えが20以上なら閉じて次の要求を1にする。最後に数えを1足す。
-//! - 優先度2のGameManager。ポーズでも終わりのメニューでもなく`[2]+0x06 & 8`なら開いて止める。開いている間は止める。
-//!   どちらでもなければ試合が`[0]`・`[1]`のワードで1フレーム進む（`applied`に積み、乱数を混ぜる）。
+//! ホストのゲームと観戦者のゲームの模型（`Model`）を1つずつ動かし、試合が進んだ入力の列（`applied`）が全部一致することを見る。
+//! ホストは1 tickに1つ`Frame`を書き、約1秒ごとにその前に`Check`も書く。本物と同じくホストのポーズの間も書く。
 //!
-//! ホストは1 tickに1つ`Frame`を積む（約1秒ごとにその前に`Check`も積む）。ホストのポーズの間も積む（本物と同じ）。
-//! 合格は、観戦者の試合が進んだ列（`applied`）がホストと全行一致すること。
+//! 模型が1 tickにすること（逆アセンブルと実機の検証のとおり）:
+//! 1. ポーズのメニュー（`0x00434740`、優先度1）。`[2]+0x06`にEscがあれば状態3へ（すでに状態3なら何もしない）、Qがあれば状態8へ移る。
+//!    状態3はカウンタが20以上なら閉じる。状態8はカウンタが20以上なら閉じて次の要求を1にする。最後にカウンタに1を足す
+//! 2. GameManager（優先度2）。ポーズでも終わりのメニューでもなく`[2]+0x06 & 8`ならポーズを開く。どちらかが出ている間は試合を進めない。
+//!    どちらでもなければ`[0]`・`[1]`のワードで試合を1フレーム進める（`applied`に足し、乱数を進める）
 use std::cell::Cell;
 use std::rc::Rc;
 use std::sync::Arc;
@@ -20,6 +19,7 @@ use higanr_core::return_flow::{CLOSE_FRAMES, MENU_READ_FRAMES, MenuState, PlayVi
 use higanr_core::selection::Agreed;
 use higanr_core::wire::{ByeReason, Check, CheckKind, Record, Seat, Select};
 
+use super::status::{QUIT_BY_PAUSE, S_END_DETAIL};
 use super::*;
 use crate::netplay::fake::{FRAME_US, FakeNet, local_word};
 use crate::netplay::{Action, BadValue, Game, Phase, SCENE_MATCH};
@@ -45,7 +45,7 @@ struct Model {
     rng: u64,
     cur: u32,
     next: u32,
-    /// 崩れの検査: GameManagerがポーズを開かない / 閉じる数えをずらす。
+    /// ポーズが予想どおりに動かない場合の検査用。`refuse_open`: GameManagerがポーズを開かない / `close_at`: 閉じるカウンタの値を変える
     refuse_open: bool,
     close_at: u32,
 }
@@ -67,7 +67,7 @@ impl Model {
         }
     }
 
-    /// feedされたInputManagerだけを更新する（入力の地点がpollを呼ばずに戻るtickではfeedしないInputManagerはそのまま）。
+    /// 渡されたInputManagerだけを更新する。本物も入力の地点がpollを呼ばずに戻るtickでは渡していないInputManagerは変わらない。
     fn feed(&mut self, w: [Option<u16>; 3]) {
         for (im, w) in self.ims.iter_mut().zip(w) {
             if let Some(w) = w {
@@ -320,7 +320,7 @@ impl Rig {
         self.scan(local)
     }
 
-    /// 入力の地点1回とその後の更新1回（時計とホストは進めない。早送りの余分な更新もこの形）。
+    /// 入力の地点1回とその後の更新1回。時計とホストは進めない。早送りの余分な更新はこの形になる。
     fn scan(&mut self, local: u16) -> Action {
         self.ticks += 1;
         self.g.local = local;
@@ -485,10 +485,12 @@ const HOLD_END_TICK: u32 = 181;
 /// 2.9秒（押し始めのtickを含めて175 tick）。
 const SHORT_HOLD_TICKS: u32 = 175;
 
-/// ゲームのポーズを開いて「再開」で閉じる。Escのtickは記録を使わず、`[2]`だけに最後のワードとEscを書き込む。
-/// ポーズの間の`[2]`は、手元の入力を`MATCH_SEND_MASK`で切ったもの（Q・P/Home・Enterは落ちる）。再開の決定後は最後の`p1|p2`になる。
-/// `[0]`・`[1]`はfeedせず、InputManagerはポーズの前と同じ。
-/// 決定のtickから20 tick目に次の`Frame`を使い、最後までホストと同じ列になる。
+/// ゲームのポーズを開いて「再開」で閉じても最後までホストと同じ列になる。
+/// - Escのtick: 記録を使わず、`[2]`だけに最後のワードとEscを渡す
+/// - ポーズの間: `[2]`は手元の入力を`MATCH_SEND_MASK`で絞ったもの（Q・P/Home・Enterは落ちる）
+/// - 再開を決めた後: `[2]`は最後の`p1|p2`。20 tick目に次の`Frame`を使う
+///
+/// `[0]`・`[1]`には何も渡さないのでInputManagerはポーズの前と同じまま。
 #[test]
 fn the_games_pause_opens_without_a_frame_and_resumes_on_the_predicted_tick() {
     let mut r = Rig::new(HostPlan::none());
@@ -563,7 +565,7 @@ fn the_games_pause_opens_without_a_frame_and_resumes_on_the_predicted_tick() {
     assert_eq!(r.wp.end(), None, "ポーズで観戦が終わった");
 }
 
-/// ポーズの間に`[0]`・`[1]`を毎tick feedしないので長押ししていたキーのリピートの数え（`+0x0A`〜）がホストより進まない。
+/// ポーズの間に`[0]`・`[1]`へ毎tick渡さないので長押ししていたキーのリピートのカウンタ（`+0x0A`〜）がホストより進まない。
 #[test]
 fn a_held_key_in_the_last_frame_does_not_repeat_on_during_the_pause() {
     let mut r = Rig::new(HostPlan::none());
@@ -580,7 +582,7 @@ fn a_held_key_in_the_last_frame_does_not_repeat_on_during_the_pause() {
     r.assert_same_as_host("長いポーズの後");
 }
 
-/// 再開のEsc（状態1からの近道）でも同じ: 決定のtickから20 tick目に使う。押しっぱなしのEscは状態3を作り直さない。
+/// 状態1からEscで再開しても同じ。20 tick目に次の`Frame`を使う。押したままのEscで状態3が始めからになることはない。
 #[test]
 fn resuming_by_esc_and_holding_it_closes_on_the_same_tick() {
     let mut r = Rig::new(HostPlan::none());
@@ -600,14 +602,14 @@ fn resuming_by_esc_and_holding_it_closes_on_the_same_tick() {
         }
     }
     assert_eq!(at.map(|t| t - d), Some(CLOSE_FRAMES));
-    // 閉じた後も押したままなので押した瞬間が無くポーズは開かない。
+    // 閉じた後も押したままなので押した瞬間がなくポーズは開かない。
     r.run(1);
     assert!(!r.g.m.paused);
     r.drain();
     r.assert_same_as_host("Esc で再開");
 }
 
-/// 閉じるtickに記録が無い: 描画だけのフレームで待ち（ポーズのメニューは数え20のまま）、記録が届いたtickに使う。
+/// 閉じるtickに記録がなければ描画だけのフレームで待つ（ポーズのメニューのカウンタは20のまま）。記録が届いたtickに使う。
 #[test]
 fn the_closing_tick_waits_for_a_record_without_moving_the_menu() {
     let mut r = Rig::new(HostPlan::none());
@@ -645,7 +647,7 @@ fn the_closing_tick_waits_for_a_record_without_moving_the_menu() {
     assert_eq!(r.wp.stats().pause.close_slips, 0);
 }
 
-/// ホストのポーズの再現中（記録で開いたポーズ）のEscはゲームのポーズを開かず描画だけのフレームで止め、もう1回で戻る。止めた間は記録を使わない。
+/// ホストのポーズを再現している間のEscは重ね描きの一時停止になる。もう1回押すと戻る。止めた間は記録を使わない。
 #[test]
 fn esc_during_the_hosts_pause_holds_by_the_overlay_and_a_second_esc_resumes() {
     let mut r = Rig::new(HostPlan {
@@ -736,8 +738,8 @@ fn title_from_the_pause_ends_the_watch_and_later_escs_never_reopen_the_match() {
     assert_eq!(st.get(S_END_DETAIL), QUIT_BY_PAUSE);
 }
 
-/// 観戦を終えた後にEsc・Q・Zを叩き続けても、場面がマッチを出るまでは手元のワードは`[2]`に入らない（入るのはこちらが作る0・Q・Escだけ）。
-/// `[0]`・`[1]`もfeedしない。マッチを出た後の`Local`のtickの数を返す。
+/// 観戦を終えた後にEsc・Q・Zを連打しても場面がマッチを出るまで手元のワードは`[2]`に入らない。入るのはツールが作る0・Q・Escだけ。
+/// `[0]`・`[1]`にも渡さない。戻り値はマッチを出た後の`Local`のtickの数。
 fn leave_with_noisy_keys(r: &mut Rig) -> u32 {
     let mut locals = 0;
     for i in 0..120 {
@@ -766,7 +768,7 @@ fn leave_with_noisy_keys(r: &mut Rig) -> u32 {
     locals
 }
 
-/// 閉じるtickに使う`Frame`でホストがポーズを開いた（`[2]`にEscの押した瞬間）: 閉じた直後に開き直し、試合は進まない（ホストも進んでいない）。
+/// 閉じるtickに使う`Frame`でホストがポーズを開いたとき観戦者も閉じた直後に開き直す。ホストも進んでいないので試合は進まない。
 #[test]
 fn a_host_pause_on_the_closing_frame_reopens_right_after() {
     let k = 200u32;
@@ -791,8 +793,8 @@ fn a_host_pause_on_the_closing_frame_reopens_right_after() {
     r.assert_same_as_host("閉じる tick にホストのポーズ");
 }
 
-/// 崩れ（Escのtickに開かなかった・閉じるtickに閉じなかった）を1回見たら、そのマッチの残りは重ね描きの一時停止だけを使う。次のマッチで戻る。
-/// 数えは本ログの行に出る（観戦は続ける）。
+/// ポーズが予想どおりに動かなかったら（Escで開かない・閉じるtickに閉じない）、そのマッチの残りは重ね描きの一時停止だけを使う。次のマッチで元に戻る。
+/// 観戦は続け、回数を本ログの行に出す。
 #[test]
 fn a_slip_keeps_the_rest_of_the_seg_on_the_overlay() {
     let mut r = Rig::new(HostPlan::none());
@@ -840,8 +842,8 @@ fn a_slip_keeps_the_rest_of_the_seg_on_the_overlay() {
     assert!(t.contains("異常の後にオーバーレイにした 2"), "{t}");
 }
 
-/// 長いポーズ（30秒・10分）: ホストは最後の25秒だけ黙る。溜めた記録がある間は観戦を終えず、明けた後の列がホストと一致する（10分は約3.4万フレーム溜まる）。
-/// 重ね描きの一時停止も同じ。
+/// 長いポーズ（30秒・10分）の間、ホストは最後の25秒だけ何も送らない。溜めた記録がある間は観戦を終えず、再開した後の列がホストと一致する。
+/// 10分では約3.4万フレーム溜まる。重ね描きの一時停止でも同じ。
 #[test]
 fn a_long_pause_outlasts_a_silent_host_and_the_rest_matches_afterwards() {
     for (ticks, overlay) in [(1_800u32, false), (36_000, false), (1_800, true)] {
@@ -855,7 +857,7 @@ fn a_long_pause_outlasts_a_silent_host_and_the_rest_matches_afterwards() {
         let mut silent_from = None;
         for i in 0..ticks {
             if i == ticks - 1_500 {
-                // ホストが黙る（以後は何も届かない）。
+                // ホストからの受信が止まる（以後は何も届かない）。
                 r.streaming = false;
                 silent_from = Some(r.now_ms());
             }
@@ -877,7 +879,7 @@ fn a_long_pause_outlasts_a_silent_host_and_the_rest_matches_afterwards() {
             r.tick(0);
         }
         r.assert_same_as_host(&tag);
-        // 使い切った後は黙ったホストで終える。
+        // 使い切った後はホストから何も届かないので観戦を終える。
         r.run(10);
         assert_eq!(r.wp.end(), Some(WatchEnd::HostSilent), "{tag}");
     }
@@ -963,8 +965,8 @@ fn holding_esc_in_the_match_opens_the_pause_then_stops_watching_and_leaves_to_th
     assert_eq!(st.get(S_END_DETAIL), 0, "長押しの詳細");
 }
 
-/// 開いているポーズの中で押し始めた長押し: 押し始めのEscはポーズのメニューが再開に使い（状態3）、試合が続く。
-/// 3秒で終えた時にはポーズは閉じているので、Escで開き直してから「タイトルへ戻る」へ送る。
+/// 開いているポーズの中でEscの長押しを始めると押した瞬間はポーズのメニューが再開に使い（状態3）、試合が続く。
+/// 3秒で観戦を終えるときにはポーズは閉じているのでEscで開き直してから「タイトルへ戻る」に移す。
 #[test]
 fn a_hold_begun_inside_the_pause_resumes_then_stops_watching_and_leaves_to_the_title() {
     let mut r = Rig::new(HostPlan::none());
@@ -1083,7 +1085,7 @@ fn a_mismatching_check_is_counted_and_the_watch_goes_on() {
     assert!(t.contains(&format!("frame {}", host.frame)), "{t}");
 }
 
-/// 照合のずれはマッチの最初の1回だけ、ずれたCheckの記録の位置とそのマッチのポーズの崩れを受信スレッドへ渡す。
+/// 照合のずれを受信スレッドへ渡すのはマッチの最初の1回だけ。ずれた`Check`の記録の位置とそのマッチでポーズが崩れていたかどうかを渡す。
 #[test]
 fn the_first_mismatch_of_a_seg_hands_its_check_records_position_to_the_receive_thread() {
     let mut r = Rig::new(HostPlan::none());
@@ -1136,7 +1138,7 @@ fn a_mismatch_in_a_seg_whose_pause_slipped_is_handed_over_as_broken() {
     assert!(matches!(r.wp.feed.take_mismatch(), Some((_, true))));
 }
 
-/// 照合の記録は時間を使わない: 積んでも積まなくても使ったフレーム・溜まり・描画だけのフレームの数が変わらない。
+/// 照合の記録は1 tickを使わない。あってもなくても使ったフレーム・溜まった記録・描画だけのフレームの数は変わらない。
 #[test]
 fn checks_do_not_count_as_frames_or_backlog() {
     let run = |checks: bool| {

@@ -1,8 +1,8 @@
-//! 注入するDLLのimport表を読み、このWindowsに無いDLL・関数を見つける。
-//! WindowsがDLLを読むときimportが1つでも解決できないと読み込みごと失敗する（原因は`LoadLibraryW`の0としか分からない）。
-//! 注入の前に自分のプロセスで同じ引き当てを試しておけば何が無いかを名指しして、ゲームを起動する前に止められる。
+//! 注入するDLLが使うDLLと関数がこのWindowsに全部あるかを調べる。
+//! 1つでも足りないとWindowsはDLLの読み込みごと失敗する。そのとき分かるのは`LoadLibraryW`が0を返したことだけで、何が足りないかは分からない。
+//! そこでローダーのプロセスで先に同じ検索を試す。足りなければその名前を出し、ゲームを起動せずに止める。
 //!
-//! 読むのは通常のimport表だけ（遅延importは読まない）。表の読み取りは`pe::parse`の節の表を使う。
+//! 調べるのは通常のimport表だけ。遅延importは調べない。
 
 use std::collections::BTreeSet;
 use std::fmt::Write as _;
@@ -34,12 +34,14 @@ pub struct Import {
     pub name: ImportName,
 }
 
+/// PEヘッダの位置（u32）が書かれている場所。ファイルの先頭から数える。
 const E_LFANEW_AT: usize = 0x3C;
-/// optional headerの先頭から: NumberOfRvaAndSizes、データディレクトリの1番目（import表）。
+/// 次の2つはoptional headerの先頭からの位置。データディレクトリの数と、添字1のデータディレクトリ（import表）のRVA。
 const NUMBER_OF_RVA_AND_SIZES: usize = 92;
 const IMPORT_DIRECTORY: usize = 104;
+/// import表の1項目（DLL1つ分）のバイト数。
 const DESCRIPTOR_SIZE: usize = 20;
-/// 壊れたファイルで終わらない走査をしないための上限。
+/// 次の3つは壊れたファイルで走査が終わらなくなるのを防ぐ上限。
 const MAX_DESCRIPTORS: usize = 1024;
 const MAX_THUNKS: usize = 65_536;
 const MAX_NAME: usize = 512;
@@ -55,10 +57,11 @@ fn c_string(b: &[u8], off: usize) -> Option<String> {
     Some(String::from_utf8_lossy(&tail[..len]).into_owned())
 }
 
-/// import表の全部。import表が無いDLLは空。表が読めない（壊れている）ときは理由。
+/// import表に載っている全部の関数を返す。import表のないDLLなら空。壊れていて読めないときは理由を返す。
 pub fn read_imports(bytes: &[u8]) -> Result<Vec<Import>, &'static str> {
     let info = pe::parse(bytes).map_err(|_| "PE の見出しが読めない")?;
     let e_lfanew = u32_at(bytes, E_LFANEW_AT).ok_or("PE の見出しが読めない")? as usize;
+    // 24 = 署名4 B + COFFヘッダ20 B。
     let opt = e_lfanew + 24;
     let dirs =
         u32_at(bytes, opt + NUMBER_OF_RVA_AND_SIZES).ok_or("データディレクトリが読めない")?;
@@ -78,6 +81,7 @@ pub fn read_imports(bytes: &[u8]) -> Result<Vec<Import>, &'static str> {
     let table = at(table_rva)?;
     for i in 0..MAX_DESCRIPTORS {
         let d = table + i * DESCRIPTOR_SIZE;
+        // 1項目の中身: +0 = 名前の表のRVA、+12 = DLLの名前のRVA、+16 = アドレスの表のRVA。全部0の項目が表の終わり。
         let original = u32_at(bytes, d).ok_or("import 表が途中で切れている")?;
         let name_rva = u32_at(bytes, d + 12).ok_or("import 表が途中で切れている")?;
         let first = u32_at(bytes, d + 16).ok_or("import 表が途中で切れている")?;
@@ -91,10 +95,11 @@ pub fn read_imports(bytes: &[u8]) -> Result<Vec<Import>, &'static str> {
             if entry == 0 {
                 break;
             }
+            // 最上位ビットが1なら下位16ビットが序数、0なら名前のRVA。
             let name = if entry & 0x8000_0000 != 0 {
                 ImportName::Ordinal((entry & 0xFFFF) as u16)
             } else {
-                // IMAGE_IMPORT_BY_NAME: 2バイトのヒントの後に名前。
+                // 名前の前に2バイトのヒントがある（IMAGE_IMPORT_BY_NAME）。
                 ImportName::Name(c_string(bytes, at(entry)? + 2).ok_or("関数の名前が読めない")?)
             };
             out.push(Import {
@@ -106,15 +111,15 @@ pub fn read_imports(bytes: &[u8]) -> Result<Vec<Import>, &'static str> {
     Err("DLL の数が多すぎる")
 }
 
-/// 1つのimportがこのWindowsで引き当てられるかどうか。
+/// 1つの関数がこのWindowsにあるかを調べた結果。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Presence {
     Found,
-    /// DLLが無い（`ERROR_MOD_NOT_FOUND`）。
+    /// DLLがない（`ERROR_MOD_NOT_FOUND`）。
     NoDll,
-    /// DLLはあるが、その関数が無い。
+    /// DLLはあるがその関数がない。
     NoFunction,
-    /// DLLを読めなかったが、無いとは言えない（権限・初期化の失敗など）。止める理由にはしない。
+    /// DLLを読み込めなかったが、ないとは言い切れない（権限や初期化の失敗など）。起動を止める理由にはしない。
     LoadFailed(ErrorCode),
 }
 
@@ -125,7 +130,7 @@ pub trait ImportProbe {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Missing {
     pub dll: String,
-    /// NoneならDLLごと無い。
+    /// NoneならDLLごとない。
     pub function: Option<String>,
 }
 
@@ -137,14 +142,14 @@ pub struct Report {
     pub unchecked: Vec<(String, ErrorCode)>,
 }
 
-/// 全部のimportを引き当てる。DLLが無いものはそのDLLを1回だけ数える。
+/// 全部のimportを調べる。DLLごとないときは使う関数がいくつあっても1件と数える。
 pub fn check(bytes: &[u8], probe: &mut dyn ImportProbe) -> Result<Report, &'static str> {
     let imports = read_imports(bytes)?;
     let mut report = Report {
         checked: imports.len(),
         ..Report::default()
     };
-    // DLLごとの結論（無い・チェックできない）。同じDLLの残りの関数は引き当てない。
+    // ないか読み込めないと分かったDLL。残りの関数は調べない。
     let mut settled: BTreeSet<String> = BTreeSet::new();
     for imp in &imports {
         let key = imp.dll.to_ascii_lowercase();
@@ -173,7 +178,7 @@ pub fn check(bytes: &[u8], probe: &mut dyn ImportProbe) -> Result<Report, &'stat
     Ok(report)
 }
 
-/// 画面に出す文の1件ぶん。
+/// 足りないもの1件分の文。
 fn missing_line(m: &Missing, os: &str, lang: Lang) -> String {
     match &m.function {
         Some(f) => {
@@ -195,7 +200,7 @@ fn missing_line(m: &Missing, os: &str, lang: Lang) -> String {
     }
 }
 
-/// 画面に出す文。欠けているものが無ければNone。
+/// 画面に出す文。足りないものがなければNone。
 pub fn describe(report: &Report, os: &str, lang: Lang) -> Option<String> {
     if report.missing.is_empty() {
         return None;
@@ -211,16 +216,16 @@ pub fn describe(report: &Report, os: &str, lang: Lang) -> Option<String> {
     Some(text)
 }
 
-/// 引き当ての結果をどう扱うか。
+/// 調べた結果から決めた扱い。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Verdict {
-    /// 欠けているものが無い。
+    /// 足りないものはない。
     Clear,
-    /// 起動を止める。画面に出す文。
+    /// 起動を止める。中身は画面に出す文。
     Stop(String),
-    /// Wine / Protonの上なので止めずに続ける。欠けていた件数（ログに残す）。
-    /// Wineのloaderは無い関数を代わりの実装で埋めて読み込みを成功させる（推定。実機のWineでは検証していない）。
-    /// そのため欠けて見えても動くことがある。
+    /// 足りないものがあるがWine / Protonの上なので続ける。`missing`は足りない件数（ログに残す）。
+    /// Wineは足りない関数を代わりの実装で埋めて読み込みを成功させる（推定。実機のWineでは検証していない）。
+    /// そのため足りないように見えても動くことがある。
     Tolerated { missing: usize },
 }
 
@@ -492,7 +497,7 @@ mod tests {
             judge(&r, "10.0.1", true, Lang::Ja),
             Verdict::Tolerated { missing: 1 }
         );
-        // 欠けが無ければどちらも何も言わない。
+        // 欠けがなければどちらも何も言わない。
         let none = Report::default();
         for wine in [false, true] {
             assert_eq!(judge(&none, "10.0.1", wine, Lang::Ja), Verdict::Clear);

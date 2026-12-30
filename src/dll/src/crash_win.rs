@@ -1,11 +1,18 @@
-//! 致命的な例外を本ログへ残す（ベクタ化した例外ハンドラ）。th09.exeはトップレベルのフィルタを自分で差し替えうる。そのためVEHで見る。
-//! 1次例外を見る。そのためゲームやOSが自分で受けて続ける例外も行になる（行の文は「見た」とだけ書く。落ちたとは限らない）。
-//! 同じ（コード, 場所）の例外は最初の1回だけ行にし、繰り返しは数えるだけ。別の（コード, 場所）は32件まで行にする。
-//! ハンドラはヒープを確保せずロックも取らない。いつも`EXCEPTION_CONTINUE_SEARCH`を返す（例外の処理を変えない）。
-//! 致命的でないコードは比べるだけで戻るので普段の経路には何も足さない。
+//! ゲームが落ちた原因を調べられるように致命的な例外を本ログに残す。
+//! th09.exeは例外の最後のフィルタを自分で差し替えうるのでそれより先に呼ばれるベクタ化した例外ハンドラ（VEH）で見る。
 //!
-//! ハンドラは外さない。登録する前にDLLを固定（PIN）するのでプロセスの終わり（DLL_PROCESS_DETACHの後も）までハンドラのコードは写像されたままになる。
-//! 使うのはアトミック変数と、複製してどこでも閉じないログのハンドルだけ。
+//! 行の決まり:
+//! - ゲームやOSが自分で受けて続ける例外も行になる。行があっても落ちたとは限らない
+//! - 同じ（コード, 場所）の例外は最初の1回だけ行にし、繰り返しは数えるだけ
+//! - 別の（コード, 場所）は32件まで行にする
+//!
+//! ハンドラが守ること:
+//! - ヒープを確保せず、ロックも取らない
+//! - いつも`EXCEPTION_CONTINUE_SEARCH`を返し、例外の処理を変えない
+//! - 致命的でないコードは比べるだけで戻る
+//!
+//! ハンドラは外さない。登録する前にDLLを固定（PIN）するのでプロセスが終わるまで（DLL_PROCESS_DETACHの後も）コードがメモリに残る。
+//! 使うのはアトミック変数と、複製してどこでも閉じないログのハンドルだけなのでいつ呼ばれてもよい。
 
 mod line;
 
@@ -16,7 +23,7 @@ use std::io::Write;
 use std::mem::ManuallyDrop;
 use std::os::windows::io::{FromRawHandle, IntoRawHandle};
 
-use windows_sys::Wdk::Storage::FileSystem::NtQueryVirtualMemory;
+use higanr_module_at::module_at;
 use windows_sys::Win32::Foundation::HMODULE;
 use windows_sys::Win32::System::Diagnostics::Debug::{
     AddVectoredExceptionHandler, EXCEPTION_CONTINUE_SEARCH, EXCEPTION_POINTERS,
@@ -24,15 +31,14 @@ use windows_sys::Win32::System::Diagnostics::Debug::{
 use windows_sys::Win32::System::LibraryLoader::{
     GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS, GET_MODULE_HANDLE_EX_FLAG_PIN, GetModuleHandleExW,
 };
-use windows_sys::Win32::System::Memory::{MEM_IMAGE, MEMORY_BASIC_INFORMATION, VirtualQuery};
-use windows_sys::Win32::System::Threading::{GetCurrentProcess, GetCurrentThreadId};
+use windows_sys::Win32::System::Threading::GetCurrentThreadId;
 
 use line::{
     ACCESS_VIOLATION, IN_PAGE_ERROR, Kinds, MAX_LINES, Note, Place, STACK_OVERFLOW, Seen,
-    fatal_name, file_name_utf8, format_seen,
+    fatal_name, format_seen,
 };
 
-/// ハンドラが書くログのハンドル（本ログの複製）。NULLの間は書かない。
+/// ハンドラが書く本ログのハンドルの複製。NULLの間は書かない。
 static LOG: AtomicPtr<c_void> = AtomicPtr::new(core::ptr::null_mut());
 /// 致命的なコードの例外を見た回数（繰り返しも含む）。
 static SEEN: AtomicU32 = AtomicU32::new(0);
@@ -40,14 +46,13 @@ static SEEN: AtomicU32 = AtomicU32::new(0);
 static KINDS: Kinds = Kinds::new();
 static INSTALLED: AtomicBool = AtomicBool::new(false);
 
-/// 本ログ`log`の複製へ書くハンドラを登録する（プロセスで1回）。ゲームのスレッドでは呼ばない。
+/// 本ログ`log`の複製へ書くハンドラを登録する。プロセスで1回だけ。ゲームのスレッドでは呼ばない。
 pub fn install(log: &File) -> Result<(), String> {
     if INSTALLED.swap(true, Ordering::AcqRel) {
         return Err("既に登録済み".to_string());
     }
-    // 本ログの書き手は自分のスレッドが終わると閉じる。
-    // そのためハンドラには閉じない複製を持たせる。
-    // 同じファイルオブジェクトなので書く位置は通常の書き手と共有され、上書きし合わない。
+    // 本ログのハンドルは書き手のスレッドが終わると閉じるのでハンドラには閉じない複製を持たせる。
+    // 複製は同じファイルオブジェクトなので書く位置も共有する。書き手の行と上書きし合わない。
     let dup = log
         .try_clone()
         .map_err(|e| format!("ログのハンドルが複製不可: {e}"))?;
@@ -111,7 +116,8 @@ unsafe extern "system" fn on_exception(info: *mut EXCEPTION_POINTERS) -> i32 {
     EXCEPTION_CONTINUE_SEARCH
 }
 
-/// 数える。初めての（コード, 場所）なら1行書く。大きなバッファは下の関数の中に確保し、ここのフレームは小さく保つ。
+/// 例外を数え、初めての（コード, 場所）なら1行書く。
+/// 大きなバッファは書く関数の中に置き、この関数が使うスタックを小さくする。スタックオーバーフローのときは残りが少ないため。
 fn observe(code: u32, addr: u32, params: &[usize]) {
     if fatal_name(code).is_none() {
         return;
@@ -153,7 +159,10 @@ fn write_small(log: *mut c_void, nth: u32, code: u32, addr: u32) {
 #[inline(never)]
 fn write_full(log: *mut c_void, nth: u32, code: u32, addr: u32, params: &[usize]) {
     let mut name = [0u8; 96];
-    let place = module_at(addr, &mut name);
+    let place = match module_at(addr as usize, &mut name) {
+        Some(m) => Place::Module(m.name.as_bytes(), m.rva),
+        None => Place::Unknown,
+    };
     let access = match (code, params) {
         (ACCESS_VIOLATION | IN_PAGE_ERROR, [kind, target, ..]) => Some((*kind, *target as u32)),
         _ => None,
@@ -174,73 +183,8 @@ fn write_full(log: *mut c_void, nth: u32, code: u32, addr: u32, params: &[usize]
     write_raw(log, buf.get(..n).unwrap_or(&[]));
 }
 
-/// `NtQueryVirtualMemory`の`MemoryMappedFilenameInformation`の出力。先頭がUNICODE_STRING。文字列はその直後に続く。
-#[repr(C)]
-struct SectionName {
-    length: u16,
-    maximum_length: u16,
-    buffer: *mut u16,
-    path: [u16; 300],
-}
-
-/// `MEMORY_INFORMATION_CLASS::MemoryMappedFilenameInformation`（winternl.h / ntifs.hの列挙の3番目）。
-const MEMORY_MAPPED_FILENAME_INFORMATION: i32 = 2;
-
-/// `addr`を含むモジュールのファイル名とRVA。ヒープもローダーロックも使わない（呼び出し側のバッファに書く）。
-/// 先頭は`VirtualQuery`の`AllocationBase`（イメージの写像の先頭）。名前は`NtQueryVirtualMemory`が返す写像のパスの最後の部分。
-/// `GetModuleFileNameW`はローダーロックを取りうるので使わない（ほかのスレッドがロックを持ったままこのスレッドを待っていると止まる）。
-/// 名前が取得できなければ`?`。イメージの外なら取得できなかった扱い。
-fn module_at<'a>(addr: u32, name: &'a mut [u8; 96]) -> Place<'a> {
-    let mut info = MEMORY_BASIC_INFORMATION::default();
-    // SAFETY: アドレスの領域を調べるだけ（`addr`を読み書きしない）。`info`は書き込み可能なMEMORY_BASIC_INFORMATION。その大きさを渡す。
-    let got = unsafe {
-        VirtualQuery(
-            addr as usize as *const c_void,
-            &mut info,
-            core::mem::size_of::<MEMORY_BASIC_INFORMATION>(),
-        )
-    };
-    if got == 0 || info.Type != MEM_IMAGE || info.AllocationBase.is_null() {
-        return Place::Unknown;
-    }
-    let rva = addr.wrapping_sub(info.AllocationBase as usize as u32);
-    let mut section = SectionName {
-        length: 0,
-        maximum_length: 0,
-        buffer: core::ptr::null_mut(),
-        path: [0; 300],
-    };
-    // SAFETY: 自分のプロセス（疑似ハンドル）の`addr`の写像のパスを`section`に書かせるだけ。渡す大きさは`section`の大きさそのもの。
-    let status = unsafe {
-        NtQueryVirtualMemory(
-            GetCurrentProcess(),
-            addr as usize as *const c_void,
-            MEMORY_MAPPED_FILENAME_INFORMATION,
-            (&mut section as *mut SectionName).cast(),
-            core::mem::size_of::<SectionName>(),
-            core::ptr::null_mut(),
-        )
-    };
-    let chars = usize::from(section.length) / 2;
-    let len = if status >= 0 {
-        file_name_utf8(section.path.get(..chars).unwrap_or(&[]), name)
-    } else {
-        0
-    };
-    if len == 0 {
-        return match name.first_mut() {
-            Some(c) => {
-                *c = b'?';
-                Place::Module(name.get(..1).unwrap_or(&[]), rva)
-            }
-            None => Place::Unknown,
-        };
-    }
-    Place::Module(name.get(..len).unwrap_or(&[]), rva)
-}
-
 fn current_thread_id() -> u32 {
-    // SAFETY: 引数の無い呼び出しで、失敗しない。
+    // SAFETY: 引数のない呼び出しで、失敗しない。
     unsafe { GetCurrentThreadId() }
 }
 
@@ -253,7 +197,7 @@ fn write_raw(log: *mut c_void, bytes: &[u8]) {
 
 #[cfg(test)]
 mod tests {
-    //! 本物のVEHを検査のプロセス自身に登録する。致命的なコードは`RaiseException`で投げる。検査の後ろのハンドラが続行させる。
+    //! 本物のVEHを検査のプロセス自身に登録し、致命的なコードを`RaiseException`で投げる。後ろに足した検査用のハンドラが実行を続けさせる。
     use super::*;
     use windows_sys::Win32::System::Diagnostics::Debug::{
         RaiseException, RemoveVectoredExceptionHandler,
@@ -291,9 +235,7 @@ mod tests {
 
     #[test]
     fn the_handler_writes_each_distinct_place_once_and_stops_after_thirty_two_lines() {
-        let dir = std::env::temp_dir().join(format!("higanr_crash_{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
+        let dir = crate::test_dir::temp_dir("crash");
         let path = dir.join("veh.log");
         let file = File::create(&path).unwrap();
         install(&file).unwrap();
@@ -385,45 +327,4 @@ mod tests {
         drop(file);
         let _ = std::fs::remove_dir_all(&dir);
     }
-
-    #[test]
-    fn the_module_of_an_address_comes_from_the_mapping_without_the_loader_lock() {
-        let mut name = [0u8; 96];
-        let here = module_of_this_test as *const () as usize as u32;
-        let Place::Module(n, rva) = module_at(here, &mut name) else {
-            panic!("この検査の実行ファイルのイメージが引けない");
-        };
-        let exe = std::env::current_exe().unwrap();
-        let want = exe.file_name().unwrap().to_string_lossy().into_owned();
-        assert_eq!(String::from_utf8_lossy(n), want);
-        // SAFETY: 引数NULLは自分の実行ファイルの読み込み先頭を返すだけ。
-        let base = unsafe {
-            windows_sys::Win32::System::LibraryLoader::GetModuleHandleW(core::ptr::null())
-        } as usize as u32;
-        assert_eq!(rva, here - base);
-
-        let mut name = [0u8; 96];
-        let k32 =
-            windows_sys::Win32::System::Threading::GetCurrentThreadId as *const () as usize as u32;
-        let Place::Module(n, _) = module_at(k32, &mut name) else {
-            panic!("システムの DLL が引けない");
-        };
-        assert!(
-            String::from_utf8_lossy(n)
-                .to_ascii_lowercase()
-                .ends_with(".dll"),
-            "{}",
-            String::from_utf8_lossy(n)
-        );
-
-        let on_stack = 0u32;
-        let mut name = [0u8; 96];
-        assert_eq!(
-            module_at(&on_stack as *const u32 as usize as u32, &mut name),
-            Place::Unknown
-        );
-        assert_eq!(module_at(0x10, &mut name), Place::Unknown);
-    }
-
-    fn module_of_this_test() {}
 }

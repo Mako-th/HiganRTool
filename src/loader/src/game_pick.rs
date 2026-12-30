@@ -1,7 +1,10 @@
-//! 花映塚のth09.exeの場所を初回だけ人に選ばせて覚える（`--game`をリンク先に足させる方式は不慣れな人には難しいため）。
+//! 花映塚の`th09.exe`の場所を決める。初回だけ人にフォルダを選んでもらい、次からは覚えた場所を使う。
+//! 1. iniの`[loader] game`に覚えた場所（`th09.exe`のフルパス）があり、中身がver.1.50aならそれを使う
+//! 2. 使えなければフォルダを選ぶウィンドウを出す。ver.1.50aの`th09.exe`があるフォルダが選ばれるまで繰り返す。キャンセルなら何も起動しない
+//! 3. 選ばれた場所をiniに書く
 //!
-//! 判断だけをここに書き、ウィンドウ・ファイル・画面は`Host`の向こうへ出す。覚える場所はiniの`[loader] game`（th09.exeのフルパス）。
-//! 以前のバージョンの`game_path.txt`は起動時にiniへ移して消す。`--game`を付けた起動は読み書きしない。
+//! `--game`を付けた起動では覚えた場所を読みも書きもしない。
+//! ここにあるのは判断だけ。ウィンドウ・ファイル・画面の操作は`Host`に任せる。
 
 use std::io;
 use std::path::{Path, PathBuf};
@@ -11,7 +14,7 @@ use higanr_core::pe::{self, Ident, IdentField, TH09_V150A};
 
 use crate::ui_lang::by_lang;
 
-/// 以前のバージョンがth09.exeの場所を覚えていたファイル（HiganRTool.exeと同じフォルダ）。今は読まない。起動時にiniへ移して消す。
+/// 以前のバージョンが`th09.exe`の場所を覚えていたファイル（HiganRTool.exeと同じフォルダ）。起動時に中身をiniへ移して消す。
 pub const LEGACY_FILE: &str = "game_path.txt";
 /// 覚える場所のiniのカテゴリとキー。
 pub const INI_SECTION: &str = "loader";
@@ -24,7 +27,7 @@ pub const DIALOG_TITLE: Tx = Tx {
     en: "Choose the Touhou 9 folder (the folder that contains th09.exe)",
 };
 
-/// 初めに開く場所にだけ使う（在れば）。
+/// `Program Files`の下の標準のインストール先。選ぶウィンドウで最初に開く場所にだけ使う。
 pub const STANDARD_SUBDIR: &str = "上海アリス幻樂団\\東方花映塚";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -57,7 +60,7 @@ impl PickError {
     }
 }
 
-/// ウィンドウ・ファイル・画面の外。本物は`main.rs`の`RealPickHost`。検査では偽物を使う。
+/// ウィンドウ・ファイル・画面の操作。本物は`main.rs`の`RealPickHost`。
 pub trait Host {
     fn lang(&self) -> Lang;
     fn read_saved(&mut self) -> Option<String>;
@@ -67,7 +70,7 @@ pub trait Host {
     fn standard_dir(&mut self) -> Option<PathBuf>;
     fn ask_folder(&mut self, initial: Option<&Path>) -> Answer;
     fn say(&mut self, line: &str);
-    /// 黒いウィンドウへ出し、メッセージボックスでも見せる（次の選び直しのウィンドウが前に出ても読めるように）。
+    /// 黒いウィンドウとメッセージボックスの両方に出す。次に出る選び直しのウィンドウで黒いウィンドウが隠れても読めるように。
     fn warn(&mut self, text: &str);
 }
 
@@ -90,7 +93,8 @@ fn check_exe<H: Host>(h: &mut H, exe: &Path) -> Check {
     }
 }
 
-/// 最初の行をtrimする（BOMも外す）。空・相対パスはNone（相対は起動した場所で指す先が変わる）。
+/// 覚えた場所の文からパスを取り出す。使うのは最初の行だけ。前後の空白とBOMは除く。
+/// 空か相対パスならNone。相対パスは起動した場所によって指す先が変わるため。
 pub fn parse_saved(text: &str) -> Option<PathBuf> {
     let line = text.trim_start_matches('\u{feff}').lines().next()?.trim();
     if line.is_empty() {
@@ -100,22 +104,22 @@ pub fn parse_saved(text: &str) -> Option<PathBuf> {
     p.is_absolute().then_some(p)
 }
 
-/// iniの`game`に書く値（UTF-8にできないパスは書けないので`None`）。
+/// iniの`game`に書く値。UTF-8にできないパスは書けないのでNone。
 pub fn saved_text(exe: &Path) -> Option<String> {
     exe.to_str().map(str::to_string)
 }
 
-/// 以前のバージョンのファイル（`LEGACY_FILE`）の中身を、iniに書く値にする（引き継ぎ用）。
+/// `LEGACY_FILE`の中身をiniに書く値に直す。
 pub fn parse_legacy(text: &str) -> Option<String> {
     parse_saved(text).and_then(|p| saved_text(&p))
 }
 
-/// 食い違った項目の名前は原因の切り分けに使うのでそのまま出す。
+/// 一致しなかった項目の名前（`IdentField`）は原因の切り分けに使うので訳さずに出す。
 pub fn ident_mismatch_text(fields: &[IdentField], lang: Lang) -> String {
     by_lang!(
         lang,
-        ja: "選んだexeが東方花映塚ver.1.50aのth09.exeと一致しません。花映塚のth09.exeを選んでいるか（custom.exeやvpatch.exeではないか）、ver.1.50aの修正パッチを当ててあるかをチェックしてください（項目: {fields:?}）",
-        en: "The chosen exe does not match th09.exe of Touhou 9 ver.1.50a. Check that you chose th09.exe of Touhou 9 (not custom.exe or vpatch.exe) and that the ver.1.50a patch is applied (mismatched items: {fields:?})"
+        ja: "選んだexeが東方花映塚ver.1.50aのth09.exeと一致しません。花映塚のth09.exeを選んでいるか（custom.exeやほかのツールのexeではないか）、ver.1.50aの修正パッチを当ててあるかをチェックしてください（項目: {fields:?}）",
+        en: "The chosen exe does not match th09.exe of Touhou 9 ver.1.50a. Check that you chose th09.exe of Touhou 9 (not custom.exe or the exe of another tool) and that the ver.1.50a patch is applied (mismatched items: {fields:?})"
     )
 }
 
@@ -127,7 +131,7 @@ fn hex(bytes: &[u8]) -> String {
         .join(" ")
 }
 
-/// 実際に読んだファイルと値・期待の値を3行で説明する（そのまま送れる形）。
+/// 読んだファイル・読んだ値・期待の値を1行ずつにした説明。利用者が開発者へそのまま送れるようにする。
 pub fn ident_details(path: &Path, bytes: &[u8], lang: Lang) -> Vec<String> {
     ident_details_against(path, bytes, &TH09_V150A, lang)
 }
@@ -144,7 +148,7 @@ fn ident_details_against(path: &Path, bytes: &[u8], want: &Ident<'_>, lang: Lang
         Ok(info) => {
             let text = info.section_by_name(".text").map_or_else(
                 || match lang {
-                    Lang::Ja => "節が無い".to_string(),
+                    Lang::Ja => "セクションが無い".to_string(),
                     Lang::En => "no such section".to_string(),
                 },
                 |s| match lang {
@@ -187,7 +191,7 @@ fn ident_details_against(path: &Path, bytes: &[u8], want: &Ident<'_>, lang: Lang
     lines
 }
 
-/// ドライブ名の後に`\`や`/`が無い形（`D:原作\th09.exe`）かどうか。起動した場所で指す先が変わる。
+/// `D:原作\th09.exe`のようにドライブ名の後に`\`も`/`もないパスかどうか。起動した場所によって指す先が変わる。
 pub fn is_drive_relative(p: &Path) -> bool {
     let s = p.to_string_lossy();
     let b = s.as_bytes();
@@ -204,13 +208,14 @@ pub fn drive_relative_message(orig: &Path, lang: Lang) -> String {
     )
 }
 
-/// 覚えた場所がそのまま使える（`resolve`がウィンドウを出さずに返す）ときのexe。ウィンドウを出す前にゲームのフォルダを先に知るために使う。
+/// 覚えた場所がそのまま使えるときのexe。`resolve`がウィンドウを出す前にゲームのフォルダを知るために使う。
 pub fn remembered_exe<H: Host>(h: &mut H) -> Option<PathBuf> {
     let exe = h.read_saved().as_deref().and_then(parse_saved)?;
     matches!(check_exe(h, &exe), Check::Ok).then_some(exe)
 }
 
-/// `force_dialog`は`--choose-game`（覚えた場所が使えてもウィンドウを出す）。
+/// `th09.exe`の場所を決める。覚えた場所が使えなければ選ぶウィンドウを出す。
+/// `force_dialog`: 覚えた場所が使えてもウィンドウを出すかどうか（`--choose-game`）
 pub fn resolve<H: Host>(h: &mut H, force_dialog: bool) -> Result<PathBuf, PickError> {
     let lang = h.lang();
     let saved = h.read_saved().as_deref().and_then(parse_saved);
@@ -280,7 +285,7 @@ pub fn resolve<H: Host>(h: &mut H, force_dialog: bool) -> Result<PathBuf, PickEr
                 details.join("\n")
             )),
         }
-        // 選び直しはいま選んだフォルダから始める。
+        // 次のウィンドウは今選んだフォルダから開く。
         initial = Some(dir);
     }
 }
@@ -407,7 +412,7 @@ mod tests {
         b[sec + 12..sec + 16].copy_from_slice(&0x1000u32.to_le_bytes()); // virtual_address
         b[sec + 16..sec + 20].copy_from_slice(&text_raw.to_le_bytes());
         b[sec + 20..sec + 24].copy_from_slice(&(raw_off as u32).to_le_bytes());
-        // 節の実体がファイルの範囲に収まらない大きさでも入口の位置の読み出しは範囲内。
+        // `.text`の大きさはファイルに収まらない値でもよい。読むのは入口の先頭だけで、ファイルの中にある。
         b[raw_off..raw_off + entry.len()].copy_from_slice(entry);
         b
     }
@@ -477,7 +482,7 @@ mod tests {
         );
     }
 
-    /// 事前に決定したゲームのフォルダと実際に選ばれるフォルダが食い違うとログの場所の判断が狂う。
+    /// 先に分かったゲームのフォルダが実際に選ばれるフォルダと違うとログを書いてよいかの判断を誤る。
     #[test]
     fn a_remembered_exe_is_known_up_front_only_when_resolve_would_use_it_as_is() {
         let (mut f, exe) = with_exe("X:\\game", good_exe());
@@ -610,7 +615,7 @@ mod tests {
         for want in [
             "一致しません",
             "custom.exe",
-            "vpatch.exe",
+            "ほかのツールのexe",
             "修正パッチ",
             "TimeDateStamp",
             "X:\\old\\th09.exe",
@@ -669,7 +674,9 @@ mod tests {
             &[IdentField::TimeDateStamp, IdentField::EntryBytes],
             Lang::Ja,
         );
-        assert!(t.contains("custom.exe") && t.contains("vpatch.exe") && t.contains("修正パッチ"));
+        assert!(
+            t.contains("custom.exe") && t.contains("ほかのツールのexe") && t.contains("修正パッチ")
+        );
         assert!(t.contains("TimeDateStamp") && t.contains("EntryBytes"));
         assert!(!t.contains("TextSizeOfRawData"));
     }
@@ -687,7 +694,7 @@ mod tests {
 
     #[test]
     fn english_run_says_every_pick_message_in_english() {
-        // 覚えた場所が消えている → 選び直し → フォルダにth09.exeが無い → 1.50aでない → 覚えられない、を英語で通す。
+        // 覚えた場所が消えている → 選び直し → フォルダにth09.exeがない → 1.50aでない → 覚えられない、を英語で通す。
         let mut f = Fake {
             lang: Lang::En,
             saved: Some("X:\\gone\\th09.exe".into()),

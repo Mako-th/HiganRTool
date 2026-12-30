@@ -1,10 +1,21 @@
-//! 観戦の中継の木の模型。
-//! ホスト（`SpectateHost`）・中継役（`Watcher` ＋ 中継の配信側`SpectateHost::relay`）・子（`Watcher`）を、パケットを落とす・重ねる・順を入れ替えるネットワークで接続する。
-//! その上で、紹介・受け入れの依頼・付け替え・満杯時の取り置きを検査する。
-//! ネットワークは1 msごとに進む固定seedの模型。
-//! 中継役はdllの受信スレッドと同じ順（受ける → 組み立てから積む → `tend_relay` → `poll`）で回す。
-//! 紹介・依頼・断りのガードは、封じた便を直接組み立てて検査する。
-//! 上りの測定（MEASURE・PAIR）の模型（`Sim::measured`）は、観戦者の上りを絞って、測定のペアの到着時刻をµsでホストの`on_pair`へ渡す。
+//! 観戦の中継の木（観戦者が別の観戦者へ配信する形）をネットワークの模型の上で動かして検査する。
+//!
+//! 木に出てくるもの:
+//! - ホスト（`SpectateHost`）: 観戦者へ記録を送る。直接の観戦者から中継役を2人まで選ぶ
+//! - 中継役（`Watcher`と`SpectateHost::relay_with_capacity`）: ホストから受け取った記録を子へ配信する観戦者。子は4人まで
+//! - 子（`Watcher`）: 中継役から受け取る観戦者
+//! - 葉: 子のいない観戦者
+//!
+//! 親の決まり方:
+//! 1. ホストはJOINしてきた観戦者へ中継役を教え（紹介。INTRO）、中継役へその子を受け入れるよう頼む（受け入れの依頼。ADMIT）
+//! 2. 観戦者は中継役へJOINし直す。親を替えるたびにepochが1つ進む
+//! 3. 中継役が落ちるか、抜けて子へREHOMEを送ると、子は元のホストへ戻る。戻る子が満杯で断られないようにホストは枠を取り置く
+//! 4. 紹介された中継役へ届かなかった子は、もう紹介しないでほしいという印（「直接だけ」）を付けてホストへ戻る
+//!
+//! ネットワークは1 msごとに進む固定seedの模型で、パケットを落とす・重ねる・順を入れ替える。
+//! 中継役はDLLの受信スレッドと同じ順に動かす（受信 → 受け取った記録を配信側へ積む → `tend_relay` → `poll`）。
+//! 上りの測定（MEASURE・PAIR）の模型は`Sim::measured`。観戦者の上りを絞り、測定のペアの到着時刻をµsでホストの`on_pair`へ渡す。
+//! 紹介・依頼・断りの細かい条件は模型を使わずに暗号化したパケットを直接組み立てて検査する。
 
 use higanr_core::auth::{AuthKey, Secret};
 use higanr_core::bits512::Bits512;
@@ -33,7 +44,7 @@ const HOST: SocketAddr = SocketAddr::new(
     48_000,
 );
 const SID: u32 = 0x7EE0_0001;
-/// 中継役に向く上りの太さ。
+/// 中継役に選ばれる太さの上り（B/s）。
 const THICK: u32 = 2 * RELAY_MIN_BPS;
 const REACHABLE: NatMark = NatMark {
     symmetry: Symmetry::No,
@@ -69,12 +80,12 @@ fn seed(n: u16, salt: u8) -> KeySeed {
     KeySeed(s)
 }
 
-/// 観戦者`n`の使い捨ての鍵の種。
+/// 観戦者`n`の使い捨ての鍵のシード。
 fn wseed(n: u16) -> KeySeed {
     seed(n, 0xA7)
 }
 
-/// 観戦者`n`の中継用の鍵の種。
+/// 観戦者`n`の中継用の鍵のシード。
 fn rseed(n: u16) -> KeySeed {
     seed(n, 0x5B)
 }
@@ -112,7 +123,7 @@ impl Rng {
 
 struct InFlight {
     at: u32,
-    /// 着く時刻（µs。上りを絞った送り元の便だけmsより細かい値になる。測りのペアの差に使う）。
+    /// 着く時刻（µs）。msより細かい値になるのは上りを絞った送信元のパケットだけ。測定のペアの2通が着く間隔に使う。
     at_us: u64,
     seq: u64,
     from: SocketAddr,
@@ -131,18 +142,18 @@ struct Net {
     jitter: u32,
     drop_pct: u64,
     dup_pct: u64,
-    /// 落ちた観戦者（この送り元・宛先の通信は全部落とす）。
+    /// 落ちた観戦者。このアドレスが送信元か宛先のパケットは全部落とす。
     dead: Vec<SocketAddr>,
-    /// 片方向だけ切った経路（送り元, 宛先）。
+    /// 片方向だけ切った経路（送信元, 宛先）。
     cut: Vec<(SocketAddr, SocketAddr)>,
-    /// ホストが中継役へ出す受け入れの依頼を、この数だけ先頭から落とす。
+    /// ホストから中継役への受け入れの依頼を先頭からこの数だけ落とす。
     drop_admits: u32,
-    /// ホストの紹介を、この数だけ先頭から落とす。
+    /// ホストからの紹介を先頭からこの数だけ落とす。
     drop_intros: u32,
-    /// 上りを絞った送り元（送り元, B/s, 上りが空くµs）。
-    /// この送り元の便は上りに1通ずつ並ぶ。ばらつき無しで送った順に着く。
+    /// 上りを絞った送信元（送信元, 上りの太さB/s, 上りが空く時刻µs）。
+    /// この送信元のパケットは上りに1通ずつ並び、ばらつきなしで送った順に着く。
     paced: Vec<(SocketAddr, u32, u64)>,
-    /// この送り元のPAIRのうち、通し番号（0から。送り直された測定の順番のPAIRも続けて数える）で真になるものを落とす。
+    /// この送信元のPAIRのうち関数がtrueを返すものを落とす。関数へ渡すのはPAIRの通し番号。0から始まり、次の測定のPAIRにも続けて振る。
     pair_drop: Option<(SocketAddr, PairDrop)>,
     pairs_seen: u32,
     dropped: u64,
@@ -157,7 +168,7 @@ struct Net {
 }
 
 impl Net {
-    /// `owner`のNATが`peer`からの便を通すかどうか。
+    /// `owner`のNATが`peer`からのパケットを通すかどうか。
     fn nat_passes(&self, now: u32, owner: SocketAddr, peer: SocketAddr) -> bool {
         !self.nat.contains(&owner)
             || self
@@ -260,7 +271,7 @@ struct Node {
     relay: Option<SpectateHost>,
     uplink: u32,
     start_at: u32,
-    /// 動いている（抜けた・落ちたらfalse）。
+    /// 動いているかどうか。抜けるか落ちるとfalse。
     live: bool,
     /// 抜けた・落ちた時刻。
     gone_at: Option<u32>,
@@ -275,26 +286,25 @@ struct Sim {
     net: Net,
     host: SpectateHost,
     nodes: Vec<Node>,
-    /// `PERIOD`ごとにホストが積む記録。Noneはそのタイミングでは何も積まない（選択画面・読み込み中）。
+    /// ホストが`PERIOD` msごとに積む記録。Noneの回は何も積まない（選択画面や読み込み中にあたる）。
     script: Vec<Option<Record>>,
     next_script: usize,
     log: Vec<Record>,
     events: Vec<(u32, SocketAddr, HostEvent)>,
-    /// ホストが数える人数が、動き始めた観戦者の数を越えた最初の時刻と（人数, 観戦者の数）。
-    /// 観戦者には、落ちてから`SILENT_MS`以内の人を含む。
+    /// ホストが数えた人数が実際の観戦者の数より多くなった最初の（時刻, 人数, 観戦者の数）。
+    /// ホストが気づくまでは数に残るのでいなくなってから`SILENT_MS` + 500 ms以内の人も実際の数に入れる。
     over: Option<(u32, usize, usize)>,
     /// 接続している生きた観戦者が`MAX_SPECTATORS`を越えた最初の時刻と数。
     cap: Option<(u32, usize)>,
-    /// ホストが埋まっていると見る枠の数（人数 ＋ 取り置き）が、接続している生きた観戦者より少なかった最初の時刻と（枠の数, 観戦者の数）。
+    /// ホストが埋まっているとみなす枠（人数と取り置きの合計）が接続している生きた観戦者より少なくなった最初の（時刻, 枠の数, 観戦者の数）。
     under: Option<(u32, usize, usize)>,
-    /// `under`で数えない観戦者（ホストが黙ったと見て外している間も生きている人）。
+    /// `under`で数えない観戦者。生きているのにホストが黙ったとみなして外す人を入れる。
     excused: Vec<u16>,
-    /// 中継役の下の子の親が、元のホストの直接の観戦者でなかった最初の時刻と子。
-    /// 木が3階層になったことを表す。
+    /// 木が3階層になった最初の時刻とその子。3階層とは、中継役の親が元のホストでないこと。
     deep: Option<(u32, u16)>,
-    /// 上りを測定で決める。`note_uplink`を呼ばず、模型が観戦者の上りを絞ってPAIRをホストの`on_pair`へ渡す。
+    /// 上りを測定で決めるかどうか。trueなら`note_uplink`を呼ばず、観戦者の上りを絞ってPAIRをホストの`on_pair`へ渡す。
     measured: bool,
-    /// ホストが測定の順番を渡した時刻と相手。
+    /// ホストが測定の順番を渡した時刻と相手。順番は1度に1人だけが持つ。
     turns: Vec<(u32, SocketAddr)>,
 }
 
@@ -324,7 +334,11 @@ fn push_frames(v: &mut Vec<Option<Record>>, rng: &mut Rng, frames: u32) {
     }));
 }
 
-/// 2マッチの台本: マッチ0のワード`frames0`個・`Seg(1)`と名前・`idle_ms`の間は何も積まない（マッチの切れ目）・マッチ1のワード`frames1`個・`End`。
+/// 2マッチの台本。積む順は次のとおり。
+/// 1. マッチ0の宣言（`Seg(0)`）と名前、ワード`frames0`個
+/// 2. マッチ1の宣言（`Seg(1)`）と名前
+/// 3. `idle_ms`の間は何も積まない（マッチの切れ目）
+/// 4. マッチ1のワード`frames1`個と`End`
 fn two_matches(seed: u64, frames0: u32, idle_ms: u32, frames1: u32) -> Vec<Option<Record>> {
     let mut rng = Rng(seed ^ 0x7EE);
     let mut v = seg_head(0);
@@ -336,7 +350,7 @@ fn two_matches(seed: u64, frames0: u32, idle_ms: u32, frames1: u32) -> Vec<Optio
     v
 }
 
-/// 台本`v`の`Seg(1)`を積む時刻と、その後の何も積まない間が終わる時刻。
+/// 台本`v`のマッチの切れ目の始まりと終わりの時刻。始まりは`Seg(1)`を積む時刻、終わりはマッチ1の最初のワードを積む時刻。
 fn idle_window(v: &[Option<Record>]) -> (u32, u32) {
     let seg = v
         .iter()
@@ -348,7 +362,8 @@ fn idle_window(v: &[Option<Record>]) -> (u32, u32) {
     ((seg as u32 + 1) * PERIOD, (end as u32 + 1) * PERIOD)
 }
 
-/// 乱れ: 片道の最小・ばらつき・落とす %・重ねる %。
+/// ネットワークの乱れ。
+/// `base`: 片道の最小（ms） / `jitter`: ばらつき（ms） / `drop_pct`: 落とす割合（%） / `dup_pct`: 重ねる割合（%）
 #[derive(Clone, Copy)]
 struct Chaos {
     base: u32,
@@ -364,8 +379,8 @@ const LOSSY: Chaos = Chaos {
     dup_pct: 5,
 };
 
-/// 落とさない回線。
-/// BYE・REHOMEは1通きりで、落ちたら子が`REJOIN_MS`の待ちに戻る。その戻る速さを検査するのに使う。
+/// パケットを落とさない回線。
+/// BYEとREHOMEは1通しか送らないので落ちると子は`REJOIN_MS`待ってから戻る。すぐ戻ることを見る検査はこちらを使う。
 const CALM: Chaos = Chaos {
     base: 5,
     jitter: 25,
@@ -423,7 +438,7 @@ impl Sim {
         }
     }
 
-    /// 上りを測定で決める模型。`add`の`uplink`はその観戦者の上りの太さ。この値に上りを絞る。
+    /// 上りを測定で決める模型。`add`の`uplink`はその観戦者の本当の太さで模型は上りをこの太さに絞る。
     fn measured(seed: u64, c: Chaos, frames: u32) -> Sim {
         Sim {
             measured: true,
@@ -473,7 +488,7 @@ impl Sim {
         self.nodes.iter_mut().find(|x| x.n == n).expect("観戦者")
     }
 
-    /// 観戦者`n`を落とす（強制終了。以後の通信は届かない）。
+    /// 観戦者`n`が落ちる（強制終了）。以後のパケットは届かない。
     fn crash(&mut self, n: u16) {
         let (a, now) = (addr(n), self.now);
         self.net.dead.push(a);
@@ -482,7 +497,7 @@ impl Sim {
         x.gone_at = Some(now);
     }
 
-    /// 観戦者`n`が観戦を終える（ホストへBYE・子へREHOME。送った便は届く）。
+    /// 観戦者`n`が観戦を終える。ホストへBYE、子へREHOMEを送る。送ったパケットは届く。
     fn leave(&mut self, n: u16) {
         let now = self.now;
         let Sim { net, nodes, .. } = self;
@@ -533,7 +548,7 @@ impl Sim {
                 };
                 let ev = self.host.on_datagram(p.from, &p.bytes, now, &mut tx);
                 self.events.push((now, p.from, ev));
-                // 測定の模型でなければ接続した直後に上りを渡す（木の検査を測定から切り離す）。
+                // 測定の模型でなければ接続した直後に上りの太さを渡す。木の検査が測定の結果に左右されないようにするため。
                 if ev == HostEvent::Joined
                     && !self.measured
                     && let Some(n) = self.nodes.iter().find(|x| x.addr == p.from)
@@ -554,7 +569,8 @@ impl Sim {
                 from: node.addr,
                 now,
             };
-            // 受信の振り分け: JOIN・ACKは配信側、STREAM・INTRO・ADMIT・REHOMEは観戦者の側、BYEは送り元で分ける。
+            // JOINとACKは中継役の配信側が受ける。BYEは送信元がホストか自分の親なら観戦者の側、ほかは配信側が受ける。
+            // 残り（STREAM・INTRO・ADMIT・REHOMEなど）は観戦者の側が受ける。
             let to_relay = node.relay.is_some()
                 && match wire::peek_type(&p.bytes) {
                     PeekedType::SpectateJoin | PeekedType::SpectateAck => true,
@@ -637,7 +653,7 @@ impl Sim {
         }
     }
 
-    /// 親が中継役で、その中継役の親も元のホストでない観戦者（3階層目）。
+    /// 3階層目の観戦者（親の中継役が元のホストに直接接続していない）を1人探す。
     fn find_deep(&self) -> Option<u16> {
         self.nodes.iter().filter(|x| x.live).find_map(|x| {
             let parent = x.w.host_addr().filter(|_| !x.w.parent_is_home())?;
@@ -675,7 +691,7 @@ impl Sim {
         }
     }
 
-    /// 観戦者`n`の列が、ホストの列の`from`から積んだ終わりまで、飛ばずに一致する。
+    /// 観戦者`n`がホストの積んだ記録を`from`から最後まで抜けなく受け取ったことを見る。
     fn assert_column(&self, n: u16, from: u32) {
         let x = self.node(n);
         let tail = self.host.tail() as usize;
@@ -694,7 +710,7 @@ impl Sim {
         assert_eq!(x.w.assembler_counts().jumps, 0, "観戦者 {n}: 飛んだ");
     }
 
-    /// 走った間ずっと、接続している観戦者が上限以下で、ホストが数えた枠がその人数以上だった。
+    /// 実行の間ずっと、接続している観戦者が上限以下で、ホストの数えた枠がその人数以上だったことを見る。
     fn assert_counts(&self) {
         assert_eq!(self.cap, None, "接続している観戦者が上限を越えた");
         assert_eq!(
@@ -723,8 +739,8 @@ impl Sim {
     }
 }
 
-/// 10人の木（中継役2人・子4人ずつ）ができた模型。観戦者`k`は`k × 200` msに入る。
-/// 落とすと入る順が入れ替わるので、中継役が誰かは木の形で検査する。
+/// 10人の木（中継役2人に子が4人ずつ）ができた模型。観戦者`k`は`k × 200` msに入る。
+/// パケットが落ちると入る順が変わるので誰が中継役になるかは決まらない。
 fn ten_tree(seed: u64, c: Chaos, frames: u32) -> Sim {
     let mut sim = Sim::new(seed, c, frames);
     sim.add_tree(10, 200);
@@ -735,7 +751,7 @@ fn ten_tree(seed: u64, c: Chaos, frames: u32) -> Sim {
 }
 
 impl Sim {
-    /// 木の形が`want`になるまで100 msずつ進める。`from`までは先に進めてから木を見る。`limit`までに揃わなければ失敗にする。
+    /// 木の形が`want`になるまで進める。`from`までは見ずに進め、その後は100 msごとに見る。`limit`までに揃わなければ失敗にする。
     fn run_until_relays(&mut self, want: &[(u16, Vec<u16>)], from: u32, limit: u32) {
         self.run_to(from);
         while self.relays() != want && self.now < limit {
@@ -847,7 +863,7 @@ fn behind_a_restricted_nat_the_relay_punches_to_its_children_so_the_tree_forms()
             .filter_map(|x| x.relay.as_ref())
             .map(|r| r.counts().punches_sent)
             .sum();
-        // 子のJOINが通ったら止める（止めなければ8人 × `PUNCH_ROUNDS`通）。
+        // 中継役は子のJOINが届いたら穴あけを止める。止めなければ8人 × `PUNCH_ROUNDS`通になる。
         assert!(
             (8..8 * u64::from(PUNCH_ROUNDS) / 2).contains(&sent),
             "seed {seed:#x}: 中継役が送った穴あけ {sent} 通"
@@ -855,10 +871,11 @@ fn behind_a_restricted_nat_the_relay_punches_to_its_children_so_the_tree_forms()
     }
 }
 
-/// 木ができた後にホストがNATの内側になり、子へはもう何も送っていない状態で中継役が子を残して消えた。
-/// このとき戻る子のJOINは通る。穴は最後の送信から`HOLE_TTL`だけ開く。
+/// `seven_tree_behind_host_nat`でNATの穴が最後の送信から開いている長さ（ms）。
 const HOLE_TTL: u32 = 2_000;
 
+/// 中継役の子からのパケットがホストのNATで捨てられる状態の模型。戻り値は（模型, 子4人の中継役, その子）。
+/// 木ができた後にホストをNATの内側に入れ、子へ最後に送った時の穴が閉じるまで進める。ホストは中継役の子へは直接送らないので穴は開き直らない。
 fn seven_tree_behind_host_nat(seed: u64, frames: u32) -> (Sim, u16, Vec<u16>) {
     let mut sim = seven_tree(seed, CALM, frames);
     let (a, kids) = sim.relays()[0].clone();
@@ -868,7 +885,7 @@ fn seven_tree_behind_host_nat(seed: u64, frames: u32) -> (Sim, u16, Vec<u16>) {
     (sim, a, kids)
 }
 
-/// 子`kids`のJOINが`t`から`within` ms以内にホストへ届き（その後ほかの中継役へ回ってもよい）、`gone`の下には誰もいない。
+/// 子`kids`のJOINが`t`から`within` ms以内にホストへ届き、`gone`の子が1人もいないことを見る。届いた後にほかの中継役へ回った子がいてもよい。
 fn assert_kids_reach_the_host(sim: &Sim, kids: &[u16], t: u32, within: u32, gone: u16) {
     for &n in kids {
         let first = sim
@@ -898,7 +915,7 @@ fn a_leaving_relays_children_get_through_the_hosts_nat_because_the_host_punches_
     sim.leave(a);
     sim.run_to(t + REJOIN_MS);
     assert_kids_reach_the_host(&sim, &kids, t, 1_000, a);
-    // 子のJOINが通ったら止める（止めなければ4人 × `PUNCH_ROUNDS`通）。
+    // ホストは子のJOINが届いたら穴あけを止める。止めなければ4人 × `PUNCH_ROUNDS`通になる。
     let sent = sim.host.counts().punches_sent;
     assert!(
         (kids.len() as u64..2 * kids.len() as u64 + 1).contains(&sent),
@@ -947,7 +964,7 @@ fn the_count_follows_joins_leaves_and_returns() {
     assert_eq!(sim.over, None);
 }
 
-/// 中継役2人（子4人と1人）の木ができた模型。返すのは（子4人の中継役, その子）。
+/// 中継役2人（子4人と1人）の木ができた模型。
 fn seven_tree(seed: u64, c: Chaos, frames: u32) -> Sim {
     let mut sim = Sim::new(seed, c, frames);
     sim.add_tree(7, 200);
@@ -957,7 +974,7 @@ fn seven_tree(seed: u64, c: Chaos, frames: u32) -> Sim {
     sim
 }
 
-/// 子`kids`が元のホストへ戻った時刻（`at`からのms）。
+/// 子`kids`が元のホストへ戻るまでの時間（`at`からのms）。戻っていない子は`u32::MAX`。
 fn return_delays(sim: &Sim, kids: &[u16], at: u32) -> Vec<u32> {
     kids.iter()
         .map(|&n| {
@@ -1046,10 +1063,10 @@ fn cutting_only_host_to_relay_makes_the_relay_rehome_its_children() {
     assert_eq!(sim.deep, None);
 }
 
-/// 中継役の上りだけを切ると中継役の流れが止まる。子には`RELAY_HEARTBEAT_MS`ごとの生存確認（ping）しか届かない。
-/// 続けて落ちると子は`REJOIN_MS`で戻る。
-/// 子が付いたままの状態を検査するので、落とさない回線で回す。
-/// ホストが外した間の中継役は生きているが、ホストは数えない（入り直しで満杯なら断られる）。
+/// 中継役からホストへの片方向だけを切る。ホストはACKが来ない中継役を外すが中継役は生きていて子も付いたまま。
+/// 中継役へ新しい記録が来なくなるので子に届くのは`RELAY_HEARTBEAT_MS`ごとの生存確認（ping）だけになる。
+/// 生存確認が続けて落ちると子が`REJOIN_MS`で戻ってしまうので落とさない回線を使う。
+/// 外されている間の中継役はホストの人数に入らないので`excused`に入れる。その間に満杯になれば入り直しは断られる。
 #[test]
 fn a_relay_the_host_dropped_comes_back_directly_while_it_still_has_children() {
     let mut sim = seven_tree(0x61, CALM, 1_700);
@@ -1176,8 +1193,8 @@ fn newcomers_after_a_child_left_a_relay_that_still_holds_it_never_pass_ten() {
     }
 }
 
-/// 中継役のBYEが子のJOINより後に着く順（REHOMEを先に送り、BYEを150 ms遅らせる）でも、満杯の木で戻る子は断られない。
-/// 戻る子は元の中継役へは回されない。新しい人は中継役のBYEで空いた1枠に入る。
+/// 満杯の木で中継役が抜け、中継役のBYEより先に子のJOINがホストへ届く場面。先にREHOMEを送り、BYEを150 ms遅らせて作る。
+/// 戻る子は断られず、元の中継役へも回されない。新しい人はBYEで空いた1枠に入る。
 #[test]
 fn when_full_children_whose_join_beats_the_relays_bye_still_get_back_in() {
     let mut sim = ten_tree(0xB1, CALM, 1_100);
@@ -1236,7 +1253,7 @@ fn a_reservation_expires_after_reserve_ms_and_lets_a_newcomer_in() {
     let mut sim = ten_tree(0xA1, CALM, 1_100);
     let (a, kids) = sim.relays()[0].clone();
     let t = sim.now;
-    // 中継役は抜け、その子は落ちる（誰も戻らない）。取り置きの4枠があるので新しい人は1人しか入れない。
+    // 中継役が抜け、その子は全員落ちて戻らない。戻る子のための取り置きが4枠あるので新しい人は1人しか入れない。
     for &n in &kids {
         sim.crash(n);
     }
@@ -1394,7 +1411,7 @@ fn a_leaf_whose_intro_was_lost_joins_the_host_after_rejoin_ms_and_is_introduced_
     assert_eq!(sim.over, None);
 }
 
-/// 中継役が依頼を受け取らない間にホストの紹介を受けた葉1が、中継役へ届かず「直接だけ」で戻る（元の枠はまだある）。
+/// 受け入れの依頼が中継役へ届かないので紹介された葉が中継役に受け入れられず「直接だけ」で戻る。ホストにはその葉の元の枠がまだある。
 #[test]
 fn a_leaf_back_while_its_direct_slot_remains_is_counted_once_and_keeps_its_slot() {
     let mut sim = leaves_then_relay(0x8D, CALM, 12_000);
@@ -1402,7 +1419,7 @@ fn a_leaf_back_while_its_direct_slot_remains_is_counted_once_and_keeps_its_slot(
     sim.run_to(seg_at - 1);
     sim.net.drop_admits = u32::MAX;
     sim.run_to(seg_at + REJOIN_MS + 500);
-    // 最初に紹介された葉（どれかはackの位相で決まる）。
+    // 最初に紹介された葉。どの葉になるかはACKの届く時刻で決まる。
     let leaf = (1..=3u16)
         .find(|&n| {
             let w = &sim.node(n).w;
@@ -1539,8 +1556,8 @@ fn a_mismatch_under_a_relay_returns_direct_only_and_is_never_introduced_again() 
     }
 }
 
-/// 接続した後に足した候補とネットワーク種別のフラグを、ホストが通知のJOINで読み直す（ストリームは飛ばない）。
-/// 元のホストから中継役の下へ移った子と、まだ接続していない観戦者は通知を送らない。
+/// 接続した後に変わった候補とネットワーク種別のフラグは観戦者がもう一度JOINを送って知らせる。ホストは値だけを読み直し、配信は途切れない。
+/// 知らせるのは元のホストに直接接続している観戦者だけ。中継役の下へ移った子とまだ接続していない観戦者は送らない。
 #[test]
 fn an_announce_updates_what_the_host_knows_and_only_a_joined_direct_watcher_sends_it() {
     let mut sim = leaves_then_relay(0xA7, CALM, 6_000);
@@ -1586,7 +1603,7 @@ fn an_announce_updates_what_the_host_knows_and_only_a_joined_direct_watcher_send
     }
 }
 
-/// 選択画面（記録が積まれず生存確認（ping）だけが流れる間）が60秒続き、10%落ちる回線でも、子が親の沈黙と見なして戻ることはない。
+/// 選択画面では記録が積まれず生存確認（ping）だけが届く。10%落ちる回線で60秒続いても子は親が黙ったとみなして戻ることはない。
 #[test]
 fn on_a_lossy_line_children_do_not_return_while_only_heartbeats_flow() {
     let mut wrong = Vec::new();
@@ -1612,9 +1629,9 @@ fn on_a_lossy_line_children_do_not_return_while_only_heartbeats_flow() {
     assert_eq!(wrong, vec![0, 0], "合図だけの間に子が戻った");
 }
 
-// ============================ 便を直接組み立てる検査 ============================
+// ============================ パケットを直接組み立てる検査 ============================
 
-/// 封じた便・HMACの便を送る代わりに溜めるバッファ（`(宛先, バイト列)`を溜める）。
+/// 送られたパケットをためるバッファ。中身は（宛先, バイト列）。
 #[derive(Default)]
 struct Sink(Vec<(SocketAddr, Vec<u8>)>);
 
@@ -1625,7 +1642,7 @@ impl Outlet for Sink {
 }
 
 impl Sink {
-    /// 宛先`to`の便を`keys`で開いて取り出す（開けない便は飛ばす）。
+    /// 宛先`to`のパケットを`keys`で復号して取り出す。復号できないパケットは飛ばす。
     fn opened(&self, to: SocketAddr, keys: &DirKeys) -> Vec<Message> {
         self.0
             .iter()
@@ -1636,7 +1653,7 @@ impl Sink {
     }
 }
 
-/// 観戦者`n`を演じる側: ホストとの鍵（観戦者が「後ろ」）でACKを封じ、ホストの便を開く。
+/// 検査が演じる観戦者`n`。`keys`はホストと共有する鍵の観戦者の側（「後ろ」）で、ACKの暗号化とホストのパケットの復号に使う。
 struct Fake {
     n: u16,
     keys: DirKeys,
@@ -1692,7 +1709,7 @@ impl Fake {
         self.sealed(&Message::SpectatePair(SpectatePair { turn, pair, second }))
     }
 
-    /// 送り元`addr(n)`から返すACK。正直な観戦者と同じく、`host`がこの枠へ送ったSTREAMのクッキーを返す。
+    /// 送信元`addr(n)`から返すACK。正直な観戦者と同じように`host`がこの枠へ送ったSTREAMのクッキーを載せる。
     fn ack(&self, host: &SpectateHost, next: u32, relay: RelayState, admit_ack: u16) -> Vec<u8> {
         self.ack_from(host, addr(self.n), next, relay, admit_ack)
     }
@@ -1857,8 +1874,8 @@ fn sa(a: &str) -> SocketAddr {
     a.parse().unwrap()
 }
 
-/// 申告の種類を偽ったloopback・LANの候補（Externalの私設アドレス・Loopback）も公開アドレスの違う相手への紹介と依頼には載らない。
-/// 公開アドレスが同じ相手には今までどおり全部載る。
+/// 公開アドレスが違う相手への紹介と依頼にはloopbackとLANの候補を載せない。種類を偽って申告した候補（Externalと書いた私設アドレスなど）も載せない。
+/// 公開アドレスが同じ相手へは全部載せる。
 #[test]
 fn the_host_passes_loopback_and_lan_candidates_only_between_the_same_public_address_whatever_their_kind()
  {
@@ -2069,8 +2086,8 @@ fn a_join_resend_gets_the_intro_again_without_a_key_agreement() {
     );
 }
 
-/// 紹介した子のJOINを送り元を変えて送り直されても、ほかの送り元へは`JOIN_RESEND_MS`に1回しか紹介を返さない。
-/// 紹介した子の送り元へは`JOIN_RESEND_MS / 2`に1回返す。
+/// 紹介した子のJOINが送信元を変えながら再送されてもほかの送信元へ返す紹介は全部合わせて`JOIN_RESEND_MS`に1回だけ。
+/// 紹介した子の送信元へは`JOIN_RESEND_MS / 2`に1回返す。
 #[test]
 fn an_intro_is_resent_to_other_sources_at_most_once_per_join_resend_ms() {
     let (mut host, _, c) = host_with_intro();
@@ -2102,7 +2119,7 @@ fn an_intro_is_resent_to_other_sources_at_most_once_per_join_resend_ms() {
     assert_eq!(host.counts().intro_resends, 3);
 }
 
-/// 紹介した子の送り元は最初のJOINの送り元で、まだ検証していない。そこから同じJOINを1,000回送り直されても紹介は1回だけ返す。
+/// 紹介した子の送信元も最初のJOINに書かれていただけで検証していない。同じJOINが1,000回再送されても紹介は1回だけ返す。
 #[test]
 fn a_join_replayed_from_the_child_address_gets_one_intro_per_half_join_resend_ms() {
     let (mut host, _, c) = host_with_intro();
@@ -2122,7 +2139,7 @@ fn a_join_replayed_from_the_child_address_gets_one_intro_per_half_join_resend_ms
     assert_eq!(host.counts().join_throttled, 999);
 }
 
-/// 正直な子が`JOIN_RESEND_MS`ごとに送り直すJOINには毎回紹介を返す（紹介が続けて落ちても入れる）。
+/// 正直な子が`JOIN_RESEND_MS`ごとに再送するJOINには毎回紹介を返す。紹介が続けて落ちても入れるようにするため。
 #[test]
 fn an_honest_child_resending_every_join_resend_ms_gets_the_intro_each_time() {
     let (mut host, _, c) = host_with_intro();
@@ -2163,7 +2180,7 @@ fn an_unanswered_admit_is_resent_and_the_intro_stops_counting_after_admit_ttl_ms
             .count()
     };
     assert!(admits(&sink) >= 2, "依頼を送り直していない");
-    // 数えなくなった後も番号を飛ばさないよう依頼は送り直す。
+    // 人数に数えなくなった後も依頼は再送する。中継役は番号の順にしか受けないので番号を飛ばすと次の依頼を受けられなくなる。
     let mut later = Sink::default();
     host.poll(t + 2_000, &mut later);
     assert_eq!(admits(&later), 1);
@@ -2189,7 +2206,7 @@ fn a_child_back_after_its_relay_already_dropped_it_is_not_subtracted_again() {
         no_intro: false,
     };
     host.on_datagram(addr(1), &r.ack(&host, 60, one, 1), 10, &mut Sink::default());
-    // 中継役が子を外したACKが子の戻りより先に着く。子は前払いが切れた後に戻る。
+    // 中継役が子を外したACKが戻る子のJOINより先に着く。子は前払い（`PREPAID_MS`）が切れた後に戻る。
     host.on_datagram(addr(1), &r.ack(&host, 60, ON, 1), 20, &mut Sink::default());
     let back = c.join(child_tree(Some(30), 2));
     assert_eq!(
@@ -2224,7 +2241,7 @@ fn a_child_back_after_its_relay_reported_dropping_it_is_not_subtracted_twice() {
     }
     host.on_datagram(addr(1), &r.ack(&host, 60, relaying(2), 2), 10, &mut s);
     assert_eq!(host.spectator_count(), 3);
-    // 中継役が子3を外したACKが子3の戻りより先に着く（子2は中継役の下に残る）。
+    // 中継役が子3を外したACKが戻る子3のJOINより先に着く。子2は中継役の下に残る。
     host.on_datagram(addr(1), &r.ack(&host, 60, relaying(1), 2), 20, &mut s);
     let back = Fake::new(3).join(child_tree(Some(30), 2));
     assert_eq!(
@@ -2252,7 +2269,7 @@ fn a_leaving_relays_prepaid_seats_become_its_reservation() {
     let (mut host, r) = host_with_relay(relay_tree(1), THICK, ON, 50);
     let mut s = Sink::default();
     host.on_datagram(addr(1), &r.ack(&host, 60, relaying(2), 0), 10, &mut s);
-    // 中継役が子2人をREHOMEしたACKの後に中継役のBYEが子のJOINより先に着く。
+    // 中継役が子2人へREHOMEを送り、その後のACKとBYEが子のJOINより先に着く。
     host.on_datagram(addr(1), &r.ack(&host, 60, ON, 0), 11, &mut s);
     let bye = r.sealed(&Message::Bye(ByeReason::Cancelled));
     assert_eq!(host.on_datagram(addr(1), &bye, 12, &mut s), HostEvent::Left);
@@ -2260,7 +2277,7 @@ fn a_leaving_relays_prepaid_seats_become_its_reservation() {
     assert!(host.reserved(12 + PREPAID_MS + 1) == 2 && host.reserved(12 + RESERVE_MS) == 0);
 }
 
-/// 中継役（子4人）と直接の4人で9人。中継役の子5が戻っても中継役はまだ子5の枠を持っている。
+/// 中継役1人・その子4人・直接の4人の計9人がいるホスト。子5は戻ってきたが、中継役はまだ子5の枠を持っている。
 fn host_with_a_relay_holding_a_returned_child() -> (SpectateHost, Fake, u32) {
     let (mut host, r) = host_with_relay(relay_tree(1), THICK, ON, 50);
     let mut s = Sink::default();
@@ -2312,7 +2329,7 @@ fn a_relay_still_holding_a_returned_child_gets_no_new_child() {
     assert_eq!(host.spectator_count(), MAX_SPECTATORS);
 }
 
-/// 中継役が受け取れない依頼（子が4人いる）は番号を受け取らない（ACKに載せない）。
+/// 子が4人いて受け入れられない依頼は受け取ったことにしない。受け取りの番号をACKに載せない。
 #[test]
 fn a_relay_does_not_ack_an_admit_its_distributor_has_no_room_for() {
     let mut w = watcher(1);
@@ -2366,8 +2383,8 @@ fn a_relay_does_not_ack_an_admit_its_distributor_has_no_room_for() {
     assert_eq!(relay.relay_state().descendants, 4);
 }
 
-/// 紹介の表（16枠）が中継役からBYEで抜けた子の置き場所で埋まり、いちばん古い子の置き場所が空けられた。
-/// その後に中継役が落ちてその子が戻ると、表に名前が無くても満杯で断られない。
+/// 紹介の表（16枠）が中継役からBYEで抜けた子の置き場所で埋まるといちばん古い子の置き場所が消える。
+/// その子は表に名前がなくても中継役が落ちて満杯のホストへ戻るときに断られない。
 #[test]
 fn a_child_evicted_from_the_placement_table_still_gets_back_in_when_full() {
     let (mut host, mut s, t) = full_room_after_a_relay_with_an_evicted_child_went_quiet();
@@ -2387,9 +2404,8 @@ fn a_child_evicted_from_the_placement_table_still_gets_back_in_when_full() {
     assert_eq!(ev, HostEvent::Refused);
 }
 
-/// 戻りの枠は、ホストがその中継役へ回した子にだけ渡す。
-/// 戻ってきた子と同じ木のフィールド（続きの番号・epoch・子なし）を名乗っただけのJOINは、満杯なら断られる。
-/// 本物の子の枠は残る。
+/// 取り置きの枠に入れるのはホストがその中継役へ回した子だけ。
+/// 戻ってきた子と同じ木のフィールド（続きの番号・epoch・子なし）を書いただけのJOINは満杯なら断る。本物の子の枠は減らない。
 #[test]
 fn a_join_that_only_claims_to_be_a_returning_child_gets_no_reserved_seat() {
     let (mut host, mut s, t) = full_room_after_a_relay_with_an_evicted_child_went_quiet();
@@ -2409,9 +2425,8 @@ fn a_join_that_only_claims_to_be_a_returning_child_gets_no_reserved_seat() {
     assert_eq!(host.counts().reserved_used, 2);
 }
 
-/// 中継役1へ子2〜5と20〜32を回した（子2は紹介の表から空けられた）。
-/// 直接の5人で満杯にした後に中継役が黙って`REJOIN_MS`経った状態にする。
-/// 戻り値は（ホスト, 送信を溜めるバッファ, いまの時刻）。
+/// 中継役1へ子2〜5と20〜32を回し、直接の5人を足して満杯にしたホスト。子2は紹介の表から消えている。
+/// 中継役が黙ってから`REJOIN_MS`経った時刻で返す。戻り値は（ホスト, 送信をためるバッファ, 今の時刻）。
 fn full_room_after_a_relay_with_an_evicted_child_went_quiet() -> (SpectateHost, Sink, u32) {
     let (mut host, r) = host_with_relay(relay_tree(1), THICK, ON, 50);
     let mut s = Sink::default();
@@ -2486,7 +2501,7 @@ fn a_known_spectator_with_a_newer_epoch_is_served_again_from_its_resume_point() 
     assert_eq!(host.tree_of(addr(1)).map(|v| v.join.epoch), Some(2));
 }
 
-/// 中継役1・2と、直接の観戦者3（中継に向く）がいるホスト。ホストが子4へ紹介を1回送り、中継役1・2に印を付けた。
+/// 中継役1・2と、中継もできる直接の観戦者3がいるホスト。ホストは子4への紹介を1回送り、1と2を中継役に選んでいる。
 fn host_with_two_relays_and_a_spare() -> (SpectateHost, Fake, Fake, u32) {
     let (mut host, r1) = host_with_relay(relay_tree(1), THICK, ON, 50);
     let mut s = Sink::default();
@@ -2546,7 +2561,7 @@ fn a_child_back_twice_frees_its_newest_place() {
     let (mut host, _, r2, t) = host_with_two_relays_and_a_spare();
     let mut s = Sink::default();
     let c = Fake::new(4);
-    // 子4は中継役1へ回った（同じ太さなら枠の番号の小さい方）。その後、依頼を受け取る前に戻って中継役2へ回る。
+    // 子4は最初の紹介で中継役1へ回った（同じ太さなら枠の番号の小さい方）。依頼が受け取られる前に戻り、今度は中継役2へ回る。
     let ev = host.on_datagram(addr(4), &c.join(child_tree(None, 2)), t, &mut s);
     assert_eq!(ev, HostEvent::Introduced);
     let to_r2 = s
@@ -2556,7 +2571,7 @@ fn a_child_back_twice_frees_its_newest_place() {
     assert!(to_r2, "中継役 2 へ回っていない");
     host.on_datagram(addr(2), &r2.ack(&host, 50, relaying(1), 1), t + 1, &mut s);
     let before = host.spectator_count();
-    // もう一度「直接だけ」で戻る。新しい置き場所の中継役の子孫数から差し引く。
+    // もう一度「直接だけ」で戻る。人数は新しい置き場所の中継役2の子孫の数から引く。
     let back = JoinTree {
         direct_only: true,
         ..child_tree(Some(30), 4)
@@ -2597,9 +2612,9 @@ fn a_fifth_removed_relays_reservation_is_added_not_dropped() {
     assert_eq!(host.reserved(1_200), 5, "5 人目の取り置きが消えた");
 }
 
-/// 記録0〜100を積んだホストに、観戦者`ns`（番号・JOINの木のフィールド・上り・ACKの中継の状態）が直接入って全部を受け取った。
-/// 1回`poll`した後に`Seg(1)`を積み（マッチの切れ目）、全員がそれも受け取った。
-/// 返すのは次の時刻。
+/// マッチの切れ目に入った直後のホスト。`ns`は（番号, JOINの木のフィールド, 上り, ACKに載せる中継の状態）で、全員がホストに直接入る。
+/// 記録0〜100を積んで1回`poll`し、その後に`Seg(1)`を積む。どちらも全員が受け取っている。
+/// 戻り値は（ホスト, 観戦者, 送信をためるバッファ, 次の時刻）。
 fn host_at_cut(ns: &[(u16, JoinTree, u32, RelayState)]) -> (SpectateHost, Vec<Fake>, Sink, u32) {
     let mut host = fat_host(1_024);
     host.push(Record::Seg { seg: 0 }).unwrap();
@@ -2640,7 +2655,7 @@ fn intros_to(sink: &Sink, f: &Fake) -> usize {
         .count()
 }
 
-/// 中継役`r`へ送った受け入れの依頼の子のnonce（送り直しも並ぶ）。
+/// 中継役`r`へ送った受け入れの依頼に載っている子のnonce。再送の分も並ぶ。
 fn admits_to(sink: &Sink, r: &Fake) -> Vec<u64> {
     sink.opened(addr(r.n), &r.keys)
         .into_iter()
@@ -2665,9 +2680,9 @@ fn at_the_break_relays_spares_parents_and_direct_only_leaves_are_not_moved() {
     let (mut host, f, mut sink, mut t) = host_at_cut(&[
         (1, relay_tree(1), 2 * THICK, ON),
         (2, relay_tree(2), 2 * THICK, ON),
-        // 中継役に向く予備（中継役はもう2人）。
+        // 中継役に向くが、中継役はもう2人いる。
         (3, relay_tree(3), THICK, ON),
-        // JOINの後に子ができた（ACKの子孫だけ）。
+        // JOINの後に子ができた。子がいることはACKの子孫の数にだけ出る。
         (4, JoinTree::NONE, 0, relaying(1)),
         (5, direct, 0, off),
         (7, kids, 0, off),
@@ -2678,7 +2693,7 @@ fn at_the_break_relays_spares_parents_and_direct_only_leaves_are_not_moved() {
     let counts = |s: &Sink| f.iter().map(|x| intros_to(s, x)).collect::<Vec<_>>();
     assert_eq!(counts(&sink), vec![0, 0, 0, 0, 0, 0, 1]);
     assert_eq!(admits_to(&sink, &f[0]), vec![nonce_of(6)]);
-    // 中継役1が受け取ると葉6の枠を空ける。残りの6人（直接の2人を越える）は動かさない。
+    // 中継役1が依頼を受け取ると葉6の枠を空ける。残りの6人は直接の目安の2人を越えているが動かさない。
     host.on_datagram(
         addr(1),
         &f[0].ack(&host, host.tail(), relaying(1), 1),
@@ -2810,7 +2825,7 @@ fn at_the_break_a_child_back_from_a_relay_moves_under_another_relay() {
     let mut cut = Sink::default();
     host.poll(11, &mut cut);
     assert_eq!(intros_to(&cut, &c), 1, "切れ目で移していない");
-    // 太くて番号の小さい中継役1ではなく元の中継役でない2へ回る。
+    // 中継役1の方が太くて番号も小さいが、子3の元の中継役なので2へ回す。
     assert_eq!(admits_to(&cut, &r1), Vec::<u64>::new());
     assert_eq!(admits_to(&cut, &r2), vec![nonce_of(3)]);
 }
@@ -2824,7 +2839,7 @@ fn dropping_a_relays_twin_slot_keeps_its_childrens_reservation() {
     assert!(host.is_relay_of(addr(1)));
     host.on_datagram(addr(1), &r.ack(&host, 60, relaying(1), 1), 10, &mut s);
     assert_eq!((host.spectator_count(), host.reserved(10)), (2, 0));
-    // 中継役1のNATが付け替わり、黙った後に別の送り元から入り直して、そちらからACKを返す。
+    // 中継役1のNATの割り当てが変わる。黙った後に別の送信元から入り直し、そちらからACKを返す。
     let moved = addr(30);
     let later = 10 + REJOIN_MS + 100;
     assert_eq!(
@@ -2947,7 +2962,7 @@ fn the_relay_heartbeats_its_children_every_500_ms() {
 
 // ---------------------------- 観戦者の側 ----------------------------
 
-/// 観戦者`w`へ、元のホストの鍵で`msg`を封じる（`keys`を替えると偽の鍵）。
+/// 元のホストから観戦者`w`へのパケット。`msg`を暗号化する。`keys`に別の鍵を渡すと偽のパケットになる。
 fn from_host(w: &Watcher, msg: &Message, keys: Option<DirKeys>, seq: &Seq) -> Vec<u8> {
     let keys = keys.unwrap_or_else(|| {
         Ephemeral::from_seed(&host_cfg().key_seed)
@@ -3092,8 +3107,8 @@ fn joins_to(sink: &Sink, pick: impl Fn(SocketAddr) -> bool) -> usize {
         .count()
 }
 
-/// 敵対的なホストが観戦者の戻るたびに宛先8つを選んで紹介を送り直しても、観戦者が宛先へJOINを送るのは最初の1回の紹介の分だけ。
-/// 「直接だけ」で戻った後の紹介は受けない。
+/// 敵対的なホストが観戦者が戻ってくるたびに宛先8つを載せた紹介を送る。
+/// 観戦者が宛先へJOINを送るのは最初の紹介の分だけ。「直接だけ」で戻った後の紹介は受けない。
 #[test]
 fn a_hostile_host_repeating_intros_gets_only_one_round_of_joins_to_its_targets() {
     let mut w = watcher(2);
@@ -3116,9 +3131,8 @@ fn a_hostile_host_repeating_intros_gets_only_one_round_of_joins_to_its_targets()
     assert_eq!(w.tree_counts().intros_taken, 1);
 }
 
-/// 中継役の鍵も持つ敵対的なホストが、紹介 → 宛先へJOINを2秒送らせる → REHOMEで戻す、を3分繰り返したとする。
-/// 戻っている間は500 msごとに紹介を送る。
-/// 観戦者が受ける紹介は`MAX_INTROS`回で、宛先へ向かうJOINは紹介1回の分の`MAX_INTROS`倍。
+/// 敵対的なホストが中継役の鍵も持っていて、紹介とREHOMEを3分繰り返す。紹介の2秒後にREHOMEで戻し、戻っている間は500 msごとに紹介を送る。
+/// 観戦者が紹介を受けるのは`MAX_INTROS`回まで。宛先へ送るJOINもその回数の分で止まる。
 #[test]
 fn a_hostile_host_that_rehomes_quickly_gets_at_most_max_intros_rounds_of_joins() {
     let mut w = watcher(2);
@@ -3150,14 +3164,14 @@ fn a_hostile_host_that_rehomes_quickly_gets_at_most_max_intros_rounds_of_joins()
     assert!(c.intros_ignored > 100, "効く期間: 紹介を送り続けた {c:?}");
 }
 
-/// 中継役1の鍵（観戦者`w`との向きごとの鍵。中継役の側）。
+/// 観戦者`w`と中継役1が共有する鍵の中継役の側。
 fn relay_keys_of(w: &Watcher) -> DirKeys {
     Ephemeral::from_seed(&rseed(1))
         .dir_keys(&w.public_key(), true, SID, &key())
         .unwrap()
 }
 
-/// 時刻`t`に紹介を受け、中継役のREHOMEで印なしで元のホストへ戻る。
+/// 時刻`t`に紹介を受け、中継役のREHOMEで元のホストへ戻る。「直接だけ」の印は付かない。
 fn intro_then_rehome(w: &mut Watcher, seq: &Seq, relay_keys: DirKeys, t: u32) {
     let msg = intro_to(w, Candidates::from_addrs(&[addr(1)]).unwrap());
     w.on_datagram(
@@ -3172,7 +3186,8 @@ fn intro_then_rehome(w: &mut Watcher, seq: &Seq, relay_keys: DirKeys, t: u32) {
     assert!(w.parent_is_home() && !w.direct_only(), "{t} ms の紹介の後");
 }
 
-/// 紹介は`INTRO_WINDOW_MS`以内に`MAX_INTROS`回まで。越えた紹介は受けず、「直接だけ」にしてepochを進め、元のホストへすぐJOINする。
+/// 紹介を受けるのは`INTRO_WINDOW_MS`の間に`MAX_INTROS`回まで。
+/// 越えた紹介は受けない。「直接だけ」にしてepochを進め、元のホストへすぐJOINする。
 #[test]
 fn intros_stop_at_max_intros_and_then_the_watcher_stays_direct_only() {
     let mut w = watcher(2);
@@ -3227,8 +3242,8 @@ fn the_intro_cap_counts_only_the_intros_inside_the_window() {
     }
 }
 
-/// 長い観戦。マッチの切れ目ごとに中継役の下へ移り、中継役が抜けて元のホストへ戻る。これを`MAX_INTROS`の何倍も繰り返しても「直接だけ」に切り替わらない。
-/// マッチは短めに見て30秒。
+/// 長い観戦。マッチの切れ目ごとに中継役の下へ移り、中継役が抜けて元のホストへ戻る。
+/// `MAX_INTROS`の何倍も繰り返しても「直接だけ」にはならない。マッチの長さは短めに見て30秒にした。
 #[test]
 fn a_long_honest_watch_keeps_taking_intros_across_many_match_boundaries() {
     let mut w = watcher(2);
@@ -3244,9 +3259,9 @@ fn a_long_honest_watch_keeps_taking_intros_across_many_match_boundaries() {
     assert_eq!((c.intros_taken, c.intros_ignored), (rounds, 0));
 }
 
-/// インターネット越しのホストの紹介では中継役のloopback・LANの候補（申告の種類によらない）へJOINを送らない。
-/// 使える候補が無ければ紹介を受けず、「直接だけ」で元のホストに残る。
-/// LANのホストならLANの候補は使い、loopbackは使わない。
+/// ホストがインターネット越しなら紹介に載った中継役のloopbackとLANの候補へはJOINを送らない。申告された種類は信じない。
+/// 使える候補がなければ紹介を受けず、「直接だけ」で元のホストに残る。
+/// ホストがLANにいるならLANの候補は使う。loopbackは使わない。
 #[test]
 fn a_watcher_drops_relay_candidates_narrower_than_its_host() {
     let net_host = sa("198.51.100.10:7000");
@@ -3306,7 +3321,7 @@ fn a_watcher_drops_relay_candidates_narrower_than_its_host() {
     }
 }
 
-/// 中継役へのJOINには中継役の区分より狭い自分の候補（インターネット越しの中継役へLANのアドレス）を載せない。元のホストへは今までどおり全部。
+/// 中継役がインターネット越しなら中継役へのJOINに自分のLANとloopbackの候補を載せない。元のホストへのJOINには全部載せる。
 #[test]
 fn a_child_tells_an_internet_relay_only_its_internet_candidates() {
     let host = sa("198.51.100.10:7000");
@@ -3343,7 +3358,7 @@ fn a_child_tells_an_internet_relay_only_its_internet_candidates() {
     assert_eq!(sent(&mut sink, relay), vec![vec![sa("203.0.113.7:47101")]]);
 }
 
-/// 中継役はインターネット越しのホストの依頼にある子のloopback・LANの候補へは穴あけを送らない（候補から外して控える）。
+/// ホストがインターネット越しなら中継役は依頼に載った子のloopbackとLANの候補を外して保存する。外した候補へは穴あけを送らない。
 #[test]
 fn a_relay_of_an_internet_host_drops_narrower_child_candidates_from_an_admit() {
     for (host, want) in [
@@ -3394,7 +3409,7 @@ fn admit(no: u16) -> Message {
     })
 }
 
-/// 番号0の依頼は封じる側（ホスト）が作れず（`debug_assert`）、開く側（観戦者）はdecodeで捨てる（`wire::tests::poison_spectate_tree_messages`）。
+/// 番号0の依頼はここでは見ない。ホストの側では作れず（`debug_assert`）、観戦者の側ではデコードで捨てる（`wire::tests::poison_spectate_tree_messages`）。
 #[test]
 fn admits_are_taken_in_order_and_a_skipped_number_is_not() {
     let mut w = watcher(1);
@@ -3455,7 +3470,7 @@ fn a_watcher_stays_joined_while_it_moves_to_a_relay() {
         &mut Sink::default(),
     );
     assert_eq!(w.host_addr(), Some(HOST));
-    // 元のホストの紹介はJOINの今のepochのものだけを受ける。
+    // 元のホストからの紹介は今のepochのJOINに対するものだけを受ける。
     w.on_datagram(
         HOST,
         &from_host(&w, &intro(2, 0, 1), None, &seq),
@@ -3555,7 +3570,7 @@ fn a_stream_after_a_refusal_lowers_the_refused_mark() {
     assert!(w.refused_after_join(), "2 度目の断りで印が立たない");
 }
 
-// ---------------------------- 中継役の配る側 ----------------------------
+// ---------------------------- 中継役の配信側 ----------------------------
 
 /// 中継役1の配信側（記録0〜39を積んだ）。
 fn relay_side() -> SpectateHost {
@@ -3615,7 +3630,7 @@ fn the_relay_takes_only_named_children() {
     assert_eq!(r.relay_state().descendants, 1);
 }
 
-/// 子`c`が中継役1（`relay`）へ返すACK（子と中継役の鍵で封じる。中継役のSTREAMのクッキーを返す）。
+/// 子`c`が中継役1（`relay`）へ返すACK。子と中継役の鍵で暗号化し、中継役のSTREAMのクッキーを載せる。
 fn relay_ack(relay: &SpectateHost, c: &Fake, next: u32) -> Vec<u8> {
     let mut buf = [0u8; MAX_DATAGRAM];
     let msg = Message::SpectateAck {
@@ -3639,7 +3654,7 @@ fn relay_ack(relay: &SpectateHost, c: &Fake, next: u32) -> Vec<u8> {
 
 const NOT_ADMITTED: HostEvent = HostEvent::Dropped(higanr_core::spectate::DropReason::NotAdmitted);
 
-/// 紹介された子（アドレス2）がJOINした中継役。`ack_at`にACKを返すなら返す。
+/// 紹介された子（アドレス2）がJOINした中継役。`ack_at`があればその時刻に子のACKを1通受ける。
 fn relay_with_child(ack_at: Option<u32>) -> (SpectateHost, Fake) {
     let mut r = relay_side();
     let c = Fake::new(2);
@@ -3658,8 +3673,8 @@ fn relay_with_child(ack_at: Option<u32>) -> (SpectateHost, Fake) {
     (r, c)
 }
 
-/// 中継役も、子の枠の最初のACKは中継役のSTREAMのクッキーを返したものだけを受ける。
-/// 紹介された子でも、送り元を偽った枠をACK済みにはできない。
+/// 中継役も子の最初のACKは中継役のSTREAMのクッキーを載せたものだけを受ける。
+/// 紹介された子でも、送信元を偽って作った枠をACK済みにはできない。
 #[test]
 fn a_relay_takes_the_first_ack_of_a_child_only_with_its_cookie() {
     let (mut r, c) = relay_with_child(None);
@@ -3702,7 +3717,7 @@ fn a_relay_takes_the_first_ack_of_a_child_only_with_its_cookie() {
     assert_eq!(r.cookie_of(addr(2)), None);
 }
 
-/// 元の枠がACKを返していて聞こえている間は、観戦者はそちらの経路を使っているので、別の送り元（偽の宛先を含む）の双子の枠は追加しない。
+/// 同じ子が別の送信元からJOINしても、元の枠がACKを返している間は2つ目の枠（双子の枠）を作らない。子は元の経路を使っていて、新しい送信元は偽の宛先かもしれないため。
 #[test]
 fn a_relay_refuses_a_twin_while_the_first_slot_is_acking() {
     let (mut r, c) = relay_with_child(Some(5));
@@ -3724,7 +3739,7 @@ fn a_relay_refuses_a_twin_while_the_first_slot_is_acking() {
     assert_eq!(r.counts().twin_refused, 20);
 }
 
-/// 対照: 元の枠がACKを返していないなら（その経路が届いていない）双子の枠を追加して、元の枠の続きから送る。
+/// 対照: 元の枠がACKを返していなければその経路は届いていないとみなす。双子の枠を作り、元の枠の続きから送る。
 #[test]
 fn a_relay_takes_a_twin_while_the_first_slot_has_not_acked() {
     let (mut r, c) = relay_with_child(None);
@@ -3755,7 +3770,7 @@ fn a_relay_keeps_at_most_two_slots_per_child() {
     assert_eq!(r.counts().twin_refused, 2);
 }
 
-/// 元の枠が聞こえているかどうかはACKで判断する。JOINの送り直しで元の枠を生かし続けてもACKが`REJOIN_MS`無ければ双子の枠を追加する。
+/// 元の枠が生きているかどうかはACKで判断する。JOINを再送し続けていてもACKが`REJOIN_MS`なければ双子の枠を作る。
 #[test]
 fn a_relay_judges_the_first_slot_by_its_acks_not_by_rejoins() {
     let (mut r, c) = relay_with_child(Some(5));
@@ -3778,7 +3793,7 @@ fn a_relay_judges_the_first_slot_by_its_acks_not_by_rejoins() {
     assert_eq!(r.slot_count(), 2);
 }
 
-/// 中継役の枠もACKが届いている間は名指しされた別の子のJOIN（同じ送り元）で置き換わらない。黙って`REJOIN_MS`経てば入れ替わる。
+/// ACKが届いている枠は依頼にある別の子が同じ送信元からJOINしても置き換えない。`REJOIN_MS`黙れば置き換える。
 #[test]
 fn a_relay_slot_that_is_acking_is_not_replaced_by_another_childs_join() {
     let (mut r, _c) = relay_with_child(Some(5));
@@ -3828,7 +3843,7 @@ fn a_relay_that_skips_ahead_rehomes_children_it_can_no_longer_serve() {
     assert!(r.push_at(40, Record::FILLER));
     r.poll(4, &mut sink);
     assert_eq!(r.spectator_count(), 1);
-    // 中継役自身が飛んだ（先の番号から積み直した）: 子の続きはもう無い。
+    // 中継役自身が飛んで先の番号から積み直すと、子に送る続きがなくなる。
     assert!(r.push_at(5_000, Record::FILLER));
     let mut after = Sink::default();
     r.poll(5, &mut after);
@@ -3873,7 +3888,7 @@ fn the_same_child_admitted_twice_to_one_relay_never_reuses_a_nonce() {
             f.copy_from_slice(&b[HEADER_LEN..HEADER_LEN + 8]);
             seen.push(read_nonce_field(&f));
         }
-        // 子が抜ける（BYEは子と中継役の鍵で封じる）。
+        // 子が抜ける。BYEは子と中継役の鍵で暗号化する。
         let mut buf = [0u8; MAX_DATAGRAM];
         let bye = Message::Bye(ByeReason::Cancelled);
         let k = wire::seal(
@@ -3894,7 +3909,7 @@ fn the_same_child_admitted_twice_to_one_relay_never_reuses_a_nonce() {
     uniq.dedup();
     assert_eq!(uniq.len(), seen.len(), "同じ鍵で同じ nonce を 2 回使った");
     assert!(seen.iter().all(|s| s.0 == Sender::SpectateHost as u8));
-    // 対照: 同じ種で作り直した配信側は通し番号を0から取るので重なる（この検査が重なりを見分けられる証拠）。
+    // 対照: 同じシードで作り直した配信側は通し番号が0に戻るのでnonceが重なる。重なればこの検査で見つかることの証拠。
     let mut again = relay_side();
     assert!(again.admit(admit_for(&c, 1, 1, 0), 0));
     let mut sink = Sink::default();
@@ -3906,9 +3921,9 @@ fn the_same_child_admitted_twice_to_one_relay_never_reuses_a_nonce() {
     assert!(seen.contains(&read_nonce_field(&f)));
 }
 
-// ============================ 上りの測り（MEASURE・PAIR） ============================
+// ============================ 上りの測定（MEASURE・PAIR） ============================
 
-/// 1ペアの太さ（B/s）: 1,200 Bの2通が`delta_us` µs離れて着いた。
+/// 1,200 Bの2通が`delta_us` µs離れて着いたペアから見積もる太さ（B/s）。
 fn pair_bps(delta_us: u64) -> u32 {
     (1_200 * 1_000_000 / delta_us) as u32
 }
@@ -3943,7 +3958,7 @@ fn host_with_watchers(ns: &[(u16, JoinTree)]) -> (SpectateHost, Vec<Fake>) {
     (host, fakes)
 }
 
-/// 宛先`f`へ送ったMEASUREの番号（送った順。送り直しも並ぶ）。
+/// 宛先`f`へ送ったMEASUREの順番の番号。送った順で、再送の分も並ぶ。
 fn measures_to(sink: &Sink, f: &Fake) -> Vec<u16> {
     sink.opened(addr(f.n), &f.keys)
         .into_iter()
@@ -3989,7 +4004,7 @@ fn the_turn_goes_to_one_spectator_at_a_time_with_measure_sent_three_times_at_mos
     let (mut host, f) =
         host_with_watchers(&[(1, relay_tree(1)), (2, relay_tree(2)), (3, relay_tree(3))]);
     let mut sink = Sink::default();
-    // ホストが測定の順番を観戦者1に t = 1 で渡す。送り直しは最初のPAIRが来るまで300 msごとに3回まで。
+    // ホストは t = 1 で観戦者1に測定の順番を渡す。MEASUREは最初のPAIRが来るまで300 msごとに再送する。最初の1通を含めて3回まで。
     let mut t = 1;
     for (to, want) in [
         (MEASURE_RESEND_MS, 1),
@@ -4055,7 +4070,7 @@ fn fewer_than_three_usable_pairs_measure_nothing_and_the_turn_comes_back_after_r
     assert!(host.on_pair(addr(1), &f[0].pair(first, 3, true), pair_at(3)));
     assert!(host.on_pair(addr(1), &f[0].pair(first, 4, true), pair_at(4)));
     assert!(host.on_pair(addr(1), &f[0].pair(first, 4, false), pair_at(4)));
-    // 重なった便は数えない。
+    // 同じパケットがもう一度着いても数えない。
     assert!(!host.on_pair(addr(1), &f[0].pair(first, 0, true), pair_at(0) + 15_000));
     run_host(&mut host, &f, 2, MEASURE_CLOSE_MS, &mut sink);
     assert_eq!(host.measuring(), Some(addr(1)), "2 秒より前に締めた");
@@ -4141,7 +4156,7 @@ fn pairs_from_another_address_key_or_turn_are_not_counted() {
         assert!(!host.on_pair(addr(1), &forged.pair(turn, k, true), at + 10_000));
         // 測定の順番を持たない観戦者2のペア。
         assert!(!host.on_pair(addr(2), &f[1].pair(turn, k, false), at));
-        // 測定の順番を持つ観戦者の鍵でも別の送り元からなら数えない。
+        // 測定の順番を持つ観戦者の鍵でも別の送信元からなら数えない。
         assert!(!host.on_pair(addr(2), &f[0].pair(turn, k, true), at + 10_000));
         // 違う順番の番号。
         assert!(!host.on_pair(addr(1), &f[0].pair(turn.wrapping_add(1), k, false), at));
@@ -4157,7 +4172,7 @@ fn pairs_from_another_address_key_or_turn_are_not_counted() {
     host.poll(1 + MEASURE_CLOSE_MS, &mut sink);
     assert_eq!(host.uplink_of(addr(1)), Some(0));
     assert_eq!(host.counts().uplinks_unmeasured, 1);
-    // PAIRは`on_datagram`では開かずに捨てる（知らない送り元の封じた便として鍵を探しにいかない）。
+    // `on_datagram`へ来たPAIRは復号せずに捨てる。知らない送信元の暗号化したパケットとして鍵を探さないようにするため。
     let stranger = SocketAddr::from(([127, 0, 0, 1], 48_999));
     assert_eq!(
         host.on_datagram(stranger, &f[0].pair(turn, 0, false), 2_100, &mut sink),
@@ -4195,7 +4210,7 @@ fn no_turn_is_given_while_the_spectate_sending_is_cut_or_paused() {
         fresh_ms: 50,
         base_ms: 20,
     };
-    // 追いついた観戦者だけ（追いつきの送信が無い）。往復が延びたらホストは測定の順番と送信を止める。
+    // 追いついた観戦者だけ（追いつきの送信がない）。往復が延びたらホストは測定の順番と送信を止める。
     for (label, delay, want) in [("止めた", Some(late), None), ("対照", None, Some(addr(1)))] {
         let (mut host, _f) = host_with_watchers(&[(1, relay_tree(1))]);
         host.note_delay(delay.map(|d| DelaySnapshot { at: 1, ..d }));
@@ -4343,7 +4358,7 @@ fn a_fake_uplink_replaces_the_estimate_once_two_pairs_are_usable() {
     }
 }
 
-// ---------------------------- 観戦者の測り ----------------------------
+// ---------------------------- 観戦者の側の測定 ----------------------------
 
 /// 元のホストからSTREAMを1通受けて接続した、中継できる観戦者`n`。
 fn joined_relay_watcher(n: u16, seq: &Seq) -> Watcher {
@@ -4366,7 +4381,7 @@ fn joined_relay_watcher(n: u16, seq: &Seq) -> Watcher {
     w
 }
 
-/// 観戦者`w`を`from`〜`to` msまで回し、ホストへ送ったPAIRを（送った時刻, 中身, 長さ）で返す（ホストの側の鍵で開く）。
+/// 観戦者`w`を`from`〜`to` msまで進め、ホストへ送ったPAIRを（送った時刻, 中身, 長さ）で返す。ホストの側の鍵で復号する。
 fn pairs_sent(w: &mut Watcher, from: u32, to: u32) -> Vec<(u32, SpectatePair, usize)> {
     let keys = Ephemeral::from_seed(&host_cfg().key_seed)
         .dir_keys(&w.public_key(), true, SID, &key())
@@ -4392,7 +4407,7 @@ fn measure(turn: u16) -> Message {
 }
 
 #[test]
-fn a_watcher_sends_ten_pairs_of_full_datagrams_every_100_ms_and_restarts_on_a_new_turn() {
+fn a_watcher_sends_ten_pairs_every_100_ms_and_takes_the_next_turn_only_after_30_seconds() {
     let seq = Seq::new();
     let mut w = joined_relay_watcher(1, &seq);
     let tell = |w: &mut Watcher, turn: u16, at: u32| {
@@ -4405,7 +4420,7 @@ fn a_watcher_sends_ten_pairs_of_full_datagrams_every_100_ms_and_restarts_on_a_ne
     };
     tell(&mut w, 5, 10);
     let mut got = pairs_sent(&mut w, 10, 300);
-    // 同じ番号の送り直しは無視する（始め直さない）。
+    // 同じ番号のMEASUREの再送は無視する。始め直さない。
     tell(&mut w, 5, 300);
     got.extend(pairs_sent(&mut w, 301, 1_200));
     assert_eq!(got.len(), 2 * usize::from(MEASURE_PAIRS));
@@ -4415,25 +4430,28 @@ fn a_watcher_sends_ten_pairs_of_full_datagrams_every_100_ms_and_restarts_on_a_ne
         assert_eq!(*t, 10 + u32::from(k) * PAIR_GAP_MS, "{i} 通目");
         assert_eq!(*len, 1_200, "{i} 通目");
     }
-    // 新しい番号を受けたら前の順番をやめてペア0から始め直す。
-    tell(&mut w, 6, 1_300);
-    let six = pairs_sent(&mut w, 1_300, 1_450);
-    tell(&mut w, 7, 1_450);
-    let seven = pairs_sent(&mut w, 1_451, 2_500);
+    // 始めてから30秒たつまでは新しい番号も受けない（測っている間も、送り終えた後も）。
+    let again = 10 + MEASURE_RETRY_MS;
+    for (turn, at) in [(6, 1_300), (7, 2_000), (8, again - 1)] {
+        tell(&mut w, turn, at);
+        assert!(pairs_sent(&mut w, at, at + 1).is_empty(), "{turn}");
+    }
+    // 受けなかった順番は30秒の起点を延ばさない。
+    tell(&mut w, 9, again);
+    let nine = pairs_sent(&mut w, again, again + 1_500);
     let seen = |v: &[(u32, SpectatePair, usize)]| -> Vec<(u32, u16, u8)> {
         v.iter()
             .filter(|g| g.1.second)
             .map(|g| (g.0, g.1.turn, g.1.pair))
             .collect()
     };
-    assert_eq!(seen(&six), vec![(1_300, 6, 0), (1_400, 6, 1)]);
-    let seven = seen(&seven);
-    assert_eq!(seven.len(), usize::from(MEASURE_PAIRS));
-    assert_eq!(seven[0], (1_451, 7, 0));
-    assert!(seven.iter().all(|g| g.1 == 7));
+    let nine = seen(&nine);
+    assert_eq!(nine.len(), usize::from(MEASURE_PAIRS));
+    assert_eq!(nine[0], (again, 9, 0));
+    assert!(nine.iter().all(|g| g.1 == 9));
     let c = w.tree_counts();
-    assert_eq!((c.measures_taken, c.measures_ignored), (3, 0));
-    assert_eq!(c.pairs_sent, 2 * (10 + 2 + 10));
+    assert_eq!((c.measures_taken, c.measures_ignored), (2, 3));
+    assert_eq!(c.pairs_sent, 2 * (10 + 10));
 }
 
 #[test]
@@ -4478,7 +4496,7 @@ fn a_watcher_that_cannot_relay_follows_a_relay_or_has_children_sends_no_pairs() 
         let c = w.tree_counts();
         assert_eq!((c.measures_taken, c.measures_ignored), (0, 1), "{label}");
     }
-    // 対照と、順番の途中で子ができたらそこでやめる。
+    // 対照: 条件を満たす観戦者はペアを送る。途中で子ができたらそこでやめる。
     let mut w = joined_relay_watcher(1, &seq);
     w.on_datagram(
         HOST,
@@ -4493,7 +4511,7 @@ fn a_watcher_that_cannot_relay_follows_a_relay_or_has_children_sends_no_pairs() 
 
 // ---------------------------- 上りを絞った模型 ----------------------------
 
-/// 細い観戦者（目安の2/3）と太い観戦者2人。
+/// 細い観戦者の上り（中継役の下限の2/3）。太い観戦者2人には`THICK`と`THICKER`を使う。
 const THIN: u32 = RELAY_MIN_BPS * 2 / 3;
 const THICKER: u32 = 4 * RELAY_MIN_BPS;
 
@@ -4531,7 +4549,7 @@ fn measured_uplinks_put_a_thin_spectator_below_the_relay_line_and_thick_ones_abo
         (c.measures, c.uplinks_measured, c.uplinks_unmeasured),
         (3, 3, 0)
     );
-    // 順番は前の順番を締めてから渡す（1人ずつ）。順番1回は2秒以内に締まる。
+    // 順番は1人ずつ。前の順番を締めてから次の人へ渡し、1回は2秒以内に締まる。
     for w in sim.turns.windows(2) {
         assert!(w[1].0 - w[0].0 <= MEASURE_CLOSE_MS + 1, "{:?}", sim.turns);
     }

@@ -1,12 +1,22 @@
-//! 接続のセッション。受信したパケットをどのステートマシンへ渡すか・どの順で呼ぶか・何を送り返すかを1か所にまとめる（peer_simとdllが共有する）。
-//! 各ステートマシンの中身は`handshake.rs`・`liveness.rs`・`selection.rs`・`lockstep.rs`・`check.rs`にあり、ここは「呼ぶ順」だけを持つ。
+//! 相手1人との接続を管理する。受信したパケットを担当のステートマシンへ渡し、返答と再送を相手へ送る。
+//! DLLとpeer_sim（検査用の偽の対戦相手）の両方が使う。
 //!
-//! - 受信（`Link::on_datagram`）: 相手の候補にない送り元・session_idやタグの合わないもの・自分のHELLOの跳ね返りはステートマシンへ渡す前に捨てる。接続前の手順の1通でタグまで通ったものは「学んだ候補」にする。相手のHELLOで両者がホストの決め方を使うと分かったら、その送り元へだけPROBEの列を送る（`host_pick.rs`）。
-//! - 時計（`Link::poll`。1〜4 msごと・フレームの外でも）: 接続の手順の再送 → 接続したかどうか → 生存確認のPING / BYE → 選択の再送。マッチの1フレームは`Connected`のメソッド。
-//! - モードは`set_mode`。時間切れの後の作り直しは`set_retry_window`。鍵は`Config::key_seed`から作る使い捨ての鍵。HELLO・HELLO_ACK・PROBE以外は封じて送る。
-//! - 呼び手が決めるもの: いつ選択に入るか（`enter_selection`）・いつマッチ（seg）を進めるか（マッチの場面を出るときと読み込みに入るときに`begin_seg`）・CHECKに何を書き込むか。接続したかどうか（`Link::connected`）は`on_datagram`と`poll`の**どちらの後にも**見る。
+//! 担当の分け方:
+//! - `handshake.rs`・`host_pick.rs`: 接続の手順（HELLO・HELLO_ACK・AGREE）とホストの決め方（PROBE）
+//! - `liveness.rs`: 生存確認（PING・PONG）と終わりの通知（BYE）
+//! - `match_gate.rs`: 対戦の成立（READY）
+//! - `selection.rs`: 難易度・キャラ・マップの選択
+//! - `lockstep.rs`・`rollback.rs`: マッチの入力の交換（INPUT）
+//! - `check.rs`: 2台の状態の比較（CHECK）
 //!
-//! ゲームスレッドで呼ぶのでヒープを使わず、パニックしうる添字とunwrapを置かない。送るバイト列はスタックの`[u8; MAX_DATAGRAM]`に作る。
+//! 使い方:
+//! 1. `Link::new`で作り、最初の`poll`の前に`set_mode`などで設定する
+//! 2. 受信するたびに`on_datagram`を呼ぶ。`poll`は1〜4 msごとに呼ぶ。フレームの外でも呼ぶ
+//! 3. どちらを呼んだ後にも`connected`を見る。どちらの中でも接続が決まりうる
+//! 4. 接続した後は`Connected`のメソッドを使う。選択に入る時期（`enter_selection`）・次のマッチへ進める時期（`begin_seg`）・CHECKの値は呼び手が決める
+//!
+//! HELLO・HELLO_ACK・PROBEにはHMACのタグを付ける。ほかのパケットは使い捨ての鍵で暗号化する。
+//! ゲームのスレッドで呼ぶのでヒープもパニックしうる添字もunwrapも使わない。送るバイト列はスタックの`[u8; MAX_DATAGRAM]`に作る。
 
 use std::net::SocketAddr;
 
@@ -30,8 +40,8 @@ use crate::wire::{
     MAX_WORDS, Message, Mode, Seat, Select,
 };
 
-/// 候補の種類ごとの数の並び: [同じPCの中（`Loopback`）, 家の中（`Host`）, 外側のIPv4（`External`）, IPv6]。
-/// 添字は`kind_slot`の1か所で決める。
+/// 候補アドレスの種類の数。種類ごとに数える配列の長さに使う。
+/// 並びは`kind_slot`が決める。0 = 同じPCの中、1 = 家の中、2 = 外側のIPv4、3 = IPv6。
 pub const KIND_SLOTS: usize = 4;
 
 pub fn kind_slot(k: CandKind) -> usize {
@@ -47,17 +57,17 @@ pub trait Outlet {
     fn send(&mut self, to: SocketAddr, bytes: &[u8]);
 }
 
-/// 送信の部品（HMACの鍵・`Sealer`・通し番号）。HELLO・HELLO_ACK・PROBEはHMACのタグを付け、ほかは封じる（`wire::is_signed`）。
-/// コピーできない: コピーが通し番号を数え直すとnonceが重なる。
+/// 送信に使う鍵と通し番号。
+/// `Clone`を実装しない。コピーが同じ通し番号で送ると暗号化のnonceが重なるため。
 #[derive(Debug)]
 struct Tx {
     session_id: u32,
     key: AuthKey,
-    /// 向きごとの鍵が決まった後だけSome（送り手の識別子は`Sender::Link`）。
+    /// 送信用の暗号化の鍵。相手との鍵交換が済むまでNone。
     seal: Option<Sealer>,
-    /// 送り手`Link`の通し番号（セッションに1つ）。接続したら`Tx`ごと`Connected`へ移す。セッションの送信もそこを通る。
+    /// 暗号化に使う通し番号。接続の途中で0に戻してはいけないので、接続したら`Tx`ごと`Connected`へ移す。接続の手順の返答もそこから送る。
     seq: Seq,
-    /// 封じる便のうち、鍵が決まる前か通し番号を使い切ったため送らなかった数（手順の上では起きない）。
+    /// 暗号化が必要なのに送れなかったパケットの数（鍵が決まる前か通し番号を使い切った後）。正常な手順では起きない。
     unsent: u64,
 }
 
@@ -91,10 +101,10 @@ impl Tx {
     }
 }
 
-/// 相手と決めた向きごとの鍵（役割を決めた相手の値から作った物）。
+/// 相手との鍵交換で作った鍵。送る向きと受ける向きで別の鍵を使う。
 #[derive(Debug, Clone, Copy)]
 struct Keys {
-    /// 作ったときの相手の（role_nonce, 公開鍵）。`Handshake::peer_key`と違えば作り直す。
+    /// 鍵を作ったときの相手の（role_nonce, 公開鍵）。`Handshake::peer_key`と違えば相手が替わったので作り直す。
     peer: (u64, [u8; PUBLIC_LEN]),
     dir: DirKeys,
     open: Opener,
@@ -105,10 +115,10 @@ pub struct Config {
     pub handshake: handshake::Config,
     /// 接続の秘密の乱数。接続を始める側が生成して接続コードで渡す。
     pub secret: Secret,
-    /// 相手の候補アドレス（優先の順）。これ以外から来たものは捨てる（接続前の手順でタグまで通ったものは学んだ候補にする）。
+    /// 相手の候補アドレス（優先の順）。ほかのアドレスから届いたパケットは捨てる。接続前だけは例外がある（`on_handshake_packet`の「学んだ候補」）。
     pub peers: Candidates,
-    /// 使い捨ての鍵の種。**セッションを作るたびに呼び手がOSの乱数で生成する**（coreは乱数を持たない）。
-    /// 同じ種を2つのセッションに使い回さない。通し番号はセッションごとに0から数えるので、同じ相手・同じsessionで同じ種を使うとnonceが重なりうる。
+    /// 使い捨ての鍵の種。呼び手がOSの乱数で作り、`Link`を作るたびに新しくする。
+    /// 使い回すとnonceが重なりうる。通し番号は`Link`ごとに0から数えるので相手とsession_idも同じなら鍵と番号の両方が同じになるため。
     pub key_seed: KeySeed,
 }
 
@@ -128,42 +138,42 @@ impl Config {
     }
 }
 
-/// 接続前後の受信側で捨てたものの数（ログ用）。
+/// 受信したパケットの数え分け（ログ用）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct RecvCounts {
     pub datagrams_in: u64,
-    /// STUNの応答（受信側で振り分けた。STUNを処理するのは呼び手）。
+    /// STUNの応答。処理するのは呼び手。
     pub stun: u64,
-    /// 相手の候補にない送り元から来て捨てたもの（学ばなかったもの。上限で断った`learn_refused`もここに入る）。
+    /// 候補にない送信元から届いて捨てた数。`learn_refused`を含む。
     pub foreign: u64,
-    /// 候補に無い送り元を学んだ候補として追加した数（接続前のHELLO・HELLO_ACK・AGREEでタグまで通ったものだけ）。
+    /// 候補にない送信元を学んだ候補に追加した数。
     pub learned: u64,
-    /// 学ぶはずだったが上限（`candidate::MAX_LEARNED`）を越えるので断った数（`foreign`の内数）。
+    /// 学んだ候補が上限（`candidate::MAX_LEARNED`）に達していたので追加しなかった数。
     pub learn_refused: u64,
     pub last_foreign: Option<SocketAddr>,
-    /// タグが合わないもの。封じた便が開かないものも同じ数に含める。
+    /// タグが合わなかった数。暗号化したパケットを復号できなかった分も含む。
     pub bad_tag: u64,
-    /// 封じた便だが向きごとの鍵がまだ無いので開かずに捨てたもの（相手のHELLOより先に届いたAGREEなど）。
+    /// 鍵交換が済む前に届いたので復号せずに捨てた数（相手のHELLOより先に届いたAGREEなど）。
     pub before_keys: u64,
-    /// 相手の公開鍵が弱い点（共有の値が0）のため向きごとの鍵を作らなかった回数（秘密の乱数を知る相手の壊れた実装しか作れない。`seal.rs`）。
+    /// 相手の公開鍵が弱い点（共有の値が0になる）だったので鍵を作らなかった回数。秘密の乱数を知る相手の壊れた実装でしか起きない（`seal.rs`）。
     pub weak_key: u64,
-    /// タグは合ったが解けないもの（とHGRTでもSTUNでもないもの）。バージョン違い（`other_version`）は含まない。
+    /// タグは合ったが中身を読めなかった数。HGRTでもSTUNでもないパケットも含む。バージョン違いは`other_version`に数える。
     pub decode_errors: u64,
-    /// タグは合ったがヘッダのバージョンが`wire::PROTO_VER`と違ったもの。接続前の1通目で接続の手順をやめる。
+    /// タグは合ったがプロトコルのバージョン（`wire::PROTO_VER`）が違った数。接続前に候補から届いたらその1通で接続の手順をやめる。
     pub other_version: u64,
-    /// session_idの違うもの（別セッションの遅れたパケット）。
+    /// session_idが違った数（前の接続の遅れたパケットなど）。
     pub wrong_session: u64,
-    /// 自分の送ったHELLO / HELLO_ACKが返ってきたもの（モジュールdocの「自分自身への跳ね返り」）。
+    /// 自分が送ったHELLO / HELLO_ACKが返ってきた数。
     pub self_bounce: u64,
-    /// 接続前に届いた接続の手順以外のもの（ホストが接続前に受けたゲストのMENUは捨ててよい）。
+    /// 接続前に届いた接続の手順以外のパケットの数。ゲストが先に接続してMENUを送ってきた場合も入る。捨ててよい。
     pub before_established: u64,
-    /// 同じmsに同じ送り元へ同じ返答（HELLO_ACK・AGREEの返答）を出すところだったので重ねなかった数。
+    /// 同じmsに同じ宛先へ同じ返答（HELLO_ACK・AGREEの返答）を出しかけたので省いた数。
     pub reply_folded: u64,
-    /// 送ったPROBEの列の数（送信の数だが、相手のHELLOを受けたときに出すのでここで数える）。
+    /// 送ったPROBEの列（続けて送る`host_pick::PROBE_COUNT`通）の数。相手のHELLOやHELLO_ACKを受けたときに送るのでここで数える。
     pub probe_trains: u32,
-    /// 上限（`host_pick::MAX_PROBE_TRAINS`）を越えたので送らなかったPROBEの列の数。
+    /// 上限（`host_pick::MAX_PROBE_TRAINS`）に達していたので送らなかったPROBEの列の数。
     pub probe_trains_refused: u32,
-    /// 接続した後に届いたPROBE（タグを比べずに捨てた）。
+    /// 接続した後に届いたPROBEの数。タグを検証せずに捨てる。
     pub late_probes: u64,
 }
 
@@ -171,30 +181,30 @@ pub struct RecvCounts {
 pub struct ConnCounts {
     pub input_accepted: u64,
     pub input_prev_seg: u64,
-    /// 前のsegのINPUTに前のsegのバックアップを送り返した数。
+    /// 前のマッチのINPUTを受けたので前のマッチの最後のINPUTを送り返した数。
     pub input_prev_replies: u64,
     pub input_other_seg: u64,
-    /// そのほかの理由で捨てたINPUT（受理期間の外・ホストが受けた切替つきなど。`RecvOutcome`）。
+    /// そのほかの理由で捨てたINPUTの数（`RecvOutcome`）。下の2つを含む。
     pub input_rejected: u64,
-    /// `input_rejected`のうちホストが受けた切替つきのINPUT（`RecvOutcome::GuestLat`）の数。本ログで理由を見分けるため。
+    /// ホストが捨てたINPUTのうちframe 0の切替が載っていた数（`RecvOutcome::GuestLat`）。ゲストの要求のframeは1以上なので取り決めに反している。
     pub input_guest_lat: u64,
-    /// `input_rejected`のうちlatの取り決めに合わないもの（`RecvOutcome::BadLat`）。
+    /// ディレイの切替の値が取り決めに合わなかった数（`RecvOutcome::BadLat`）。
     pub input_bad_lat: u64,
-    /// 取ろうとしてリングが溢れた回数（`CaptureError::Full`）。
+    /// 自分の入力を取るときにリングが満杯だった回数（`CaptureError::Full`）。
     pub capture_full: u64,
-    /// CHECKが一致した回数（自分の値を記録したときと相手の値を受けたときの両方で数える）。
+    /// CHECKが一致した回数。自分の値を記録したときに一致した分と相手の値を受けたときに一致した分の合計。
     pub check_matches: u32,
-    /// 受信スレッドがその場でPONGを返していたのでセッションがPONGを重ねなかったPINGの数（`pong.rs`）。
+    /// 受信スレッドがもうPONGを返していたのでここでは返さなかったPINGの数（`pong.rs`）。
     pub pong_by_receiver: u64,
-    /// ホストが送ったHOST_STATEの数（値が変わったtickの分と1秒ごとの分）。
+    /// ホストが送ったHOST_STATEの数。
     pub host_state_sent: u64,
-    /// ゲストが受け入れたHOST_STATEの数（古い便・重なりは含まない）。
+    /// ゲストが受け入れたHOST_STATEの数。
     pub host_state_rx: u64,
-    /// ゲストが古いseq（既に受けた最新より後でない）として捨てたHOST_STATEの数。ホストが受けた分（手順の外）も含む。
+    /// 捨てたHOST_STATEの数。ゲストでは最新のものと同じか古いもの。ホストでは受けたもの全部（正常な手順では起きない）。
     pub host_state_stale: u64,
 }
 
-/// 接続の手順を作り直した回数と直前の1回（やめた理由と作り直しの形）。モジュールdocの「時間切れの後の作り直し」。
+/// 接続の手順を作り直した回数と最後の作り直しの（やめた理由, 作り直し方）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct Restarts {
     pub count: u32,
@@ -203,79 +213,81 @@ pub struct Restarts {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Recv {
-    /// 呼び手のすることは無い（ステートマシンが受けたか捨てた）。
+    /// 呼び手がすることはない。
     Nothing,
-    /// INPUTを受け入れた。`base`から`words`入力ワードが届いた。受けた後のlockstepは`frame`を待っている。
+    /// INPUTを受け入れた。フレーム`base`から`words`個の入力ワードが届いた。`frame`は相手の本物の入力を次に使うフレーム。
     Input {
         seg: u16,
         base: u32,
         words: u32,
         frame: u32,
     },
-    /// 相手のCHECKが自分の値と合わなかった（呼び手がBYE(ズレ検出)で終える）。
+    /// 相手のCHECKが自分の値と違う。呼び手はBYE(ズレ検出)で終える。
     Desync { local: Check, remote: Check },
-    /// 自分の次のsegのINPUTが届いた = 相手は今のsegを出て次のマッチを始めた（再戦など）。中身は捨てた。dllは使わない。
+    /// 次のマッチのINPUTが届いた。相手は今のマッチを出て次のマッチを始めている（再戦など）。INPUTの中身は捨てる。DLLは使わない。
     NextSeg { seg: u16 },
-    /// 選択の外にいる間に自分と同じstepの相手のMENUが届いた = 相手は次の選択に入った。使い方は`NextSeg`と同じ。
+    /// 自分が選択の外にいる間に自分と同じstepのMENUが届いた。相手は次の選択に入っている。DLLは使わない。
     PeerSelecting,
 }
 
-/// 選択の1フレームでゲームへ書き込んだ後に呼び手が返す、選択を出るかどうかの値。
+/// 選択を出るかどうか。`selection_frame`に渡す`apply`がゲームへ書き込んだ後に返す。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SelExit {
     Stay,
-    /// 選択を出る（難易度の画面でキャンセルを押すとタイトルへ戻る）。
+    /// 選択を出る（難易度の画面でキャンセルを押してタイトルへ戻るときなど）。
     Leave,
-    /// マップが決まって選択を出る。自分のSELECTを設定する。
+    /// マップが決まったので選択を出る。中身は自分のSELECT。
     Decided(Select),
 }
 
-/// 接続後の状態（接続ごとに1つ。接続したときにセッションが作る）。コピーできない（コピーすると送信の通し番号が2つになりnonceが重なる）。
+/// 接続後の状態。接続したときに`Link`が作る。
+/// `Clone`を実装しない。コピーが同じ通し番号で送ると暗号化のnonceが重なるため。
 #[derive(Debug)]
 pub struct Connected {
-    /// 送信の部品（セッションの`Tx`のコピー。`Sealer`の通し番号はセッションと共有）。
+    /// 接続したときに`Link`から移した送信の部品。接続後は`Link`もこれで送る（`live_tx`）。
     tx: Tx,
-    /// 採用した経路（接続後の送信は全部ここへ）。
+    /// 接続したときに決まった送信先。`Connected`からの送信は全部ここへ送る。
     path: SocketAddr,
     est: Established,
     sel: Selection,
     ls: Lockstep,
-    /// 両者がrollbackをできるときだけSome（取り決めがdelay方式でも作る。キャラセレクトのTabで形式を替えられるように）。
-    /// 今の形式がrollbackのときは、INPUTの受信・取得・再送・segのバックアップをこちらが担当する。眠っている間も`begin_seg`は呼ぶ。
+    /// rollbackの入力の交換。両者がrollbackに対応しているときだけSome。
+    /// delay方式で始まっても作る。キャラセレクトのTabで同期方式を切り替えられるようにするため。
+    /// 今のマッチのINPUTを扱うのは`ls`と`rb`のうち今の同期方式の側だけ。使っていない側にも`begin_seg`は呼ぶ。
     rb: Option<Rollback>,
-    /// 今の対戦の形式。接続したときは`est.mode`（AGREE）で、`switch_format`で替わる。`est.mode`は接続したときの値のまま。
+    /// 今の同期方式。接続したときは`est.mode`と同じで`switch_format`が変える。`est.mode`は接続したときの値のまま。
     mode: Mode,
-    /// 前のsegを動かした形式（`begin_seg`が呼ばれた時点の`mode`）。
-    /// 前のsegのINPUTへのバックアップは、いまの形式ではなく前のsegを動かした形式のステートマシンが返答する。形式を替えた後でも、前のsegの最後の入力ワードを待っている相手へ返せるようにするため。
+    /// 前のマッチの同期方式（`begin_seg`が呼ばれた時点の`mode`）。
+    /// 前のマッチの最後の入力を待っている相手へは、その入力を持っている側（`ls`か`rb`）が返す。同期方式を切り替えた直後は今の側と違う。
     prev_owner: Mode,
     fmt: FormatStats,
     chk: CheckLog,
     live: Liveness,
-    /// INPUTの時刻の返答と、その往復およびPONGの往復の要約（観戦者へのパケット送信の速さは往復が延びると下がる —— `spectate_rate`）。
+    /// INPUTに載せる時刻（`echo`）とINPUTとPONGから測った往復の要約（`delay`）。往復が延びたら観戦者への送信を遅くする（`spectate_rate`）。
     echo: EchoClock,
     delay: DelayProbe,
-    /// 最後にINPUTを送った時刻（ms）。待ち中の再送の間隔を数える。
+    /// 最後にINPUTを送った時刻（ms）。待っている間の再送の間隔を測る。
     last_input_send: u32,
     counts: ConnCounts,
-    /// 対戦の成立（READY）。`Link::set_match_gate`を呼んだセッションだけSome（`code_side = game`）。Noneなら接続したときに成立したことになる。
+    /// 対戦の成立（READY）を待つゲート。`Link::set_match_gate`で有効にしたときだけSome。Noneなら接続と同時に成立したとみなす。
     gate: Option<Gate>,
-    /// 対戦のホスト: 最後にHOST_STATEで送った値と時刻（`poll_host_state`）。まだ送っていなければNone。
+    /// ホスト: 最後に送ったHOST_STATE。まだ送っていなければNone。
     hs_tx: Option<HostStateTx>,
-    /// 対戦のゲスト: 受けた最新のHOST_STATE（古い便は捨てる。`on_host_state`）。まだ受けていなければNone。
+    /// ゲスト: 受けた最新のHOST_STATE。まだ受けていなければNone。
     hs_rx: Option<HostState>,
 }
 
-/// 本ログに残す形式の切替の件数（新しい方から）。
+/// `FormatStats::log`に残す切替の数。
 pub const FORMAT_LOG: usize = 4;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct FormatRec {
-    /// 切替を適用したseg（次のマッチのseg。キャラセレクトの間はそのマッチのseg）。
+    /// 切り替えた後に始まるマッチの番号。
     pub seg: u16,
-    /// 切替の後の形式とD・autoの旗（STEPのvalue）。
+    /// 切り替えた後の同期方式・ディレイ・autoかどうか（STEPのvalue）。
     pub value: FormatValue,
     pub from: Mode,
-    /// 切替を求めたのが相手かどうか（ホスト: ゲストの要求をSTEPにした場合 / ゲスト: 自分は要求していないのに切替が入った場合）。
+    /// 相手が求めた切替かどうか。ホストではゲストの要求で切り替えたらtrue。ゲストでは自分が要求していないのに切り替わったらtrue。
     pub by_peer: bool,
 }
 
@@ -294,13 +306,13 @@ impl FormatRec {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct FormatStats {
-    /// 入れ替えた数（形式が替わらなかったSTEPも含む —— D・旗の設定し直しだけの切替）。
+    /// 切替を適用した数。同期方式は同じままディレイとautoだけ設定し直した分も含む。
     pub applied: u32,
-    /// 形式が実際に替わった数。
+    /// 同期方式が実際に変わった数。
     pub changed: u32,
-    /// 断った数（片方がrollbackをできないペアにFormatのSTEPが来た）。
+    /// どちらかがrollbackに対応していないのに切替のSTEPが来たので断った数。
     pub refused: u32,
-    /// 最近の切替（`applied`が`FORMAT_LOG`を越えたら古い方から上書き。並びは`applied % FORMAT_LOG`）。
+    /// 最近の切替のリングバッファ。次に書く位置は`applied % FORMAT_LOG`。
     pub log: [FormatRec; FORMAT_LOG],
 }
 
@@ -315,15 +327,15 @@ impl FormatStats {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FormatSwitch {
-    /// 形式が`from`から`to`に替わった（D・旗はSTEPの値で設定し直した）。
+    /// 同期方式が`from`から`to`に変わった。ディレイとautoも設定し直した。
     Changed { from: Mode, to: Mode },
-    /// 形式は同じで、D・旗だけSTEPの値で設定し直した。
+    /// 同期方式は同じ。ディレイとautoだけ設定し直した。
     Reset,
-    /// 断った（このペアはrollbackへ行けない）。何も変えていない。
+    /// どちらかがrollbackに対応していないので断った。何も変えていない。
     Refused,
 }
 
-/// ホストが最後に送ったHOST_STATE（値が変わったかどうかと再送の時刻を見る）。
+/// ホストが最後に送ったHOST_STATE。値が変わったかどうかと再送の時刻を見るのに使う。
 #[derive(Debug, Clone, Copy)]
 struct HostStateTx {
     seq: u16,
@@ -334,49 +346,50 @@ struct HostStateTx {
 }
 
 /// HOST_STATEの再送の間隔（ms）。値が変わったときはすぐ送る。
-/// 1秒ごとの便は落ちた便の穴埋めと後から接続した側への値の通知を兼ねる（ackは要らない。最新の値だけ持つ）。
+/// 受け取りの確認はしない。届かなかったときも後から接続した相手にも次の再送で最新の値が伝わる。
 pub const HOST_STATE_EVERY_MS: u32 = 1_000;
 
-/// 接続のセッション。接続ごとに1つ。コピーできない（`Connected`と同じ）。
+/// 相手1人との接続。`Connected`と同じ理由で`Clone`を実装しない。
 #[derive(Debug)]
 pub struct Link {
     session_id: u32,
-    /// 自分のrole_nonce（跳ね返りを見分ける）。
+    /// 自分のrole_nonce。自分が送ったパケットが返ってきたかどうかを見分ける。
     own_nonce: u64,
     key: AuthKey,
-    /// 使い捨ての鍵（セッションと同じ寿命）。
+    /// 使い捨ての鍵。`Link`がある間は変えない。
     eph: Ephemeral,
-    /// 相手と決めた向きごとの鍵（相手のHELLOで役割を決めた後だけSome）。
+    /// 相手との鍵交換で作った鍵。相手のHELLOで役割が決まるまでNone。
     keys: Option<Keys>,
     tx: Tx,
     paths: Paths,
-    /// 相手のHELLO（自分のでないrole_nonce）が最初に届いた送り元。経路を決める前のAGREEの宛先。
+    /// 今の相手のHELLOが届いた送信元。経路が決まる前のAGREEとPROBE_RESULTの宛先に使う。
     hello_from: Option<SocketAddr>,
     hs: Handshake,
     conn: Option<Connected>,
     recv: RecvCounts,
-    /// `Link::new`の時刻（作り直せる長さの起点）。
+    /// `Link::new`の時刻。`retry_ms`はここから数える。
     started: u32,
-    /// 作り直せる長さ（ms）。0なら作り直さない。
+    /// 時間切れになった接続の手順を作り直し続ける長さ（ms）。0なら作り直さない。
     retry_ms: u32,
     restarts: Restarts,
-    /// 接続したときに作るCHECKの記録の比べ方。
+    /// 接続したときに作る`CheckLog`の比べ方。
     check_rule: CheckRule,
-    /// 最後に出した手順の返答（ms・宛先・中身）。同じmsの重複を捨てる。
+    /// 最後に送った接続の手順の返答（時刻のms, 宛先, 中身）。同じmsに同じ返答を重ねないために持つ。
     last_reply: Option<(u32, SocketAddr, Message)>,
-    /// rollbackのモードに決まったときのR（予測の上限。ネットワークに載せない各自の設定）。
+    /// rollbackで予測を先へ進める上限R。相手には送らない自分だけの設定。
     ahead: u8,
-    /// rollbackのモードに決まったときの時刻合わせ（既定は使う。ネットワークに載せない各自の設定）。
+    /// rollbackの時刻合わせを使うかどうか。相手には送らない自分だけの設定。
     time_sync: bool,
-    /// 接続後、READYで対戦の成立を待つか（`set_match_gate`。ネットワークに載せない各自の設定）。
+    /// 接続後にREADYで対戦の成立を待つかどうか。相手には送らない自分だけの設定。
     match_gate: bool,
-    /// 送ったHELLOの数（宛先の候補の種類ごと。`kind_slot`）。「1通も送っていない」か「送ったが届かない」かを見分けるため。
+    /// 送ったHELLOの数。宛先の候補の種類（`kind_slot`）ごと。「1通も送っていない」と「送ったが届かない」をログで見分けるため。
     hello_sent: [u32; KIND_SLOTS],
-    /// 学んだ候補へ送ったHELLOの数。`hello_sent`の種類の枠には含めない（コードの候補へ送った数と混ざると区別できなくなる）。
+    /// 学んだ候補へ送ったHELLOの数。`hello_sent`に混ぜると接続コードの候補へ送れたかどうかが分からなくなる。
     hello_sent_learned: u32,
-    /// 候補にも学んだ送り元にも無い送り元のHELLOに、その送り元へ1回だけ返したHELLOの数（`answer_unlisted`）。
+    /// 候補にも学んだ候補にもない送信元へ返したHELLOの数（`answer_unlisted`）。
     hello_sent_unlisted: u32,
-    /// 候補に無い送り元へ送ったPROBEの列の宛先とそのときの相手（`Link`の一生で1列まで。作り直しても消さない）。
+    /// 候補にも学んだ候補にもない送信元へ送ったPROBEの列（宛先, そのときの相手）。
+    /// `Link`がある間に1列だけ送る。接続の手順を作り直しても消さない。
     unlisted_train: Option<(SocketAddr, (u64, [u8; PUBLIC_LEN]))>,
 }
 
@@ -437,7 +450,7 @@ impl Link {
         }
     }
 
-    /// 送ったHELLOの数（宛先の候補の種類ごと。学んだ候補へ送ったものは含まない）。
+    /// 送ったHELLOの数。宛先の候補の種類（`kind_slot`）ごと。学んだ候補へ送った分は含まない。
     pub fn hello_sent(&self) -> [u32; KIND_SLOTS] {
         self.hello_sent
     }
@@ -454,7 +467,7 @@ impl Link {
         self.paths.chosen_is_learned()
     }
 
-    /// 相手の候補の数（種類ごと。`kind_slot`の並び。候補の無い仮のセッションは全部0）。
+    /// 接続コードの候補の数。種類（`kind_slot`）ごと。候補がないまま相手を待っている間は全部0。
     pub fn peer_candidate_counts(&self) -> [u32; KIND_SLOTS] {
         let mut n = [0u32; KIND_SLOTS];
         for c in self.paths.candidates().as_slice() {
@@ -471,8 +484,8 @@ impl Link {
         }
     }
 
-    /// 接続後、両者のREADYが揃うまで対戦を成立させない（`code_side = game`の実行だけ）。**接続前に**呼ぶ。
-    /// 設定しなければ接続したときに成立したことになり、READYを1通も送らない。
+    /// 接続した後に両者のREADYが揃うまで対戦を成立させないかどうか。接続前に呼ぶ。`code_side = game`の実行だけが使う。
+    /// 呼ばなければ接続と同時に成立したとみなし、READYを1通も送らない。
     pub fn set_match_gate(&mut self, on: bool) {
         self.match_gate = on;
     }
@@ -490,14 +503,14 @@ impl Link {
         self.hs.set_seat_ask(ask);
     }
 
-    /// 自分がrollbackに**対応できる**かどうかを設定する（HELLOの +3のbit1。相手へ送る）。**最初の`poll`の前に**呼ぶ。呼ばなければ「できる」。
-    /// 両者ができるペアだけ、キャラセレクトのTabで形式を替えられる。
+    /// 自分がrollbackに対応しているかどうか。HELLOで相手へ送る（+3のbit1）。最初の`poll`の前に呼ぶ。呼ばなければ「対応している」になる。
+    /// 両者が対応しているときだけキャラセレクトのTabで同期方式を切り替えられる。
     pub fn set_can_rollback(&mut self, can: bool) {
         self.hs.set_can_rollback(can);
     }
 
-    /// 自分が観戦を許可するかどうか（`[spectate] enable = 1`）を設定する（HELLOの +3のbit2。相手へ送る）。**最初の`poll`の前に**呼ぶ。
-    /// 呼ばなければ「許可しない」。両者の許可（AND）の結果は接続後の`Established::may_list`。
+    /// 自分が観戦を許可するかどうか（`[spectate] enable = 1`）。HELLOで相手へ送る（+3のbit2）。最初の`poll`の前に呼ぶ。呼ばなければ「許可しない」になる。
+    /// 両者とも許可したかどうかは接続後の`Established::may_list`で分かる。
     pub fn set_listable(&mut self, on: bool) {
         self.hs.set_listable(on);
     }
@@ -506,12 +519,13 @@ impl Link {
         self.hs.seat_ask()
     }
 
-    /// ホストの決め方を使うかどうか（`host_pick.rs`）。**最初の`poll`の前に**呼ぶ。呼ばなければ使わない（取りまとめ役（role_nonceの大きい方）がそのままホスト）。
+    /// ホストの決め方（`host_pick.rs`）の設定。最初の`poll`の前に呼ぶ。
+    /// 呼ばなければ使わない。そのときはrole_nonceの大きい側がホストになる。
     pub fn set_host_pick(&mut self, p: Option<crate::host_pick::Setup>) {
         self.hs.set_host_pick(p);
     }
 
-    /// 時間切れの後も`Link::new`の時刻から`window_ms`の間は接続の手順を作り直して待ち続ける。0なら作り直さない（既定）。
+    /// 接続の手順が時間切れになっても`Link::new`から`window_ms`の間は作り直して待ち続ける。0（既定）なら作り直さない。
     pub fn set_retry_window(&mut self, window_ms: u32) {
         self.retry_ms = window_ms;
     }
@@ -520,7 +534,7 @@ impl Link {
         self.restarts
     }
 
-    /// 接続したときに作るCHECKの記録の比べ方。接続前に設定する（接続後に設定しても効かない）。
+    /// 接続したときに作る`CheckLog`の比べ方。接続後に呼んでも効かない。
     pub fn set_check_rule(&mut self, rule: CheckRule) {
         self.check_rule = rule;
     }
@@ -532,17 +546,18 @@ impl Link {
         let handshake::State::Failed(why) = self.hs.expire(now) else {
             return;
         };
-        if now.wrapping_sub(self.started) >= self.retry_ms {
+        // 候補がなければまだ相手を待っているだけなので期限を付けない。
+        if !self.paths.candidates().is_empty() && now.wrapping_sub(self.started) >= self.retry_ms {
             return;
         }
         let Some(kind) = self.hs.restart(now) else {
             return;
         };
         if kind == Restart::Fresh {
-            // 経路の選択もやり直す（相手がセッションを作り直して別のポートから来ることがある）。
+            // 経路も選び直す。相手が接続をやり直して別のポートから来ることがあるため。
             self.paths = Paths::new(*self.paths.candidates());
             self.hello_from = None;
-            // 向きごとの鍵も捨てる（手順が相手を忘れたので次のHELLOの公開鍵で作り直す）。秘密鍵と通し番号はそのまま。
+            // 手順が相手を忘れたので鍵も捨てる。次のHELLOの公開鍵で作り直す。自分の秘密鍵と通し番号は変えない。
             self.refresh_keys();
         } else {
             self.paths.unchoose_learned();
@@ -553,13 +568,16 @@ impl Link {
                 self.hello_from = None;
             }
         }
-        self.restarts.count = self.restarts.count.saturating_add(1);
-        self.restarts.last = Some((why, kind));
+        // 候補がなければ相手を待っているだけなので接続の失敗に数えない。
+        if !self.paths.candidates().is_empty() {
+            self.restarts.count = self.restarts.count.saturating_add(1);
+            self.restarts.last = Some((why, kind));
+        }
     }
 
-    /// 手順が覚えた相手に向きごとの鍵を合わせる。相手が変わったときだけ作り直す。相手を忘れた（最初から作り直した）なら捨てる。
+    /// 今の相手に合わせて鍵を作る。相手が替わったら作り直し、手順が相手を忘れていたら捨てる。
     fn refresh_keys(&mut self) {
-        // 接続後は鍵を替えない（`Connected`へ移した`Sealer`がその鍵で送っている）。
+        // 接続後は鍵を替えない。`Connected`へ移した送信の部品がこの鍵を使っている。
         if self.conn.is_some() {
             return;
         }
@@ -568,7 +586,7 @@ impl Link {
             return;
         }
         self.keys = want.and_then(|(nonce, public)| {
-            // 並びの「前」はrole_nonceの大きい側。同じnonceは手順が先にやめている（`FailReason::SameNonce`）。
+            // 両者で同じ並びになるようにrole_nonceの大きい側を「前」にする。同じnonceなら手順が先にやめている（`FailReason::SameNonce`）。
             let first = self.own_nonce > nonce;
             let made = self
                 .eph
@@ -593,20 +611,20 @@ impl Link {
         self.eph.public()
     }
 
-    /// 相手と決めた向きごとの鍵（決まる前はNone）。**検査と診断のためだけ**のもので、ゲームのスレッドの経路では使わない。
+    /// 相手との鍵交換で作った鍵。検査と診断だけに使う。ゲームのスレッドの経路では使わない。
     #[doc(hidden)]
     pub fn dir_keys(&self) -> Option<DirKeys> {
         self.keys.map(|k| k.dir)
     }
 
-    /// 送り手`Link`の次に使う通し番号（本ログと検査。「0に戻さない」を外から見る）。PONGの応答側の番号は応答側の呼び手が持つ。
+    /// 次に使う通し番号。0に戻っていないことをログと検査で見る。受信スレッドが返すPONGの番号は別にある。
     pub fn next_seq(&self) -> u64 {
         self.conn
             .as_ref()
             .map_or_else(|| self.tx.seq.next(), |c| c.tx.seq.next())
     }
 
-    /// 封じる便のうち、鍵が決まる前か通し番号を使い切ったため送らなかった数（セッションと`Connected`の和）。
+    /// 暗号化が必要なのに送れなかったパケットの数（`Tx::unsent`）。接続前と接続後の合計。
     pub fn unsent(&self) -> u64 {
         self.tx
             .unsent
@@ -647,8 +665,8 @@ impl Link {
         self.on_datagram_marked(from, bytes, now, false, out)
     }
 
-    /// `on_datagram`と同じ。`pong_sent`は、受信スレッドがこの1通（PING）にその場でPONGを返したかどうか。
-    /// 返していれば生存確認が返すPONGを重ねない（閉じた後のBYEは返す）。生存確認の「届いた」のフラグは、返したかどうかによらず立てる。
+    /// `on_datagram`と同じ。`pong_sent`: 受信スレッドがこのPINGにもうPONGを返したかどうか
+    /// trueならPONGは返さない。自分から終えた後のBYEは返す。相手から届いた記録はどちらでも更新する。
     pub fn on_datagram_marked<O: Outlet>(
         &mut self,
         from: SocketAddr,
@@ -660,8 +678,8 @@ impl Link {
         self.on_datagram_at(from, bytes, now, now, pong_sent, out)
     }
 
-    /// `on_datagram_marked`と同じ。`rx`はこの1通を受信スレッドが受けた時刻。
-    /// 生存確認のPONGの往復だけをこれで測る（受けてからセッションへ渡すまでをRTTに足さないため）。
+    /// `on_datagram_marked`と同じ。`rx`: 受信スレッドが受けた時刻（ms）
+    /// 往復は`rx`で測る。`now`で測ると受けてからここへ渡るまでの時間が往復に足されるため。
     pub fn on_datagram_at<O: Outlet>(
         &mut self,
         from: SocketAddr,
@@ -674,7 +692,8 @@ impl Link {
         self.on_datagram_rx_us(from, bytes, now, u64::from(rx) * 1_000, pong_sent, out)
     }
 
-    /// `on_datagram_at`の受けた時刻をµsで渡す形（`rx_us`は`now`と同じ時計）。PROBEの列の幅はmsでは潰れるのでµsで測る。
+    /// `on_datagram_at`と同じ。`rx_us`: 受信スレッドが受けた時刻（µs。`now`と同じ時計）
+    /// PROBEの列は短い間に続けて届くのでmsでは間隔を測れない。
     pub fn on_datagram_rx_us<O: Outlet>(
         &mut self,
         from: SocketAddr,
@@ -704,7 +723,7 @@ impl Link {
             return self.drop_foreign(from);
         }
         let r = &mut self.recv;
-        // タグを比べる前にヘッダのsession_idだけを覗いて数え分ける。
+        // 前の接続の遅れたパケットを「タグが合わない」と分けて数えるためタグの検証より先に見る。
         if wire::peek_session(bytes).is_some_and(|s| s != self.session_id) {
             if probing {
                 return self.drop_foreign(from);
@@ -712,14 +731,14 @@ impl Link {
             r.wrong_session = r.wrong_session.saturating_add(1);
             return Recv::Nothing;
         }
-        // 接続した後のPROBEは使わないので1,200 BのHMACを計算する前に捨てる。
+        // 接続した後のPROBEは使わない。1,200 BのHMACを計算する前に捨てる。
         if self.conn.is_some() && wire::peek_is_probe(bytes) {
             r.late_probes = r.late_probes.saturating_add(1);
             return Recv::Nothing;
         }
         let pkt = match wire::decode(&self.key, self.keys.as_ref().map(|k| &k.open), bytes) {
             Ok(p) => p,
-            // 学ぶ前の1通は次のどれでも学ばず「候補に無い送り元」として捨てる: タグが通らない・バージョンが違う・解けない。
+            // 候補にない送信元はパケットを正しく読めなければ学ばずに捨てる。
             Err(e) if probing => {
                 if matches!(e, DecodeError::BadVersion(_)) {
                     r.other_version = r.other_version.saturating_add(1);
@@ -736,7 +755,7 @@ impl Link {
             }
             Err(DecodeError::BadVersion(theirs)) => {
                 r.other_version = r.other_version.saturating_add(1);
-                // タグが合った（＝秘密の乱数を知る相手）のにバージョンが違う: 待っても同じ答えなので10秒の時間切れを待たずに手順をやめる。
+                // 秘密の乱数を知る相手なのにバージョンが違う。待っても変わらないので10秒の時間切れを待たずに手順をやめる。
                 if self.conn.is_none() {
                     self.hs.refuse_version(theirs);
                 }
@@ -747,14 +766,14 @@ impl Link {
                 return Recv::Nothing;
             }
         };
-        // 自分の送ったものの跳ね返り。ステートマシンへ渡す前に捨てる。
+        // 自分が送ったパケットが返ってきたら捨てる。
         let bounced = match pkt.msg {
             Message::Hello(h) => h.role_nonce == self.own_nonce,
             Message::HelloAck { role_nonce, .. } => role_nonce == self.own_nonce,
             _ => false,
         };
         if bounced {
-            // 自分の送ったものは候補の外から返ってきても学ばない（NATの折り返しで自分の外側のアドレスを相手の候補に追加しない）。
+            // 学ばない。学ぶとNATで折り返した自分の外側のアドレスが相手の候補に入る。
             if probing {
                 return self.drop_foreign(from);
             }
@@ -762,114 +781,20 @@ impl Link {
             return Recv::Nothing;
         }
         if let Message::Probe { seq } = pkt.msg {
-            // 候補の外からのPROBEと接続した後のPROBEは上で捨てている。返答は出さない。
+            // 候補にない送信元のPROBEと接続した後のPROBEは上で捨てている。PROBEに返答はしない。
             self.hs.on_probe(seq, rx_us, now);
-            // 最後の1通で列を締めたゲストはここで値を送る（次の`poll`を待たない）。
+            // 列を受け終えたゲストは測った値をここで送る。次の`poll`を待たない。
             self.poll_handshake(now, out);
             self.maybe_establish(now);
             return Recv::Nothing;
         }
         let hs_msg = is_handshake(&pkt.msg);
         if probing && !hs_msg {
-            // peek_is_handshakeと同じtypeなので起きない。学ぶゲートを1か所に保つための念のため。
+            // 上の`peek_is_handshake`で断っているので起きない。種類の一覧が食い違ったときの保険。
             return self.drop_foreign(from);
         }
-        if hs_msg {
-            // 受けた1通を手順のステートマシンへ渡す前に時間切れを見て作り直す。学ぶのはその後（作り直しは学んだものを消すので先に学ぶと消える）。
-            self.maybe_restart(now);
-            // 今のセッションの自分のHELLOへの返答（`Handshake::is_fresh_ack`）。前のセッションへの返答は送り直されても経路を決めず学ばない。
-            let fresh_ack = match pkt.msg {
-                Message::HelloAck {
-                    echo_nonce,
-                    echo_public,
-                    ..
-                } => self.hs.is_fresh_ack(echo_nonce, &echo_public),
-                _ => false,
-            };
-            // 候補に無い送り元のうちHELLOは学ばない。
-            // HELLOは盗み見たものを誰でも再送できるので、学ぶと再送した人が選んだアドレスへ20 msごとにHELLOを送ることになる。
-            // その送り元へは1回だけ返信し（下の`answer_unlisted`）、相手が今のセッションのHELLO_ACKをそこから返したら学ぶ。AGREEは今のセッションの鍵で封じた便なので学ぶ。
-            let unlisted_hello = probing && matches!(pkt.msg, Message::Hello(_));
-            if unlisted_hello && Candidate::guess(from).is_err() {
-                // 学べないアドレス（ポート0・IPv4を埋め込んだIPv6など）へは返さない。
-                return self.drop_foreign(from);
-            }
-            if probing && !unlisted_hello {
-                if matches!(pkt.msg, Message::HelloAck { .. }) && !fresh_ack {
-                    return self.drop_foreign(from);
-                }
-                if !self.learn_source(from) {
-                    return self.drop_foreign(from);
-                }
-            }
-            // 相手が自分のHELLOを受信した証拠。最初の1回で経路を決める。
-            // この証拠のタグと封は送り元を守らない（盗み見たHELLO_ACK・AGREEを別のアドレスから再送できる）。そのため相手がコードの候補にいると分かっていれば学んだ送り元には決めない。接続する前なら学んだ経路を候補へ決め直す。
-            if fresh_ack || matches!(pkt.msg, Message::Agree { .. }) {
-                let at_code = self.peer_at_code();
-                if !(self.conn.is_none() && self.paths.prefer_code(from)) {
-                    self.paths.heard_back(from, at_code);
-                }
-            }
-            let peer_before = self.hs.peer_key();
-            // 接続後も相手の手順の便を手順のステートマシンへ渡し続ける（相手の確認が失われると相手は送り続けている）。同じmsに同じ送り元へ同じ返答を出したら重ねない。
-            // 理由: 受信リングに溜まった相手のHELLOを1度に渡されると、1通ごとに返答して相手の受信リング（64枠）を溢れさせた。
-            let reply = self.hs.on_packet(&pkt, now);
-            let peer_now = self.hs.peer_key();
-            // AGREEの宛先（経路を決める前）は役割を決めた相手のHELLOが届いた送り元。
-            // 覚えるのは候補か学んだ送り元のものだけ（学んでいない送り元は再送した人が選べるため）。相手が替わったら前の相手の送り元は使わない。
-            if peer_now != peer_before {
-                self.hello_from = None;
-            }
-            // 学んだ送り元のものはコードの候補のもので置き換える。
-            if let Message::Hello(h) = pkt.msg
-                && !unlisted_hello
-                && peer_now == Some((h.role_nonce, h.public))
-                && self.hello_from.is_none_or(|f| {
-                    let code = self.paths.candidates();
-                    !code.contains(f) && code.contains(from)
-                })
-            {
-                self.hello_from = Some(from);
-                // 相手がコードの候補にいる場合は、学んだ送り元に決めた経路が再送された証拠によるものかもしれない。
-                // そのため接続する前なら経路を戻す（HELLOとAGREEが候補へも出て相手の返答で候補に決まる）。
-                if self.conn.is_none() && self.peer_at_code() {
-                    self.paths.unchoose_learned();
-                }
-            }
-            // 相手のHELLOで役割を決めたら、返しとAGREEを送る前に向きごとの鍵を作る。
-            self.refresh_keys();
-            if let Some(r) = reply.filter(|_| !unlisted_hello) {
-                let key = (now, from, r);
-                if self.last_reply != Some(key) {
-                    live_tx(&mut self.tx, &mut self.conn).send(from, &r, out);
-                    self.last_reply = Some(key);
-                } else {
-                    self.recv.reply_folded = self.recv.reply_folded.saturating_add(1);
-                }
-            }
-            // `handshake.rs`の呼び方: on_packetの直後にもpoll_sendを1回。
-            self.poll_handshake(now, out);
-            if unlisted_hello && peer_now.is_some() {
-                self.answer_unlisted(from, out);
-            }
-            // 相手のHELLO（か手放した相手へ戻したHELLO_ACK）で両者が決め方を使うと分かったら、その送り元へだけPROBEの列を間隔を空けずに送る（HELLOの返答の後）。
-            // 候補に無い送り元のHELLOへは`Link`の一生で1列だけ送る。相手の列の番（`take_probe`）は取らない。
-            // こうするとルーターがポートを付け替えた相手には往復を待たずに届く。再送されたHELLOなら候補から届く本物の相手の分が残る。
-            if let (Message::Hello(_) | Message::HelloAck { .. }, Some(peer)) = (pkt.msg, peer_now)
-            {
-                if unlisted_hello {
-                    if self.unlisted_train.is_none()
-                        && self.hs.probe_due()
-                        && self.send_probes_capped(from, out)
-                    {
-                        self.unlisted_train = Some((from, peer));
-                    }
-                } else if self.hs.take_probe() && self.unlisted_train != Some((from, peer)) {
-                    // 同じ相手の同じ送り元へもう送った列（学んだ送り元からのHELLO_ACK）は再送しない。
-                    self.send_probes_capped(from, out);
-                }
-            }
-            self.maybe_establish(now);
+        if hs_msg && !self.on_handshake_packet(from, &pkt, now, probing, out) {
+            return self.drop_foreign(from);
         }
         let Some(c) = self.conn.as_mut() else {
             if !hs_msg {
@@ -877,13 +802,137 @@ impl Link {
             }
             return Recv::Nothing;
         };
+        // 相手が起動し直すと同じ接続コードで別のHELLOを送ってくる。今の相手が生きている証拠には数えない。
+        let peer = self.hs.peer_key();
+        let from_peer = match pkt.msg {
+            Message::Hello(h) => peer == Some((h.role_nonce, h.public)),
+            Message::HelloAck {
+                role_nonce, public, ..
+            } => peer == Some((role_nonce, public)),
+            _ => true,
+        };
+        if !from_peer {
+            return Recv::Nothing;
+        }
         c.on_packet(&pkt, now, rx, pong_sent, out)
     }
 
-    /// 候補にも学んだ送り元にも無い`to`から来たHELLOに、`to`へ1回だけ返信する。
-    /// 返信するのは自分のHELLOと、取りまとめ役で経路もAGREEの宛先もまだ無ければAGREE。
-    /// 相手のルーターがポートを付け替えたなら、相手はこれに今のセッションのHELLO_ACKを`to`から返すので、そこで学ぶ。
-    /// 返信は届いたHELLO 1通につき1回で、再送した人が選んだアドレスへ送り続けない。
+    /// 接続の手順のパケット（HELLO・HELLO_ACK・AGREE・PROBE_RESULT）を処理する。
+    /// `probing`: 送信元が候補にも学んだ候補にもないかどうか
+    /// 戻り値: 使ったかどうか。falseなら呼び手が`drop_foreign`で捨てる
+    ///
+    /// 相手のルーターがポートを付け替えると接続コードにないアドレスから届く。そのアドレスを「学んだ候補」に加えるかどうかは種類で決める。
+    /// - HELLO: 加えない。盗み見たHELLOは誰でも再送できる。加えると再送した人が選んだアドレスへ20 msごとにHELLOを送ることになる。その送信元には1回だけ返す（`answer_unlisted`）
+    /// - HELLO_ACK: 今の接続の自分のHELLOへの返答なら加える
+    /// - AGREE: 加える。今の接続の鍵で暗号化されている
+    fn on_handshake_packet<O: Outlet>(
+        &mut self,
+        from: SocketAddr,
+        pkt: &wire::Packet,
+        now: u32,
+        probing: bool,
+        out: &mut O,
+    ) -> bool {
+        // 時間切れを先に見る。手順を作り直すと学んだ候補が消えるので学ぶのはその後にする。
+        self.maybe_restart(now);
+        // 今の接続の自分のHELLOへの返答かどうか。前の接続への返答が再送されても経路を決めず、学びもしない。
+        let fresh_ack = match pkt.msg {
+            Message::HelloAck {
+                echo_nonce,
+                echo_public,
+                ..
+            } => self.hs.is_fresh_ack(echo_nonce, &echo_public),
+            _ => false,
+        };
+        let unlisted_hello = probing && matches!(pkt.msg, Message::Hello(_));
+        if unlisted_hello && Candidate::guess(from).is_err() {
+            // 候補にできないアドレス（ポート0・IPv4を埋め込んだIPv6など）へは返さない。
+            return false;
+        }
+        if probing && !unlisted_hello {
+            if matches!(pkt.msg, Message::HelloAck { .. }) && !fresh_ack {
+                return false;
+            }
+            if !self.learn_source(from) {
+                return false;
+            }
+        }
+        // 相手が自分のHELLOを受け取った証拠なので最初に届いた送信元を経路に決める。
+        // ただし証拠も盗み見て別のアドレスから再送できる。相手のHELLOが接続コードの候補から届いていれば、学んだ候補を経路にしない。
+        // 学んだ候補を経路にした後でも接続前に接続コードの候補から証拠が届いたらそちらに決め直す。
+        if fresh_ack || matches!(pkt.msg, Message::Agree { .. }) {
+            let at_code = self.peer_at_code();
+            if !(self.conn.is_none() && self.paths.prefer_code(from)) {
+                self.paths.heard_back(from, at_code);
+            }
+        }
+        let peer_before = self.hs.peer_key();
+        // 接続後も渡し続ける。こちらの確認が失われると相手は手順のパケットを送り続けている。
+        let reply = self.hs.on_packet(pkt, now);
+        let peer_now = self.hs.peer_key();
+        // 相手が替わったら前の相手の送信元は使わない。
+        if peer_now != peer_before {
+            self.hello_from = None;
+        }
+        // 覚えるのは候補か学んだ候補だけ。ほかの送信元は再送した人が選べるため。
+        // 学んだ候補を覚えていたら接続コードの候補で置き換える。
+        if let Message::Hello(h) = pkt.msg
+            && !unlisted_hello
+            && peer_now == Some((h.role_nonce, h.public))
+            && self.hello_from.is_none_or(|f| {
+                let code = self.paths.candidates();
+                !code.contains(f) && code.contains(from)
+            })
+        {
+            self.hello_from = Some(from);
+            // 相手は接続コードの候補にいる。学んだ候補に決めた経路は再送された証拠によるものかもしれないので接続前なら選び直す。
+            // 選び直すとHELLOとAGREEが候補へも出て相手の返答で経路が候補に決まる。
+            if self.conn.is_none() && self.peer_at_code() {
+                self.paths.unchoose_learned();
+            }
+        }
+        // この後に送るAGREEとその返答は暗号化するので先に鍵を作る。
+        self.refresh_keys();
+        if let Some(r) = reply.filter(|_| !unlisted_hello) {
+            let key = (now, from, r);
+            // 溜まっていたHELLOをまとめて処理すると同じ返答が続き、相手の受信リングを溢れさせる。同じmsの同じ返答は1回だけ送る。
+            if self.last_reply != Some(key) {
+                live_tx(&mut self.tx, &mut self.conn).send(from, &r, out);
+                self.last_reply = Some(key);
+            } else {
+                self.recv.reply_folded = self.recv.reply_folded.saturating_add(1);
+            }
+        }
+        // `handshake.rs`の決まりで`on_packet`の直後にも`poll_send`を1回呼ぶ。
+        self.poll_handshake(now, out);
+        if unlisted_hello && peer_now.is_some() {
+            self.answer_unlisted(from, out);
+        }
+        // 両者がホストの決め方を使うと分かったら届いた送信元へPROBEの列を1回送る。HELLOの返答より後に送る。
+        // 分かるのは相手のHELLOを受けたときか、前に手放した相手からHELLO_ACKが届いてその相手に戻したとき。
+        // 候補にない送信元のHELLOへも`Link`がある間に1列だけ送る。その1列では`take_probe`の1回を使わない。
+        // ポートを付け替えられた本物の相手なら往復を待たずに届く。再送されたHELLOだったとしても候補から届く本物の相手へ送る分が残る。
+        if let (Message::Hello(_) | Message::HelloAck { .. }, Some(peer)) = (pkt.msg, peer_now) {
+            if unlisted_hello {
+                if self.unlisted_train.is_none()
+                    && self.hs.probe_due()
+                    && self.send_probes_capped(from, out)
+                {
+                    self.unlisted_train = Some((from, peer));
+                }
+            } else if self.hs.take_probe() && self.unlisted_train != Some((from, peer)) {
+                // 同じ相手の同じ送信元へもう送っていたら送らない（学んだ候補からHELLO_ACKが届いたとき）。
+                self.send_probes_capped(from, out);
+            }
+        }
+        self.maybe_establish(now);
+        true
+    }
+
+    /// 候補にも学んだ候補にもない`to`から届いたHELLOに1回だけ返す。
+    /// 返すのは自分のHELLO。自分がAGREEを送る側で、経路も相手のHELLOの送信元もまだなければAGREEも返す。
+    /// 相手が本当に`to`にいれば今の接続のHELLO_ACKを`to`から返してくる。そのときに学ぶ。
+    /// 届いたHELLO 1通につき1回なので再送した人が選んだアドレスへ送り続けることはない。
     fn answer_unlisted<O: Outlet>(&mut self, to: SocketAddr, out: &mut O) {
         let ob = self.hs.answer_unlisted();
         if let Some(m) = ob.hello {
@@ -897,7 +946,7 @@ impl Link {
         }
     }
 
-    /// PROBEの列（`host_pick::PROBE_COUNT`通）を`to`へ続けて送る。HMACのタグの便なので鍵の交換を待たない。
+    /// PROBEの列（`host_pick::PROBE_COUNT`通）を`to`へ続けて送る。暗号化しないので鍵交換の前でも送れる。
     fn send_probes<O: Outlet>(&mut self, to: SocketAddr, out: &mut O) {
         for seq in 0..crate::host_pick::PROBE_COUNT {
             live_tx(&mut self.tx, &mut self.conn).send(to, &Message::Probe { seq }, out);
@@ -905,7 +954,7 @@ impl Link {
         self.recv.probe_trains = self.recv.probe_trains.saturating_add(1);
     }
 
-    /// `MAX_PROBE_TRAINS`の内ならPROBEの列を送ってtrue。越えたら送らずに数える。
+    /// PROBEの列を送る。`MAX_PROBE_TRAINS`本を超える分は送らずに数える。戻り値: 送ったかどうか
     fn send_probes_capped<O: Outlet>(&mut self, to: SocketAddr, out: &mut O) -> bool {
         if self.recv.probe_trains < crate::host_pick::MAX_PROBE_TRAINS {
             self.send_probes(to, out);
@@ -916,20 +965,20 @@ impl Link {
         }
     }
 
-    /// 役割を決めた相手のHELLOが接続コードの候補から届いたかどうか（相手の便が候補から届く）。
+    /// 今の相手のHELLOが接続コードの候補から届いたかどうか。
     fn peer_at_code(&self) -> bool {
         self.hello_from
             .is_some_and(|f| self.paths.candidates().contains(f))
     }
 
-    /// 候補に無い送り元から来たものを学ばずに捨てた（数える。最後の送り元を残す）。
+    /// 候補にない送信元のパケットを捨てて数える。
     fn drop_foreign(&mut self, from: SocketAddr) -> Recv {
         self.recv.foreign = self.recv.foreign.saturating_add(1);
         self.recv.last_foreign = Some(from);
         Recv::Nothing
     }
 
-    /// 送り元`from`を学んだ候補として追加する。追加できたらtrue。上限で断ったら数える（`learn_refused`）。
+    /// `from`を学んだ候補に追加する。戻り値: 追加できたかどうか。上限に達していたら`learn_refused`に数える
     fn learn_source(&mut self, from: SocketAddr) -> bool {
         match self.paths.learn(from) {
             Ok(()) => {
@@ -944,8 +993,8 @@ impl Link {
         }
     }
 
-    /// 受信スレッドのPONGの応答側に渡す値のコピー。接続前はNone。応答側は相手からの向きの`Opener`と送り手`Sender::Pong`の`Sealer`を持つ。
-    /// 通し番号は応答側の呼び手が1つだけ持って渡すので何度作っても・何本コピーしても重ならない。
+    /// 受信スレッドがPONGを返すための部品を作る（`pong.rs`）。接続前はNone。
+    /// 通し番号は入っていない。呼び手が1つだけ持って渡すので部品を何度作ってもコピーしてもnonceは重ならない。
     pub fn pong_responder(&self) -> Option<PongResponder> {
         let c = self.conn.as_ref()?;
         let k = self.keys?;
@@ -962,7 +1011,7 @@ impl Link {
         )
     }
 
-    /// 時計で動くもの。dll（ゲームのスレッド）とpeer_simが1〜4 msごと（フレームの外でも）に呼ぶ。
+    /// 時刻で動く処理（再送・時間切れ・生存確認）を進める。1〜4 msごとに呼ぶ。フレームの外でも呼ぶ。
     pub fn poll<O: Outlet>(&mut self, now: u32, out: &mut O) {
         self.maybe_restart(now);
         self.poll_handshake(now, out);
@@ -972,7 +1021,8 @@ impl Link {
         }
     }
 
-    /// 接続の手順の送信: HELLOは経路を決めるまで全部の候補へ送る。AGREEは決めた経路か相手のHELLOが届いた送り元へ送る。
+    /// 接続の手順の定期的な送信。
+    /// HELLOは経路が決まるまで全部の候補へ送る。AGREEとPROBE_RESULTは決まった経路へ送る。決まる前なら相手のHELLOが届いた送信元へ送る。
     fn poll_handshake<O: Outlet>(&mut self, now: u32, out: &mut O) {
         let ob = self.hs.poll_send(now);
         if let Some(m) = ob.hello {
@@ -982,7 +1032,7 @@ impl Link {
                     if self.paths.learned().contains(p) {
                         self.hello_sent_learned = self.hello_sent_learned.saturating_add(1);
                     } else {
-                        // 採用した経路は候補のどれかのはず。無ければアドレスから種類を判定する（数えそこねない）。
+                        // 経路は候補のどれかのはず。見つからなくても数え漏れないようにアドレスから種類を判定する。
                         let kind = self
                             .paths
                             .candidates()
@@ -999,7 +1049,7 @@ impl Link {
                         live_tx(&mut self.tx, &mut self.conn).send(c.addr, &m, out);
                         self.count_hello(c.kind);
                     }
-                    // 学んだ候補へも送る（相手のルーターが付け替えたポートへこちらのHELLOを届かせる）。
+                    // 相手のルーターが付け替えたポートにも自分のHELLOを届かせる。
                     let learned = *self.paths.learned();
                     for &a in learned.as_slice() {
                         live_tx(&mut self.tx, &mut self.conn).send(a, &m, out);
@@ -1011,10 +1061,8 @@ impl Link {
         if let Some(m) = ob.agree
             && let Some(to) = self.paths.chosen().or(self.hello_from)
         {
-            // AGREEは封じる便（ホストは相手のHELLOで役割を決めたときに鍵も作っている）。
             live_tx(&mut self.tx, &mut self.conn).send(to, &m, out);
         }
-        // PROBE_RESULTも封じる便。宛先はAGREEと同じ。
         if let Some(m) = ob.report
             && let Some(to) = self.paths.chosen().or(self.hello_from)
         {
@@ -1037,7 +1085,7 @@ impl Link {
         else {
             return;
         };
-        // 接続するのは封じたAGREEを開けたときなので、向きごとの鍵はある。無ければ接続したことにしない（手順の上では起きない）。
+        // 暗号化されたAGREEを読めて初めて接続が決まるので鍵はある。なければ接続したことにしない（正常な手順では起きない）。
         if self.tx.seal.is_none() {
             return;
         }
@@ -1054,9 +1102,8 @@ impl Link {
             path,
             est: e,
             sel: Selection::new(e.role),
-            // 読み込み中と選択の間に届く相手のINPUTも受けられるよう、接続したときに作っておく。
+            // 読み込み中と選択中に届く相手のINPUTも受けられるように接続したときに作っておく。
             ls: Lockstep::new(e.role, e.delay),
-            // 両者がrollbackをできるなら取り決めがdelay方式でも作っておく（キャラセレクトのTabで替える）。
             rb: e.rollback_able.then(|| {
                 Rollback::new(
                     rollback::Config::rollback(e.seat, e.delay, self.ahead)
@@ -1101,17 +1148,17 @@ impl Connected {
         &self.sel
     }
 
-    /// delay方式のlockstep。rollbackのモードでは入力ワードの交換に使わない（segだけは`begin_seg`で揃えてある）。
+    /// delay方式の入力の交換。rollbackの間は使わない。マッチの番号だけは`begin_seg`で揃えてある。
     pub fn lockstep(&self) -> &Lockstep {
         &self.ls
     }
 
-    /// 今の対戦の形式（接続したときはAGREEで決まった値。キャラセレクトのTabで替わる）。接続したときの値は`established().mode`。
+    /// 今の同期方式。接続したときの値は`established().mode`。
     pub fn mode(&self) -> Mode {
         self.mode
     }
 
-    /// 今動かしているrollbackのステートマシン（今の形式がrollbackのときだけSome。眠っているステートマシンは返さない）。
+    /// rollbackの入力の交換。今の同期方式がrollbackのときだけSome。
     pub fn rollback(&self) -> Option<&Rollback> {
         cur_rb(&self.rb, self.mode)
     }
@@ -1148,17 +1195,12 @@ impl Connected {
         &self.live
     }
 
-    /// 対戦の往復の要約（INPUTの時刻の返答とPONG。まだサンプルが無ければNone）。dllは観戦者への送信（受信スレッド）へ渡す。
+    /// INPUTとPONGから測った往復の要約。まだ測れていなければNone。DLLは観戦者へ送信する受信スレッドに渡す。
     pub fn delay_snapshot(&self) -> Option<DelaySnapshot> {
         self.delay.snapshot()
     }
 
-    /// 往復のサンプルの数（INPUTの返答, PONG）。
-    pub fn delay_samples(&self) -> (u64, u64) {
-        self.delay.samples()
-    }
-
-    /// INPUTを送る（時刻のフィールドはここで書き込む。再送も送る時刻の値になる）。
+    /// INPUTを送る。時刻は送る直前に書き込むので再送でも新しい値になる。
     fn send_input<O: Outlet>(&mut self, mut inp: Input, now: u32, out: &mut O) {
         inp.stamp = self.echo.stamp(now);
         self.tx.send(self.path, &Message::Input(inp), out);
@@ -1168,7 +1210,7 @@ impl Connected {
         &self.chk
     }
 
-    /// 接続後の受信処理。全部を生存確認の処理へ渡し、種類ごとに振り分ける。
+    /// 接続後のパケットを処理する。全部を生存確認へ渡してから種類ごとに振り分ける。
     fn on_packet<O: Outlet>(
         &mut self,
         pkt: &wire::Packet,
@@ -1186,16 +1228,16 @@ impl Connected {
             }
         }
         if matches!(pkt.msg, Message::Pong { .. }) {
-            // 往復を測り直した（約1秒ごと）。ホストがautoのとき使う推奨値を更新する。
+            // 往復を測り直したので（約1秒ごと）、ホストのautoが使う推奨値を計算し直す。
             self.refresh_recommend();
-            // INPUTの無い間（メニュー・ポーズ）も往復の要約を続ける。
+            // INPUTを送らない間（メニュー・ポーズ）も往復の要約が途切れないようにPONGの往復も入れる。
             if self.live.rtt_count() != pongs
                 && let Some(r) = self.live.rtt_ms()
             {
                 self.delay.sample_rtt(rx, r);
             }
         }
-        // 時刻の返答は受け入れなかったINPUT（前のseg・次のseg）でも読む。
+        // 時刻は受け入れないINPUT（前や次のマッチのもの）でも往復の測定に使える。
         if let Message::Input(inp) = &pkt.msg {
             let e = self.echo.on_receive(&inp.stamp, rx);
             self.delay.sample_input(rx, e);
@@ -1203,7 +1245,8 @@ impl Connected {
         if let Some(g) = self.gate.as_mut() {
             match pkt.msg {
                 Message::Ready => g.on_ready(),
-                // 成立後の通信（相手はもう成立している。READYの再送をやめる）。READYが来ないまま続けばゲートの無い相手。
+                // 成立した後にしか送らないパケット。相手は成立しているのでREADYの再送をやめる。
+                // 相手のREADYが来ないままこれが続いたら相手は成立を待たない設定（ゲートがない）。
                 Message::Menu(_)
                 | Message::StepReq(_)
                 | Message::Step(_)
@@ -1235,7 +1278,7 @@ impl Connected {
                 }
                 None => {}
             },
-            // PING / PONG / BYEはliveness、HELLO / HELLO_ACK / AGREEはhandshake、READYは成立のゲートが見た。
+            // PING・PONG・BYEは生存確認、HELLO・HELLO_ACK・AGREEは接続の手順、READYは成立のゲートが処理した。
             _ => {}
         }
         Recv::Nothing
@@ -1254,7 +1297,7 @@ impl Connected {
                     seg: inp.seg,
                     base: inp.base,
                     words: u32::from(inp.count).min(MAX_WORDS as u32),
-                    // rollbackのモードでは確定の前線F（本物の入力ワードで使うのはそこから）。
+                    // rollbackでは確定の前線F。相手の本物の入力を次に使うフレームになる。
                     frame: match cur_rb(&self.rb, self.mode) {
                         Some(rb) => rb.front(),
                         None => self.ls.frame(),
@@ -1263,8 +1306,7 @@ impl Connected {
             }
             RecvOutcome::PrevSeg { reply } => {
                 self.counts.input_prev_seg = self.counts.input_prev_seg.saturating_add(1);
-                // バックアップの所有者は前のsegを動かしたステートマシン（`prev_owner`）。
-                // 形式を替えた直後はいまのステートマシンが前のsegを動かしていないので、所有者に聞き直す。
+                // 返すINPUTは前のマッチを動かした側（`prev_owner`）が持っている。同期方式を切り替えた直後は今の側と違うのでそちらへ渡し直す。
                 let (reply, prev) = if self.prev_owner == self.mode {
                     let prev = match cur_rb(&self.rb, self.mode) {
                         Some(rb) => rb.build_prev_input(),
@@ -1316,7 +1358,7 @@ impl Connected {
     }
 
     fn poll<O: Outlet>(&mut self, now: u32, out: &mut O) {
-        // 成立のゲートは生存確認より先に見る: 時間切れで閉じたtickに同じ`poll`でBYEを出すため。
+        // 成立の時間切れを先に見る。ここで閉じるとBYEを下の`poll_send`で同じ回に送れる。
         self.poll_gate(now, out);
         let lo = self.live.poll_send(now);
         for m in [lo.ping, lo.bye].into_iter().flatten() {
@@ -1331,8 +1373,9 @@ impl Connected {
 
     // ---- ホストの表示用の状態（HOST_STATE）----
 
-    /// ホスト: 値（形式・目標のD・autoの旗）が変わったtickと前に送ってから`HOST_STATE_EVERY_MS`経ったtickに、ゲストへHOST_STATEを送る。
-    /// 表示用。Dの予定はINPUTのlatが決める。成立の前・生きていない間は送らない。ゲストは何もしない。
+    /// ホスト: 同期方式・目標のディレイ・autoかどうかをゲストへ送る。値が変わったときと`HOST_STATE_EVERY_MS`ごと。ゲストでは何もしない。
+    /// ゲストの画面に出すための値。ディレイが実際に変わるフレームはINPUTのlatが決める。
+    /// 対戦の成立前と、相手が切れたか片方が終えた後は送らない。
     fn poll_host_state<O: Outlet>(&mut self, now: u32, out: &mut O) {
         if self.est.role != Role::Host || !self.matched() {
             return;
@@ -1380,6 +1423,7 @@ impl Connected {
             self.counts.host_state_stale = self.counts.host_state_stale.saturating_add(1);
             return;
         }
+        // seqは最大値の次に0へ戻る。差が0x8000未満なら新しいとみなす。
         let newer = self
             .hs_rx
             .is_none_or(|old| (1..0x8000).contains(&h.seq.wrapping_sub(old.seq)));
@@ -1391,13 +1435,13 @@ impl Connected {
         }
     }
 
-    /// ゲスト: 受けた最新のHOST_STATE（まだ受けていなければ`None`。ホストは常に`None`）。
+    /// 受けた最新のHOST_STATE。まだ受けていないときとホストではNone。
     pub fn host_state(&self) -> Option<HostState> {
         self.hs_rx
     }
 
-    /// 画面の「Latency N (A)」のautoの印。ホストは自分の旗。
-    /// ゲストは自分の要求が出ている間はその旗（autoの要求なら立ち、数字なら降りる）。要求が無ければホストの旗（HOST_STATEの最新。受けていなければ降りている）。
+    /// 画面のディレイにautoの印（「(A)」）を出すかどうか。
+    /// ゲストは自分の要求を出している間はその要求がautoかどうかで決める。要求がなければ最新のHOST_STATEで決める（受けていなければfalse）。
     pub fn shown_auto(&self) -> bool {
         match self.est.role {
             Role::Host => self.auto_on(),
@@ -1415,8 +1459,8 @@ impl Connected {
         }
     }
 
-    /// 画面に出す目標のD。`in_match`はINPUTが流れている局面かどうか。
-    /// マッチの外はゲストにINPUTの予定が届かないので、ホストの値はHOST_STATEの最新で出す（ゲスト自身の要求が出ている間はそちらを優先）。マッチの間はINPUTの予定の値。
+    /// 画面に出す目標のディレイ。`in_match`: マッチのINPUTを交換している間かどうか
+    /// マッチの外ではディレイの予定を載せたINPUTがゲストへ届かないのでゲストは最新のHOST_STATEの値を出す。ゲストが数字を要求している間はその値を優先する。
     pub fn shown_delay_for(&self, in_match: bool) -> u8 {
         if self.est.role == Role::Guest
             && !in_match
@@ -1449,7 +1493,7 @@ impl Connected {
         self.gate.as_ref()
     }
 
-    /// 対戦が成立したかどうか（ゲートの無いセッションは接続したときに成立している）。
+    /// 対戦が成立したかどうか。ゲートがなければ接続と同時に成立している。
     pub fn matched(&self) -> bool {
         self.gate.as_ref().is_none_or(Gate::matched)
     }
@@ -1466,21 +1510,22 @@ impl Connected {
         self.sel.enter();
     }
 
-    /// 選択を出る。押下を伴わずに選択の画面の外へ出たとき（手順の外。dllは数える）。
+    /// 選択を出る。キーを押していないのに選択の画面の外へ出たときに呼ぶ。正常な手順では起きないのでDLLは数える。
     pub fn leave_selection(&mut self) {
         self.sel.leave();
     }
 
-    /// 次に送るMENUに載せる自分の画面と自分のサイドのキャラのカーソル（`Selection::set_own_cursor`）。`selection_frame`の前に呼ぶ。
+    /// 次に送るMENUに載せる自分の画面とキャラのカーソル。`selection_frame`の前に呼ぶ。
     pub fn set_menu_cursor(&mut self, screen: u8, cursor: u8) {
         self.sel.set_own_cursor(screen, cursor);
     }
 
-    /// 相手のサイドの最新の位置（`Selection::take_peer_cursor`。`moved`は取ると消える）。
+    /// 相手のカーソルの最新の位置。`moved`は1回取ると消える。
     pub fn take_peer_cursor(&mut self) -> Option<PeerCursor> {
         self.sel.take_peer_cursor()
     }
 
+    /// 選択の1フレームを進めてMENUを送る。`apply`は結果をゲームへ書き込み、選択を出るかどうかを返す。
     pub fn selection_frame<O: Outlet, F: FnOnce(&FrameOut) -> SelExit>(
         &mut self,
         local: u16,
@@ -1505,15 +1550,15 @@ impl Connected {
     }
 
     /// 自分のSELECTを設定する。
-    /// dllはマップの決定を渡したtickには`SelExit::Leave`を返し、次のtick（止める地点）でゲームから読んだ値をここで設定する。
+    /// DLLはマップが決まったtickに`SelExit::Leave`を返し、次のtickにゲームから読んだ値をここで設定する。
     pub fn set_local_select(&mut self, s: &Select) {
         self.sel.set_local_select(s);
     }
 
     // ---- マッチ ----
 
-    /// segを進める（マッチの場面を出るとき・読み込みに入るとき）。対象はlockstep（とrollbackのステートマシン）とCHECKの全部。
-    /// 眠っているステートマシンにも呼び、前のsegを動かした形式（いまの形式）を覚える。
+    /// マッチの番号を`seg`に進める。マッチの場面を出るときと読み込みに入るときに呼ぶ。
+    /// 使っていない同期方式の側も番号を揃える。今の同期方式は前のマッチのものとして覚える。
     pub fn begin_seg(&mut self, seg: u16) {
         self.prev_owner = self.mode;
         self.ls.begin_seg(seg);
@@ -1523,8 +1568,8 @@ impl Connected {
         self.chk.begin_seg(seg);
     }
 
-    /// latencyの切替を要求する（ホスト）。取得の前に呼ぶ。rollbackのモードでは出さない（`LatError::RollbackMode`）。
-    /// Ctrl＋数字の押下は`press_delay`。
+    /// ホスト: ディレイの切替を要求する。`capture`の前に呼ぶ。delay方式だけで使う。rollbackでは`LatError::RollbackMode`を返す。
+    /// Ctrl+数字が押されたときは`press_delay`を使う。
     pub fn request_delay(&mut self, delay: u8) -> Result<(), LatError> {
         if self.rollback().is_some() {
             return Err(LatError::RollbackMode);
@@ -1550,15 +1595,15 @@ impl Connected {
             Err(CaptureError::Full) => {
                 self.counts.capture_full = self.counts.capture_full.saturating_add(1);
             }
-            // ゲストがsegのDを知るまで。ホストへは入力ワード0個のINPUTを4 msごとに再送する。
+            // ゲストがこのマッチのディレイを知る前。入力ワードが0個のINPUTを4 msごとに再送する。
             Err(CaptureError::NoDelay) => self.resend_if_due(now, out),
             Err(CaptureError::AlreadyCaptured) => {}
         }
         r
     }
 
-    /// このsegの始まりのD。rollbackのモードは`Rollback::seg_delay`。delay方式は今使っている遅れ。
-    /// ゲストがD未定の間は前のsegの最後のD。表示・記録の「今のD」は`cur_delay`。
+    /// このマッチの始まりのディレイ。delay方式では今のディレイ。
+    /// rollbackのゲストでまだ決まっていない間は前のマッチの最後の値。表示と記録には`cur_delay`を使う。
     pub fn seg_delay(&self) -> u8 {
         match self.rollback() {
             Some(rb) => rb.seg_delay(),
@@ -1566,13 +1611,13 @@ impl Connected {
         }
     }
 
-    /// 取得してよいかどうか: rollbackのモードでこのsegのDが決まっていること。
-    /// ゲストは`begin_seg`の後、ホストのそのsegのINPUTを受けるまでfalse。delay方式はいつもtrue。falseの間、呼び手は自分の入力を読まずに`wait_delay`で待つ。
+    /// 自分の入力を取ってよいかどうか。falseの間は入力を読まずに`wait_delay`を呼ぶ。
+    /// falseになるのはrollbackのゲストだけ。`begin_seg`を呼んでからホストのそのマッチのINPUTを受けてディレイが決まるまで続く。
     pub fn delay_known(&self) -> bool {
         self.rollback().is_none_or(Rollback::delay_known)
     }
 
-    /// ゲストがD未定（ホストのそのsegのINPUTが届くまで）の間の待ち処理: 数えて、入力ワード0個のINPUTを4 msごとに再送する（ホストに生きていると知らせる）。
+    /// `delay_known`がfalseの間に呼ぶ。待った数を数え、入力ワードが0個のINPUTを4 msごとに再送する。生きていることをホストへ知らせるため。
     pub fn wait_delay<O: Outlet>(&mut self, now: u32, out: &mut O) {
         if let Some(rb) = cur_rb_mut(&mut self.rb, self.mode) {
             rb.note_delay_wait();
@@ -1580,14 +1625,16 @@ impl Connected {
         self.resend_if_due(now, out);
     }
 
-    /// 遅れの量を指定するキーの押下（両者）。rollbackのモードは`Rollback::press_delay`、delay方式は`Lockstep::press_delay`。範囲は呼び手が制限する（`delay_pick::DelayPick`）。ホストはゲストの要求を同じ範囲に制限する。
+    /// ディレイを選ぶキー（Ctrl+数字）が押されたときに両者が呼ぶ。`x`: 0〜8 = その値、`delay_pick::AUTO`（9）= auto
+    /// - ホスト: autoなら今の推奨値にし、0〜8ならautoを無効にしてその値にする
+    /// - ゲスト: ホストへ要求する。0〜8の要求が通るとホストのautoは無効になる
     ///
-    /// `x`が`delay_pick::AUTO`（数字キーの9）ならauto: ホストは旗を立てて今の推奨値にし、ゲストはホストへ要求する。0〜8の値はホストのautoの旗を降ろす（後勝ち）。
+    /// 後から押した方が有効になる。値の範囲は呼び手が`delay_pick::DelayPick`で制限する。ホストはゲストの要求も同じ範囲に制限する。
     pub fn press_delay(&mut self, x: u8) -> lockstep::DelayPress {
         if x == crate::delay_pick::AUTO {
             self.refresh_recommend();
         }
-        // ゲストの画面にautoの印が立っているときに0〜8を押したら今の値と同じでも要求する（ゲストはホストの旗を知らない）。
+        // ゲストの画面にautoの印が出ているときに0〜8が押されたら値が今と同じでも要求する。ホストのautoを無効にする必要があるため。
         let force =
             self.est.role == Role::Guest && x != crate::delay_pick::AUTO && self.shown_auto();
         match cur_rb_mut(&mut self.rb, self.mode) {
@@ -1596,9 +1643,9 @@ impl Connected {
         }
     }
 
-    // ---- 対戦の形式の切替（キャラセレクトのTab）----
+    // ---- 同期方式の切替（キャラセレクトのTab）----
 
-    /// 形式を替えられるかどうか: 両者がrollbackをできること（HELLOのフラグのAND）。偽のペアではTabは効かない（`switch_format`も断る）。
+    /// 同期方式を切り替えられるかどうか。両者がrollbackに対応しているときだけtrue。falseならキャラセレクトのTabは効かず`switch_format`も断る。
     pub fn rollback_able(&self) -> bool {
         self.est.rollback_able && self.rb.is_some()
     }
@@ -1607,8 +1654,8 @@ impl Connected {
         self.fmt
     }
 
-    /// ホスト: 形式を`target`へ替えるSTEPのvalue。
-    /// Dはautoの旗が立っていれば新しい形式の推奨値（測れていなければ今の目標）。そうでなければ今の目標を新しい形式の範囲に制限した値。旗はホストの旗。
+    /// ホスト: 同期方式を`target`に切り替えるときにゲストへ送る値（STEPのvalue）。
+    /// ディレイはautoなら新しい同期方式での推奨値（往復を測れていなければ今の目標）、autoでなければ今の目標。どちらも選べる範囲に収める。
     pub fn format_value_for(&self, target: Mode) -> FormatValue {
         let auto = self.auto_on();
         let (lo, hi) = crate::delay_pick::bounds(target);
@@ -1626,9 +1673,9 @@ impl Connected {
         }
     }
 
-    /// 形式の切替のSTEPを適用したtickに呼ぶ（両者）。新しい形式のステートマシンのsegの始まりをSTEPのD・旗で作り直し、前のステートマシンは眠らせる。
-    /// 前のsegを動かしたステートマシンの記録（`prev_owner`）は変えない。両者がrollbackをできるペアでなければ断って何も変えない。
-    /// `by_peer`は切替を求めたのが相手かどうか（本ログ）。形式が替わらなくてもD・旗は設定し直す（`FormatSwitch::Reset`）。
+    /// 同期方式を切り替える。切替のSTEPを適用したtickに両者が呼ぶ。`by_peer`: 相手が求めた切替かどうか（ログ用）
+    /// 新しい側（`ls`か`rb`）のマッチの始まりをSTEPのディレイとautoで作り直す。同期方式が同じでも設定し直す（`FormatSwitch::Reset`）。
+    /// 前の側はそのまま残し、`prev_owner`も変えない。前のマッチの最後の入力を待っている相手へ返すため。
     pub fn switch_format(&mut self, v: FormatValue, by_peer: bool) -> FormatSwitch {
         if !self.rollback_able() {
             self.fmt.refused = self.fmt.refused.saturating_add(1);
@@ -1644,7 +1691,7 @@ impl Connected {
             }
             Mode::Delay => self.ls.restart_head(v.delay, v.auto),
         }
-        // 推奨値は新しい形式の式で計算し直して新しいステートマシンへ渡す（眠っているステートマシンにも渡す。使うのは動かしているステートマシンだけ）。
+        // 推奨値の式は同期方式で違うので計算し直す。使っていない側にも渡すが使うのは今の側だけ。
         self.refresh_recommend();
         let i = (self.fmt.applied as usize) % FORMAT_LOG;
         let rec = FormatRec {
@@ -1665,13 +1712,13 @@ impl Connected {
         }
     }
 
-    /// 今の推奨値（`delay_pick::recommend_with_max`）: 直近の往復の中央値で計算する（3回に満たなければ最後の往復。どちらも無ければ`None`）。
-    /// ウィンドウの最大がしきい値以下なら0。画面の推奨値もautoもこの入口を通る。
+    /// 今の推奨値。直近の往復の中央値から計算する。測った数が3回に満たなければ最後の往復を使う。1回も測れていなければNone。
+    /// 直近の往復の最大がしきい値以下なら0になる（`delay_pick::recommend_with_max`）。
     pub fn recommend_now(&self) -> Option<u8> {
         self.recommend_pair_now().map(|r| r.raw)
     }
 
-    /// 推奨値の素と「上げる判断用」のペア（同じ往復から計算する。素は`recommend_now`と同じ値）。
+    /// 推奨値（`raw`。`recommend_now`と同じ）とautoがディレイを上げてよいかどうかの判断に使う値（`up`）のペア。
     pub fn recommend_pair_now(&self) -> Option<crate::delay_pick::Recommend> {
         self.recommend_for(self.mode)
     }
@@ -1681,7 +1728,8 @@ impl Connected {
         crate::delay_pick::Recommend::from_rtt_max(mode, median, max)
     }
 
-    /// 推奨値の計算に使う往復 (中央値ms, ウィンドウの最大ms)。中央値が無い（3個に満たない）間は最後の往復を使い、最大は無い（0を推さない）。
+    /// 推奨値の計算に使う往復（中央値のms, 最大のms）。
+    /// 測った数が3回に満たない間は中央値の代わりに最後の往復を使い、最大はNoneになる。最大がNoneなら推奨値は0にならない。
     fn rtt_for_recommend_ms(&self) -> (Option<u32>, Option<u32>) {
         let median = self
             .live
@@ -1699,7 +1747,7 @@ impl Connected {
         }
     }
 
-    /// ホスト: autoの旗が立っているかどうか（`delay_pick::AUTO`を押した後から数字を押すまで）。ゲストは旗を持たない。
+    /// ホスト: autoが有効かどうか。`delay_pick::AUTO`を押してから数字を押すまでtrue。ゲストは持たないので画面の印には`shown_auto`を使う。
     pub fn auto_on(&self) -> bool {
         match self.rollback() {
             Some(rb) => rb.auto_on(),
@@ -1707,7 +1755,7 @@ impl Connected {
         }
     }
 
-    /// 画面に出す「目標」の遅れ（`Rollback::shown_delay` / `Lockstep::shown_delay`）。
+    /// 画面に出す目標のディレイ。切替がまだでもこれから変わる値を返す。
     pub fn shown_delay(&self) -> u8 {
         match self.rollback() {
             Some(rb) => rb.shown_delay(),
@@ -1715,7 +1763,7 @@ impl Connected {
         }
     }
 
-    /// 今の遅れ（rollbackのモードは次に新しく取るフレームのD）。記録・本ログのD。穴埋めの判定には使わない（`seg_delay`）。
+    /// 今のディレイ。rollbackでは次に新しく取るフレームのディレイ。記録とログに使う。入力のない始まりのフレームの判定には`seg_delay`を使う。
     pub fn cur_delay(&self) -> u8 {
         match self.rollback() {
             Some(rb) => rb.cur_delay(),
@@ -1723,8 +1771,7 @@ impl Connected {
         }
     }
 
-    /// 今のフレームを使えれば使う（delay方式）。使えなければ前に送ってから`RESEND_MS`経っていれば再送する。
-    /// rollbackのモードでは使わない。
+    /// delay方式で今のフレームの入力を使って次へ進む。相手の入力がまだ届いていなければNoneを返す。前に送ってから`RESEND_MS`経っていれば再送もする。rollbackでは使わない。
     pub fn advance<O: Outlet>(&mut self, now: u32, out: &mut O) -> Option<Applied> {
         if self.rollback().is_none()
             && let Some(a) = self.ls.advance()
@@ -1735,8 +1782,8 @@ impl Connected {
         None
     }
 
-    /// 待つ間の再送（前に送ってから`RESEND_MS`経っていれば送る）。
-    /// 使えるフレームをわざと使わずに待つ呼び手（peer_simの「付いていく」形）は、`advance`の代わりに呼ぶ。
+    /// 前に送ってから`RESEND_MS`経っていればINPUTを再送する。
+    /// 使える入力があっても進まずに待つときは`advance`の代わりにこれを呼ぶ（peer_simが相手に付いていくときなど）。
     pub fn resend_if_due<O: Outlet>(&mut self, now: u32, out: &mut O) {
         if now.wrapping_sub(self.last_input_send) >= lockstep::RESEND_MS {
             self.send_input(self.build_input(), now, out);
@@ -1744,10 +1791,8 @@ impl Connected {
         }
     }
 
-    /// rollbackのモードの入力の地点（`Rollback::input_point`。`capture`の後に呼ぶ）。待つなら4 msごとに再送する。
-    /// delay方式の接続ではNone。
-    ///
-    /// CHECKは`w`が受け取る。送るのは呼び手（この呼び出しの後で`submit_check`へ）。`Window`の中からセッションを触れないので、ここでは送らない。
+    /// rollbackで入力の地点の更新をする（`Rollback::input_point`）。`capture`の後に呼ぶ。待ちになったら4 msごとに再送する。delay方式ではNone。
+    /// CHECKは`w`が受け取る。`w`の中からはこの接続に触れないので呼び手がこの後に`submit_check`で送る。
     pub fn rollback_input_point<W: Window, O: Outlet>(
         &mut self,
         w: &mut W,
@@ -1761,7 +1806,7 @@ impl Connected {
         Some(step)
     }
 
-    /// rollbackのモードのPresentの後（`Rollback::post_present`）。delay方式の接続ではNone。
+    /// rollbackで画面の差し替え（Present）の後の処理をする（`Rollback::post_present`）。delay方式ではNone。
     pub fn rollback_post_present<W: Window>(&mut self, w: &mut W) -> Option<After> {
         Some(cur_rb_mut(&mut self.rb, self.mode)?.post_present(w))
     }
@@ -1774,7 +1819,7 @@ impl Connected {
         }
     }
 
-    /// CHECKのフレームを使った後の自分の値。記録し、相手へ送る。
+    /// 自分のCHECKを記録して相手へ送る。
     pub fn submit_check<O: Outlet>(&mut self, c: Check, out: &mut O) -> Option<CheckResult> {
         let r = self.chk.record_local(c);
         if let Some(CheckResult::Match { .. }) = r {
@@ -1786,12 +1831,12 @@ impl Connected {
 
     // ---- 終わり ----
 
-    /// 自分から終える（`Liveness::close`）。BYEは次の`poll`か`flush_bye`で出る。
+    /// 自分から終える。BYEは次の`poll`か`flush_bye`で送る。
     pub fn close(&mut self, reason: ByeReason) {
         self.live.close(reason);
     }
 
-    /// 出すことになっているBYEだけを今すぐ出す（実行を終える直前。PINGは出さない）。
+    /// 送る予定のBYEだけをすぐ送る。実行を終える直前に呼ぶ。PINGは送らない。
     pub fn flush_bye<O: Outlet>(&mut self, now: u32, out: &mut O) {
         let lo = self.live.poll_send(now);
         if let Some(b) = lo.bye {
@@ -1802,7 +1847,7 @@ impl Connected {
 
 #[cfg(test)]
 mod tests {
-    //! 組み上がった形（本物のUDPの上で2つを接続する）はpeer_simの`tests/loopback.rs`。
+    //! 本物のUDPで2つを接続する検査はpeer_simの`tests/loopback.rs`にある。
     use super::*;
     use crate::handshake::Name;
     use crate::match_gate::{MATCH_WAIT_MS, READY_RESEND_MS};
@@ -1848,11 +1893,11 @@ mod tests {
     }
 
     thread_local! {
-        /// この検査のスレッドでセッションが作った向きごとの鍵（`dec`がセッションの送った封じた便を外から開くため。検査ごとにスレッドが別）。
+        /// この検査のスレッドで作られた鍵。`Link`が暗号化したパケットを`dec`が読むために使う。検査ごとにスレッドが違うので混ざらない。
         static KEYS: std::cell::RefCell<Vec<DirKeys>> = const { std::cell::RefCell::new(Vec::new()) };
     }
 
-    /// セッションが向きごとの鍵を作ったら覚える（`Link::refresh_keys`が検査の建て方でだけ呼ぶ）。
+    /// `Link::refresh_keys`が鍵を作ったときに呼ぶ（検査のビルドだけ）。
     pub(super) fn remember_keys(k: DirKeys) {
         KEYS.with(|v| {
             let mut v = v.borrow_mut();
@@ -1862,7 +1907,7 @@ mod tests {
         });
     }
 
-    /// 秘密`SECRET`・session `sid`の鍵でエンコードする。HMACの便（HELLO・HELLO_ACK）だけ。封じる便は`enc_to`（どのセッションへ渡すかで鍵が決まる）。
+    /// `SECRET`とsession_id `sid`の鍵でHMACのタグを付けたパケットを作る（HELLO・HELLO_ACK用）。暗号化するパケットには`enc_to`を使う。
     fn enc(sid: u32, msg: &Message) -> Vec<u8> {
         assert!(wire::is_signed(msg), "封じる便は enc_to で作る: {msg:?}");
         enc_with(&SECRET, sid, sid, msg)
@@ -1874,7 +1919,7 @@ mod tests {
         buf[..n].to_vec()
     }
 
-    /// セッション`to`へ、その相手として封じた便を作る（`to`の受ける向きの鍵 = 相手の送る向き。ヘッダのsessionは`sid`）。
+    /// 相手が`to`へ送ったように暗号化したパケットを作る。鍵は`to`が受ける向き、ヘッダのsession_idは`sid`。
     fn enc_to(to: &Link, sid: u32, msg: &Message) -> Vec<u8> {
         let keys = to.dir_keys().expect("鍵の交換の後の箱").swapped();
         let mut buf = [0u8; MAX_DATAGRAM];
@@ -1889,7 +1934,7 @@ mod tests {
         buf[..n].to_vec()
     }
 
-    /// セッションが送った1通を読む（HMACの便はそのまま読む。封じた便はこのスレッドのセッションが作った鍵のどれかで開く）。
+    /// `Link`が送ったパケットを読む。暗号化されていればこのスレッドで作られた鍵を順に試す。
     fn dec(b: &[u8]) -> Result<wire::Packet, DecodeError> {
         let key = AuthKey::derive(&SECRET, SID);
         let first = wire::decode(&key, None, b);
@@ -1982,16 +2027,16 @@ mod tests {
         qa: Q,
         qb: Q,
         now: u32,
-        /// Bが最初に送ったHELLO（接続後にAへもう一度渡す検査に使う）。
+        /// Bが最初に送ったHELLO。接続後にAへもう一度渡す検査に使う。
         b_hello: Option<Vec<u8>>,
-        /// Bが最初に送ったAGREE（バージョン5: 接続後にAへもう一度渡し、セッションの封じた返答を出させる検査に使う）。
+        /// Bが最初に送ったAGREE。接続後にAへもう一度渡し、Aに暗号化した返答を送らせる検査に使う。
         b_agree: Option<Vec<u8>>,
     }
 
     impl Pair {
         fn exchange(&mut self) -> (Vec<Recv>, Vec<Recv>) {
             let (mut ra, mut rb) = (Vec::new(), Vec::new());
-            // 候補は1つずつなので宛先はいつも相手（`fault_matrix_*`が宛先ごとに振り分ける形を見る）。
+            // 候補は1つずつなので宛先はいつも相手。宛先ごとに振り分ける形は`fault_matrix_*`で見る。
             self.qa.1.clear();
             self.qb.1.clear();
             for bytes in std::mem::take(&mut self.qa.0) {
@@ -2023,7 +2068,7 @@ mod tests {
             Pair::connect_links(link(PORT_B, 1), link(PORT_A, 2))
         }
 
-        /// 望むモードを設定してから接続する（Aはゲスト・Bはホスト。RはA 3・B 12 —— Rは各自の設定なので揃えない）。
+        /// 望む同期方式を設定してから接続する。Aはゲスト、Bはホスト。Rは各自の設定なので揃えない（A = 3、B = 12）。
         fn connect_modes(wa: ModeWish, wb: ModeWish) -> Pair {
             let (mut a, mut b) = (link(PORT_B, 1), link(PORT_A, 2));
             a.set_mode(wa, 3);
@@ -2067,7 +2112,7 @@ mod tests {
         }
     }
 
-    /// 候補が3つあってもPROBEの列は相手のHELLOの送り元へだけ10通行く（HELLOは3つ全部へ）。相手が決め方を名乗らなければ送らない。
+    /// 候補が3つあってもPROBEの列は相手のHELLOの送信元へだけ10通送る。HELLOは3つ全部へ送る。相手がホストの決め方を使わなければPROBEは送らない。
     #[test]
     fn probes_go_only_to_the_source_of_the_peer_hello() {
         use crate::host_pick::{PROBE_COUNT, Setup};
@@ -2116,7 +2161,7 @@ mod tests {
             .count()
     }
 
-    /// 決め方を名乗る相手のHELLO（nonce 2）。
+    /// ホストの決め方を使う相手のHELLO（nonce 2）。
     fn picking_hello() -> Message {
         let Message::Hello(mut h) = hello(2) else {
             unreachable!("HELLO");
@@ -2125,9 +2170,9 @@ mod tests {
         Message::Hello(h)
     }
 
-    /// 候補に無い送り元のHELLO（再送されたものかもしれない）へは`Link`の一生で1列だけ送る。相手の列の番は取らない。
-    /// そのため候補から届いた本物の相手のHELLOへは列が残る。別の送り元・公開鍵を替えたHELLOを重ねても2列目は送らない。
-    /// ルーターがポートを付け替えた相手には最初のHELLOで送り、その送り元を学んだHELLO_ACKでは再送しない。
+    /// 候補にない送信元のHELLOへ送るPROBEの列は`Link`がある間に1列だけ。送信元や公開鍵を替えたHELLOが続いても2列目は送らない。
+    /// その1列では`take_probe`の1回を使わないので候補から届いた本物の相手のHELLOへも列を送る。
+    /// ポートを付け替えられた本物の相手には最初のHELLOで送り、そこからHELLO_ACKが届いて学んだときには送り直さない。
     #[test]
     fn an_unlisted_source_gets_one_probe_train_per_link_and_the_real_peer_keeps_its_own() {
         use crate::host_pick::{PROBE_COUNT, Setup};
@@ -2195,8 +2240,8 @@ mod tests {
         assert_eq!(b.recv_counts().probe_trains, 1);
     }
 
-    /// 候補の1つ（相手のコードに載った別の人のアドレスなど）を送り元に偽って公開鍵だけ替えたHELLOを重ねる。
-    /// その場合でも、その送り元へ向かうPROBEの列は`MAX_PROBE_TRAINS`本まで。
+    /// 候補の1つを送信元に偽り、公開鍵だけを替えたHELLOを続けて送る。候補には別の人のアドレスが載っていることもある。
+    /// その送信元へ向かうPROBEの列は`MAX_PROBE_TRAINS`本で止まる。
     #[test]
     fn rekeyed_hellos_from_a_spoofed_listed_source_get_at_most_the_train_cap() {
         use crate::host_pick::{MAX_PROBE_TRAINS, PROBE_COUNT, Setup};
@@ -2239,7 +2284,7 @@ mod tests {
         assert_eq!(c.probe_trains_refused, rounds - MAX_PROBE_TRAINS);
     }
 
-    /// 接続した後のPROBEはタグを比べる前に捨てる（タグの壊れたPROBEが`bad_tag`でなく`late_probes`に入る）。
+    /// 接続した後のPROBEはタグを検証する前に捨てる。タグの壊れたPROBEは`bad_tag`でなく`late_probes`に数える。
     #[test]
     fn a_probe_after_connecting_is_dropped_before_the_tag() {
         let mut p = Pair::connect();
@@ -2249,12 +2294,80 @@ mod tests {
         p.a.on_datagram(addr(PORT_B), &probe, p.now + 1, &mut p.qa);
         let c = p.a.recv_counts();
         assert_eq!((c.late_probes, c.bad_tag), (1, 0), "{c:?}");
-        // 効く期間: 接続した後のPROBE以外の壊れた便は`bad_tag`。
+        // PROBE以外の壊れたパケットは接続した後も`bad_tag`に数える。
         let mut bad = enc(SID, &hello(2));
         let last = bad.len() - 1;
         bad[last] ^= 0xFF;
         p.a.on_datagram(addr(PORT_B), &bad, p.now + 2, &mut p.qa);
         assert_eq!(p.a.recv_counts().bad_tag, 1);
+    }
+
+    /// 接続後にBから`msg`だけが20 msごとに届いたときのAの生存の状態と何も届いていない長さ。
+    fn alive_on_only(msg: &Message, ms: u32) -> (liveness::State, u32) {
+        let mut p = Pair::connect();
+        let bytes = enc(SID, msg);
+        let end = p.now + ms;
+        while p.now < end {
+            p.now += 20;
+            p.a.on_datagram(addr(PORT_B), &bytes, p.now, &mut p.qa);
+            p.a.poll(p.now, &mut p.qa);
+        }
+        let live = p.a.connected().unwrap().liveness();
+        (live.state(), live.quiet_ms(p.now))
+    }
+
+    #[test]
+    fn a_restarted_peer_with_the_same_code_does_not_keep_the_old_connection_alive() {
+        let ack = |public| Message::HelloAck {
+            echo_nonce: 1,
+            role_nonce: 2,
+            public,
+            echo_public: public_of(1),
+        };
+        let Message::Hello(mut other_key) = hello(2) else {
+            unreachable!("HELLO");
+        };
+        other_key.public = public_of(77);
+        for (msg, alive) in [
+            (hello(2), true),
+            (ack(public_of(2)), true),
+            (Message::Hello(other_key), false),
+            (hello(3), false),
+            (ack(public_of(77)), false),
+        ] {
+            let (_, quiet) = alive_on_only(&msg, 5_000);
+            assert_eq!(quiet < 100, alive, "{msg:?}: {quiet} ms");
+        }
+        let (state, _) = alive_on_only(&Message::Hello(other_key), 61_000);
+        assert_eq!(state, liveness::State::Dead);
+    }
+
+    #[test]
+    fn only_a_link_without_candidates_waits_past_the_retry_window() {
+        const WINDOW: u32 = 60_000;
+        for (peers, waits) in [
+            (Candidates::EMPTY, true),
+            (Candidates::from_addrs(&[addr(PORT_B)]).unwrap(), false),
+        ] {
+            let mut a = Link::new(
+                Config {
+                    handshake: hs_cfg(1),
+                    secret: SECRET,
+                    peers,
+                    key_seed: seed_of(1),
+                },
+                0,
+            );
+            a.set_retry_window(WINDOW);
+            let mut q = Q::default();
+            for now in (0..WINDOW * 3).step_by(100) {
+                a.poll(now, &mut q);
+                let waiting = a.handshake_state() == handshake::State::Connecting;
+                assert!(waiting || (!waits && now >= WINDOW), "{now} ms で終わった");
+            }
+            assert_eq!(a.handshake_state() == handshake::State::Connecting, waits);
+            assert_eq!(a.restarts().count == 0, waits);
+        }
     }
 
     #[test]
@@ -2305,8 +2418,9 @@ mod tests {
             "{want:?}"
         );
         assert_eq!(a.hello_sent(), want);
-        // 経路を採用した後のHELLOは、採用した経路の種類のフィールドだけで数える。
-        // これが起きるのは手順が時間切れで引き継ぎ（`Restart::Resume`）になったときだけなので、その状況を作る。Aの送信のうちBのアドレスへ向いたものだけをBへ渡し、Bの返事はAGREEだけ渡さない。
+        // 経路が決まった後のHELLOはその経路の種類にだけ数える。
+        // 経路が決まった後にHELLOを送るのは手順が時間切れで引き継ぎ（`Restart::Resume`）になったときだけなのでその状況を作る。
+        // AがBのアドレスへ送ったものだけをBへ渡し、Bの返答のうちAGREEだけをAへ渡さない。
         a.set_retry_window(60_000);
         let mut b = link(PORT_A, 2);
         let mut at_restart: Option<([u32; KIND_SLOTS], u32)> = None;
@@ -2376,12 +2490,12 @@ mod tests {
     // ================= rollback のモード =================
 
     #[test]
-    fn the_box_builds_the_rollback_machine_only_when_both_wish_it() {
+    fn the_box_builds_the_rollback_machine_when_either_wishes_it() {
         let (dl, rb) = (ModeWish::DELAY, ModeWish::rollback);
         for (wa, wb, want) in [
             (rb(5), rb(4), Mode::Rollback),
-            (rb(5), dl, Mode::Delay),
-            (dl, rb(4), Mode::Delay),
+            (rb(5), dl, Mode::Rollback),
+            (dl, rb(4), Mode::Rollback),
             (dl, dl, Mode::Delay),
         ] {
             let tag = format!("A {:?} × B {:?}", wa.mode, wb.mode);
@@ -2394,7 +2508,11 @@ mod tests {
                     Mode::Rollback => {
                         let cfg = c.rollback().expect("rollback の状態機械").config();
                         assert_eq!(cfg.mode(), Mode::Rollback, "{tag} {who}");
-                        assert_eq!(cfg.delay(), 4, "{tag} {who}: D はホスト（B）の値");
+                        assert_eq!(
+                            cfg.delay(),
+                            wb.rollback_delay,
+                            "{tag} {who}: D はホスト（B）の値"
+                        );
                         assert_eq!(cfg.max_ahead(), r, "{tag} {who}: R は各自の値");
                         assert_eq!(cfg.seat(), c.seat(), "{tag} {who}");
                     }
@@ -2504,7 +2622,7 @@ mod tests {
             }
         }
         assert_eq!(ended, [true, true], "場面の終わりに届かない");
-        // 参照: 台本の入力ワードから手で組み立てる（D = 1: フレーム0は穴埋めの0。フレームfは相手と自分の f − 1 の入力ワード）。
+        // 比べる相手は台本の入力ワードから手で組み立てる。D = 1 なのでフレーム0は0、フレームfは両者の f − 1 の入力ワード。
         let seat_a = p.a.connected().unwrap().seat();
         let want: Vec<(u32, u16, u16)> = (0..=LAST)
             .map(|f| {
@@ -2525,7 +2643,7 @@ mod tests {
             let frames: Vec<u32> = w.checks.iter().map(|c| c.frame).collect();
             assert_eq!(frames, vec![0, 30, 60, 90]);
         }
-        // 予測と進め直しが本当に起きた（遅らせないと0のまま通る）。
+        // 予測と進め直しが本当に起きたかを見る。パケットを遅らせないと0のまま通ってしまう。
         for (who, l) in [("A", &p.a), ("B", &p.b)] {
             let s = l.connected().unwrap().rollback().unwrap().stats();
             assert!(s.live_predicted > 0 && s.resims > 0, "{who}: {s:?}");
@@ -2577,13 +2695,14 @@ mod tests {
         }
     }
 
-    // ================= 形式の切替（キャラセレクトのTab）=================
+    // ================= 同期方式の切替（キャラセレクトのTab）=================
 
     fn word_of(who: usize, f: u32) -> u16 {
         0x100 * (who as u16 + 1) + (f as u16 & 0xFF) + 1
     }
 
-    /// 参照: Dの一定のマッチの確定の列。フレームfは両者の f − D の入力ワード（f < D は穴埋めの0）。台本の入力ワードから手で組む。
+    /// Dが一定のマッチの確定した入力の列。台本の入力ワードから手で組み立てて比べる相手にする。
+    /// フレームfは両者の f − D の入力ワード。f < D は0。
     fn ref_rows(seat_a: Seat, d: u32, last: u32) -> Vec<(u32, u16, u16)> {
         (0..=last)
             .map(|f| {
@@ -2692,7 +2811,7 @@ mod tests {
         next
     }
 
-    /// 両者へ同じ形式の切替を適用する（dllはSTEPを適用したtickにそれぞれ呼ぶ）。ホストの要求（押した側）を`by_peer`に反映する。
+    /// 両者の同期方式を同じ値で切り替える。DLLではSTEPを適用したtickにそれぞれが呼ぶ。Aが求めた切替として`by_peer`を渡す（A = false、B = true）。
     fn switch_both(p: &mut Pair, v: FormatValue) -> [FormatSwitch; 2] {
         let a = p.ca().switch_format(v, false);
         let b = p.b.connected_mut().unwrap().switch_format(v, true);
@@ -2709,7 +2828,7 @@ mod tests {
             assert_eq!(c.mode(), Mode::Delay, "{who}");
         }
         let seat_a = p.a.connected().unwrap().seat();
-        // マッチ0（seg 0）: delay方式・D 2（希望latency 2）。
+        // マッチ0（seg 0）: delay方式・D 2（両者が望んだディレイも2）。
         let rows = play_match(&mut p, LAST, 3);
         assert_eq!(rows[0], ref_rows(seat_a, 2, LAST), "A 試合 0");
         assert_eq!(rows[1], ref_rows(seat_a, 2, LAST), "B 試合 0");
@@ -2825,7 +2944,7 @@ mod tests {
 
     #[test]
     fn the_previous_seg_reply_comes_from_the_machine_that_ran_that_seg() {
-        // (接続したときの形式, 前のsegを動かした形式, 替える先): 3つ目はこの2つの形式が違う。接続したときの形式を所有者と取り違えるバグを検出する。
+        // 3つ目の例は接続したときの同期方式と前のマッチの同期方式が違う。`prev_owner`の代わりに接続したときの値を使う誤りを検出する。
         for (initial, from, to) in [
             (Mode::Delay, Mode::Delay, Mode::Rollback),
             (Mode::Rollback, Mode::Rollback, Mode::Delay),
@@ -2847,7 +2966,7 @@ mod tests {
             }
             assert_eq!(p.ca().mode(), from, "{tag}");
             play_match(&mut p, 12, 2);
-            // Aだけマッチを出る（Bは前のsegのAの最後の入力ワードを待ち、4 msごとにINPUTを再送する場面）。
+            // Aだけがマッチを出る。Bは前のマッチのAの最後の入力ワードを待って4 msごとにINPUTを再送する。
             p.ca().begin_seg(1);
             let v = FormatValue {
                 mode: to,
@@ -2885,7 +3004,7 @@ mod tests {
                 before.input_prev_replies + 1,
                 "{tag}: バックアップを返していない"
             );
-            // 時刻のフィールドは送るときに書き込まれるので比べない。
+            // 時刻は送るときに書き込まれるので比べない。
             let sent: Vec<Message> =
                 p.qa.take()
                     .into_iter()
@@ -3019,7 +3138,7 @@ mod tests {
                     "{tag}: ホストの旗"
                 );
                 if guest_presses {
-                    // 旗が降りた後はゲストが押した値（今と同じ値）のまま。autoの見直しがDを替えたままにしない。
+                    // autoが無効になった後はゲストが押した値のまま変わらない。autoの見直しでディレイが変わったままにならない。
                     assert_eq!(
                         p.b.connected().unwrap().shown_delay(),
                         d,
@@ -3083,7 +3202,7 @@ mod tests {
         assert_eq!(r, Recv::Nothing);
         let r = a.on_datagram(addr(PORT_B), &enc(SID ^ 1, &ping), 1, &mut q);
         assert_eq!(r, Recv::Nothing);
-        // 接続前の接続の手順以外。封じた便は鍵の交換の前なので開かずに`before_keys`で捨てられる。
+        // 鍵交換の前に届いた暗号化したパケットは復号せずに`before_keys`へ数える。
         let r = a.on_datagram(addr(PORT_B), &enc(SID, &ping), 1, &mut q);
         assert_eq!(r, Recv::Nothing);
         let c = a.recv_counts();
@@ -3123,7 +3242,7 @@ mod tests {
         let mut p = Pair::connect();
         let hello = p.b_hello.clone().expect("B の HELLO を見た");
         let now = p.now;
-        // 相手の確認が失われて相手がHELLOを再送してきた形。接続後も返答する。
+        // こちらの確認が失われて相手がHELLOを再送してきた場合。接続後も返答する。
         p.a.on_datagram(addr(PORT_B), &hello, now, &mut p.qa);
         let sent = p.qa.take();
         assert!(
@@ -3145,7 +3264,7 @@ mod tests {
         p.a.on_datagram_marked(addr(PORT_B), &ping(11), t0, true, &mut p.qa);
         assert_eq!(p.qa.take(), Vec::<Message>::new(), "PONG を重ねた");
         assert_eq!(p.ca().counts().pong_by_receiver, 1);
-        // 対照: 印なしなら今までどおり返す（上の「返さない」がセッションの不具合によるものではない証拠）。
+        // `pong_sent`がfalseならPONGを返す。上で返さなかったのが不具合ではないことの対照。
         p.a.on_datagram_marked(addr(PORT_B), &ping(12), t0, false, &mut p.qa);
         assert_eq!(p.qa.take(), vec![Message::Pong { send_time: 12 }]);
         assert_eq!(p.ca().counts().pong_by_receiver, 1);
@@ -3157,7 +3276,7 @@ mod tests {
         }
         assert_eq!(p.ca().liveness().state(), crate::liveness::State::Alive);
         p.qa.take();
-        // 閉じた後は印があってもPINGにBYEを返す（受信スレッドが止める前の1 tickに両方が出る形）。
+        // 終えた後は`pong_sent`がtrueでもPINGにBYEを返す。受信スレッドがPONGをやめる前の1 tickは両方が出る。
         p.ca().close(ByeReason::Finished);
         p.a.poll(t, &mut p.qa);
         p.qa.take(); // closeの直後のBYE
@@ -3173,10 +3292,10 @@ mod tests {
         let sent = p.qa.take();
         assert!(sent.contains(&Message::Ping { send_time: t }), "{sent:?}");
         let pong = enc_to(&p.a, SID, &Message::Pong { send_time: t });
-        // 受けたのは t + 2。セッションへ渡したのは t + 17（ゲームのスレッドの次のフレーム）。
+        // 受けたのは t + 2。`Link`へ渡したのは t + 17（ゲームのスレッドの次のフレーム）。
         p.a.on_datagram_at(addr(PORT_B), &pong, t + 17, t + 2, false, &mut p.qa);
         assert_eq!(p.ca().liveness().rtt_ms(), Some(2));
-        // 対照: 受けた時刻を持たない入口は渡した時刻で測る。
+        // 対照: 受けた時刻を渡さない`on_datagram_marked`は`now`で測る。
         p.a.on_datagram_marked(addr(PORT_B), &pong, t + 17, false, &mut p.qa);
         assert_eq!(p.ca().liveness().rtt_ms(), Some(17));
     }
@@ -3198,7 +3317,7 @@ mod tests {
         p.a.on_datagram_at(addr(PORT_B), &pong, t + 70, t + 70, false, &mut p.qa);
         assert_eq!(p.ca().liveness().rtt_ms(), Some(70));
         assert_eq!(p.ca().recommend_now(), Some(3), "70 ms → 2.1 フレーム → 3");
-        // PONGを受けるだけで両ステートマシンへ推奨値が渡る（押す前）。渡るのは素と「−5 ms」のペア（70 msの素は3で65 msの側は2）。
+        // PONGを受けるだけで`ls`と`rb`の両方へ推奨値が渡る。70 msの推奨値は3、余裕の5 msを引いた65 msでは2。
         let want = Some(crate::delay_pick::Recommend { raw: 3, up: 2 });
         assert_eq!(p.ca().recommend_pair_now(), want);
         assert_eq!(p.ca().lockstep().recommend(), want);
@@ -3235,8 +3354,8 @@ mod tests {
         assert!(!p.ca().auto_on(), "数字の押下で旗が降りない");
     }
 
-    /// 往復のウィンドウの最大が小さいときだけ推奨値が0になる。autoの押下と形式の切替のDもその0を使う。
-    /// 境目は手で数えた値（delay方式8 msで0・9 msで1、rollback 16 msで0・17 msで1。ウィンドウに3個無ければ0を推さない）。
+    /// 推奨値が0になるのは直近の往復の最大が小さいときだけ。autoを押したときと同期方式を切り替えたときのディレイにもその0を使う。
+    /// 境目は手で数えた値。delay方式は8 msで0、9 msで1。rollbackは16 msで0、17 msで1。往復を3回測るまでは0にしない。
     #[test]
     fn a_pong_window_with_a_small_max_recommends_zero() {
         use crate::delay_pick::AUTO;
@@ -3285,7 +3404,7 @@ mod tests {
         );
         pong(&mut p, 9);
         assert_eq!(p.ca().recommend_now(), Some(1), "delay 方式: 最大 9 ms");
-        // 同じウィンドウをrollbackの式で計算すると16 msまで0。17 msで1（形式の切替のD）。
+        // 同じ往復をrollbackの式で計算すると16 msまで0。17 msで1（同期方式を切り替えたときのディレイ）。
         let to_rb = |p: &mut Pair| host(p).format_value_for(Mode::Rollback).delay;
         assert_eq!(to_rb(&mut p), 0, "rollback: 最大 9 ms");
         pong(&mut p, 16);
@@ -3308,7 +3427,7 @@ mod tests {
         assert_eq!(to_rb(&mut p), 0);
     }
 
-    /// ホスト側・ゲスト側のセッションと`Outlet`を取り出す（`(host, guest, host の Outlet, guest の Outlet, host の送り元のアドレス)`）。
+    /// (ホスト, ゲスト, ホストの`Outlet`, ゲストの`Outlet`, ホストのアドレス)を取り出す。
     fn host_guest(p: &mut Pair) -> (&mut Link, &mut Link, &mut Q, &mut Q, SocketAddr) {
         if p.a.connected().unwrap().role() == Role::Host {
             (&mut p.a, &mut p.b, &mut p.qa, &mut p.qb, addr(PORT_A))
@@ -3450,7 +3569,7 @@ mod tests {
         } else {
             addr(PORT_A)
         };
-        // ホストへはホストの受ける向きの鍵で封じる（ホスト自身が送った便はホストの鍵では開かない）。
+        // ホストが受ける向きの鍵で暗号化し直す。ホスト自身が送ったパケットはその鍵では読めない。
         let to_host = enc_to(host, SID, &Message::HostState(pk[2].1));
         host.on_datagram(back, &to_host, t0 + 11, qh);
         let hc = host.connected().unwrap();
@@ -3513,7 +3632,7 @@ mod tests {
         let (to, n) = r
             .answer(&Seq::new(), addr(PORT_B), &ping, &mut out)
             .expect("口が返さない");
-        // セッションが返すPONG（印なし）と同じ中身・同じsession（封じ方は送り手の識別子だけ違う —— セッションは`Sender::Link`で応答側は`Sender::Pong`）。
+        // `Link`が返すPONGと中身もsession_idも同じ。送信元の識別子だけが違う（`Link`は`Sender::Link`、受信スレッドは`Sender::Pong`）。
         let now = p.now;
         p.a.on_datagram(addr(PORT_B), &ping, now, &mut p.qa);
         let from_box = p.qa.0.clone();
@@ -3543,7 +3662,7 @@ mod tests {
     fn only_an_input_of_the_current_seg_stops_select_resend() {
         let mut p = Pair::connect();
         let now = p.now;
-        // Aは前のマッチを終えてseg 1にいる。Bはまだseg 0のINPUTを送ってくる（遅れて届いた前のマッチの分）。
+        // Aは前のマッチを終えてseg 1にいる。Bからは遅れてseg 0のINPUTが届く。
         p.ca().begin_seg(1);
         p.ca().enter_selection();
         p.ca()
@@ -3598,7 +3717,7 @@ mod tests {
             matches!(sent.as_slice(), [Message::Input(i)] if i.seg == 0),
             "バックアップを返していない: {sent:?}"
         );
-        // 相手は使い終えている（ack 1）⇒ 返答しない（互いに返答し合って止まらなくなるため）。
+        // 相手は前のマッチの入力を使い終えている（ack 1）ので返さない。返すと互いに返し合って止まらなくなる。
         p.a.on_datagram(
             addr(PORT_B),
             &enc_to(&p.a, SID, &input(0, 1)),
@@ -3638,7 +3757,7 @@ mod tests {
             before,
             "次の seg の語を今の seg に入れた"
         );
-        // 2つ先のsegは「相手が次のマッチへ進んだ」という通知として扱わない（相手が1マッチを丸ごと飛ばすことは無い）。
+        // 2つ先のマッチのINPUTは`NextSeg`にしない。相手が1マッチを丸ごと飛ばすことはない。
         let r = p.a.on_datagram(
             addr(PORT_B),
             &enc_to(&p.a, SID, &input(2, 0)),
@@ -3847,7 +3966,7 @@ mod tests {
         })
     }
 
-    /// 決まった鍵`keys`の送る向きで便を封じる（セッションの鍵と関係の無い便）。
+    /// 送信側の鍵`keys`で暗号化したパケットを作る。`Link`の鍵とは関係がない。
     fn seal_with(keys: DirKeys, sid: u32, msg: &Message) -> Vec<u8> {
         let mut buf = [0u8; MAX_DATAGRAM];
         let n = wire::seal(
@@ -3922,7 +4041,7 @@ mod tests {
                             b.on_datagram(me, &bytes, t, &mut qb);
                         } else {
                             // 相手でない候補へ送ってよいのは経路を決める前のHELLOだけ。
-                            // AGREEが自分自身へ返ると、ホストが自分のAGREEを「ゲストの返答」と取り違えてひとりで接続してしまう。
+                            // AGREEが自分へ返ってくるとホストがそれをゲストの返答と取り違えて1人で接続してしまう。
                             let m = dec(&bytes).expect("A が送ったものは読める").msg;
                             assert!(
                                 matches!(m, Message::Hello(_)),
@@ -4011,7 +4130,7 @@ mod tests {
         v
     }
 
-    /// 書いた物のヘッダのバージョン（とHELLOなら本文のバージョン）を`ver`に書き換え、タグを付け直す。同じ秘密の乱数を知る別のバージョンの相手が送った形。
+    /// ヘッダのバージョン（HELLOなら本文のバージョンも）を`ver`に書き換えてタグを付け直す。同じ秘密の乱数を知る別のバージョンの相手が送ったパケットになる。
     fn relabel(bytes: &[u8], ver: u8) -> Vec<u8> {
         let mut v = bytes[..bytes.len() - wire::TAG_LEN].to_vec();
         v[4] = ver;
@@ -4048,7 +4167,7 @@ mod tests {
         now_ver.extend_from_slice(&crate::update::wire_build().to_le_bytes());
         now_ver.extend_from_slice(&public_of(7));
         now_ver.extend_from_slice(&[0, 0]); // ネットワーク種別のフラグ = 不明・D = 0
-        now_ver.extend_from_slice(&[0; wire::TAG_LEN]); // `relabel`が落として付け直す
+        now_ver.extend_from_slice(&[0; wire::TAG_LEN]); // タグの場所。`relabel`が付け直す
         let mut b = link(PORT_B, 1);
         b.on_datagram(addr(PORT_B), &relabel(&now_ver, wire::PROTO_VER), 2, &mut q);
         assert_eq!(b.handshake_state(), handshake::State::Connecting);
@@ -4118,7 +4237,7 @@ mod tests {
         at: SocketAddr,
         peer: SocketAddr,
         nonce: u64,
-        /// 使い捨ての鍵の種（既定は`seed_of(nonce)`。同じnonceでセッションを作り直した形は別の種にする）。
+        /// 使い捨ての鍵の種。既定は`seed_of(nonce)`。同じnonceで`Link`を作り直す検査では別の種にする。
         seed: KeySeed,
         from: u32,
         until: u32,
@@ -4390,7 +4509,7 @@ mod tests {
     fn check_rule_reaches_the_connected_log() {
         for rule in [CheckRule::All, CheckRule::SkipCountAtFrame0] {
             let mut ns = [node(PORT_A, PORT_B, 9, 0), node(PORT_B, PORT_A, 2, 0)];
-            // Aは`sim`に作らせず、作った直後（接続前）に比べ方を設定してから渡す。
+            // Aは`sim`に作らせず、ここで作って接続前に比べ方を設定してから渡す。
             let mut a = Link::new(
                 Config::single(hs_cfg(9), SECRET, addr(PORT_B), seed_of(9)),
                 0,
@@ -4523,7 +4642,7 @@ mod tests {
         assert_eq!(ready_from_a(&mut p, 5 * READY_RESEND_MS), 0);
     }
 
-    /// Bの`Outlet`に溜まったREADYを最大`n`通捨てる（READYが失われる状況の模擬）。捨てた数を返す。
+    /// Bが送ったREADYを最大`n`通捨ててREADYが失われた状況を作る。戻り値: 捨てた数
     fn drop_ready_from_b(p: &mut Pair, n: &mut u32) -> u32 {
         let mut dropped = 0;
         p.qb.0.retain(|b| {
@@ -4701,9 +4820,9 @@ mod tests {
         assert_eq!(count(&later, |m| *m == Message::Ready), 0);
     }
 
-    // ================= 使い捨ての鍵と封じた便 =================
+    // ================= 使い捨ての鍵と暗号化したパケット =================
 
-    /// 封じた便のnonceのフィールド（ヘッダの後ろの8 B）。HMACの便（HELLO・HELLO_ACK）はNone。
+    /// 暗号化したパケットのnonceのフィールド（ヘッダの後ろの8 B）。HMACのタグを付けたパケット（HELLO・HELLO_ACK）ではNone。
     fn nonce_field_of(b: &[u8]) -> Option<[u8; 8]> {
         if wire::is_signed_type(*b.get(5)?) {
             return None;
@@ -4817,7 +4936,7 @@ mod tests {
             }
         };
         let hello = p.b_hello.clone().expect("B の HELLO");
-        // B（ホスト）のAGREE。接続後に渡すとA（ゲスト）のセッションがAGREEの返答を封じて送る（セッションの送信が`Connected`の番号を使う経路）。
+        // ホストBのAGREE。接続後にAへ渡すとAが返答を暗号化して送る。`Link`が`Connected`の通し番号を使うかどうかを見る。
         let agree = p.b_agree.clone().expect("B の AGREE");
         let mut link_agrees = 0;
         for k in 0..60u32 {
@@ -4889,7 +5008,7 @@ mod tests {
             }
             qa.1.clear();
             for bytes in std::mem::take(&mut qb.0) {
-                // 10秒の間はBからAへのAGREEの返答を捨てる（Aは時間切れで引き継ぐ作り直しになる）。
+                // 10秒の間BからAへのAGREEの返答を捨てる。Aは時間切れになり、相手を引き継いで手順を作り直す。
                 if t < 10_500 && matches!(dec(&bytes).map(|p| p.msg), Ok(Message::Agree { .. })) {
                     continue;
                 }
@@ -4978,9 +5097,10 @@ mod tests {
         assert_eq!(ns[2].connected_at.map(|t| t < 5_100), Some(true));
     }
 
-    /// 荒いネットワーク（パケットの欠落・遅延による順序の入れ替え・重複）の1実行。
-    /// B1（B2と同じnonce・別の種）は`b1_until`で止まり、B2は`b2_from`に動き出す（同じポート）。戻り値は（Aの接続した時刻, B2の接続した時刻, Aの送った便の全部, AとB2のセッション）。
-    #[allow(clippy::too_many_arguments)] // 検査の実行の条件を1か所で振る
+    /// パケットの欠落・遅延による順序の入れ替え・重複があるネットワークで1回実行する。
+    /// B1は`b1_until`で止まり、B2が同じポートで`b2_from`に動き出す。B1とB2はnonceが同じで鍵の種が違う。
+    /// 戻り値: (Aが接続した時刻, B2が接続した時刻, Aが送った全部のパケット, AとB2の`Link`)
+    #[allow(clippy::too_many_arguments)] // 検査の条件を引数で変えるため
     fn rough_run(
         rng_seed: u64,
         b1_until: u32,
@@ -5187,7 +5307,7 @@ mod tests {
         let mut a = link(PORT_B, 1);
         let mut q = Q::default();
         a.poll(1, &mut q);
-        // バージョン4のHELLO: 今のHELLOの本文の +46より後ろ（build・公開鍵）を取り除き、バージョンを4にしてタグを付け直す。
+        // バージョン4のHELLOを作る。今のHELLOの本文の +46より後ろ（build・公開鍵）を取り除き、バージョンを4にしてタグを付け直す。
         let mut v4 = enc(SID, &hello(7));
         v4.truncate(wire::HEADER_LEN + 46);
         v4[4] = 4;

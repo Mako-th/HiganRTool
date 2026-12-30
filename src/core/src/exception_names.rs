@@ -1,14 +1,14 @@
-//! 例外コードの名前の表。
-//! DLLの例外ハンドラ（落ちうるコードだけを記録する）とローダーの未処理例外のフィルターが同じコードを同じ名前でログに書く。
+//! 例外コードの名前の表。DLLの例外ハンドラとローダーの未処理例外のフィルターが同じコードを同じ名前でログに書くために使う。
 //! 値はWindows SDKのntstatus.h / winnt.hのNTSTATUS。
 
 pub const ACCESS_VIOLATION: u32 = 0xC000_0005;
 pub const IN_PAGE_ERROR: u32 = 0xC000_0006;
 pub const STACK_OVERFLOW: u32 = 0xC000_00FD;
-/// デバッガに渡す通知。落ちる例外ではない。デバッガが無いまま未処理になった場合だけローダーのフィルターが書く。
+/// デバッガへの通知。プロセスが落ちる例外ではない。デバッガがなく未処理のまま残ったときだけローダーのフィルターが書く。
 pub const BREAKPOINT: u32 = 0x8000_0003;
 
-/// 記録する（プロセスが落ちうる）例外コードの名前。C++ の例外・デバッガへの通知・スレッドの名付けなどはNone。
+/// プロセスが落ちうる例外の名前。DLLの例外ハンドラは名前のあるコードだけを記録する。
+/// C++の例外・デバッガへの通知・スレッドの名付けなどは`None`。
 pub fn fatal_name(code: u32) -> Option<&'static str> {
     Some(match code {
         ACCESS_VIOLATION => "アクセス違反",
@@ -27,7 +27,7 @@ pub fn fatal_name(code: u32) -> Option<&'static str> {
     })
 }
 
-/// `fatal_name`に未処理で届きうるブレークポイントを足した表。
+/// `fatal_name`にブレークポイントを足した表。未処理の例外だけを書くローダー用。
 pub fn name(code: u32) -> Option<&'static str> {
     match code {
         BREAKPOINT => Some("ブレークポイント"),

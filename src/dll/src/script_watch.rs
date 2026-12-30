@@ -1,12 +1,16 @@
-//! 台本のある実行で、読み取りのスレッドが100 msごとにすること（pure。unsafe無し）。
-//! feedのリングバッファを読み、模型と照らして`_feed.csv`へ書く。
-//! 「できた」撮影のバッファを取ってPNGと`_shots.csv`へ書く。終わりに集計をログへ書く。
-//! リングバッファ・撮影のバッファ・進み具合は`RecordEnv`越しに読む。
-//! ファイルは`RecordEnv::open_output`で開く（本ログの隣に回ごとに別名で作り、既存を上書きしない）。
-//! 読み取りのスレッドで走るので、確保もファイル操作も構わない。
+//! 台本やネットワークのある実行で読み取りのスレッドが100 msごとに記録をファイルへ書き出す。
+//! - `_feed.csv`: ゲームに渡した入力。`FeedChecker`で検証しながら書く
+//! - `_shots.csv`とPNG: 台本が撮影した画面
+//! - `_net_frames.csv.gz`: ネットワークの対戦と観戦で使ったフレーム。観戦者の実行では`_watch_frames.csv.gz`も書く
+//!
+//! 終わりに集計を本ログへ書く（`write_summary`）。
+//! 記録は`RecordEnv`から読む。ファイルも`RecordEnv::open_output`で作る（本ログの隣に実行ごとに別の名前で作り、既存のファイルを上書きしない）。
+//! 読み取りのスレッドで動くので確保もファイル操作もしてよい。
 #![forbid(unsafe_code)]
 
 use std::io::Write;
+
+use higanr_core::replay_compare::WATCH_FRAMES_CSV_HEADER;
 
 use crate::feeds::{FEED_CSV_HEADER, FeedChecker, FeedRecord, drain_feeds};
 use crate::net_watch::{FrameChecker, NET_FRAMES_HEADER, NetFrame, csv_row};
@@ -15,21 +19,19 @@ use crate::shots::{H_BYTES, SHOTS_CSV_HEADER, ShotHead, ShotStats, Taken};
 
 pub const FEED_SUFFIX: &str = "_feed.csv";
 pub const SHOTS_SUFFIX: &str = "_shots.csv";
-/// `.gz`で終わる名前はgzipで書く（`record_win::RealRecord::open_output`）。
-/// 読む側は`higanr_core::gzlog::read_log_text`で平文と`.gz`の両方を読む。
+/// `.gz`で終わる名前はgzipで書かれる（`record_win::RealRecord::open_output`）。読むときの`higanr_core::gzlog::read_log_text`は平文も`.gz`も読める。
 pub const NET_FRAMES_SUFFIX: &str = "_net_frames.csv.gz";
-/// 観戦者の実行だけ: `_net_frames.csv`と同じフレームを`peer_sim --compare-spectate`が読む形式で書いたもの。
-/// 形式はヘッダが`seg,frame,p1,p2`の4列で、`peer_sim::watch::frames_csv`と同じ。
-/// `_net_frames.csv`のdelayの列は観戦者に無い（対戦のホストのdelayと比べられない）。
-/// そのため観戦者との突き合わせはこちらで行う。
+/// 観戦者の実行だけが書く、`_net_frames.csv`と同じフレームの4列（`WATCH_FRAMES_CSV_HEADER`）のファイル。
+/// `peer_sim --compare-spectate`が対戦した側の記録と比べるのに使う。観戦者にはディレイがなく、`_net_frames.csv`のdelayの列は比べられないため。
+/// 形式は`peer_sim::watch::frames_csv`と同じ。
 pub const WATCH_FRAMES_SUFFIX: &str = "_watch_frames.csv.gz";
-pub const WATCH_FRAMES_CSV_HEADER: &str = "seg,frame,p1,p2";
 
-/// `WATCH_FRAMES_SUFFIX`の1行（入力ワードは16進4桁。`peer_sim::watch::frames_csv`と同じ形）。
+/// `WATCH_FRAMES_SUFFIX`の1行。入力ワードは16進4桁。
 pub fn watch_row(r: &crate::netplay::FrameRec) -> String {
     format!("{},{},{:04X},{:04X}", r.seg, r.frame, r.p1, r.p2)
 }
 
+/// 書き出しの状態。`next`は次に読むリングバッファの番号、`lost`は読む前に上書きされた数。
 pub struct ScriptWatch {
     steps: usize,
     next: u32,
@@ -40,10 +42,11 @@ pub struct ScriptWatch {
     stats: ShotStats,
     batch: Vec<FeedRecord>,
     write_error: Option<String>,
-    /// ネットワークを組み込んだ実行だけ: 使ったフレームのリングバッファを読んで`_net_frames.csv`へ。
+    /// ネットワークを使う実行で詳細なログのときだけ`Some`。
     net: Option<NetFrames>,
 }
 
+/// `_net_frames.csv.gz`の書き出し。`next`と`lost`は`ScriptWatch`と同じ意味。`mirror`は観戦者用の`WATCH_FRAMES_SUFFIX`。
 struct NetFrames {
     next: u32,
     lost: u64,
@@ -54,7 +57,7 @@ struct NetFrames {
 }
 
 impl NetFrames {
-    /// `_net_frames.csv`（観戦者の実行なら`WATCH_FRAMES_SUFFIX`のコピーも）をヘッダつきで開く。
+    /// `_net_frames.csv.gz`をヘッダつきで開く。観戦者の実行なら`WATCH_FRAMES_SUFFIX`も開く。
     fn open(rec: &mut dyn RecordEnv) -> NetFrames {
         let mut sink = Sink::open(rec, NET_FRAMES_SUFFIX);
         sink.write(format!("{NET_FRAMES_HEADER}\n").as_bytes());
@@ -70,10 +73,9 @@ impl NetFrames {
         n
     }
 
-    /// 観戦者のコピーをまだ開いていなければ開く（`armed`は観戦者のセッションを組み込んだかどうか）。
-    /// ゲーム内のメニューの実行は観戦者のセッションを**後から**組み込む（`script_win::install_placed`）。
-    /// そのため`_net_frames.csv`を開いた後に観戦者になりうる。
-    /// 組み込んだ後の最初の読みで開く（組み込む前の相手としてのフレームはコピーに入らない）。
+    /// 観戦者のセッションがあれば（`armed`）`WATCH_FRAMES_SUFFIX`を開く。開いてあれば何もしない。
+    /// ゲーム内のメニューの実行は`_net_frames.csv.gz`を開いた後に観戦者になりうるので読むたびに調べる。
+    /// 観戦者になる前の対戦のフレームはこのファイルに入らない。
     fn ensure_mirror(&mut self, rec: &mut dyn RecordEnv, armed: bool) {
         if armed && self.mirror.is_none() {
             let mut m = Sink::open(rec, WATCH_FRAMES_SUFFIX);
@@ -83,17 +85,15 @@ impl NetFrames {
     }
 }
 
-/// `_net_frames.csv.gz`（と観戦者のコピー）を書くかどうか。簡潔なログでは開かず、リングバッファも読まない。
+/// `_net_frames.csv.gz`を書くかどうか。簡潔なログでは開かず、リングバッファも読まない。
 fn wants_net_frames(rec: &dyn RecordEnv) -> bool {
     crate::log_mode::detail() && rec.net_frames().is_some()
 }
 
 impl ScriptWatch {
-    /// `_feed.csv`と`_shots.csv`を開く（ネットワークを組み込んだ実行では`_net_frames.csv`も）。
-    /// 開けなくても計測は続ける（理由は集計に出る）。
-    /// `feed_first`は台本を動かす前のfeedのリングバッファの次の番号。ネットワークのリングバッファは始めから読む。
-    /// `files`がfalse（利用者に配布するバージョン。`observe::writes_script_files`）ならfeedとshotsは開かない。
-    /// 台本の実行でしか中身が入らず、ヘッダだけの空のファイルが残るため。
+    /// ファイルを開く。開けなくても計測は続け、理由を集計に出す。
+    /// `feed_first`: 台本を動かす前のfeedのリングバッファの次の番号。ネットワークのリングバッファは始めから読む
+    /// `files`: `_feed.csv`と`_shots.csv`を作るかどうか。配布バージョンではfalse。台本の実行でしか中身が入らず、ヘッダだけのファイルが残るため
     pub fn open(rec: &mut dyn RecordEnv, steps: usize, feed_first: u32, files: bool) -> Self {
         let sink = |rec: &mut dyn RecordEnv, suffix: &str| {
             if files {
@@ -121,13 +121,13 @@ impl ScriptWatch {
         }
     }
 
-    /// 1回の読み（100 msごと）。`freq`はTSCの周波数（決まっていれば。`_shots.csv`のµsの列）。
+    /// 1回分を書き出す（100 msごと）。`freq`はTSCの周波数で`_shots.csv`のµsの列に使う。まだ決まっていなければ`None`。
     pub fn poll(&mut self, rec: &mut dyn RecordEnv, freq: Option<f64>) {
-        // ゲーム内のメニューの実行（`code_side = game`）はネットワークを最初の「作る」「貼る」で開く。開いた後で`_net_frames.csv`を開く。
+        // ゲーム内のメニューの実行は起動した後にネットワークを開くことがある。
         if self.net.is_none() && wants_net_frames(rec) {
             self.net = Some(NetFrames::open(rec));
         }
-        // 観戦者のセッションを後から組み込んだ実行: コピーを遅れて開く（リングバッファを読む前に。組み込んだセッションの最初のフレームからコピーに入る）。
+        // リングバッファを読む前に開く。組み込んだセッションの最初のフレームから入れるため。
         if let Some(n) = self.net.as_mut() {
             n.ensure_mirror(rec, crate::spectate_watch::armed());
         }
@@ -204,10 +204,8 @@ impl ScriptWatch {
             "台本: {}",
             rec.script_progress().text(Some(self.steps))
         );
-        // 台本によるマッチの状態の操作（無敵・ライフ・ゲージ）の記録は、ネットワークを組み込んだ実行では「ネットワークの外」の文に入る（`script_win::net_status`）。
-        // ここで書くのはネットワークの無い実行だけ。
-        // ゲーム内のメニューの実行はネットワークのセッションが無くても「ネットワークの外」の行を出す。
-        // その文に状態の操作の記録も入っているので、別には書かない。
+        // 台本がマッチの状態を操作した記録（無敵・ライフ・ゲージ）は「ネットワークの外」の文にも入る（`script_win::net_status`）。
+        // その文を書く実行では別に書かない。
         if self.net.is_none() && !write_outside_net(rec, out) {
             let _ = writeln!(out, "{}", crate::state_ops::STATE_LOG.text());
         }
@@ -241,10 +239,9 @@ impl ScriptWatch {
     }
 }
 
-/// ネットワークのセッションを組み込んでいない実行で「ネットワークの外」の行を書く（書いたらtrue）。
-/// ゲーム内のメニューの実行はネットワークを開く前でも「ネットワークの外」の文を持つ（`RecordEnv::net_status`）。
-/// 中身はメニューのカウンタとネットワークを開く仕事の文。
-/// ネットワークを使わない実行はNoneで何も書かない。
+/// ネットワークのセッションを組み込んでいない実行で「ネットワークの外」の行を書く。
+/// ゲーム内のメニューの実行はネットワークを開く前でもこの文（メニューのカウンタとネットワークを開く処理の状態）を持つ。
+/// 戻り値: 書いたかどうか。ネットワークを使わない実行では書かない。
 pub fn write_outside_net(rec: &dyn RecordEnv, out: &mut dyn Write) -> bool {
     let Some((_, other)) = rec.net_status() else {
         return false;
@@ -273,7 +270,7 @@ mod tests {
     use super::*;
     use crate::feeds::tests::good_record;
     use crate::feeds::{FeedRead, im_from_bytes, im_to_bytes};
-    use crate::menu::TickStats;
+    use crate::menu_watch::TickStats;
     use crate::observe::tests::SharedBuf;
     use crate::scripted::{Progress, RunState};
     use crate::shots::{
@@ -287,24 +284,24 @@ mod tests {
     use std::cell::{Cell, RefCell};
     use std::collections::{HashMap, HashSet};
 
-    /// 偽の記録側。feedのリングバッファは`feeds[seq]`（`visible`件まで見える）。
-    /// 撮影のバッファは`shots`（バッファの番号・始まり・画素。`release_shot`で消える）。
+    /// 偽の`RecordEnv`。feedは`feeds[seq]`のうち`visible`件目までが読める。
+    /// 撮影は`shots`の (バッファの番号, ヘッダ, 画素)で`release_shot`で消える。
     #[derive(Default)]
     struct WatchRec {
         feeds: Vec<FeedRecord>,
         visible: u32,
         overwritten: HashSet<u32>,
         shots: Vec<(usize, ShotHead, Vec<u8>)>,
-        /// `take_shot`の回数（バッファを空きに戻し忘れる変異で検査が止まらずに落ちるための上限に使う）。
+        /// `take_shot`の回数。バッファを空きに戻し忘れる不具合があっても検査が終わるように、上限を付けるのに使う。
         takes: Cell<u32>,
         copied: RefCell<Vec<(usize, usize)>>,
         released: Vec<usize>,
         outputs: HashMap<String, SharedBuf>,
         open_fail: HashSet<String>,
         progress: Progress,
-        /// ネットワークの外の文（Noneならネットワークを使わない実行。`net_status`がNoneを返す）。
+        /// 「ネットワークの外」の文。`None`ならネットワークを使わない実行（`net_status`が`None`）。
         outside: Option<String>,
-        /// ネットワークの使ったフレームのリングバッファを持つ実行か。
+        /// ネットワークのフレームのリングバッファを持つ実行かどうか。
         net_ring: bool,
     }
 
@@ -543,7 +540,7 @@ mod tests {
         w.write_summary(&rec, &mut out, None);
         let log = String::from_utf8(out).unwrap();
         for want in [
-            "台本: 最後の段まで終わった（全 5 段）。入口を通った tick 20 / feed した tick 4 / 分かれ道は閉じた",
+            "台本: 最後の段まで終わった（全 5 段）。入口を通った tick 20 / feed した tick 4 / 分岐は閉じた",
             "feed の検証: リングバッファから読んだ件 4（台本で feed した tick）、3 本とも一致 3 件 / 食い違いのあった件 1 件、リングバッファの読み落とし 1 件",
             "feed の検証: im1（2P） の食い違い 合計 1（repeat 1）",
             "feed の検証: im0（1P） の食い違い 合計 0\n",
@@ -645,7 +642,7 @@ mod tests {
             "{NET_FRAMES_HEADER}\n{}\n",
             host.iter().map(csv_row).collect::<Vec<_>>().join("\n")
         );
-        // 観戦者はseg 0の途中（frame 1）からでなく、segの始まり（seg 1のframe 0）から追った。
+        // 観戦者はマッチの途中（seg 0のframe 1）からではなく、次のマッチの始まり（seg 1のframe 0）から追った。
         let watch = format!(
             "{WATCH_FRAMES_CSV_HEADER}\n{}\n",
             host[3..]

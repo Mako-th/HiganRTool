@@ -1,56 +1,53 @@
-//! マッチの記録をマッチの最中に積む部品（pure。確保しない・パニックしない。ゲームのスレッドで使う）。
+//! リプレイの印に書くマッチの記録を試合中に集める。集めるのはラウンドごとの結果と通信の様子。
+//! 1. 試合中（ゲームのスレッド）: 毎tickのpingとラウンドが終わったtickの値を`MatchLog`にためる
+//! 2. 保存時（ゲームのスレッド）: `MatchSummary`（固定長のコピー）にして保管庫のスレッドへ渡す
+//! 3. 印を作るとき（保管庫のスレッド）: `MatchSummary::detail`でラウンドごとの数と勝者を計算する
 //!
-//! - `RoundLog`: ラウンドの境目（`completed_rounds`が増えたtick）の値を境目の番号の枠に積む。
-//!   カウンタは境目どうしの差を取る前の累計のまま持つ。
-//!   差と勝者は保存時に保管庫のスレッドで`round_records`が出す。
-//! - `CommTally`: pingのサンプルから中央値と最大を出す（固定の度数表）。
-//! - `MatchLog`: 1マッチ（SaveGateの1つ分）の記録をまとめる構造体。
-//! - `MatchSummary`: 保存時に保管庫のスレッドへ渡す固定長のコピー。
+//! ゲームのカウンタはマッチを通して増え続ける。1では累計のまま持ち、3で前のラウンドとの差を取る。
+//! ゲームのスレッドで使う部分は確保もパニックもしない。
 //!
-//! 境目の値をどのtickで読むかは呼び手が決める（`RoundLog::observe`は呼ばれた時点の値を読むだけ）。
-//! rollbackでは書き戻しで予測のtickの境目が消える。
-//! そのため呼び手は確定したtickの後だけ呼ぶ。
-//! それでも増えた枠は番号を鍵に上書きし、数が戻れば後ろの枠を捨てる。
+//! rollbackでは確定したtickの後だけ`RoundLog::observe`を呼ぶこと。予測のtickで終わったラウンドは巻き戻しで消えることがあるため。
+//! 消えたラウンドを記録していた場合は、ラウンドの数が減ったときに捨てる。同じラウンドが終わり直したら上書きする。
 #![forbid(unsafe_code)]
 
 use crate::replay_detail::{CommSummary, MatchDetail, RoundRec, SyncKind, Winner};
 
-/// 記録するラウンドの上限。
-/// ゲームはMatchの勝ちに要る数を2に決めている（`0x0041AFBA`）ので3ラウンドが最大。
-/// 他のツールが要る数を変えても7（4本先取）まで収まる。
-/// 越えた分は捨てて数える。
+/// 記録するラウンドの上限。超えた分は数だけ数える。
+/// ゲームのMatchは2本先取（`0x0041AFBA`）なので最大3ラウンド。ほかのツールで本数を変えても4本先取まで記録できる。
 pub const MAX_ROUNDS: usize = 7;
-/// pingの度数表の目盛り（1 msごと。最後の目盛りは255 ms以上）。
+/// pingの度数表の長さ。1 msごとに数え、最後の枠は255 ms以上をまとめる。
 pub const PING_BUCKETS: usize = 256;
 
-/// サイドごとの境目のtickの値。ライフとスコアはそのままで、カウンタはマッチ通しの累計。
+/// ラウンドが終わったtickの片方のサイドの値。ライフとスコアはその時点の値、カウンタはマッチを通した累計。
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct SideSnap {
     pub life: u32,
-    /// C2 + C3（Playerの`spell_attacks`）。
+    /// C2とC3を撃った数（Playerの`spell_attacks`）。
     pub c23: u32,
-    /// ボスアタック（`boss_attacks`）。
+    /// ボスアタックの数（`boss_attacks`）。
     pub boss: u32,
-    /// リバーサル（`boss_reversals`）。
+    /// リバーサルの数（`boss_reversals`）。ボスアタックの数にも含まれる。
     pub rev: u32,
-    /// 内部のスコア（画面に出る値の1/10）。
+    /// ゲーム内部のスコア。画面に出る値はこの10倍。
     pub score: u32,
 }
 
-/// ラウンドの境目のtickの値。`side`は読めなかったサイドが`None`。
+/// ラウンドが終わったtick（境目）の値。
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct Boundary {
-    /// `round_frames`。
+    /// ラウンドの経過フレーム（ゲームの`round_frames`）。終わった後の演出の間も増えるので境目のtickで読む。
     pub frames: u32,
-    /// 1P・2Pの勝ち数（境目のtickで勝者の分が増えた後）。
+    /// 1P・2Pの勝ち数。このラウンドの勝者の分も増えた後の値。
     pub wins: [u32; 2],
+    /// 1P・2Pの値。読めなかったサイドは`None`。
     pub side: [Option<SideSnap>; 2],
 }
 
+/// 終わったラウンドの境目の値を順に並べる。`slots[0]`が1ラウンド目。
 #[derive(Debug, Clone, Copy)]
 pub struct RoundLog {
     slots: [Option<Boundary>; MAX_ROUNDS],
-    /// 最後に見た`completed_rounds`。
+    /// 最後に見た`completed_rounds`（終わったラウンドの数）。
     seen: u32,
 }
 
@@ -68,22 +65,23 @@ impl RoundLog {
         }
     }
 
-    /// マッチの始まり: 空にして、いまの`completed_rounds`（ふつう0）から数える。
+    /// マッチの始まりに空にする。`completed`は今の`completed_rounds`（ふつう0）。
     pub fn start_at(&mut self, completed: u32) {
         *self = RoundLog::new();
         self.seen = completed;
     }
 
-    /// `completed`は読んだ`completed_rounds`。
-    /// 増えたときだけ`read`を呼んでその値を番号の枠へ書き込む（毎tickの費用は4バイトの比較1回。同じ番号の枠は上書き）。
-    /// 減ったときは書き戻しで境目が消えたか次のマッチなので、その数より後ろの枠を捨てる。
+    /// 毎tick呼ぶ。`completed`は今の`completed_rounds`。`read`は今のtickの値を境目として読む処理。
+    /// - 増えた: ラウンドが終わったtick。`read`を呼び、そのラウンドの枠に入れる。もう入っていれば上書きする
+    /// - 減った: 巻き戻しで境目が消えたか次のマッチに入った。その数より後ろの枠を捨てる
+    /// - 同じ: 何もしない。ほとんどのtickはこの比較1回だけで終わる
     pub fn observe(&mut self, completed: u32, read: impl FnOnce() -> Boundary) {
         use core::cmp::Ordering;
         match completed.cmp(&self.seen) {
             Ordering::Equal => {}
             Ordering::Greater => {
                 let b = read();
-                // completed > seen >= 0 なので1以上。
+                // ここではcompletedは1以上。
                 let idx = usize::try_from(completed - 1).unwrap_or(usize::MAX);
                 if let Some(slot) = self.slots.get_mut(idx) {
                     *slot = Some(b);
@@ -101,12 +99,12 @@ impl RoundLog {
         }
     }
 
-    /// 上限を越えて記録できなかったラウンドの数（いまの`completed_rounds`から導く。数が戻れば減る）。
+    /// 上限を超えて記録できなかったラウンドの数。巻き戻しでラウンドの数が減ればこの値も減る。
     pub fn dropped(&self) -> u32 {
         self.seen.saturating_sub(MAX_ROUNDS as u32)
     }
 
-    /// 1ラウンド目から途切れずに並んだ分。
+    /// 1ラウンド目から順に返す。記録が抜けたラウンドがあればその手前まで。
     pub fn boundaries(&self) -> impl Iterator<Item = &Boundary> {
         self.slots.iter().map_while(Option::as_ref)
     }
@@ -116,7 +114,7 @@ impl RoundLog {
     }
 }
 
-/// pingのサンプルの度数表。中央値は小さい方から数えてceil(n/2)番目（偶数個なら下の側）。
+/// pingのサンプルの度数表。サンプルを全部持たずに中央値と最大値を出す。
 #[derive(Debug, Clone, Copy)]
 pub struct CommTally {
     hist: [u32; PING_BUCKETS],
@@ -156,7 +154,7 @@ impl CommTally {
         (self.samples > 0).then_some(self.max)
     }
 
-    /// 中央値（ms）。255 ms以上のサンプルは255にまとめて数える。サンプルが無ければ`None`。
+    /// 中央値（ms）。偶数個なら真ん中の2つの小さい方。255 ms以上は255になる。サンプルがなければ`None`。
     pub fn median(&self) -> Option<u32> {
         if self.samples == 0 {
             return None;
@@ -169,33 +167,35 @@ impl CommTally {
                 return u32::try_from(ms).ok();
             }
         }
-        // 度数の足し込みが飽和したときだけ。最大を返す。
+        // ここに来るのはサンプルの数が`u32`の上限に達したときだけ。
         Some(self.max)
     }
 }
 
-/// ネットワークのセッションの累計の数え（接続の始まりからの合計。マッチの分は`MatchLog::start`で取った`NetSample`との差で出す）。
+/// 通信の累計（接続してからの合計）。マッチの分は`MatchLog::start`のときの値との差で出す。
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct NetTotals {
-    /// 相手の入力ワードを待って止まった数（delay方式は描画だけにしたフレーム、rollbackは入力の地点が待った数）。
+    /// 相手の入力を待って止まった数。数え方は同期方式で違うので比べられない。
+    /// delay方式: 描画だけにしたフレームの数 / rollback: 入力の地点で待った回数（1フレームに何度も数えうる）
     pub stalls: u64,
-    /// 進め直しの回数と、そのために余分に進めたtickの数。
+    /// 進め直しの回数。
     pub rewinds: u64,
+    /// 進め直しで余分に進めたtickの数。
     pub resim_ticks: u64,
 }
 
-/// 毎tickにネットワークのセッションから取る値。
+/// 毎tick受け取る通信の状態。
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct NetSample {
-    /// 今の形式がrollbackかどうか。
+    /// 今の同期方式がrollbackかどうか。
     pub rollback: bool,
-    /// 接続の中で何マッチ目か（1から）。
-    /// マッチの最初の入力の地点は開始のフックの前なので、前のマッチの番号が見える。
-    /// 毎tick取り直す。
+    /// この接続の何マッチ目か（1から）。
+    /// マッチの最初のtickでは前のマッチの番号のまま。番号が進むのはその後のマッチ開始のフックなので毎tick受け取って上書きする。
     pub match_no: u32,
     pub totals: NetTotals,
 }
 
+/// 通信の記録。`base`は最初に受け取った累計、`last`は最後に受け取った累計。
 #[derive(Debug, Clone, Copy)]
 struct NetPart {
     rollback: bool,
@@ -215,7 +215,7 @@ impl NetPart {
     }
 }
 
-/// 1マッチ（`SaveGate`の1つ分）の記録。
+/// 1マッチ分の記録。
 #[derive(Debug, Clone, Copy)]
 pub struct MatchLog {
     started: bool,
@@ -242,17 +242,18 @@ impl MatchLog {
         }
     }
 
-    /// 新しいマッチの始まり: 前のマッチの分を捨てる。
+    /// 新しいマッチに入ったときに前のマッチの記録を捨てる。
     pub fn begin_seg(&mut self) {
         *self = MatchLog::new();
     }
 
-    /// 読み込みが終わって最初のtickで呼ぶ（`start`を呼ぶまで境目もpingも積まない）。
+    /// 記録を始めたかどうか。`start`を呼ぶまではpingもラウンドも記録しない。
     pub fn is_started(&self) -> bool {
         self.started
     }
 
-    /// `completed`はそのときの`completed_rounds`（ふつう0）。`net`はネットワークのセッションがあれば最初の値（累計の数えの基準になる）。
+    /// 読み込みが終わった最初のtickに1回呼ぶ。
+    /// `utc`: マッチの開始時刻（UNIX秒） / `completed`: 今の`completed_rounds`（ふつう0） / `net`: ネット対戦なら今の通信の状態。累計の差を取る基準になる
     pub fn start(&mut self, utc: u64, completed: u32, net: Option<NetSample>) {
         *self = MatchLog::new();
         self.started = true;
@@ -261,7 +262,7 @@ impl MatchLog {
         self.net = net.map(NetPart::from_first);
     }
 
-    /// 毎tick（ネットワークのセッションがあるときだけ`net`を渡す）。`ping_ms`は最後に測れた往復の時間。
+    /// 毎tick呼ぶ。`ping_ms`は最後に測った往復の時間。`net`はネット対戦のときだけ渡す。
     pub fn sample(&mut self, ping_ms: Option<u32>, net: Option<NetSample>) {
         if !self.started {
             return;
@@ -281,7 +282,7 @@ impl MatchLog {
         }
     }
 
-    /// 境目の監視の処理（`RoundLog::observe`）。始まっていなければ何もしない。
+    /// ラウンドが終わったかどうかを調べて記録する（`RoundLog::observe`）。`start`の前は何もしない。
     pub fn observe_rounds(&mut self, completed: u32, read: impl FnOnce() -> Boundary) {
         if self.started {
             self.rounds.observe(completed, read);
@@ -318,21 +319,22 @@ impl MatchLog {
 pub struct NetSummary {
     pub rollback: bool,
     pub match_no: u32,
-    /// （中央値, 最大）ms。サンプルが無ければ`None`。
+    /// （中央値, 最大）ms。サンプルがなければ`None`。
     pub ping: Option<(u32, u32)>,
     pub stalls: u32,
     pub rewinds: u32,
     pub resim_ticks: u32,
 }
 
-/// 保存時にゲームのスレッドから保管庫のスレッドへ渡すマッチの記録のコピー（固定長）。
+/// マッチの記録の固定長のコピー。保存時にゲームのスレッドから保管庫のスレッドへ渡す。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct MatchSummary {
     pub start_utc: Option<u64>,
-    /// ネットワーク対戦のときだけ。ひとりと観戦者は`None`。
+    /// ネット対戦のときだけ。ひとりのときと観戦者は`None`。
     pub net: Option<NetSummary>,
-    /// 1ラウンド目から途切れずに並んだ分。
+    /// `[0]`が1ラウンド目。記録が抜けたラウンドがあればその手前まで。
     pub rounds: [Option<Boundary>; MAX_ROUNDS],
+    /// 上限を超えて記録できなかったラウンドの数。
     pub rounds_dropped: u32,
 }
 
@@ -344,7 +346,7 @@ impl MatchSummary {
         rounds_dropped: 0,
     };
 
-    /// 印に足す形。`build`は`update::BUILD_NUMBER`。
+    /// リプレイの印に書く形にする。`build`はこのツールのビルド番号（`update::BUILD_NUMBER`）。
     pub fn detail(&self, build: u32) -> MatchDetail {
         let bs: Vec<Boundary> = self.rounds.iter().map_while(|b| *b).collect();
         MatchDetail {
@@ -372,10 +374,10 @@ impl MatchSummary {
     }
 }
 
-/// 境目の列からラウンドごとの記録を出す。
-/// 勝者は勝ち数が増えたサイド。
-/// カウンタは前の境目との差（前が読めていなければ不明）。
-/// ライフとスコアは境目の値のまま。
+/// 境目の値からラウンドごとの記録を作る。
+/// - 勝者: 前の境目より勝ち数が増えたサイド。片方に決まらなければ`Unknown`
+/// - カウンタ: 前の境目との差。前の境目でそのサイドが読めていなければ`None`
+/// - ライフとスコア: 境目の値のまま（スコアは10倍して画面の値にする）
 pub fn round_records(bs: &[Boundary]) -> Vec<RoundRec> {
     let mut out = Vec::with_capacity(bs.len());
     for (k, b) in bs.iter().enumerate() {
@@ -386,7 +388,7 @@ pub fn round_records(bs: &[Boundary]) -> Vec<RoundRec> {
             (false, true) => Winner::P2,
             _ => Winner::Unknown,
         };
-        // 1ラウンド目の前の累計は0（マッチの始まりでPlayerが作られる）。2ラウンド目以降は前の境目が読めていなければ差が取れない。
+        // 1ラウンド目の前の累計は0。Playerはマッチの始まりに作られ、カウンタは0から始まる。
         let before = |i: usize| -> Option<SideSnap> {
             match prev {
                 None => Some(SideSnap::default()),
@@ -396,7 +398,7 @@ pub fn round_records(bs: &[Boundary]) -> Vec<RoundRec> {
         let diff = |i: usize, pick: fn(&SideSnap) -> u32| -> Option<u32> {
             let cur = pick(&b.side[i]?);
             let was = pick(&before(i)?);
-            // カウンタが減っていたらPlayerが作り直されている。境目の値がそのラウンドの数。
+            // 累計が減っていればPlayerが作り直されている。0から数え直した値なので差を取らずに使う。
             Some(if cur >= was { cur - was } else { cur })
         };
         let at = |i: usize, pick: fn(&SideSnap) -> u32| b.side[i].as_ref().map(pick);
@@ -416,16 +418,18 @@ pub fn round_records(bs: &[Boundary]) -> Vec<RoundRec> {
     out
 }
 
-/// 画面に出るスコアは内部の値の10倍。
+/// ゲーム内部のスコアを画面に出る値にする倍率。
 pub const SCORE_FACTOR: u64 = 10;
 
-// ---- 固定長のワードへのコピー（`Handoff`のアトミック変数の列に載せる） ----
+// ---- `MatchSummary`とワードの列の変換。スレッドの間はアトミック変数の列（`Handoff`）で渡すため ----
+// 並び: 先頭の10ワード、続けて1ラウンドごとに16ワード（あるかどうか・フレーム・勝ち数2つ・サイドごとに6ワード）。
 
 const SIDE_WORDS: usize = 6;
 const BOUNDARY_WORDS: usize = 4 + 2 * SIDE_WORDS;
 const SUMMARY_HEAD_WORDS: usize = 10;
 pub const SUMMARY_WORDS: usize = SUMMARY_HEAD_WORDS + MAX_ROUNDS * BOUNDARY_WORDS;
 
+// 先頭のワードのフラグ。開始時刻・通信の記録・pingがあるかどうかと、同期方式がrollbackかどうか。
 const F_START: u32 = 1;
 const F_NET: u32 = 1 << 1;
 const F_ROLLBACK: u32 = 1 << 2;
@@ -529,9 +533,8 @@ mod tests {
         })
     }
 
-    /// 偽のゲーム: 1 tickごとにround_framesが進む。
-    /// `round_end_at`のtickの中でcompleted_roundsと勝ち数が増える。
-    /// 境目の後もround_frames・カウンタは動く（約189フレームの結果の演出の間）。
+    /// 偽のゲーム。1 tickごとに`round_frames`が進む。
+    /// ラウンドが終わった後も`round_frames`とカウンタは動き続ける（本物は結果の演出の間に約189フレーム進む）。
     struct FakeGame {
         tick: u32,
         frames: u32,
@@ -720,19 +723,19 @@ mod tests {
         log.observe(1, || at(100));
         log.observe(2, || at(200));
         assert_eq!(log.boundaries().count(), 2);
-        // 予測のtickの2ラウンド目が書き戻しで消えた。
+        // 予測のtickで終わった2ラウンド目が巻き戻しで消えた。
         log.observe(1, || panic!("減ったときは読まない"));
         assert_eq!(
             log.boundaries().map(|b| b.frames).collect::<Vec<_>>(),
             [100]
         );
-        // 確定の入力ワードでは2ラウンド目が別のtickで終わった。
+        // 確定した入力で進め直したら2ラウンド目は別のtickで終わった。
         log.observe(2, || at(205));
         assert_eq!(
             log.boundaries().map(|b| b.frames).collect::<Vec<_>>(),
             [100, 205]
         );
-        // 1ラウンド目まで消えた後に終わらないままなら空。
+        // 1ラウンド目の終わりも巻き戻しで消えた。
         log.observe(0, || panic!("読まない"));
         assert_eq!(log.boundaries().count(), 0);
         assert_eq!(log.seen(), 0);
@@ -824,7 +827,7 @@ mod tests {
                 },
             }),
         );
-        // 最初のtickは開始のフックの前なので番号と形式は後のtickの値に替わる。
+        // 最初のtickはマッチ開始のフックより前。番号と同期方式は後のtickの値で上書きされる。
         for p in [20, 40, 30] {
             m.sample(
                 Some(p),

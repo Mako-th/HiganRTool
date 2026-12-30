@@ -1,22 +1,33 @@
-//! マッチの中のlockstepのステートマシン。ソケットも時計も持たない。dll（とpeer_sim）が1フレームに次の順で呼ぶ:
-//! ```text
-//! 読み込みに入るとき / 試合の場面を出るとき: ls.begin_seg(次の seg)
-//! if !ls.captured() { ls.capture(local)?; send(ls.build_input()) }   // 取得は 1 フレームに 1 回
-//! 待つ間: 届いた INPUT を ls.on_input() に渡し、4 ms ごとに send(ls.build_input())
-//! if let Some(a) = ls.advance() { feed(by_seat(my_seat, a.local, a.remote)) } else { 描画だけのフレーム（次の do_frame で同じフレームをやり直す。capture はし直さない）}
-//! いつでも: on_input が PrevSeg { reply: true } なら send(ls.build_prev_input())
-//! ```
-//! ゲームスレッドで呼ぶのでヒープを使わずパニックしうる添字を置かない。入力ワードは固定長のリング（`word_ring`）に保持する。印が合わない枠は「無い」と読む。
+//! delay方式の対戦で両者の入力をそろえるステートマシン。
+//! 両者は同じフレームに同じ2つの入力ワード（自分と相手）を使う。相手のワードが届くまで次のフレームへ進まない。
+//! 取った入力はディレイの分だけ後のフレームで使う。それまでに相手へ届けば待たずに済む。
+//!
+//! 言葉:
+//! - `capture_frame`: 入力を取ったフレーム
+//! - `apply_frame`: その入力を使うフレーム（= `capture_frame` + ディレイ）
+//! - ack: 次に要る相手の`apply_frame`。それより前は全部受け取っている
+//!
+//! 1フレームの流れ:
+//! 1. `capture`: 自分の入力を取る。呼び手が`build_input`の中身を相手へ送る
+//! 2. `on_input`: 届いたINPUTを渡す。待つ間は`RESEND_MS`ごとに`build_input`を送り直す
+//! 3. `advance`: 両者のワードがそろっていれば今のフレームで使うワードを返し、次のフレームへ進む。1P・2Pの順には`by_seat`で並べる
+//!
+//! 3が`None`なら呼び手は描画だけのフレームにして、次の`do_frame`で同じフレームをやり直す。入力は取り直さない。
+//! マッチの読み込みに入るときと試合の場面を出るときは`begin_seg`を呼ぶ。
+//! `on_input`が`PrevSeg { reply: true }`を返すたびに`build_prev_input`を送り返す。
+//!
+//! ソケットも時計も持たない。DLLとpeer_sim（検査用の偽の対戦相手）が使う。
+//! ゲームのスレッドで呼ぶのでヒープもパニックしうる添字も使わない。
 
 use crate::delay_pick::{AUTO, AutoHold, Recommend};
 use crate::frame::{MAX_DELAY, apply_frame, is_prefill};
 use crate::wire::{Input, LatChange, MAX_WORDS, Seat};
 use crate::word_ring::{RING, Ring, in_window};
 
-/// 相手の入力を待つ間に`build_input()`を再送する間隔（ms）。このステートマシンは時計を持たないので呼び出し側（dllとpeer_sim）が数える。
+/// 相手の入力を待つ間に`build_input`を送り直す間隔（ms）。時間は呼び手が数える。
 pub const RESEND_MS: u32 = 4;
 
-/// ホストかゲストか（接続の手順で決まる。`handshake.rs`）。latencyの切替を出せるのはホストだけ（ゲストは`press_delay`で要求する）。
+/// ホストかゲストか。接続の手順（`handshake.rs`）で決まる。ディレイの切替を送るのはホストだけ。ゲストは`press_delay`でホストに要求する。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Role {
     Host,
@@ -25,53 +36,56 @@ pub enum Role {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LatError {
-    /// ゲストは切替を出せない（ゲストは`press_delay`で要求する。frame 0のlatはホストがINPUTごと捨てる）。
+    /// ゲストが呼んだ。ゲストは`press_delay`でホストに要求する。
     NotHost,
-    /// 0〜9の外（`frame::MAX_DELAY`）。
+    /// 0〜9（`MAX_DELAY`）の外。
     OutOfRange,
-    /// いまのdelayと同じ（待っている切替があれば取り下げる）。
+    /// 今のディレイと同じ。取得に結び付ける前の切替があれば取り消す。
     Unchanged,
-    /// 前の切替を両者が使い終えていない。INPUTに載る切替はいつも1つ。条件は`request_delay`の説明。
+    /// 前の切替を両者が使い終えていない。条件は`request_delay`の説明。
     Busy,
-    /// 取り決めでrollbackのモードに決まった接続。
-    /// 切替は「aのワードが届かなければaに進めない」ことに頼る。しかし予測はaを越えるので出さない。
+    /// rollbackの接続（`Connected::request_delay`が返す）。
+    /// この切替は「フレームaのワードが届くまでaへ進めない」ことで両者をそろえる。rollbackは予測でaを越えるので使えない。
     RollbackMode,
 }
 
-/// 遅れの量の押下（`press_delay`）がどう扱われたか。
+/// `press_delay`の結果。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DelayPress {
-    /// ホスト（rollback）: 予定を出した。取得のフレーム`frame`から新しいD。
+    /// ホスト（rollback）: 変更の予定を出した。取得のフレーム`frame`から新しいディレイになる。
     Scheduled { frame: u32 },
-    /// ホスト（rollback）: ゲストがこのsegのDを知ったと分かるまで持っておく（ゲート）。
+    /// ホスト（rollback）: ゲストがこのマッチのディレイを知ったと分かるまで保留する。
     Held,
-    /// ホスト（delay方式）: 次の取得で切替に結び付ける。前の切替を両者が使い終えていなければ使い終えた後の取得で。
+    /// ホスト（delay方式）: 次の取得で切替に結び付ける。前の切替を両者が使い終えていなければ使い終えた後の取得で結び付ける。
     Queued,
-    /// ゲスト: ホストへ要求した（INPUTのlatに`seq`で載せる）。
+    /// ゲスト: ホストへ要求した。`seq`は要求の番号。INPUTのlatに載せて送る。
     Asked { seq: u32 },
-    /// 今の値（決定済みの値か要求中の値）と同じ。何もしない。
+    /// 今の値か要求中の値と同じ。またはautoを押したが推奨値がまだない。ディレイは変えない。
     Unchanged,
-    /// 0〜9の外。またはこのステートマシンでは変えない（rollbackのステートマシンのdelay方式）。
+    /// 0〜9の外。またはrollbackのステートマシンをdelay方式で使っている（こちらではディレイを変えない）。
     Refused,
 }
 
-/// ゲストの要求をINPUTに載せ続ける上限（取得の数。60 fpsで2秒）。
-/// 押した値が通らなかったとき（同じ瞬間にホストが別の値を押して後勝ちになった場合など）に諦める。
+/// ゲストの要求をINPUTに載せ続ける長さ（取得の数。60 fpsで2秒）。
+/// 同じ瞬間にホストが別の値を押すと後の値が残り、要求が通らないことがある。そのときはこの長さで諦める。
+/// autoの要求は通ったかどうかを切替の値から見分けられない。次のキーを押さない限りこの長さまで載せる。
 pub const WISH_FRAMES: u8 = 120;
 
-/// ゲストの要求（`press_delay`）。INPUTのlatに {frame: seq, delay: x} として載せる（seqは1から。0と`u32::MAX`は使わない）。
+/// ゲストの要求。INPUTのlatに`LatChange { frame: seq, delay: x }`として載せる。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct Wish {
+    /// 要求の番号。1から。0と`u32::MAX`は使わない。
     pub(crate) seq: u32,
+    /// 望むディレイ。0〜8か9（`AUTO`）。
     pub(crate) x: u8,
-    /// 押した時点の「予定・切替を受けた回数」。これより後に受けた予定・切替で値が`x`なら通ったと見てやめる。
+    /// 押した時点の「予定・切替を受けた回数」。これより後に受けた予定・切替の値が`x`なら要求が通ったとみなす。
     pub(crate) mark: u32,
-    /// 残りの取得の数（`WISH_FRAMES`から減らす）。
+    /// あと何回の取得まで載せるか。
     pub(crate) left: u8,
 }
 
 impl Wish {
-    /// 次のseq（1から。`u32::MAX`に届いたら1へ戻さず止める）。
+    /// 次の番号。上限に届いたら1へ戻さずに止める。
     pub(crate) fn next_seq(last: u32) -> u32 {
         last.saturating_add(1).clamp(1, u32::MAX - 1)
     }
@@ -81,26 +95,31 @@ impl Wish {
 pub enum CaptureError {
     /// このフレームはもう取った（描画だけのフレームの後でも取り直さない）。
     AlreadyCaptured,
+    /// 相手のackが進まずリングに空きがない。
     Full,
+    /// rollbackのゲストだけ。ホストのINPUTがまだ届かず、このマッチのディレイが決まっていない。
     NoDelay,
 }
 
 /// `on_input`の結果。`Accepted`以外は中身を1つも使わずに捨てた。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RecvOutcome {
-    /// 受け入れた。`new_words`は新しく入ったワードの数。`conflicts`はもう持っているapply_frameに違うワードが来た数（最初のワードを守る）。
+    /// 受け入れた。
+    /// `new_words`: 新しく入ったワードの数
+    /// `conflicts`: もう持っている`apply_frame`に違うワードが来た数。最初のワードを使い続ける
     Accepted { new_words: u8, conflicts: u8 },
-    /// 自分より1つ前のsegのINPUT。`reply`なら相手はまだ前のsegのワードを待っているので`build_prev_input()`を送り返す。
+    /// 自分より1つ前のマッチのINPUT。
+    /// `reply`: 相手がまだ前のマッチのワードを待っているかどうか。trueなら`build_prev_input`を送り返す
     PrevSeg { reply: bool },
-    /// 自分と違うseg。
+    /// 今のマッチでも1つ前のマッチでもないINPUT。
     OtherSeg,
-    /// ホストが受けたframe 0のlatを載せたINPUT（丸ごと捨てる。ゲストのlatは要求でframe ≥ 1なのでframe 0は取り決めの違反）。
+    /// ホストだけが返す。ゲストのlatのframeが0だった。ゲストのlatは番号が1からの要求なので取り決めの違反。
     GuestLat,
-    /// baseが受理期間の外。
+    /// baseが受理する範囲（`in_window`）の外。
     OutOfWindow,
-    /// ackが自分のまだ送っていないapply_frameを指す（正しい相手なら起きない）。
+    /// ackが自分のまだ送っていない`apply_frame`を指す。正しい相手なら起きない。
     AckAhead,
-    /// 切替のdelayが0〜9の外。rollbackのゲストではlatが無い・frameが0でない・Dと違う値も。
+    /// latのディレイが0〜9の外。rollbackのゲストにはほかの条件もある（`Rollback::on_input`）。
     BadLat,
 }
 
@@ -109,92 +128,97 @@ pub struct Applied {
     pub frame: u32,
     pub local: u16,
     pub remote: u16,
-    /// このフレームでlatencyの切替を使ったらその新しいdelay（capture_frame frame+1から効く）。
+    /// このフレームでディレイを切り替えたら新しいディレイ。`capture_frame`が`frame + 1`の入力から使う。
     pub switched_to: Option<u8>,
 }
 
-/// 目に見えない食い違いの数（ログに出す）。どれも正しい相手なら0。
+/// ログに出す数。`conflicts`・`lat_late`・`lat_conflicts`は両者の食い違いの数で正しい相手なら0。ほかは正常な対戦でも増える。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct Stats {
+    /// 同じ`apply_frame`に前と違うワードが届いた数。
     pub conflicts: u32,
-    /// 使い終えたフレームを指す切替のうち使ったものと違うものが届いた数（両者が食い違う兆し）。
+    /// 使い終えたフレームを指す切替のうち使ったものと違うものが届いた数。両者のディレイが食い違う兆し。
     pub lat_late: u32,
-    /// 使う前の切替を持っている間に別の切替が届いた数（最初の方を守った）。
+    /// 前の切替を使う前に別の切替が届いた数。前の切替を使い続ける。
     pub lat_conflicts: u32,
-    /// delayを減らしたときに捨てた自分の取得の数（k回。食い違いではない）。
+    /// ディレイを減らした後に捨てた自分の取得の数。
     pub discarded_captures: u32,
-    /// ゲスト: Ctrl＋数字で要求した数（`DelayPress::Asked`）/ 通った切替を受けずに`WISH_FRAMES`で諦めた数。
+    /// `wish_sent`: ゲストが要求した数 / `wish_expired`: 通ったと分からないまま`WISH_FRAMES`で諦めた数。autoの要求も次のキーを押さない限りここに入る
     pub wish_sent: u32,
     pub wish_expired: u32,
-    /// ホスト: ゲストの要求を取った数 / 前に受けたseq以下なのでlatだけ無視した数（ゲストが同じ要求を重ねて送ってきた分）。
+    /// `wish_taken`: ホストがゲストの要求を受け取った数 / `wish_dup`: 前に受け取った要求がまた届いた数。要求は毎回のINPUTに載るので増える
     pub wish_taken: u32,
     pub wish_dup: u32,
-    /// ホスト: 押下・要求の値を切替に結び付けた数 / 前の切替を使い終えていないので次の取得へ回した数（`Busy`）。
+    /// `want_bound`: ホストが値を切替に結び付けた数 / `want_busy`: 前の切替を使い終えていないので次の取得へ回した数
     pub want_bound: u32,
     pub want_busy: u32,
-    /// ホスト: segの始まりの見直しで素の推奨値なら遅れが替わるところを、変わりにくくして据え置いた数。
+    /// ホスト: マッチの始まりの見直しで推奨値が今のディレイと違うのに変えなかった数（`AutoHold::pick_head`の`held`）。
     pub auto_held: u32,
 }
 
-/// マッチの中のlockstep（1接続に1つ）。
+/// delay方式の同期。1つの接続に1つ持ち、マッチをまたいで使う。
 ///
-/// - 自分の列はapply_frame `seg_start_delay`から`local_next`の手前まで途切れずに並ぶ（取得のたびに1ワード。latencyの切替の境目ではkワード埋める / 取得を捨てる）。
-///   相手の列は`remote_next`（= 送るack）の手前まで全部届いている。
-///   先のワードが先に届いたらリングに保持しておき、穴が埋まったらackを進める。
-///   相手のack（`peer_ack`）より前の自分のワードは送らない。送るINPUTは`peer_ack`から最大32ワード。
-/// - latencyの切替: ホストの`request_delay(new)`は次に列へ入る自分の取得（apply_frame a）に結び付く。
-///   結び付いた切替は`LatChange { frame: a, delay: new }`として、相手のackがaを越えるまで毎回のINPUTに載る。
-///   両者ともフレームaを使うとき（`advance`）にdelayを替え、capture_frame a+1から新しいdelayで取る。
-/// - 両者が変える: `press_delay(x)`でホストは値を`want`に設定し（後勝ち）、次の`capture`の先頭で`request_delay`へ渡す。
-///   ゲストは要求（`Wish`）を毎回のINPUTのlatに載せる。
-///   ホストはseqが前より大きければ1回だけ取り、範囲（`delay_pick::bounds`）に詰めて`want`に設定する。
-///   frame 0のゲストのlatは取り決めの違反としてINPUTごと捨てる（`GuestLat`）。遅延の増分: マッチ中の入力は0。
-/// - segの境目: `begin_seg`はその時点で送るはずだったINPUT（前のsegの未確認のワード。32ワードまで）を1つだけ取っておく。
-///   先に抜けた側がこれを返さないと、前のsegの最後のワードを待つ相手が止まったままになる。
-///   そのため`on_input`が`PrevSeg { reply: true }`を返したら送り返す（マッチの場面を出るときも`begin_seg`して返し続ける）。
+/// ワードの送受信:
+/// - 自分のワードは`apply_frame`の順に途切れずに並べる。送るのは相手がまだ受け取っていない分（`peer_ack`から最大32ワード）
+/// - 相手のワードは先のフレームの分が先に届くことがある。リングに置いておき、抜けた分が届いたらackを進める
+///
+/// マッチの途中のディレイの切替:
+/// 1. ホスト: 自分の押下かゲストの要求の値を`want`に入れる。後から来た値が残る
+/// 2. ホスト: 次の`capture`で取った入力の`apply_frame`（a）に切替を結び付ける。相手のackがaを越えるまで`LatChange { frame: a, delay }`を毎回のINPUTに載せる
+/// 3. 両者: フレームaを使うときにディレイを替える。`capture_frame`がa+1の入力から新しいディレイになる
+///
+/// フレームaのワードが届かないとaへ進めないので両者は必ず同じフレームで替わる。
+///
+/// マッチの境目: 前のマッチの最後のINPUTを`prev`に残し、相手がまだ待っていたら送り返す。
+/// 送り返さないと前のマッチの最後のワードを受け取れなかった相手が止まったままになる。
 #[derive(Debug, Clone)]
 pub struct Lockstep {
     role: Role,
+    /// 今のマッチの番号（0から）。
     seg: u16,
-    /// いま有効なdelay（0〜9）。segをまたいで引き継ぐ。
+    /// 今のディレイ（0〜9）。次のマッチへ引き継ぐ。
     delay: u8,
-    /// このsegに入ったときのdelay。apply_frameがこれより小さいフレームは両者とも0。
+    /// このマッチの始まりのディレイ。`apply_frame`がこれより小さいフレームには取った入力がないので両者とも0を使う。
     seg_start_delay: u8,
+    /// 次に使うフレーム。
     frame: u32,
+    /// フレーム`frame`の入力を取ったかどうか。
     captured: bool,
+    /// 自分のワードと次に入れる`apply_frame`。
     local: Ring,
     local_next: u32,
     remote: Ring,
-    /// 相手から次に要るapply_frame（送るack）。
+    /// 次に要る相手の`apply_frame`。相手へackとして送る。
     remote_next: u32,
-    /// 相手から届いたackのうち最大のもの（それより前の自分のワードは相手が持っている）。
+    /// 相手が次に要ると言っている自分の`apply_frame`（届いたackの最大）。それより前のワードは送らない。
     peer_ack: u32,
-    /// ホスト: まだ取得に結び付いていない切替の要求（新しいdelay）。
+    /// ホスト: 次の取得に結び付ける切替の新しいディレイ。
     request: Option<u8>,
-    /// 両者がフレームaで使う切替（ホスト: 結び付けたもの / ゲスト: 受け取ったもの）。
+    /// まだ使っていない切替。ホストは結び付けたもの、ゲストは受け取ったもの。
     pending: Option<LatChange>,
-    /// ホスト: INPUTに載せ続ける切替（相手のackがaを越えるまで）。
+    /// ホスト: INPUTに載せている切替。相手のackが切替のフレームを越えたら載せない。
     carry: Option<LatChange>,
-    /// ホスト: 最後に結び付けた切替とそのときの旧delay（Busyの判定用）。
+    /// ホスト: 最後に結び付けた切替とその前のディレイ。`Busy`の判定に使う。
     last_bound: Option<(LatChange, u8)>,
-    /// 最後に使った切替（重複して届いた同じ切替を見分ける）。
+    /// 最後に使った切替。同じ切替がまた届いたときに見分ける。
     last_applied: Option<LatChange>,
-    /// 前のsegのバックアップ（`begin_seg`の時点の`build_input()`）。
+    /// 前のマッチの最後のINPUT（`begin_seg`の時点の`build_input`）。
     prev: Option<Input>,
-    /// 前のsegで自分が使ったフレームの数。相手が要るのは apply_frame < prev_end だけ。
+    /// 前のマッチで自分が使ったフレームの数。相手に要るのは`apply_frame`がこれより小さいワードだけ。
     prev_end: u32,
     stats: Stats,
-    /// ホスト: 次の取得で`request_delay`に渡す値（自分の押下とゲストの要求。後勝ち）。segをまたいで持つ。
+    /// ホスト: 次の取得で`request_delay`に渡す値。自分の押下とゲストの要求のうち後のもの。マッチが変わっても残す。
     want: Option<u8>,
-    /// ホスト: 最後に取ったゲストの要求のseq（接続の間。segで戻さない）。
+    /// ホスト: 最後に受け取ったゲストの要求の番号。マッチが変わっても0に戻さない。
     last_wish_seq: u32,
-    /// ゲスト: 載せている要求と最後に使ったseq。
+    /// ゲスト: INPUTに載せている要求と最後に使った番号。
     wish: Option<Wish>,
     wish_seq: u32,
-    /// ゲスト: 受けた切替の数。要求が通ったかどうかの判定に使う。
+    /// ゲスト: 切替を受けた回数。要求が通ったかどうかを見るのに使う。
     switch_gen: u32,
-    /// ホスト: autoの旗とsegの始まりの見直しの規則（`delay_pick::AutoHold`。接続ごとに1つ）と呼び出し側が最後に渡した推奨値。
+    /// ホスト: autoが有効かどうかと、マッチの始まりにディレイを見直す規則。
     auto: AutoHold,
+    /// ホスト: 最後に渡された推奨値。往復が測れていなければ`None`。
     rec: Option<Recommend>,
 }
 
@@ -232,6 +256,8 @@ impl Lockstep {
         }
     }
 
+    /// 次のマッチ`seg`に入る。前のマッチの最後のINPUTを`prev`に残し、使っていない切替は捨てる。
+    /// ディレイ・`want`・ゲストの要求は次のマッチへ引き継ぐ。
     pub fn begin_seg(&mut self, seg: u16) {
         self.prev = Some(self.build_input());
         self.prev_end = self.frame;
@@ -252,9 +278,9 @@ impl Lockstep {
         self.last_applied = None;
     }
 
-    /// 形式の切替でこのステートマシンがマッチを動かす側に替わるとき（最初の取得の前）の処理。
-    /// 遅れを新しい値`d`にしてsegの始まりを作り直す（`begin_seg`と同じ形。バックアップ`prev`は触らない）。
-    /// 押下・要求は切替の前の値なので捨てる。
+    /// 同期方式の切替でこのステートマシンがマッチを動かすことになったときに最初の取得の前に呼ぶ。
+    /// ディレイを`d`にしてマッチの始まりを作り直す。`begin_seg`と違って`prev`は変えない。押下と要求は切替の前の値なので捨てる。
+    /// `auto`: ホストのautoを有効にするかどうか（ゲストでは使わない）
     pub fn restart_head(&mut self, d: u8, auto: bool) {
         let d = d.min(MAX_DELAY);
         self.delay = d;
@@ -295,7 +321,7 @@ impl Lockstep {
         self.frame
     }
 
-    /// 相手から次に要るapply_frame（送るack）。peer_simの「付いていく」形が、相手がどのフレームまで取ったかを見るのに使う。
+    /// 次に要る相手の`apply_frame`（送るack）。相手がどのフレームまで入力を取ったかが分かる。
     pub fn remote_next(&self) -> u32 {
         self.remote_next
     }
@@ -304,27 +330,30 @@ impl Lockstep {
         self.delay
     }
 
-    /// 両者がこの先で使う切替（画面に「次のフレーム a から n」と出すため）。
+    /// まだ使っていない切替。
     pub fn pending_switch(&self) -> Option<LatChange> {
         self.pending
     }
 
+    /// 画面に出す目標のディレイ。押した値か要求中の値、まだ使っていない切替の値、今の値の順に探す。
     pub fn shown_delay(&self) -> u8 {
         let mine = match self.role {
             Role::Host => self.want.or(self.request),
-            // autoの要求は値ではない（9を画面に出さない）。
+            // autoの要求の9はディレイの値ではないので出さない。
             Role::Guest => self.wish.map(|w| w.x).filter(|&x| x != AUTO),
         };
         mine.or(self.pending.map(|sw| sw.delay))
             .unwrap_or(self.delay)
     }
 
-    /// 遅れの量の押下（両者。上の「両者が変える」）。ホストは次の取得で切替に結び付ける。ゲストはホストへ要求する。
+    /// ディレイを変えるキーが押されたときに呼ぶ。`x`は0〜8か9（`AUTO`）。
+    /// ホストは次の取得で切替に結び付け、ゲストはホストへ要求する。
     pub fn press_delay(&mut self, x: u8) -> DelayPress {
         self.press_delay_forced(x, false)
     }
 
-    /// 同じ値でも要求するバージョンの`press_delay`（ゲストだけが見る`force`）。
+    /// `force`: 今の値と同じでもホストへ要求するかどうか（ゲストだけ）。
+    /// ホストのautoが有効なときは同じ数字を押した場合もautoを止めるために要求が要る。
     pub fn press_delay_forced(&mut self, x: u8, force: bool) -> DelayPress {
         if x > MAX_DELAY {
             return DelayPress::Refused;
@@ -365,7 +394,8 @@ impl Lockstep {
         }
     }
 
-    /// ホスト: 押した瞬間・ゲストのautoの要求で素の推奨値を`want`に設定する。推奨値が無ければ何もしない（旗は立ったまま）。
+    /// ホスト: 今の推奨値をそのまま`want`に入れる。ホストがautoを押したときとゲストがautoを要求したときに使う。
+    /// 推奨値がまだなければ何もしない。autoは有効なまま残る。
     fn auto_now(&mut self) -> DelayPress {
         match self.auto.pick_now(self.rec) {
             Some(x) => self.want_auto(x),
@@ -373,8 +403,8 @@ impl Lockstep {
         }
     }
 
-    /// ホスト: segの始まりの最初の取得で旗が立っていれば遅れを見直して`want`に設定する（今の目標は上げにくく・下げにくく）。
-    /// マッチの途中では呼ばない。
+    /// ホスト: マッチの最初の取得でautoのフラグが立っていればdelayを見直して`want`に設定する。
+    /// 往復の揺れでマッチのたびに変わらないよう、上げる条件も下げる条件も厳しくしてある（`pick_head`）。
     fn auto_head(&mut self) {
         if let Some(p) = self.auto.pick_head(self.shown_delay(), self.rec) {
             if p.held {
@@ -384,7 +414,7 @@ impl Lockstep {
         }
     }
 
-    /// autoが決めた値`x`を`want`に設定する。今の目標と同じ値なら何も出さない。
+    /// autoが決めた値`x`を`want`に入れる。今の目標と同じなら何もしない。
     fn want_auto(&mut self, x: u8) -> DelayPress {
         if self.shown_delay() == x {
             return DelayPress::Unchanged;
@@ -393,16 +423,17 @@ impl Lockstep {
         DelayPress::Queued
     }
 
+    /// ゲスト: 要求中の値（9 = auto）。要求していなければ`None`。
     pub fn own_wish(&self) -> Option<u8> {
         self.wish.map(|w| w.x)
     }
 
-    /// ホスト: autoの旗が立っているかどうか。ゲストは常にfalse（ゲストの画面に出す旗は`HOST_STATE`で知る）。
+    /// ホスト: autoが有効かどうか。ゲストではいつもfalse。ゲストの画面のautoの表示はホストから届く`HOST_STATE`で決める。
     pub fn auto_on(&self) -> bool {
         self.auto.is_on()
     }
 
-    /// ホスト: 推奨値を渡す。
+    /// 往復から求めた推奨値を渡す。使うのはホストだけ。
     pub fn set_recommend(&mut self, r: Option<Recommend>) {
         self.rec = r;
     }
@@ -411,7 +442,7 @@ impl Lockstep {
         self.rec
     }
 
-    /// ホスト: 持っている値（押下・要求）を切替に結び付ける（`capture`の先頭）。`Busy`なら持ったまま。ほかは捨てる。
+    /// ホスト: `want`を切替に結び付ける。`Busy`なら次の取得まで持っておく。ほかの誤りなら捨てる。
     fn bind_want(&mut self) {
         let Some(w) = self.want else {
             return;
@@ -426,7 +457,8 @@ impl Lockstep {
         }
     }
 
-    /// ゲスト: 新しい切替を受けた・取得を1つ進めた後に要求をやめるかどうかを見る（押した後の切替で値が同じ / 回数の上限）。
+    /// ゲスト: 要求をやめるかどうかを決める。押した後に受けた切替の値が要求と同じなら通ったとみなしてやめる。
+    /// `captured`: 取得を1つ進めたかどうか。trueなら載せる残りの回数を減らし、0になったら諦める
     fn settle_wish(&mut self, captured: bool) {
         let Some(mut w) = self.wish else {
             return;
@@ -456,11 +488,14 @@ impl Lockstep {
         self.captured
     }
 
-    /// latencyの切替を要求する（ホストだけ）。次に列へ入る自分の取得に結び付く。まだ結び付いていない要求があれば置き換える。
-    /// 前の切替（フレームa・旧delay o）の間は`Busy`を返す。次のどれかのとき:
-    /// 自分がまだaを使っていない / 相手のackがaを越えていない（INPUTに載る切替はいつも1つ）/ 相手のワードa+o+1がまだ届いていない。
-    /// 最後の条件のワードは相手がcapture_frame a+1以降に作るので、届いていれば相手もaを使い終えている。
-    /// この条件が無いとゲストは使う前の切替を2つ持ちうる。
+    /// delayの切替を要求する（ホストだけ）。
+    /// 切替は次に列へ入る自分の入力（apply_frame a）に結び付く。両者ともフレームaを使うときにdelayを替える。
+    /// 結び付く前の要求は新しい値で置き換える。
+    /// 前の切替を両者が使い終えるまでは`Busy`。ゲストが使う前の切替を2つ持つのを防ぐため。INPUTに載せる切替も1つだけ。
+    /// 使い終えた条件（a = 前の切替のフレーム、o = その前のdelay）:
+    /// 1. 自分がフレームaを使った
+    /// 2. 相手のackがaを越えた。切替を載せたINPUTが届いている
+    /// 3. 相手のワードa+o+1が届いた。相手がこのワードを作るのはフレームaを使った後
     pub fn request_delay(&mut self, new: u8) -> Result<(), LatError> {
         if self.role != Role::Host {
             return Err(LatError::NotHost);
@@ -485,17 +520,17 @@ impl Lockstep {
         Ok(())
     }
 
-    /// フレーム`frame()`の自分の入力を取る（1フレームに1回）。
-    /// 切替の境目でapply_frameが自分の列の次より先（delayがk増えた）のときは、隙間のk個を直前のワードで埋めてから列に追加する。
-    /// 0で埋めると押し続けている射撃がkフレーム離れたことになる。
-    /// 自分の列の次より手前（delayがk減った）のときは、この取得を捨てる。
-    /// 捨てた取得に切替の要求は結び付けない（相手がもう持っているワードに切替を後から載せても相手はそれを見ずにaを越えうる）。
+    /// 自分の入力を取る（1フレームに1回）。入れる位置はapply_frame（今のフレーム + delay）。
+    /// delayを変えた直後の扱い:
+    /// - 増えた: 空いたフレームを直前のワードで埋める。0で埋めると押し続けている射撃が途切れる
+    /// - 減った: 位置が埋まっているのでこの入力を捨てる。切替の要求も結び付けない。相手は受信済みのワードだけで先へ進めるので、後から載せた切替を見ないことがある
     pub fn capture(&mut self, local: u16) -> Result<(), CaptureError> {
         if self.captured {
             return Err(CaptureError::AlreadyCaptured);
         }
         if self.role == Role::Host {
-            // autoの旗が立っていればsegの最初の取得でその時点の推奨値で見直す（マッチの途中では追わない）。
+            // autoではマッチの最初に最新の推奨値で見直す。推奨値は往復を測るたびに更新している。
+            // マッチの途中では見直さない。delayを上げると操作の感覚が変わり、下げると入力が捨てられるため。
             if self.auto.is_on() && self.frame == 0 {
                 self.auto_head();
             }
@@ -538,6 +573,7 @@ impl Lockstep {
         Ok(())
     }
 
+    /// 今送るINPUT。相手がまだ受け取っていない自分のワードを古い順に最大32個載せる。
     pub fn build_input(&self) -> Input {
         let base = self.peer_ack;
         let n = (self.local_next.saturating_sub(base) as usize).min(MAX_WORDS);
@@ -549,7 +585,7 @@ impl Lockstep {
             seg: self.seg,
             ack: self.remote_next,
             base,
-            // ホスト: 相手のackがaを越えるまで載せる。ゲスト: 要求をやめるまで毎回載せる。
+            // ホスト: 切替を相手のackが越えるまで載せる。ゲスト: 要求をやめるまで載せる。
             lat: match self.role {
                 Role::Host => self.carry.filter(|sw| sw.frame >= self.peer_ack),
                 Role::Guest => self.wish.map(|w| LatChange {
@@ -563,23 +599,24 @@ impl Lockstep {
         }
     }
 
-    /// 前のsegのバックアップ（`on_input`が`PrevSeg { reply: true }`を返したときに送る）。
+    /// 前のマッチの最後のINPUT。`on_input`が`PrevSeg { reply: true }`を返したら送る。
     pub fn build_prev_input(&self) -> Option<Input> {
         self.prev
     }
 
+    /// 届いたINPUTを受け取る。`Accepted`以外は中身を1つも使わずに捨てる。
     pub fn on_input(&mut self, inp: &Input) -> RecvOutcome {
         if inp.seg != self.seg {
             if self.prev.is_some_and(|p| p.seg == inp.seg) {
-                // 相手のackが自分の使い終えたフレームに届いていなければ、相手はまだ前のsegの自分のワードを待っている。
-                // バックアップの終わりで比べると使われない先のワードを互いに待ち合い、バックアップどうしが返信し合って止まらない。
+                // 相手のackが自分の使い終えたフレームに届いていなければ相手はまだ前のマッチのワードを待っている。
+                // `prev`の終わりと比べてはいけない。どちらも使わない先のワードまで求め合い、`prev`を送り合い続けることになる。
                 return RecvOutcome::PrevSeg {
                     reply: inp.ack < self.prev_end,
                 };
             }
             return RecvOutcome::OtherSeg;
         }
-        // ゲストのlatは要求（frame = seq ≥ 1）。frame 0は取り決めの違反として丸ごと捨てる。
+        // ゲストの要求の番号は1から。0は取り決めの違反なのでINPUTごと捨てる。
         if self.role == Role::Host && inp.lat.is_some_and(|l| l.frame == 0) {
             return RecvOutcome::GuestLat;
         }
@@ -605,7 +642,7 @@ impl Lockstep {
         }
 
         let n = (inp.count as usize).min(MAX_WORDS);
-        // 先のワードを置けるのはまだ使っていないワードの枠を上書きしない範囲だけ（frame + RING の手前）。
+        // ワードを置くのは`frame + RING`の手前まで。その先に置くと、まだ使っていないワードの枠を上書きする。
         let limit = self.frame.saturating_add(RING as u32);
         let mut new_words = 0u8;
         let mut conflicts = 0u8;
@@ -614,7 +651,7 @@ impl Lockstep {
                 break;
             };
             if is_prefill(x, self.seg_start_delay) {
-                // 開始直後の穴埋めは相手が送ってこない。正しい相手なら来ない。
+                // 始まりの穴埋めのフレーム。正しい相手は送ってこない。
                 continue;
             }
             if x >= limit {
@@ -648,9 +685,10 @@ impl Lockstep {
         }
     }
 
+    /// ゲスト: ホストの切替を受け取る。同じ切替が何度も届く。
     fn take_remote_switch(&mut self, sw: LatChange) {
         if sw.frame < self.frame {
-            // もう使ったフレームの切替のコピーが遅れて届くのは正常。最後に使ったもの以降のフレームを指す知らない切替だけが食い違いの兆し。
+            // 使い終えた切替が遅れてまた届くのは正常。食い違いとして数えるのは最後に使った切替のフレーム以降を指す別の切替だけ。
             let stale = self
                 .last_applied
                 .is_some_and(|l| l == sw || sw.frame < l.frame);
@@ -670,6 +708,7 @@ impl Lockstep {
         }
     }
 
+    /// ホスト: ゲストの要求を受け取る。同じ要求が何度も届くので番号が前より大きいものだけを1回使う。
     fn take_wish(&mut self, l: LatChange) {
         if l.frame <= self.last_wish_seq {
             self.stats.wish_dup = self.stats.wish_dup.saturating_add(1);
@@ -678,7 +717,7 @@ impl Lockstep {
         self.last_wish_seq = l.frame;
         self.stats.wish_taken = self.stats.wish_taken.saturating_add(1);
         if l.delay == AUTO {
-            // ゲストのauto: 旗を立てて素の推奨値をすぐ使う（変わりにくくするのはsegの始まりの見直しだけ）。
+            // autoの要求はすぐ推奨値にする。変わりにくくするのはマッチの始まりの見直しだけ。
             self.auto.raise();
             self.auto_now();
         } else {
@@ -703,17 +742,19 @@ impl Lockstep {
         }
     }
 
-    /// `frame()`で要る相手のワードがもう届いているかどうか。delay方式のdllがフレームの始まりで相手のワードを待つかどうかを決めるのに使う。
+    /// 今のフレームで使う相手のワードが届いているかどうか。自分の入力を取る前でも調べられる。
     pub fn remote_ready(&self) -> bool {
         self.remote_word(self.frame).is_some()
     }
 
+    /// 今のフレームで使う両者のワードがそろっているかどうか。
     pub fn ready(&self) -> bool {
         self.captured
             && self.local_word(self.frame).is_some()
             && self.remote_word(self.frame).is_some()
     }
 
+    /// 両者のワードがそろっていれば今のフレームを使って次へ進む。そろっていなければ何も変えずに`None`を返す。
     pub fn advance(&mut self) -> Option<Applied> {
         if !self.ready() {
             return None;
@@ -741,6 +782,7 @@ impl Lockstep {
     }
 }
 
+/// 自分と相手のワードを（1P, 2P）の順に並べる。
 pub fn by_seat(my_seat: Seat, local: u16, remote: u16) -> (u16, u16) {
     match my_seat {
         Seat::P1 => (local, remote),
@@ -748,16 +790,16 @@ pub fn by_seat(my_seat: Seat, local: u16, remote: u16) -> (u16, u16) {
     }
 }
 
-// 2台の模型（検査の中だけで使う）。
+// 検査で使う2台の模型。
 #[cfg(test)]
 #[path = "testnet.rs"]
 mod testnet;
 
 #[cfg(test)]
 mod tests {
-    //! golden traceでは2台を同期で回した出力を手で書いた表と比べる。
-    //! 2台の模型（`testnet.rs`）は決め打ちのロス列と固定seedの乱数列で動かす。
-    //! 両台の記録・ロスの無い走行・台本から組んだ参照の列が一致することを見る。
+    //! 検査は2種類ある。
+    //! - golden trace: 2台を同時に進めた出力を手で書いた表と比べる
+    //! - 2台の模型（`testnet.rs`）: 決め打ちか固定seedの乱数でパケットを失わせる。両台の記録が、何も失わせない走行とも台本から組んだ参照の列とも一致することを見る
     use super::testnet::{self, Fate, Kind, Outcome, Rec, Scenario, SendInfo};
     use super::*;
 
@@ -765,7 +807,7 @@ mod tests {
     /// 切替の表の1行: (ホストのlocal, ゲストのlocal, switched_to, ホストのINPUTにlatがあったか)。
     type SwitchRow = (u16, u16, Option<u8>, bool);
 
-    // ---------- 同期の2台（表の検査用） ----------
+    // ---------- 同時に進める2台（表の検査用） ----------
 
     struct SyncFrame {
         ia: Input,
@@ -795,7 +837,7 @@ mod tests {
         }
     }
 
-    // ---------- golden trace（latency 0と3） ----------
+    // ---------- golden trace（ディレイ0と3） ----------
     // 台A = ホスト・サイド2P、台B = ゲスト・サイド1P。表の列: フレーム / 送ったINPUT / 受信 / 適用（Aのlocal, remote）/ リプレイ（1P, 2P）。
     const A_SCRIPT: [u16; 10] = [
         0x0001, 0x0003, 0x0002, 0x0010, 0x0011, 0x0040, 0x0041, 0x0080, 0x0081, 0x0004,
@@ -833,7 +875,7 @@ mod tests {
         Row { frame: 9, base: 8, count: 2, a_words: [0x0081, 0x0004], b_words: [0x0280, 0x0300], ack: 9, recv_new: 1, a_local: 0x0004, a_remote: 0x0300, p1: 0x0300, p2: 0x0004 },
     ];
 
-    // latency 3: apply_frame 0〜2は両者0（送らない。ackは3から）。capture_frame fのワードはフレームf+3で使う。
+    // ディレイ3: apply_frame 0〜2は両者0（送らない。ackは3から）。capture_frame fのワードはフレームf+3で使う。
     #[rustfmt::skip]
     const GOLDEN_L3: [Row; 10] = [
         Row { frame: 0, base: 3, count: 1, a_words: [0x0001, 0], b_words: [0x0200, 0], ack: 3, recv_new: 1, a_local: 0, a_remote: 0, p1: 0, p2: 0 },
@@ -922,7 +964,7 @@ mod tests {
         b.advance().unwrap();
         assert_eq!(a.frame(), 1);
         assert!(a.remote_ready(), "B の frame 0 のワードは届いている");
-        // Aだけがframe 1を取って先へ進む。frame 2で要るワードはBがframe 1で取るワード（apply 2）。これはBが取る前は届いていない。
+        // Aだけがframe 1を取って先へ進む。次のframe 2で要るのはBがframe 1で取るワード（apply 2）。Bはまだ取っていない。
         a.capture(0x33).unwrap();
         a.advance().unwrap();
         assert_eq!(a.frame(), 2);
@@ -954,7 +996,7 @@ mod tests {
         assert_eq!((got.local, got.remote), (1, 9), "最初の取得が残る");
     }
 
-    // ---------- latencyの切替の境目（手で書いた表） ----------
+    // ---------- ディレイの切替の境目（手で書いた表） ----------
 
     fn h(c: u32) -> u16 {
         0x1000 + c as u16
@@ -963,7 +1005,7 @@ mod tests {
         0x2000 + c as u16
     }
 
-    /// 同期で回す。ホストが`req_at`の取得の前に`request_delay(new)`する。各フレームの`SwitchRow`を返す。
+    /// 2台を同時に進める。フレーム`req_at`の取得の前にホストが`request_delay(new)`を呼ぶ。戻り値は各フレームの`SwitchRow`。
     fn sync_switch_run(
         delay: u8,
         frames: u32,
@@ -991,9 +1033,9 @@ mod tests {
 
     #[test]
     fn switch_table_2_to_4() {
-        // delay 2、フレーム5の取得に切替（a = 5+2 = 7、新delay 4）。
-        // captures 0〜7は旧2でapply 2〜9、capture 8は新4でapply 12。
-        // 隙間の10・11はapply 9のワード（capture 7）で埋まる。
+        // ディレイ2で始め、フレーム5の取得に切替を結び付ける（a = 5+2 = 7、新しいディレイ4）。
+        // capture 0〜7は前のディレイ2でapply 2〜9に入る。capture 8は新しいディレイ4でapply 12に入る。
+        // 間のapply 10・11はapply 9のワード（capture 7）で埋まる。
         let (rows, _, _) = sync_switch_run(2, 16, 5, 4);
         #[rustfmt::skip]
         let want: [SwitchRow; 16] = [
@@ -1019,9 +1061,9 @@ mod tests {
 
     #[test]
     fn switch_table_4_to_1() {
-        // delay 4、フレーム3の取得に切替（a = 7、新delay 1）。
-        // captures 0〜7はapply 4〜11。
-        // capture 8・9・10はapply 9・10・11で送り済みと重なるので捨てる（k = 3）。capture 11 → 12。
+        // ディレイ4で始め、フレーム3の取得に切替を結び付ける（a = 7、新しいディレイ1）。
+        // capture 0〜7は前のディレイ4でapply 4〜11に入る。
+        // capture 8・9・10はapply 9・10・11になり、もう送ってあるので捨てる（3つ）。capture 11はapply 12に入る。
         let (rows, a, b) = sync_switch_run(4, 16, 3, 1);
         #[rustfmt::skip]
         let want: [SwitchRow; 16] = [
@@ -1103,7 +1145,7 @@ mod tests {
         }
         assert_eq!((a.delay(), b.delay()), (6, 6));
 
-        // 捨てる取得の最中に要求が通る場合（ゲストが先に進んでいてBusyが先に解ける）: 次の捨てられない取得まで待つ。
+        // ゲストが先に進んでいるとホストが取得を捨てている間に`Busy`が解けて要求が通る。その要求は次の捨てない取得に結び付く。
         let mut a = Lockstep::new(Role::Host, 4);
         let mut b = Lockstep::new(Role::Guest, 4);
         for f in 0..10u32 {
@@ -1192,9 +1234,9 @@ mod tests {
         }
     }
 
-    // ---------- 参照の列（送信側の規則を素朴に書いたもの） ----------
+    // ---------- 参照の列（送信側の規則を別に書いたもの） ----------
 
-    /// 台`node`のseg `seg`のapply_frame 0..lenのワード。`switches`は (使ったフレームa, 新delay)。
+    /// 台`node`のマッチ`seg`で使うワードをapply_frame 0から`len`個並べる。`switches`は（使ったフレームa, 新しいディレイ）。
     fn reference_list(
         node: usize,
         seg: u16,
@@ -1206,7 +1248,7 @@ mod tests {
         let mut d = u32::from(start_delay);
         let mut c = 0u32;
         while (list.len() as u32) < len {
-            // capture_frame cのdelay: a < c の切替は使い終えている（a+1 から新しいdelay）。
+            // 切替をフレームaで使ったらcapture_frame a+1から新しいディレイになる。
             for &(a, nd) in switches {
                 if a + 1 == c {
                     d = u32::from(nd);
@@ -1226,7 +1268,7 @@ mod tests {
         list
     }
 
-    /// 模型の結果を検証する: 走り切った / 両台の記録が同じ / 参照の列と同じ / 食い違いの数が0。
+    /// 模型の結果を検証する: 最後まで進んだ / 両台の記録が同じ / 参照の列と同じ / 食い違いの数が0。
     fn assert_run(sc: &Scenario, out: &Outcome, label: &str) {
         assert!(
             out.finished,
@@ -1289,7 +1331,7 @@ mod tests {
 
     // ---------- 2台の模型: 決め打ちのロス列 ----------
 
-    /// 決め打ちのロス列（名前・何発いじるはずか・fate）。F = フレーム20の取得の直後に各台が相手へ送るINPUT。
+    /// 決め打ちのロス列。（名前, 失わせる・遅らせる・重ねるはずのパケットの数, パケットごとの扱い）。F = フレーム20の取得の直後に各台が相手へ送るINPUT。
     fn scripted_fates() -> Vec<(&'static str, u32, FateBox)> {
         const F: u32 = 20;
         let first_at = |i: &SendInfo, from: usize, f: u32| {
@@ -1483,7 +1525,7 @@ mod tests {
         }
     }
 
-    // ---------- 2台の模型: latencyの切替 ----------
+    // ---------- 2台の模型: ディレイの切替 ----------
 
     #[test]
     fn model_switches_with_lat_packet_loss_dup_reorder() {
@@ -1619,7 +1661,7 @@ mod tests {
 
     #[test]
     fn model_back_to_back_switch_requests() {
-        // ホストが先に進んでいる（ロスと遅れでdelayフレームまで先行しうる）ときに起きるので同期の検査では出ない。
+        // ホストが先に進んでいるときの検査。ロスと遅れがあるとディレイのフレーム数まで先行しうる。2台を同時に進める検査では起きない。
         let pairs = [
             (7u8, 0u8),
             (9, 2),
@@ -1655,7 +1697,7 @@ mod tests {
         }
     }
 
-    // ---------- seg ----------
+    // ---------- マッチの境目 ----------
 
     #[test]
     fn seg_switch_not_used_before_seg_change_is_dropped_by_both() {
@@ -1684,13 +1726,13 @@ mod tests {
 
     #[test]
     fn seg_boundary_needs_prev_reply() {
-        // バックアップを返さないバージョン（「違うsegは捨てる」だけ）では止まることを隣で見る。
+        // `PrevSeg`に返信しないと止まることも見る。
         for delay in [0u8, 2] {
             let per = 60u32;
             let mut sc = Scenario::new(delay, 2, per);
-            // ホストは読み込みをすぐ終えて新しいsegのINPUTを先に送る（ゲストはまだ前のseg）。
+            // ホストは読み込みをすぐ終えて次のマッチのINPUTを先に送る。ゲストはまだ前のマッチにいる。
             sc.load_ms = [1, 300];
-            // ホストのseg 0の最後のワードを全部落とす。バックアップの返信は30 ms遅らせ、その間に新しいsegのINPUTがゲストに着くようにする。
+            // ホストのseg 0の最後のワードを全部失わせる。前のマッチのINPUTの返信は30 ms遅らせ、次のマッチのINPUTが先にゲストへ着くようにする。
             let cut = per - 1 - u32::from(delay);
             let mk = move || {
                 move |i: &SendInfo| {
@@ -1983,9 +2025,8 @@ mod tests {
         assert_eq!(a4.shown_delay(), 0, "旗が降りているのに推奨値へ動いた");
     }
 
-    /// ホストa・ゲストbを順に回して（segごとに40フレーム）各segの最後の遅れとホストの統計を返す。
-    /// `recs`はsegごとの推奨値。
-    /// `*_presses`は`(seg, x)`（そのsegの最初の取得の前）。
+    /// ホストaとゲストbをマッチごとに40フレーム進める。戻り値は各マッチの最後のディレイとホストの統計。
+    /// `recs`: マッチごとの推奨値 / `*_presses`: （マッチの番号, 押す値）。そのマッチの最初の取得の前に押す
     fn auto_run(
         d0: u8,
         recs: &[crate::delay_pick::Recommend],
@@ -2034,19 +2075,19 @@ mod tests {
 
     #[test]
     fn the_delay_press_is_at_once_the_head_holds_and_a_number_lowers_the_flag() {
-        // 往復34 ms（素の推奨値2・−5 msの側1）で今1のとき: ホストが9を押すとすぐ2になる。
-        // 次のsegの始まりは33 ms（素の推奨値1）の1回目なので2のまま。2回目で1になる。34 msは上げない。
+        // 今のディレイは1。往復34 msの推奨値は2（余裕の5 msを引いて求めると1）。ホストが9を押すとすぐ2になる。
+        // 往復33 msの推奨値は1。マッチの始まりで続けて2回出るまで下げないので1回目は2のまま、2回目で1になる。その後の34 msでは上げない。
         let (ds, st) = auto_run(1, &rtt_recs(&[34, 33, 33, 34, 33, 33]), &[(0, AUTO)], &[]);
         assert_eq!(ds, vec![2, 2, 1, 1, 1, 1]);
         assert_eq!(
             st.auto_held, 2,
             "seg 1（素 1 の低い 1 回目）と seg 3（素 2 を上げの余裕で）: {st:?}"
         );
-        // ゲストの9（要求）もすぐ素の推奨値: seg 1で往復34 ms・今1 → 2。
+        // ゲストが9を要求したときもすぐ推奨値にする: seg 1で往復34 msなら1から2になる。
         let (ds, _) = auto_run(1, &rtt_recs(&[34, 34]), &[], &[(1, AUTO)]);
         assert_eq!(ds, vec![1, 2], "ゲストの要求が余裕つきで 1 のまま");
-        // 数字で旗が降りる: D 3の9（70 msで素3）、seg 2の初めにホストが3を押すと旗が降り、33 msが続いても3。
-        // seg 4の初めの9は素の推奨値（33 msで1）をすぐ使う。
+        // 数字を押すとautoが止まる: ディレイ3で9を押し（70 msの推奨値は3）、seg 2の始めにホストが3を押すと33 msが続いても3のまま。
+        // seg 4の始めに9を押すと推奨値（33 msで1）をすぐ使う。
         let (ds, _) = auto_run(
             3,
             &rtt_recs(&[70, 33, 33, 33, 33]),
@@ -2054,8 +2095,8 @@ mod tests {
             &[],
         );
         assert_eq!(ds, vec![3, 3, 3, 3, 1]);
-        // ゲストの数字（要求）でもホストの旗が降りる: seg 1でゲストが2を要求する。
-        // 旗が降りていればseg 2以降は33 msが続いても2のまま。降りていなければseg 2の始まりで1に下がる。
+        // ゲストが数字を要求してもホストのautoが止まる: seg 1でゲストが2を要求する。
+        // 止まっていればseg 2以降は33 msが続いても2のまま。止まっていなければseg 2の始まりで1に下がる。
         let (ds, _) = auto_run(3, &rtt_recs(&[70, 33, 33, 33]), &[(0, AUTO)], &[(1, 2)]);
         assert_eq!(ds, vec![3, 2, 2, 2]);
     }

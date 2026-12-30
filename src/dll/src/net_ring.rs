@@ -1,10 +1,11 @@
-//! 受信のリング: 受信スレッド（書き手1本）が受けた生のデータグラムを書き、ゲームスレッド（読み手1本）がtickの始まりと相手を待つ間に取り出す。
+//! 受信したデータグラムをゲームスレッドへ渡すリング。書き手は受信スレッド1本。読み手はゲームスレッド1本。
 //!
-//! - 中身の解析はしない（生のバイト列と送り元のアドレスだけ）。例外はPINGだけ。受信スレッドがその場でPONGを返し（`net_udp`の`answer_ping`）、返したことを枠のフラグ（`push_marked` / `pop_marked`）でセッションへ知らせる。
-//! - 書き手だけが「書いた数」を、読み手だけが「読んだ数」を`Release`で進める。相手側は`Acquire`で読んでから枠を読み書きする。枠はアトミック変数の配列（4バイトずつ`Relaxed`）なのでunsafeが要らない。
-//! - 満杯なら新しい方を捨てて数える。`MAX_DATAGRAM`を超えたものも捨てて数える。
-//!
-//! 読み手の側（`pop`）はゲームスレッドで走るので、確保・ロック待ち・パニックしうる添字を使わない。
+//! - 書き手は枠を書いてから`written`を進める。読み手は枠を読んでから`read`を進める
+//! - 進めるときは`Release`。相手の数を読むときは`Acquire`
+//! - 枠はアトミック変数の配列なのでunsafeが要らない
+//! - 満杯のときは新しい方を捨てて数える。失われた入力は再送で埋まる。`MAX_DATAGRAM`を超えたものも捨てて数える
+//! - 中身は解析しない。PINGだけは受信スレッドがその場でPONGを返す。ゲームスレッドを待つと相手の測る往復の時間が延びるため
+//! - `pop`はゲームスレッドで走るので確保・ロック待ち・パニックしうる添字を使わない
 #![forbid(unsafe_code)]
 
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV6};
@@ -12,19 +13,18 @@ use std::sync::atomic::{AtomicU32, Ordering};
 
 use higanr_core::wire::MAX_DATAGRAM;
 
-/// 枠の数。ゲームスレッドは1フレームに少なくとも1回は空にする。
-/// 相手が送るのは4 msごとの再送とPINGなどなので、1フレームに届くのは多くて十数通の見込み。64あれば溢れない。
+/// 枠の数。ゲームスレッドが1フレームに1回は空にする。1フレームの受信は多くて十数通の見込みなので64で足りる。
 pub const RING_SLOTS: usize = 64;
 const WORDS: usize = MAX_DATAGRAM.div_ceil(4);
-/// 送り元のアドレスを詰めるワードの数（種類・ポート・アドレス4ワード・flowinfo・scope_id）。
+/// 送り元のアドレスのワード数（並びは`encode_addr`）。
 pub(crate) const ADDR_WORDS: usize = 8;
 
 struct Slot {
     len: AtomicU32,
-    /// 受けた時刻（µs。下位・上位の32 bit。書き手が`recv_from`から戻った直後に読んだ時計）。
+    /// 受信時刻（µs）の下位32 bitと上位32 bit。受信の待ちから戻った直後の時計の値。
     t_lo: AtomicU32,
     t_hi: AtomicU32,
-    /// 受信スレッドがこの1通（PING）にその場でPONGを返したかどうか（0 / 1。`higanr_core::pong`）。
+    /// このPINGにPONGを返信済みかどうか。1 = 返信済み、0 = まだ。二重に返すのを防ぐ。
     pong_sent: AtomicU32,
     addr: [AtomicU32; ADDR_WORDS],
     data: [AtomicU32; WORDS],
@@ -65,6 +65,7 @@ impl Default for RecvRing {
     }
 }
 
+/// 並び: 種類（4 = IPv4、6 = IPv6）・ポート・アドレス4ワード・flowinfo・scope_id。IPv4のアドレスは先頭の1ワードだけ。
 pub(crate) fn encode_addr(a: SocketAddr) -> [u32; ADDR_WORDS] {
     match a {
         SocketAddr::V4(v4) => {
@@ -110,13 +111,14 @@ impl RecvRing {
         }
     }
 
-    /// 書き手（受信スレッド）: 1通をその受信時刻`t_us`と一緒に書く。捨てたらfalse。フラグなし（リングの検査が使う短い形）。
+    /// 検査用。`pong_sent`なしの`push_marked`。
     #[cfg_attr(not(test), allow(dead_code))]
     pub fn push(&self, from: SocketAddr, bytes: &[u8], t_us: u64) -> bool {
         self.push_marked(from, bytes, t_us, false)
     }
 
-    /// `push`と同じ。`pong_sent`は受信スレッドがこの1通にその場でPONGを返したかどうか（読み手のセッションがPONGを重ねないためのフラグ）。
+    /// 1通を書く。書き手（受信スレッド）用。
+    /// `t_us`: 受信時刻 / `pong_sent`: PONGを返信済みかどうか / 戻り値: 書けたかどうか（捨てたらfalse）
     pub fn push_marked(&self, from: SocketAddr, bytes: &[u8], t_us: u64, pong_sent: bool) -> bool {
         if bytes.len() > MAX_DATAGRAM {
             self.dropped_big.fetch_add(1, Ordering::Relaxed);
@@ -150,12 +152,13 @@ impl RecvRing {
         true
     }
 
-    /// 読み手（ゲームスレッド）: 1通を`buf`へコピーして取り出す（送り元・長さ・受けた時刻）。無ければNone。確保しない。
+    /// 1通を`buf`へ取り出す。読み手（ゲームスレッド）用。空ならNone。
+    /// 戻り値: 送り元・長さ・受信時刻（µs）
     pub fn pop(&self, buf: &mut [u8; MAX_DATAGRAM]) -> Option<(SocketAddr, usize, u64)> {
         self.pop_marked(buf).map(|(a, n, t, _)| (a, n, t))
     }
 
-    /// `pop`と同じ。4つ目は書き手が添えた「PONGを返した」フラグ（`push_marked`）。確保しない。
+    /// `pop`の戻り値に`pong_sent`を足したもの。
     pub fn pop_marked(
         &self,
         buf: &mut [u8; MAX_DATAGRAM],
@@ -180,7 +183,7 @@ impl RecvRing {
         for (dst, src) in aw.iter_mut().zip(slot.addr.iter()) {
             *dst = src.load(Ordering::Relaxed);
         }
-        // 枠を読み終えてから「読んだ数」を進める（書き手はそれを見てから上書きする）。
+        // 枠を読み終える前に進めると書き手が同じ枠を上書きする。
         self.read.store(r.wrapping_add(1), Ordering::Release);
         Some((decode_addr(&aw), len, t_us, pong_sent))
     }
@@ -276,13 +279,13 @@ mod tests {
 
     #[test]
     fn two_threads_see_every_datagram_whole_and_in_order() {
-        // 書き手は通し番号を全部のバイトに書く。読み手は、どの枠も全部のバイトが同じ番号で、番号が
+        // 書き手は通し番号を全部のバイトに書く。読み手は、どの枠も全部のバイトが同じ番号で、番号が1ずつ増えることを見る。
         const N: u32 = 20_000;
         // 時刻は上位と下位の32 bitがどちらも番号で変わる値（片方だけコピーすると食い違う）。
         fn stamp(n: u32) -> u64 {
             (u64::from(n) << 32) | u64::from(n.wrapping_mul(0x9E37_79B9))
         }
-        // 時間切れ（どちらのループも30秒で落とす。止まった検査が全体を止めない）。読み手が落ちたら
+        // どちらのループも30秒で落とす。止まった検査が全体を止めないようにするため。読み手が落ちたら書き手も終わらせる（`Abort`）。
         const LIMIT: std::time::Duration = std::time::Duration::from_secs(30);
         struct Abort(Arc<std::sync::atomic::AtomicBool>);
         impl Drop for Abort {

@@ -1,8 +1,12 @@
-//! 観戦のホストの検査ツール（検査時だけ使う）。観戦者を別のスレッドで走らせる（coreの`Watcher`を直接回す）。
-//! 観戦者が受けた記録の列をマッチのワード・押下・SELECTに畳む。
-//! `spectate_host.rs`の検査と`netplay/loopback.rs`・`netplay/spectate_tests.rs`が使う。
+//! 観戦のホストの検査で使う偽の観戦者（検査のときだけ使う）。
+//! - `Observer`: coreの`Watcher`を別のスレッドで動かし、受けた記録を全部残す。ACKを返さない・途中で消えるなどの振る舞いも選べる
+//! - `attach`: 本物と同じ部品で観戦のホストを用意し、観戦者を接続させる
+//! - `fold`: 受けた記録の列を種類ごとに分ける。期待する値と比べるときに使う
+//!
+//! `spectate_host.rs`・`netplay/loopback.rs`・`netplay/spectate_tests.rs`の検査が使う。
 #![forbid(unsafe_code)]
 
+use std::io::Write as _;
 use std::net::{SocketAddr, UdpSocket};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -18,18 +22,19 @@ use higanr_core::wire::{ByeReason, Record, Seat, Select, Step};
 
 use crate::net_udp::RecvThread;
 use crate::netplay::NetPlay;
+use crate::udp_recv_win::UdpRecv;
 
-/// ホストの送信ウィンドウ（`core::spectate::SEND_WINDOW`）。ACKを返さない観戦者が受けられる記録の数の上限。
+/// ACKを返さない観戦者が受けられる記録の数の上限。ホストの送信ウィンドウと同じ。
 pub const NOACK_WINDOW: usize = higanr_core::spectate::SEND_WINDOW as usize;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Behavior {
     Normal,
-    /// JOINは送るが、届いたSTREAMにACKを返さない（ウィンドウの512記録で止まる）。
+    /// JOINは送るが、届いたSTREAMにACKを返さない。ホストの送信は`NOACK_WINDOW`で止まる。
     NoAck,
-    /// JOINを1回送った後は何も聞かず何も送らない（ソケットは開いたまま）。
+    /// JOINを1回送った後は受信も送信もしない。ソケットは開いたまま。
     Silent,
-    /// 記録を`n`個受けたところで消える（ソケットを閉じる。以後ホストが送るとICMPのport unreachableが返る）。
+    /// 記録を`n`個受けたらソケットを閉じて消える。その後のホストの送信にはICMPのport unreachableが返る。
     Vanish(usize),
 }
 
@@ -39,9 +44,9 @@ pub struct Seen {
     pub counts: WatcherCounts,
     pub joined: bool,
     pub datagrams: u32,
-    /// 受けたデータグラムの長さの合計（ホストが送った量。loopbackは落とさない）。
+    /// 受けたデータグラムの長さの合計。loopbackでは失われないのでホストが送った量と同じ。
     pub bytes: u64,
-    /// `recs`の各記録を取り出した時刻（`recs`と同じ並び。ホストが積んでから観戦者が使えるまでの遅れを測る）。
+    /// `recs`の各記録を取り出した時刻。並びは`recs`と同じ。ホストが書いてから観戦者が使えるまでの遅れを測る。
     pub popped: Vec<Instant>,
 }
 
@@ -67,7 +72,7 @@ pub struct Observer {
 }
 
 impl Observer {
-    /// `code_text`は`spectate_code.txt`の中身（`Prepared::code_text`）。`nonce`は観戦者ごとに変える。
+    /// `code_text`: 観戦用のコード（`spectate_code.txt`の中身） / `nonce`: 観戦者ごとに違う値にする
     pub fn spawn(code_text: &str, behavior: Behavior, nonce: u64) -> Observer {
         let now = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -126,21 +131,19 @@ fn observe(
     stop: &AtomicBool,
     end: &AtomicBool,
 ) -> Seen {
-    let sock = UdpSocket::bind("127.0.0.1:0").expect("loopback に bind できる");
-    sock.set_read_timeout(Some(Duration::from_millis(1)))
-        .expect("待ちの上限を置ける");
+    let sock = Arc::new(UdpSocket::bind("127.0.0.1:0").expect("loopback に bind できる"));
+    let mut rx = UdpRecv::new(Arc::clone(&sock)).expect("受信の用意ができる");
     let mut w = Watcher::new(WatcherConfig {
         session_id: c.code.session_id,
         secret: c.code.secret.expect("観戦用のコードは秘密を持つ"),
         nonce,
         name: Name::new("watcher"),
         host: c.code.candidates,
-        // ホストの公開鍵は観戦用のコードから取る。観戦者の種は観戦者ごとにOSの乱数で作る（本物の観戦者と同じ）。
+        // 本物の観戦者と同じく、ホストの公開鍵は観戦用のコードから取り、自分の鍵の種はOSの乱数で作る。
         host_public: c.host_public,
         key_seed: crate::net_udp::draw_key_seed().expect("OS の乱数が引ける"),
     });
     let t0 = Instant::now();
-    let mut buf = [0u8; 2048];
     let mut seen = Seen {
         recs: Vec::new(),
         counts: WatcherCounts::default(),
@@ -160,10 +163,9 @@ fn observe(
             std::thread::sleep(Duration::from_millis(1));
             continue;
         }
-        if let Ok((n, from)) = sock.recv_from(&mut buf) {
+        if let Ok((bytes, from)) = rx.recv(Duration::from_millis(1)) {
             seen.datagrams += 1;
-            seen.bytes += n as u64;
-            let bytes = buf.get(..n).unwrap_or(&[]);
+            seen.bytes += bytes.len() as u64;
             if behavior == Behavior::NoAck {
                 w.on_datagram(from, bytes, now, &mut NullOut);
             } else {
@@ -193,10 +195,9 @@ fn observe(
     seen
 }
 
-/// 本物の経路（`spectate_host::arm`と`commit`と同じ部品）で観戦のホストを用意する。
-/// リングバッファをゲームのセッション`np`に付け、観戦のホストの送信側を受信スレッド`rx`に渡す。
-/// `behaviors`の観戦者を作り、全員が入る（ホストがJOINを受ける）まで待つ。
-/// `local`は対戦用受信ソケット、`session`は対戦のsession。観戦用のsessionは別に生成する。
+/// 観戦のホストを用意し、`behaviors`の数だけ観戦者を接続させる。全員のJOINをホストが受けるまで待つ。
+/// 用意には本物（`spectate_host::arm`と`commit`）と同じ部品を使う。リングバッファは`np`に、送信側は受信スレッド`rx`に渡す。
+/// `local`: 対戦用受信ソケットのアドレス / `session`: 対戦のsession（観戦用のsessionは別に作られる）
 pub fn attach(
     np: &mut NetPlay,
     rx: &RecvThread,
@@ -207,7 +208,10 @@ pub fn attach(
     attach_with_code(np, rx, local, session, behaviors).0
 }
 
-/// `attach`に加えて観戦用のコードの文字（`spectate_code.txt`の中身）も返す関数。dllの観戦者を別に作る検査が使う。
+/// 観戦者の準備がこれより長くかかったら内訳を標準エラーに出す。普段は1秒かからない。
+const SLOW_ATTACH: Duration = Duration::from_secs(2);
+
+/// `attach`と同じ。観戦用のコード（`spectate_code.txt`の中身）も返す。DLLの観戦者を後から足す検査が使う。
 pub fn attach_with_code(
     np: &mut NetPlay,
     rx: &RecvThread,
@@ -219,7 +223,9 @@ pub fn attach_with_code(
         "[netplay]\nenable = 1\nbind = 127.0.0.1:0\npeer = 127.0.0.1:9\nsession = {session}\n[spectate]\nenable = 1\n"
     );
     let s = crate::net_config::from_text(&ini).unwrap().unwrap();
+    let t0 = Instant::now();
     let p = crate::spectate_host::prepare(&s, local).expect("観戦のホストを用意できる");
+    let prepared = t0.elapsed();
     np.set_spectate(Arc::clone(&p.ring));
     assert!(rx.install_spectate(p.sender));
     let deadline = Instant::now() + Duration::from_secs(5);
@@ -230,6 +236,7 @@ pub fn attach_with_code(
         );
         std::thread::sleep(Duration::from_millis(1));
     }
+    let installed = t0.elapsed();
     let observers: Vec<Observer> = behaviors
         .iter()
         .enumerate()
@@ -243,10 +250,19 @@ pub fn attach_with_code(
         );
         std::thread::sleep(Duration::from_millis(1));
     }
+    let joined = t0.elapsed();
+    if joined > SLOW_ATTACH {
+        // `eprintln!`はlibtestが取り込んで合格した検査では表示しないので直接書く。
+        let _ = writeln!(
+            std::io::stderr(),
+            "観戦者の準備が遅い: 用意 {prepared:?} / 受信スレッドの受け取り {installed:?} / 全員の入室 {joined:?}（開始からの時間）"
+        );
+    }
     (observers, p.code_text)
 }
 
-/// 揃った値からサイドごとのSELECTの記録の期待を作る。`netplay.rs`の`spec_selects`とは別に書いた（同じ間違いを2か所にコピーしないため）。
+/// サイドごとのSELECTの記録の期待値を揃った値から作る。
+/// 本物が使う`spectate::select_records`は呼ばない。同じ間違いがあっても検査が通ってしまうため。
 pub fn expected_selects(own_seat: Seat, own: Select, a: &Agreed) -> [Record; 2] {
     let common = |s: Select| Select {
         map: a.map,
@@ -271,7 +287,7 @@ pub fn expected_selects(own_seat: Seat, own: Select, a: &Agreed) -> [Record; 2] 
     ]
 }
 
-/// 記録の列をマッチのワード・押下・SELECTに畳んだもの（比べる側が使う）。
+/// 受けた記録を種類ごとに分けたもの。`frames`は（マッチの番号, フレーム, 1Pのワード, 2Pのワード）。
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct Folded {
     pub frames: Vec<(u16, u32, u16, u16)>,
@@ -285,7 +301,7 @@ pub struct Folded {
     pub checks: Vec<(higanr_core::wire::CheckKind, higanr_core::wire::WatchCheck)>,
 }
 
-/// 畳む。最初の記録が`Seg`でなければpanic（流れはマッチの始まりから始まる）。
+/// 記録の列を種類ごとに分ける。`Seg`より前に`Frame`があればパニックする。
 pub fn fold(recs: &[Record]) -> Folded {
     let mut f = Folded::default();
     let mut seg: Option<u16> = None;

@@ -1,17 +1,19 @@
-//! ルームサーバーへのWebSocket通信（WinHTTPの同期モード）。unsafeはここだけで、1つずつ`// SAFETY:`を付ける。
-//! 手順の判断はcoreの`room::RoomClient`が持つ。スレッドの分け方は`net_room.rs`にある。ここはWinHTTPの関数をRustの型で包むだけ。
+//! ルームサーバーとのWebSocket通信。WinHTTPの関数（同期モード）をRustの型で包む。
+//! 何を送るかはcoreの`room::RoomClient`、どのスレッドから呼ぶかは`net_room.rs`が決める。
+//! WinHTTPを使うのはOSのTLS（Schannel）とプロキシの設定をそのまま使えてクレートを足さずに済むため。WebSocketの関数はWindows 8から使える。
 //!
-//! WinHTTPを使うのは、OSのTLS（Schannel）とプロキシの設定（`WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY`）をそのまま使えて、クレートを足さずに済むため。
-//! 必要なのはwindows-sysの機能`Win32_Networking_WinHttp`だけ。WebSocketの関数はWindows 8から使える。
-//! 手順は`WinHttpOpen` → `WinHttpConnect` → `WinHttpOpenRequest`（`wss`は`WINHTTP_FLAG_SECURE`）→ `WinHttpSetOption(WINHTTP_OPTION_UPGRADE_TO_WEB_SOCKET)` → `WinHttpSendRequest` → `WinHttpReceiveResponse`。
-//! ステータスコードが101なら`WinHttpWebSocketCompleteUpgrade`を呼ぶ。101でなければ本文を上限まで読んで返す。
+//! 接続の手順（[`WebSocket::open`]）:
+//! 1. `WinHttpOpen` → `WinHttpConnect` → `WinHttpOpenRequest`（`wss`なら`WINHTTP_FLAG_SECURE`）
+//! 2. WebSocketへのUpgradeを指定して要求を送り、応答を待つ
+//! 3. ステータスコードが101なら`WinHttpWebSocketCompleteUpgrade`でWebSocketのハンドルを得る。101でなければ本文を上限まで読んで返す
 //!
-//! 受信の上限（`WINHTTP_OPTION_RECEIVE_TIMEOUT`）は101の後のWebSocketの受信には効かない（Upgradeの前には効く）。
-//! そのためWebSocketの受信はメッセージが来るまで止まったままになる。待ちを解くのは`close`だけで、止まっている受信は12017で戻る。
-//! 時間切れは約4秒おきのポーリングで検出される。そのため設定した値より最大4秒ほど遅れて切れる（製品の10秒は10〜14秒。6回の測定からの推定）。
-//! 別のスレッドからの`WinHttpCloseHandle`でも受信は戻るが採用しない。閉じたハンドルの値が使い回されない保証がWinHTTPに無いため。
-//! ハンドルを閉じるのは両方のスレッドが手放した後の`Drop`の1回だけ。
-//! ほかの実測（Windows 11 Pro 10.0.26200、i686、loopback）は全件の検査を走らせるたびに`net_room::tests::winhttp_facts_*`が検証し直す。
+//! 待ち時間（loopbackで測った動き。検査`net_room::tests::winhttp_facts_*`が検証する）:
+//! - Upgradeの前: `Timeouts`の値で時間切れになる。WinHTTPは約4秒おきに調べるので最大4秒ほど遅れて切れる（推定）
+//! - Upgradeの後の受信: 上限を付けられない（`WINHTTP_OPTION_RECEIVE_TIMEOUT`は効かない）。メッセージが来るまで止まる
+//! - 止まっている受信を終わらせるには`close`を呼ぶ。受信はエラー12017で戻る
+//!
+//! 受信を終わらせるために別のスレッドから`WinHttpCloseHandle`を呼ぶことはしない。受信は戻るが、閉じたハンドルの値が使い回されない保証がWinHTTPにないため。
+//! ハンドルは両方のスレッドが手放した後の`Drop`で1回だけ閉じる。
 
 use core::ffi::c_void;
 
@@ -29,43 +31,44 @@ use windows_sys::Win32::Networking::WinHttp::{
     WinHttpWebSocketSend, WinHttpWebSocketShutdown,
 };
 
-/// 要求に名乗る名（User-Agent）。サーバーは見ない。
+/// User-Agentに入れる名前。サーバーは見ない。
 const USER_AGENT: &str = "HiganRTool";
 
-/// 閉じる番号が無いときに返す番号（RFC 6455の「番号の無いclose」。`WINHTTP_WEB_SOCKET_EMPTY_CLOSE_STATUS`と同じ）。
+/// closeに番号が付いていないときに返す番号。RFC 6455の決まりで`WINHTTP_WEB_SOCKET_EMPTY_CLOSE_STATUS`と同じ。
 pub const NO_STATUS: u16 = 1005;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Proxy {
     /// OSの設定（WPAD・PACを含む）に従う。製品はこちら。
     Automatic,
-    /// プロキシを使わない。検査（loopback）はこちら（自動探索が名前解決のために外へ出ないようにする）。
+    /// プロキシを使わない。検査（loopback）用。自動探索にすると名前解決のために外へ通信してしまう。
     Direct,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Endpoint {
-    /// `wss`（TLS）ならtrue。
+    /// TLSを使う（`wss`）かどうか。
     pub secure: bool,
     pub host: String,
     pub port: u16,
-    /// `/v0/rooms/<部屋名>`。
+    /// `/v0/rooms/<ルーム名>`など。
     pub path: String,
 }
 
-/// 待ちの上限（ms）。Upgradeの後の受信には上限が無い。
+/// 待ちの上限（ms）。Upgradeの後の受信には上限がない。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Timeouts {
-    /// `WinHttpSetTimeouts`の3つ（名前解決・TCPの接続・送信）。
+    /// `WinHttpSetTimeouts`の1〜3つ目（名前解決・TCPの接続・送信）。
     pub resolve_ms: u32,
     pub connect_ms: u32,
     pub send_ms: u32,
-    /// `WinHttpSetTimeouts`の4つ目（受信）。応答の先頭（101か拒否）を待つ上限と、101でないときの本文の受信1回の上限になる。
+    /// `WinHttpSetTimeouts`の4つ目（受信）。応答の先頭を待つ上限と、101でないときに本文を1回受信する上限になる。
     pub response_ms: u32,
-    /// `close`が相手の閉じ返しを待つ上限（単位はms）。
+    /// `close`が相手の閉じ返しを待つ上限。
     pub close_wait_ms: u32,
 }
 
+/// `WebSocket::open`のどの段階で失敗したか。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Step {
     Open,
@@ -81,7 +84,7 @@ pub enum Step {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum OpenError {
-    /// WinHTTPの関数が失敗した（名前解決できない・接続できない・時間切れ・TLSの誤り）。`code`は`GetLastError`の値。
+    /// WinHTTPの関数が失敗した（名前解決できない・接続できない・時間切れ・TLSの誤りなど）。`code`は`GetLastError`の値。
     Transport { step: Step, code: u32 },
     /// 101でない応答。`body`は上限まで読んだ本文（UTF-8として読めない文字は置き換える）。
     Refused { status: u16, body: String },
@@ -89,11 +92,11 @@ pub enum OpenError {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Received {
-    /// テキストのメッセージ。上限を越えた分は捨てる。返すのは上限 + 1バイトまで（越えたことは長さで分かる。中を読むかどうかはcoreが決める）。
+    /// テキスト。`max`を越えたら`max + 1`バイトまでを返し、残りは捨てる。越えたことは長さで分かり、中を読むかどうかはcoreが決める。
     Text(String),
-    /// バイナリのメッセージ（中身は捨てる。サーバーは送らない）。
+    /// バイナリ。中身は捨てる。サーバーは送らない。
     Binary,
-    /// 相手のcloseを受けた（番号は`close_status`）。
+    /// 相手がcloseを送ってきた。番号は`close_status`で読む。
     Close,
 }
 
@@ -120,7 +123,7 @@ impl Drop for Handle {
 }
 
 fn last_error() -> u32 {
-    // SAFETY: 引数の無い呼び出し。直前のWin32の呼び出しと同じスレッドで読む。
+    // SAFETY: 引数のない呼び出し。直前のWin32の呼び出しと同じスレッドで読む。
     unsafe { GetLastError() }
 }
 
@@ -140,20 +143,19 @@ fn set_u32_option(h: *mut c_void, option: u32, value: u32) -> bool {
     }
 }
 
-/// 開いたWebSocket。送信（`send_text` / `shutdown` / `close`）と受信（`receive`）は別のスレッドから同時に呼んでよい。
-/// `Arc`で両方のスレッドが持ち、最後に手放した側の`Drop`でハンドルを閉じる。
+/// 接続済みのWebSocket。送信（`send_text` / `shutdown` / `close`）と受信（`receive`）は別のスレッドから同時に呼んでよい。
+/// 2つのスレッドが`Arc`で持ち、最後に手放した側の`Drop`でハンドルを閉じる。
 pub struct WebSocket {
-    // 閉じる順は宣言の順（子から親へ）。
+    // 閉じる順は宣言の順（子のハンドルから親へ）。
     ws: Handle,
     _connect: Handle,
     _session: Handle,
     /// closeの待ちの上限を設定できなかったときの`GetLastError`。
-    /// Wineのwinhttpはこの設定を断る（12009）が通信はできる。
-    /// そのため接続は捨てず、closeの待ちが既定の長さになるだけにする。
+    /// Wineのwinhttpはこの設定を断る（12009）が通信はできるので接続は捨てない。closeの待ちが既定の長さになるだけ。
     close_timeout_error: Option<u32>,
 }
 
-/// WebSocketのハンドルへcloseの待ちの上限（ms）を設定する。
+/// closeの待ちの上限（ms）を設定する関数の型。引数はWebSocketのハンドルと長さ。
 type CloseTimeoutSetter = fn(*mut c_void, u32) -> Result<(), u32>;
 
 fn set_close_timeout(ws: *mut c_void, ms: u32) -> Result<(), u32> {
@@ -169,12 +171,13 @@ fn set_close_timeout(ws: *mut c_void, ms: u32) -> Result<(), u32> {
 // 閉じるのは`Drop`の1回だけ。
 unsafe impl Send for WebSocket {}
 // SAFETY: 同上。`&self`のメソッドはどれもハンドルを閉じない。
-// 同じ向きの呼び出しを同時にしないのは使う側が守る。
-// 具体的には`net_room.rs`で、受信の呼び出しは受信スレッドだけ。送信の呼び出しは`send_lock`のロックで1本に絞る。
+// 同じ向きの呼び出しを同時にしないことは使う側（`net_room.rs`）が守る。
+// 受信を呼ぶのは受信スレッドだけ。送信は`send_lock`のロックを取って1本に絞る。
 unsafe impl Sync for WebSocket {}
 
 impl WebSocket {
-    /// 接続してUpgradeする。`body_max`は101でないときに本文を読む上限（バイト）。ブロッキングなので受信スレッドからだけ呼ぶ。
+    /// 接続してWebSocketにUpgradeする。`body_max`は101でないときに読む本文の上限（バイト）。
+    /// 応答が来るまでブロックするので受信スレッドからだけ呼ぶ。
     pub fn open(
         ep: &Endpoint,
         proxy: Proxy,
@@ -184,7 +187,7 @@ impl WebSocket {
         Self::open_with(ep, proxy, t, body_max, set_close_timeout)
     }
 
-    /// 検査だけ: closeの待ちの設定を差し替えて開く（Wineのように断られる場合を再現する）。
+    /// 検査用: closeの待ちを設定する関数を差し替えて開く。Wineのように断られる場合を再現する。
     #[cfg(test)]
     pub fn open_with_close_timeout(
         ep: &Endpoint,
@@ -262,7 +265,7 @@ impl WebSocket {
             },
             Step::OpenRequest,
         )?;
-        // SAFETY: 開いた要求のハンドル。このフラグは値を持たない（null・長さ0。WinHTTPの決まり）。
+        // SAFETY: 開いた要求のハンドル。この設定は値を持たない（null・長さ0。WinHTTPの決まり）。
         let ok = unsafe {
             WinHttpSetOption(
                 request.0,
@@ -277,7 +280,7 @@ impl WebSocket {
                 code: last_error(),
             });
         }
-        // SAFETY: 追加するヘッダーも本文も無い要求を送る（null・長さ0）。コンテキストの値0は同期モードでは使われない。
+        // SAFETY: 追加するヘッダーも本文もない要求を送る（null・長さ0）。コンテキストの値0は同期モードでは使われない。
         let ok = unsafe {
             WinHttpSendRequest(request.0, core::ptr::null(), 0, core::ptr::null(), 0, 0, 0)
         };
@@ -302,7 +305,7 @@ impl WebSocket {
                 body: read_body(&request, body_max),
             });
         }
-        // SAFETY: 101を受けた要求のハンドル。返るのは新しいWebSocketのハンドル（要求のハンドルとは別。要求はこの後で閉じてよい）。
+        // SAFETY: 101を受けた要求のハンドル。返るのは新しいWebSocketのハンドルで要求のハンドルとは別。要求はこの後で閉じてよい。
         let ws = Handle::new(
             unsafe { WinHttpWebSocketCompleteUpgrade(request.0, 0) },
             Step::CompleteUpgrade,
@@ -317,7 +320,7 @@ impl WebSocket {
         })
     }
 
-    /// closeの待ちの上限を設定できなかったときの番号（設定できていれば`None`）。
+    /// closeの待ちの上限を設定できなかったときのエラー番号。設定できていれば`None`。
     pub fn close_timeout_error(&self) -> Option<u32> {
         self.close_timeout_error
     }
@@ -336,8 +339,8 @@ impl WebSocket {
         if r == 0 { Ok(()) } else { Err(r) }
     }
 
-    /// 1通受ける（届くまで、または受信の上限まで止まる）。`max`を越えたテキストは`max + 1`バイトまでを返して残りを読み捨てる。
-    /// 受信スレッドからだけ呼ぶ。
+    /// メッセージを1つ受信する。届くかcloseされるまでブロックするので受信スレッドからだけ呼ぶ。
+    /// `max`はテキストの上限（バイト）。越えたときの扱いは[`Received::Text`]にある。
     pub fn receive(&self, max: usize) -> Result<Received, u32> {
         let mut msg: Vec<u8> = Vec::new();
         let mut buf = [0u8; 1024];
@@ -370,27 +373,29 @@ impl WebSocket {
                 WINHTTP_WEB_SOCKET_BINARY_FRAGMENT_BUFFER_TYPE => {}
                 WINHTTP_WEB_SOCKET_BINARY_MESSAGE_BUFFER_TYPE => return Ok(Received::Binary),
                 WINHTTP_WEB_SOCKET_CLOSE_BUFFER_TYPE => return Ok(Received::Close),
-                // 知らない種類はバイナリと同じに扱う（中は読まない）。
+                // 知らない種類もバイナリと同じに扱う（中身は読まない）。
                 _ => return Ok(Received::Binary),
             }
         }
     }
 
+    /// closeのメッセージを送るだけで相手の閉じ返しは待たない。
     pub fn shutdown(&self, status: u16) -> Result<(), u32> {
         // SAFETY: 開いたWebSocketのハンドル。理由の文字列は付けない（null・長さ0）。
         let r = unsafe { WinHttpWebSocketShutdown(self.ws.0, status, core::ptr::null(), 0) };
         if r == 0 { Ok(()) } else { Err(r) }
     }
 
-    /// 閉じる（closeメッセージを送って相手のcloseを待つ。待ちは`Timeouts::close_wait_ms`まで）。
+    /// closeのメッセージを送り、相手の閉じ返しを`Timeouts::close_wait_ms`まで待つ。
     /// 別のスレッドで止まっている`receive`もこれで戻る。
-    /// 待つことがあるため、監視のスレッドからは呼ばない。
+    /// ブロックするので監視のスレッドからは呼ばない。
     pub fn close(&self, status: u16) -> Result<(), u32> {
         // SAFETY: 開いたWebSocketのハンドル。理由の文字列は付けない（null・長さ0）。
         let r = unsafe { WinHttpWebSocketClose(self.ws.0, status, core::ptr::null(), 0) };
         if r == 0 { Ok(()) } else { Err(r) }
     }
 
+    /// 相手が送ってきたcloseの番号。番号がないときと読めなかったときは`NO_STATUS`。
     pub fn close_status(&self) -> u16 {
         let mut status: u16 = 0;
         let mut reason = [0u8; 123];
@@ -409,7 +414,7 @@ impl WebSocket {
         if r == 0 { status } else { NO_STATUS }
     }
 
-    /// 検査だけ: WebSocketのハンドルへ受信の上限を設定しようとする（WinHTTPが断ることを検証する）。断られたらその番号。
+    /// 検査用: WebSocketのハンドルに受信の上限を設定しようとする。WinHTTPが断ることを検証する。
     #[cfg(test)]
     pub fn try_set_receive_timeout(&self, ms: u32) -> Result<(), u32> {
         use windows_sys::Win32::Networking::WinHttp::WINHTTP_OPTION_RECEIVE_TIMEOUT;
@@ -421,7 +426,7 @@ impl WebSocket {
     }
 }
 
-/// メッセージが長すぎてu32に収まらない（WinHTTPの番号でなく、こちらが決めた値。`ERROR_INSUFFICIENT_BUFFER`の値を借りる）。
+/// メッセージが長すぎて長さがu32に収まらないときのエラー番号。WinHTTPの番号ではなく、`ERROR_INSUFFICIENT_BUFFER`の値を借りて決めた。
 const ERROR_TOO_LONG: u32 = 122;
 
 fn query_status(request: &Handle) -> Result<u16, OpenError> {
@@ -451,7 +456,7 @@ fn query_status(request: &Handle) -> Result<u16, OpenError> {
     })
 }
 
-/// 本文を`max`バイトまで読む（越えた分は読まない。読めなければそこまで）。
+/// 本文を`max`バイトまで読む。越えた分は読まない。途中で読めなくなったらそこまでを返す。
 fn read_body(request: &Handle, max: usize) -> String {
     let mut body: Vec<u8> = Vec::new();
     let mut buf = [0u8; 1024];
@@ -475,7 +480,7 @@ fn read_body(request: &Handle, max: usize) -> String {
     String::from_utf8_lossy(&body).into_owned()
 }
 
-/// 検査だけ: SHA-1（偽サーバーが`Sec-WebSocket-Accept`を作るため）。暗号は自作せずOSのBCryptを呼ぶ。
+/// 検査用: SHA-1。偽のサーバーが`Sec-WebSocket-Accept`を作るのに使う。OSのBCryptを呼ぶ。
 #[cfg(test)]
 pub fn sha1(data: &[u8]) -> Option<[u8; 20]> {
     use windows_sys::Win32::Security::Cryptography::{BCRYPT_SHA1_ALG_HANDLE, BCryptHash};

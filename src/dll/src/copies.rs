@@ -1,18 +1,19 @@
-//! コピーの表のチェックと、コピーした範囲の読み方（pure。unsafe無し）。
-//! 入口は枠の先頭（64バイト）の後ろへ、コピーの表の範囲をそのままコピーする。
-//! このファイルが受け持つのは次のとおり。
-//! - 表のチェック（枠に収まる・先頭と重ならない・互いに重ならない・元が読み取り可能）。
-//!   入口が枠の外へ書かないための守りなので、`stub::set_copy_table`も設定する前に枠の側（`check_layout`）を通す。
-//! - `_ticks.csv`のコピーの列（乱数・InputManager 3本・選んだグローバル）、`_changes.csv`（2つのグローバルの範囲を4バイトずつ前の件と比べた差分）、`_snap.bin`の先頭。
+//! 入力のフックがtickごとに書く枠のうち、ゲームのメモリのコピーの部分を扱う。
+//! フックの入口は1024バイトの枠の先頭64バイトに時刻や場面を書き、その後ろにコピーの表（`CopyRow`）の範囲をそのままコピーする。
+//! - 表のチェック（`check_layout`・`check_copy_table`）: 入口が枠の外へ書かないための守り。`stub::set_copy_table`も設定する前に`check_layout`を通す
+//! - `_ticks.csv`の列: 乱数・InputManager 3本・選んだグローバル
+//! - `_changes.csv`: 2つのグローバルの範囲を4バイトずつ前の件と比べた差分
+//! - `_snap.bin`のヘッダ
 //!
-//! コピーした値は「入口が実際に使っている表」から取得する。表に無いアドレスの列は空にする（0と書くと「測れていない」が「0だった」に見える）。
+//! コピーした値は入口が実際に使った表を通して読む。
+//! 表にないアドレスの列は空にする。0と書くと「測れていない」が「0だった」に見えるため。
 #![forbid(unsafe_code)]
 
 use crate::th09_addr::{
     BACKGROUND, DIFFICULTY, GAME_MODE, IM_CHARGE, IM_CUR, IM_DOWN, IM_GAME, IM_PREV, IM_REPEAT,
-    IM_UP, INPUT_MANAGERS, LOAD_DONE, LOADING, MAP, MATCH_LEN, MATCH_RANGE, MATCH_REGISTERED,
-    P1_CHAR, P1_CONTROL, P2_CHAR, P2_CONTROL, PAUSE, RNG_ADDR, RNG_COUNT, SEATS_LEN, SEATS_RANGE,
-    SELECT_KIND,
+    IM_UP, INPUT_MANAGERS, LOADING, MAP, MATCH_LEN, MATCH_RANGE, MATCH_REGISTERED, P1_CHAR,
+    P1_CONTROL, P2_CHAR, P2_CONTROL, PAUSE, RNG_ADDR, RNG_COUNT, SEATS_LEN, SEATS_RANGE,
+    SELECT_KIND, START_PENDING,
 };
 use crate::ticks::{COPY_MAX_ROWS, CopyRow, HEAD_BYTES, SLOT_BYTES, Snap};
 
@@ -53,12 +54,12 @@ impl CopyError {
     }
 }
 
-/// 枠の中の置き場`[dst, dst + len)`（はみ出しの計算で回り込まない）。
+/// 枠の中のコピー先`[dst, dst + len)`。終わりの計算が32ビットを越えたら`None`。
 fn dst_range(r: &CopyRow) -> Option<(u32, u32)> {
     Some((r.dst, r.dst.checked_add(r.len)?))
 }
 
-/// 枠の側のチェック（入口が枠の外・先頭・他の行の置き場に書かないこと）。元を読まずに決まる。
+/// 枠の側のチェック。入口が枠の外・枠の先頭・ほかの行のコピー先に書かないことを見る。コピー元は読まない。
 pub fn check_layout(rows: &[CopyRow]) -> Result<(), CopyError> {
     if rows.len() > COPY_MAX_ROWS {
         return Err(CopyError::TooMany { rows: rows.len() });
@@ -79,7 +80,7 @@ pub fn check_layout(rows: &[CopyRow]) -> Result<(), CopyError> {
     }
     for (i, a) in rows.iter().enumerate() {
         for (j, b) in rows.iter().enumerate().skip(i + 1) {
-            // 上で回り込みは断ってあるので、ここでは足してよい。
+            // 32ビットを越える足し算は上で断ってあるのでそのまま足してよい。
             if a.dst < b.dst + b.len && b.dst < a.dst + a.len {
                 return Err(CopyError::Overlap { a: i, b: j });
             }
@@ -88,7 +89,8 @@ pub fn check_layout(rows: &[CopyRow]) -> Result<(), CopyError> {
     Ok(())
 }
 
-/// 表の全部のチェック。枠の側に加えて、各行の元が読み取り可能か（`readable`。本物は`Env::read`: コミット済みで読み取り可能な保護のページだけ）。
+/// 表の全部のチェック。枠の側に加えて各行のコピー元が読み取り可能かどうかを見る。
+/// `readable`: （アドレス, 長さ）が読み取り可能かどうか。本物は`Env::read`で、コミット済みで読み取り可能な保護のページだけを通す
 pub fn check_copy_table(
     rows: &[CopyRow],
     mut readable: impl FnMut(u32, u32) -> bool,
@@ -107,8 +109,8 @@ pub fn row_text(r: &CopyRow) -> String {
     format!("0x{:08X} から {} バイト → 枠 +{}", r.src, r.len, r.dst)
 }
 
-/// ゲームのアドレス`addr`の`width`バイトを入口が使った表`rows`を通して枠から読む。
-/// 表のどの行も`[addr, addr + width)`を丸ごと含まなければ`None`（コピーしていない）。
+/// ゲームのアドレス`addr`の`width`バイトを枠のコピーから読む。`rows`は入口がその枠に使った表。
+/// `[addr, addr + width)`を丸ごと含む行がなければコピーしていないので`None`。
 pub fn value_at(rows: &[CopyRow], snap: &Snap, addr: u32, width: u32) -> Option<u32> {
     let r = rows.iter().find(|r| {
         addr >= r.src
@@ -127,6 +129,8 @@ enum Form {
     Dec32,
 }
 
+/// `_ticks.csv`に書くコピーの列。中身は（列名, アドレス, バイト数, 書き方）。
+/// `im0`・`im1`・`im2`は1P・2P・合成のInputManager。`2a`は`+0x2A`（ショットの長押しのカウンタ）、`2c`は`+0x2C`（マッチ中の入力）。
 fn columns() -> Vec<(String, u32, u32, Form)> {
     let mut c = vec![
         (
@@ -161,7 +165,7 @@ fn columns() -> Vec<(String, u32, u32, Form)> {
         ("p1_ctrl", P1_CONTROL),
         ("p2_ctrl", P2_CONTROL),
         ("loading", LOADING),
-        ("load_done", LOAD_DONE),
+        ("start_pending", START_PENDING),
         ("pause", PAUSE),
         ("match_reg", MATCH_REGISTERED),
         ("difficulty", DIFFICULTY),
@@ -183,7 +187,7 @@ pub fn csv_header() -> String {
         .join(",")
 }
 
-/// 1件のコピーの列（先頭のカンマなし）。表に無いアドレスは空。
+/// 1件のコピーの列（先頭のカンマなし）。表にないアドレスは空。
 pub fn csv_columns(rows: &[CopyRow], snap: &Snap) -> String {
     columns()
         .into_iter()
@@ -201,12 +205,13 @@ pub fn csv_columns(rows: &[CopyRow], snap: &Snap) -> String {
         .join(",")
 }
 
+/// `_changes.csv`の列。`before`は前の件の値で、なければ空。`sup454`はon_tickのthisの`+0x454`（tickごとに1増える）。
 pub const CHANGES_HEADER: &str = "seq,addr,before,after,sup454,scene_cur,scene_req";
 
-/// 差分を見る2つの範囲（2つのグローバルを4バイトずつ）。
+/// 差分を見る2つの範囲（アドレス, 長さ）。4バイトずつ比べる。
 pub const CHANGE_RANGES: [(u32, u32); 2] = [(SEATS_RANGE, SEATS_LEN), (MATCH_RANGE, MATCH_LEN)];
 
-/// 2つの範囲の4バイトずつの値（アドレスの順）。表に無い範囲のワードは`None`。
+/// 2つの範囲の4バイトずつの値（アドレスの順）。表にない範囲のワードは`None`。
 pub fn change_words(rows: &[CopyRow], snap: &Snap) -> Vec<(u32, Option<u32>)> {
     let mut v = Vec::new();
     for (start, len) in CHANGE_RANGES {
@@ -218,8 +223,8 @@ pub fn change_words(rows: &[CopyRow], snap: &Snap) -> Vec<(u32, Option<u32>)> {
     v
 }
 
-/// 差分の行を作る（前の件から変わったワードだけ。前が無ければ全部のワード。値が取れないワードは書かない）。
-/// 呼び出し側は書いた後に`words`を次の件の`prev`として持つ。
+/// 前の件から変わったワードを1つ1行にする。`prev`がなければ全部のワードを書く。値が取れないワードは書かない。
+/// 呼び出し側は`words`を取っておき、次の件の`prev`に渡す。
 pub fn change_rows(
     prev: Option<&[(u32, Option<u32>)]>,
     words: &[(u32, Option<u32>)],
@@ -249,14 +254,21 @@ pub fn change_rows(
     out
 }
 
-/// `_snap.bin`の先頭の大きさ（この後ろに1024バイトの枠が取れた順に並ぶ）。
+/// `_snap.bin`のヘッダの大きさ。この後ろに1024バイトの枠が取れた順に並ぶ。
 pub const SNAP_HEADER_BYTES: usize = 128;
 pub const SNAP_MAGIC: &[u8; 8] = b"HRTSNAP\0";
 pub const SNAP_VERSION: u32 = 1;
 
-/// `_snap.bin`の先頭: 印8 / バージョン4 / 枠の大きさ4 / 先頭の大きさ4 / 表の行の数4 / 表の8行（元・長さ・置き場の4バイトずつ。使わない行は0）96 / 残り0。
-/// 数はリトルエンディアン。
-/// 枠のタグ（`+48`）が番号 + 1 なので件ごとの先頭は持たない。
+/// `_snap.bin`のヘッダを作る。数はどれも4バイトのリトルエンディアン。
+/// - `+0`: 目印（`SNAP_MAGIC`。8バイト）
+/// - `+8`: バージョン
+/// - `+12`: 枠の大きさ
+/// - `+16`: 枠の先頭の大きさ
+/// - `+20`: 表の行の数
+/// - `+24`: 表の8行（96バイト）。1行はコピー元・長さ・コピー先。使わない行は0
+/// - `+120`: 残り。0で埋める
+///
+/// 枠のチケット（枠の`+48`）が番号 + 1 なので枠ごとのヘッダは付けない。
 pub fn snap_header(rows: &[CopyRow]) -> Vec<u8> {
     let mut h = Vec::with_capacity(SNAP_HEADER_BYTES);
     h.extend_from_slice(SNAP_MAGIC);
@@ -398,8 +410,8 @@ pub(crate) mod tests {
             (at(GAME_MODE, 4) as i32).to_string()
         );
         assert_eq!(
-            get("load_done_4A811C"),
-            (at(LOAD_DONE, 4) as i32).to_string()
+            get("start_pending_4A811C"),
+            (at(START_PENDING, 4) as i32).to_string()
         );
         assert_eq!(get("p2_char_4A7DE8"), (at(P2_CHAR, 4) as i32).to_string());
 
@@ -432,7 +444,7 @@ pub(crate) mod tests {
                 .unwrap();
             r.dst + addr - r.src
         };
-        let (p1, p2) = (pos(LOADING), pos(LOAD_DONE));
+        let (p1, p2) = (pos(LOADING), pos(START_PENDING));
         let b = snap_with(4, 101, |p| {
             if p == p1 {
                 1
@@ -448,7 +460,7 @@ pub(crate) mod tests {
             rows,
             vec![
                 format!("4,0x{LOADING:08X},0x00000000,0x00000001,101,2,2"),
-                format!("4,0x{LOAD_DONE:08X},0x00000000,0x00000200,101,2,2"),
+                format!("4,0x{START_PENDING:08X},0x00000000,0x00000200,101,2,2"),
             ]
         );
         assert!(change_rows(Some(&wb), &wb, &b).is_empty());

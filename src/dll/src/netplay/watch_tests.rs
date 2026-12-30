@@ -1,12 +1,10 @@
-//! 観戦者の側（`spectate_watch.rs`）の組み上がりの検査（pure。仮の時計と仮のネットワーク）。
-//! 選択の画面を持つ偽のゲーム2つ（A = ホスト1P、B = ゲスト2P。`menu_tests::MenuGame`）を、本物の入力の地点の判断（`NetPlay`）で動かす。
-//! ホストAの観戦のリングバッファ（`SpectateRing`）から記録を取り出し、coreの`SpectateHost`に積む。
-//! それを仮のネットワークで観戦者（`WatchPlay` ＋ 3つ目の`MenuGame` W）へ送る。
-//! Wの偽のゲームは、タイトルから7の画面へ入るところだけ自分の台本で進み、あとは記録の列だけで動く。
+//! 観戦者の処理（`spectate_watch.rs`）を組み上げた形の検査。仮の時計と仮のネットワークで動く。
+//! 1. 選択の画面を持つ偽のゲーム2つ（A = ホスト1P、B = ゲスト2P）を`NetPlay`で対戦させる
+//! 2. Aの観戦のリングバッファの記録をcoreの`SpectateHost`に渡し、仮のネットワークで観戦者（`WatchPlay`）へ送る
+//! 3. 観戦者の偽のゲーム（W）を動かす。Wが自分の台本で動くのはタイトルから画面7へ入るところだけ。後は記録だけで動く
 //!
-//! 合格は「Wが使った試合のワード・入った押下・書いたSELECTが、AとBのゲームが使った値・決定した値と一致する」こと。
-//! 期待はWの作りと別の所から取る。
-//! マッチのワードはA・Bのゲームが使った列（`MenuGame::played`）。押下はAの`step_log`。ゲームが決定した値はA・Bのゲーム自身の状態。
+//! Wが使ったマッチのワード・入った押下・書いたSELECTが、AとBの使った値・決定した値と同じなら合格。
+//! 期待する値は観戦の処理を通らない所から取る。ワードはA・Bの`MenuGame::played`、押下はAの`step_log`、決定した値はA・Bのゲームの状態。
 use std::cell::Cell;
 use std::rc::Rc;
 use std::sync::Arc;
@@ -50,11 +48,11 @@ const NAME_A: &str = "host-a";
 const NAME_B: &str = "guest-b";
 
 thread_local! {
-    /// 真の間に作った`Rig`は、ホストのリングバッファから取り出した`Name`の記録を観戦の流れへ積まない（名前を受けていない観戦者の形を作る）。検査のスレッドごと。
+    /// trueの間に作った`Rig`は、ホストの`Name`の記録を観戦者へ送らない。名前をまだ受けていない観戦者を作るため。検査のスレッドごと。
     static DROP_NAMES: Cell<bool> = const { Cell::new(false) };
     /// `Some`の間に作った`Rig`のホストは、遅れたJOINの遡りの上限をこの値にする（0 = 選択のsegまで遡れない形）。
     static HOST_REWIND: Cell<Option<u32>> = const { Cell::new(None) };
-    /// 真の間に作った`Rig`のホストは再戦で選択の記録を積み直さない（古いバージョンのホストの形）。
+    /// trueの間に作った`Rig`のホストは再戦で選択の記録を積み直さない（古いバージョンのホストの形）。
     static OLD_HOST: Cell<bool> = const { Cell::new(false) };
     /// `Some((n, k))`の間に作った`Rig`は、観戦者がマッチのフレームをn使ったところで、観戦者のゲームのスレッドをkフレーム止める。
     /// 受信スレッドの代わりは回り続ける（ウィンドウのドラッグなどの形）。
@@ -89,9 +87,9 @@ fn watcher_sent_opener() -> higanr_core::seal::Opener {
         .opener()
 }
 
-/// 観戦者の偽のゲームの台本。6で待って7へ入る。
-/// ホストの最初の押下は難易度のキャンセルなので6へ戻り、もう一度7へ入る。
-/// 以後の画面（8・16）へは記録の押下で進む。
+/// 観戦者の偽のゲームの台本。画面6で待って7へ入る。
+/// ホストが最初に難易度をキャンセルして6へ戻るので、7へはもう一度入る。
+/// その後の画面（8・16）へは記録の押下で進む。
 fn watcher_plan() -> Vec<Act> {
     vec![act(0, 6, 30, Z, 1), act(0, 6, 15, Z, 1)]
 }
@@ -122,31 +120,31 @@ struct Rig {
     key: AuthKey,
     recs: Vec<Record>,
     sent: Vec<Message>,
-    /// `sent`（観戦者が送った各パケット）を観戦のホスト（`SpectateHost`）が受けた時点の`wticks`（観戦者のtickの数。BYEが観戦者の何tick目に出たかを見る）。
+    /// `sent`の各パケットを観戦のホストが受けたときの`wticks`。BYEが観戦者の何tick目に出たかを見る。
     sent_at: Vec<u32>,
-    /// 観戦者が終えた後のtickの数と、そのうち`Action::Local`でなかった数（終えた後は自分の入力だけ）。
+    /// 観戦者が終えた後のtickの数と、そのうち`Action::Local`でなかった数。終えた後は自分の入力だけになるので後の方は0のはず。
     post_end_ticks: u32,
     post_end_not_local: u32,
     wp: WatchPlay,
     wg: MenuGame,
     started: bool,
     wticks: u32,
-    /// 動かし始めた時点の観戦者の`local_input`の回数（接続した後は増えないことが、自分の入力を読まない証拠になる）。
+    /// 接続した時点の観戦者の`local_input`の回数。ここから増えなければ自分の入力を読んでいない。
     local_at_join: Option<u32>,
-    /// 観戦者のtickごとの「ネットワークが`Local`を返したとき、ゲームが選択の画面か試合の中だった」回数（自分の入力が届く経路）。
+    /// 接続している間に、選択の画面・止める地点・マッチの中で`Action::Local`が返った回数。自分の入力がゲームへ届くことになるので0のはず。
     leaks: u32,
     /// 観戦者の`on_input`の確保の回数（接続した後のtick）。
     allocs_joined: u64,
     paused: bool,
-    /// 終わりの記録（`End`）を観戦の経路へ積むのをこのtickの数だけ遅らせる（`Seg`は先に積む）。0なら遅らせない。
+    /// 終わりの記録（`End`）を観戦のホストに積むのを何tick遅らせるか。0なら遅らせない。`Seg`は遅らせない。
     end_delay_ticks: u32,
     /// 遅らせている`End`と、残りのtick。
     late_end: Option<(Record, u32)>,
     drop_names: bool,
-    /// 最後のsegを出た後の`Menu`・`Step`を積まない（peer_simのホストのように、出た直後に閉じる並び）。
+    /// 最後のマッチを出た後の`Menu`・`Step`を積まないかどうか。peer_simのホストのように、マッチを出た直後に閉じる形を作る。
     bare_tail: bool,
     left_last_seg: bool,
-    /// 観戦者を本物の走査のラッパーと同じ呼ばれ方（早送りつき）で回す。既定はfalse（今までの検査は1表示 = 1更新のまま）。
+    /// 観戦者を本物の走査のラッパーと同じ呼ばれ方（早送りつき）で回すかどうか。falseなら1表示に1回だけ更新する。
     ff_on: bool,
     /// 観戦者を動かした表示（`hook`の呼び出し）の数と、最初に接続した表示・最初に追いつき終えた表示の番号。
     displays: u32,
@@ -249,7 +247,8 @@ impl Rig {
         }
     }
 
-    /// 1フレームに1回呼ぶ。ホストのリングバッファを空にして観戦者へ送り、観戦者から届いたパケットをhostに渡し、観戦者を1 tick動かす（`start`が真になってから）。
+    /// 1フレームに1回呼ぶ。ホストの記録を観戦者へ送り、観戦者から届いたパケットをホストに渡し、観戦者を1 tick動かす。
+    /// 観戦者が動き始めるのは`start`が初めてtrueになったフレームから。
     fn hook(&mut self, now_us: u64, start: bool) {
         if self.sclock.get() < now_us {
             self.sclock.set(now_us);
@@ -283,7 +282,7 @@ impl Rig {
                 }
                 self.recs.push(p.rec);
                 if self.end_delay_ticks > 0 && matches!(p.rec, Record::End(_)) {
-                    // `Seg`は先に積んだ。`End`は遅れて積む（記録の並びは変えない。届く時刻だけ遅らせる）。
+                    // `Seg`は先に積んである。記録の並びは変えず、届く時刻だけを遅らせる。
                     self.late_end = Some((p.rec, self.end_delay_ticks));
                 } else {
                     let _ = self.host.push(p.rec);
@@ -304,7 +303,7 @@ impl Rig {
         self.wnet.run_watch();
         if start && !self.started {
             self.started = true;
-            // 受け取りを受信スレッド（の代わり）へ渡す1 tick（接続する前）。タイトルの偽のゲームで空回りさせる。
+            // 最初に1 tick空回りさせる。観戦の受け取りを受信スレッドの代わりへ渡すため。接続する前なのでタイトルの偽のゲームを使う。
             let mut scratch = MenuGame::new(0, Vec::new(), &[0]);
             let _ = self.wp.on_input(&mut scratch, &mut self.wnet);
         }
@@ -361,8 +360,8 @@ impl Rig {
             if self.local_at_join.is_none() {
                 self.local_at_join = Some(calls_before);
             }
-            // 自分の入力が届く経路は`Action::Local`（いつものpoll_all）だけ。選択の画面とマッチの中では返さない。
-            // 終わりを受けたtick（そのtickから自分の入力へ戻る）は数えない。
+            // 自分の入力がゲームへ届くのは`Action::Local`（いつものpoll_all）のときだけ。選択の画面とマッチの中では返してはいけない。
+            // 終わりを受けたtickは数えない。そのtickから自分の入力へ戻るため。
             if a == Action::Local
                 && !ended_before
                 && self.wp.end().is_none()
@@ -384,9 +383,8 @@ impl Rig {
     }
 }
 
-/// 観戦者の偽のゲームを、本物の走査のラッパーと同じ呼ばれ方（`spectate_watch::run_display`）で回すための関数。
-/// 走査1回 = 偽のゲームの更新1回（`tick_once`）。
-/// SE・文字の数を整える関数は呼ばれた回数だけ数える（偽のゲームはSEを鳴らさない）。
+/// 観戦者の偽のゲームを、本物の走査のラッパーと同じ呼ばれ方（`spectate_watch::run_display`）で回す。走査1回 = 偽のゲームの更新1回（`tick_once`）。
+/// 偽のゲームはSEを鳴らさないので、SE・文字の数を整える処理は呼ばれた回数だけ数える。
 impl FfHost for Rig {
     fn scan(&mut self, extra: bool) -> i32 {
         self.ff_scans.push(extra);
@@ -401,7 +399,7 @@ impl FfHost for Rig {
         if matches!(a, Action::Played(_)) && self.caught_up_display.is_some() {
             self.after_margins.extend(self.wp.last_timing().margin_us);
         }
-        // 本物の走査は、描画だけのフレーム（入力の地点の出口）では1を返す。普通の更新ではノード数（2以上）を返す。
+        // 本物の走査の戻り値に合わせる。1 = 描画だけのフレーム、2以上 = 普通の更新（ノード数）。
         match a {
             Action::RenderOnly => 1,
             _ => 2,
@@ -439,9 +437,8 @@ struct Out {
     rig: Rig,
 }
 
-/// A・Bを回し、Wを付ける。`start_when`が真になったtick（Aを見て）にWを開始する。
-/// AとBが全部のマッチを終えてメニューへ戻ったら、AがBYE(終了)で閉じる。Wが終わる（か6000 tick）まで回す。
-/// `with_watcher`が偽ならWは開始せず、リングバッファも付けない。
+/// AとBを対戦させ、`start_when`（Aを見て決める）がtrueになったtickから観戦者Wを動かす。`with_watcher`がfalseならWもリングバッファも使わない。
+/// AとBが全部のマッチを終えてメニューへ戻ったらAがBYE（終了）で閉じ、Wが終わるまで回す。閉じてから6000 tickたっても終わらなければやめる。
 fn run_rig(
     a: MenuGame,
     b: MenuGame,
@@ -463,9 +460,8 @@ fn run_rig(
     )
 }
 
-/// `run_rig`に、ホストの観戦者への送信を止めるtickを足したもの。
-/// 止めるのは`pause_when`がAを見て真の間で、ホストの受信スレッドが止まった形・ネットワークが詰まった形にあたる。
-/// AとBの対戦は止まらない。
+/// `run_rig`に、観戦のホストを止める条件を足したもの。`pause_when`（Aを見て決める）がtrueの間は観戦者への送信も観戦者からの受信もしない。
+/// ホストの受信スレッドが止まったときやネットワークが詰まったときの形になる。AとBの対戦は止まらない。
 #[allow(clippy::too_many_arguments)] // 検査のツール。引数は全部別の意味
 fn run_rig_with(
     a: MenuGame,
@@ -490,9 +486,9 @@ fn run_rig_with(
     )
 }
 
-/// `run_rig_with`に次のオプションを足したもの。
-/// - 最後のsegを出た後の選択の記録を積まない（`bare_tail`）。
-/// - 終わりの記録だけを`end_delay_ticks` tick遅らせて観戦の経路へ積む。
+/// `run_rig_with`に次の2つを足したもの。
+/// - `bare_tail`: 最後のマッチを出た後の選択の記録を積まない
+/// - `end_delay_ticks`: 終わりの記録だけをこのtick数だけ遅らせて積む
 #[allow(clippy::too_many_arguments)] // 検査のツール。引数は全部別の意味
 fn run_rig_full(
     a: MenuGame,
@@ -518,7 +514,7 @@ fn run_rig_full(
     )
 }
 
-/// `run_rig_full`に、観戦者を本物の走査のラッパーと同じ呼ばれ方（早送りつき。`Rig::ff_on`）で回すオプションを足したもの。
+/// `run_rig_full`に早送りを足したもの。`ff`が`Some`なら観戦者を本物の走査のラッパーと同じ呼ばれ方で回す。中の値は走査1回の所要時間（µs）。
 #[allow(clippy::too_many_arguments)] // 検査のツール。引数は全部別の意味
 fn run_rig_inner(
     mut a: MenuGame,
@@ -620,8 +616,8 @@ fn from_start(_: &MenuGame) -> bool {
     true
 }
 
-/// 観戦者が使ったマッチのワード・入った押下・書いたSELECTが、AとBのゲームが使った値・決定した値と一致するかどうか。
-/// 初めから観戦している観戦者は、選択の画面のワードを1つも捨てない（`menu_skipped`が0。捨てるのは遅れて入って追いつくときだけ）。
+/// 観戦者が使ったマッチのワード・入った押下・書いたSELECTが、AとBのゲームが使った値・決定した値と同じかを見る。
+/// 初めから観戦していれば選択の画面のワードを1つも捨てない（`menu_skipped`が0）。捨てるのは遅れて入って追いつくときだけ。
 fn assert_follows(o: &Out, tag: &str) {
     assert_eq!(
         o.rig.wp.stats().menu_skipped,
@@ -631,10 +627,9 @@ fn assert_follows(o: &Out, tag: &str) {
     assert_follows_with(o, tag, false);
 }
 
-/// `assert_follows`の、遅れて入った観戦者の形。
-/// 選択の画面のワードは、追いつくために捨てた分だけホストより少ない（0でないワードの列がホストの列の部分列）。
-/// 押下・マッチのワード・決定した値は全行一致のまま。
-/// 捨てていること（追いつきの経路を通ったこと）も検証する。
+/// 遅れて入った観戦者用の`assert_follows`。追いつくために選択の画面のワードを捨てたことも見る。
+/// 選択の画面のワードは、捨てた分だけホストより少ない。0でないワードの列がホストの列の部分列ならよい。
+/// 押下・マッチのワード・決定した値は、遅れて入っても全部同じ。
 fn assert_follows_late(o: &Out, tag: &str) {
     assert!(
         o.rig.wp.stats().menu_skipped > 0,
@@ -650,7 +645,7 @@ fn assert_follows_with(o: &Out, tag: &str, late: bool) {
     assert_eq!(w.played, o.a.played, "{tag}: W の列と A の列");
     assert_eq!(w.played, o.b.played, "{tag}: W の列と B の列");
     assert_eq!(f.frames, o.a.played, "{tag}: ホストの記録の列と A の列");
-    // 照合: ホストが積んだ記録を全部、観戦者の値と比べて合っている（ホストのダイジェストとWの列が同じなら合う）。
+    // 照合: ホストが積んだ全部の記録で、観戦者の値が合っている。
     let s = o.rig.wp.stats();
     assert!(!f.checks.is_empty(), "{tag}: ホストが照合を積んでいない");
     assert_eq!(
@@ -659,18 +654,16 @@ fn assert_follows_with(o: &Out, tag: &str, late: bool) {
         "{tag}: 照合（一致, ずれ）: {:?}",
         s.first_mismatch
     );
-    // 選択の画面でfeedした3本（1P・2P・合成）のうち0でないものの列は、ホストAがfeedした列と全部同じになる。
-    // サイドの入れ違いや、押下をワードに載せ忘れたことがここで分かる。
-    // 0のtickは待ちの長さが観戦者とAで違うので除く。
+    // 選択の画面でゲームに渡したワード（1P・2P・合成）の列がホストAと同じかを見る。サイドの入れ違いや押下の載せ忘れがここで分かる。
+    // 0のtickは除く。待ちの長さが観戦者とAで違うため。
     let nonzero = |v: &[[u16; 3]]| {
         v.iter()
             .copied()
             .filter(|f| *f != [0; 3])
             .collect::<Vec<_>>()
     };
-    // キャラ選択では、Aは相手（B・2P）のワードの方向と「ランダム」を取り除いてfeedし、カーソルは位置で書く。
-    // 観戦者は両サイドをワードのままfeedする。
-    // そのため観戦者の列の画面8の2Pのワードに同じ取り除き方を当ててから比べる。
+    // キャラ選択（画面8）でAは、相手（2P）のワードから方向と「ランダム」を取り除いてゲームに渡し、カーソルは位置で書く。
+    // 観戦者は両サイドのワードをそのまま渡す。比べる前に、観戦者の2Pのワードからも同じものを取り除く。
     let as_host: Vec<[u16; 3]> = w
         .fed_menu
         .iter()
@@ -758,7 +751,7 @@ fn assert_follows_with(o: &Out, tag: &str, late: bool) {
         w.watched.last().copied(),
         "{tag}: 最後に書いた SELECT"
     );
-    // 自分（観戦者）の入力が届かない: 接続した後はローカルの入力を1回も読まず、選択の画面とマッチの中で`Local`を返さない。
+    // 観戦者自身の入力がゲームへ届いていない。接続した後はローカルの入力を1回も読まず、選択の画面とマッチの中で`Local`を返さない。
     assert_eq!(
         Some(w.local_input_calls),
         o.rig.local_at_join,
@@ -805,7 +798,7 @@ fn a_watcher_walks_the_hosts_selection_and_plays_the_hosts_matches() {
         assert_eq!(s.jumps, 0, "{tag}");
         assert_eq!(s.matches_started, 2, "{tag}");
         assert!(s.menu_applied >= 8, "{tag}: {s:?}");
-        // 余裕: 1マッチの始まりで記録が溜まるのを待つ（`WATCH_MARGIN_FRAMES`）。使ったフレームは全部、届いてから33 ms以上の余裕を持って使った。
+        // マッチの始まりで記録が溜まるのを待つ（`WATCH_MARGIN_FRAMES`）ので、どのフレームも届いてから33 ms以上たって使う。
         assert!(
             (1..=60).contains(&s.start_hold_ticks),
             "{tag}: 余裕待ち {}",
@@ -1214,7 +1207,7 @@ fn a_watcher_without_names_in_the_stream_never_saves_and_says_why() {
     assert_eq!(g.calls, 0);
     assert!(vault_files(&dir).is_empty(), "{:?}", vault_files(&dir));
     assert!(
-        log.text().contains("観戦の試合の名前をまだ受けていない"),
+        log.text().contains("観戦のマッチの名前をまだ受けていない"),
         "{}",
         log.text()
     );
@@ -1229,8 +1222,8 @@ fn a_late_joiner_replays_the_current_seg_from_its_head_and_follows_the_next() {
     let o = run_rig(a, b, w, true, &late, 5_000, 30_000);
     assert!(o.rig.started);
     assert_follows_late(&o, "遅れた JOIN（1 試合目の途中）");
-    // 選択を始まりから辿り直した（A（対戦のホスト）がfeedしたtickの数 = W（観戦者）が記録からfeedしたtickの数 + 観戦者が追いつくために捨てた`Menu`）。
-    // 1マッチ目のマッチのワードは同じ速さで追う（早送りは別の経路）。そのため追いつく間に溜まったマッチのフレームが1秒を越える。
+    // 選択を始まりから全部たどっている。Aがゲームに渡したtickの数 = Wが渡したtickの数 + Wが追いつくために捨てた`Menu`の数。
+    // この検査では早送りを使わない。1マッチ目のフレームは同じ速さで追うので、溜まったフレームが1秒を越える。
     let s = o.rig.wp.stats();
     assert_eq!(
         s.menu_frames + s.menu_skipped,
@@ -1251,9 +1244,9 @@ fn long_games() -> (MenuGame, MenuGame, MenuGame) {
     (a, b, w)
 }
 
-/// 早送りの数が、走査の呼ばれ方と合っているかどうか。
-/// 余分に回した数 = 余分な走査 = SE・文字の数を整えた数。
-/// 1表示の余分は上限以内。余分な走査はどれもマッチのフレームを使った。
+/// 早送りの統計が、実際の走査の呼ばれ方と合っているかを見る。
+/// 余分に進めたtickの数・余分な走査の数・SEと文字の数を整えた回数は同じになる。
+/// 1表示の余分な走査は上限以内で、どれもマッチのフレームを使う。
 fn assert_ff_accounting(o: &Out, tag: &str) {
     let ff = o.rig.wp.stats().ff;
     let extras = o.rig.ff_scans.iter().filter(|e| **e).count() as u64;
@@ -1681,8 +1674,8 @@ fn the_screen_eight_walk_does_not_fire_when_the_game_is_where_the_record_starts(
     }
 }
 
-/// 1回選んで2回再戦する3試合（各50フレーム）。観戦者は2試合目（再戦のseg 1）の途中で入る。
-/// `bare_tail`の意味は`run_rig_full`と同じ（最後のsegを出た後の選択の記録を積まず、`End`が`Seg`の直後に来る）。
+/// 1回選んで2回再戦する3マッチ（各50フレーム）。観戦者は2マッチ目（再戦のseg 1）の途中で入る。
+/// `bare_tail`の意味は`run_rig_full`と同じ。
 fn rematch_run(bare_tail: bool) -> Out {
     rematch_run_on(bare_tail, false)
 }
@@ -1776,7 +1769,7 @@ fn a_random_map_is_rerolled_on_every_rematch_for_both_players_and_a_late_watcher
     // seg 1の途中から入った観戦者: seg 1は積み直しのSelectで書き、seg 2への再戦は自分で同じ値を選ぶ。
     let wg = &o.rig.wg;
     assert_eq!(wg.watched[0][0].map, rolls[0]);
-    // 観戦者の偽ゲームは入ってから2回再戦する形なので、最後のマッチの後にもう1回書く。比べるのは1回目。
+    // 観戦者の偽ゲームは入ってから2回再戦する形なので最後のマッチの後にもう1回書く。比べるのは1回目。
     assert_eq!(
         wg.map_writes.first(),
         Some(&rolls[1]),
@@ -1936,7 +1929,7 @@ fn a_late_joiner_in_a_rematch_seg_of_an_old_host_replays_the_rematches_from_the_
 fn a_late_joiner_in_a_rematch_seg_of_an_old_host_discards_the_frames_it_cannot_replay() {
     HOST_REWIND.with(|c| c.set(Some(0)));
     OLD_HOST.with(|c| c.set(true));
-    // ホストは最後の試合の後の選択を積まない: 印が立ったまま`End`を受ける形（終われば下りる）。
+    // ホストは最後のマッチの後の選択を積まない。次の選択を待つ印が立ったまま`End`を受ける形になる（終われば下りる）。
     let o = rematch_run(true);
     HOST_REWIND.with(|c| c.set(None));
     OLD_HOST.with(|c| c.set(false));
@@ -1951,7 +1944,7 @@ fn a_late_joiner_in_a_rematch_seg_of_an_old_host_discards_the_frames_it_cannot_r
     assert_eq!(wg.screen, 7, "選択の画面のまま（自分の入力は届かない）");
     assert_eq!(o.rig.leaks, 0);
     assert_eq!(wg.ignored_presses, 0);
-    // 最初の試合の語を捨てたtickから観戦が終わるまで「次のキャラ選択から映ります」の印が続き、終われば下りる。
+    // 最初のマッチのワードを捨てたtickから「次のキャラ選択から映ります」の印が続き、観戦が終われば下りる。
     let marks: Vec<bool> = o.rig.awaiting.iter().map(|x| x.0).collect();
     let first = marks.iter().position(|a| *a).expect("印が立っていない");
     let last = marks.iter().rposition(|a| *a).unwrap_or(first);
@@ -2130,9 +2123,8 @@ fn the_players_are_the_same_with_and_without_a_watcher() {
     assert_eq!(with.a.screens, without.a.screens);
 }
 
-/// 製品の既定の作り方（ゲームの値）のCHECKでも、ホストが積んだ照合を観戦者が全部自分のゲームの値と比べて合う（`assert_follows`）。
-/// frame 0の抽選回数は両者で違う（読み込み中の乱数の生成回数が違う。偽のゲームの`load_draws`）。
-/// そのため比べないフィールドが効いていることも見る。
+/// 既定のCHECKの作り方（ゲームの値）でも、ホストが積んだ照合が全部、観戦者のゲームの値と合う。
+/// 読み込み中の乱数の生成回数をAとWで変えてある（`load_draws`）ので、frame 0の抽選回数は合わない。このフィールドを比べていないことも分かる。
 #[test]
 fn the_watch_checks_match_with_the_game_values_too() {
     HOST_CHECK.with(|c| c.set(Some(CheckSource::Game)));
@@ -2161,11 +2153,16 @@ fn the_watch_checks_match_with_the_game_values_too() {
 fn the_watchers_own_keys_never_reach_the_game_except_esc_which_leaves() {
     let (a, b) = games();
     let mut w = watcher_game(a.match_frames, 2, 0);
-    // 選択の画面とマッチの中では、X・Z・Shiftを3 tickごとに叩く人の手（画面6の外の全部の画面で）。Escは含めない。
-    w.spam = Some((7, X | Z | SHIFT, 3));
+    // 選択の画面でもマッチの中でも、人がX・Z・Shiftを3 tickごとに叩く。Escは含めない。
+    w.mash = Some((X | Z | SHIFT, 3));
     let o = run_rig(a, b, w, true, &from_start, 5_000, 20_000);
     assert_follows(&o, "観戦者の手がうるさい");
     assert_eq!(o.rig.wg.screens, o.a.screens, "画面の列が A と同じ");
+    assert!(
+        o.rig.wg.mashed.iter().all(|&n| n > 0),
+        "押していない場面がある（画面 7・8・16・マッチの中）: {:?}",
+        o.rig.wg.mashed
+    );
     assert!(
         u64::from(o.rig.wg.peek_calls) >= o.rig.wp.stats().ticks / 2,
         "Esc を読む経路が毎 tick 通っていない: {} 回 / {} tick",
@@ -2209,7 +2206,7 @@ fn before_joining_decides_are_dropped() {
     assert_eq!(wp.phase(), Phase::Unconnected);
     assert_eq!(g.screen, 7, "繋がる前に決定が通った（8 へ進んだ）");
     assert!(wp.stats().pre_join_decides >= 1);
-    // 対照: 決定を捨てない設定（選択の画面を持たないゲームのウィンドウ）なら、同じ台本で8へ進む。決定の押下が本当に7で押されていることのチェック。
+    // 対照: 決定を捨てない設定（選択の画面を持たないゲーム用）なら同じ台本で画面8へ進む。画面7で決定が本当に押されていたことが分かる。
     let slot2 = Arc::new(WatchSlot::new());
     let mut wp2 = WatchPlay::new(
         slot2,
@@ -2269,7 +2266,8 @@ fn a_silent_host_hands_the_input_back_after_the_silent_time() {
     assert!(joins >= 3, "再 JOIN {joins}");
 }
 
-/// 1マッチだけ通すA・B（選択は1回。マッチが終わるとホストは`Seg(次)`を積み、閉じると`End`が続く）と、マッチが終わらないW。
+/// 1マッチだけ対戦するA・Bと、マッチが終わらないW。選択は1回。
+/// マッチが終わるとホストは次の`Seg`を積み、接続を閉じると`End`が続く。
 fn single_match_games() -> (MenuGame, MenuGame, MenuGame) {
     let (pa, pb) = plans();
     let round0 = |p: Vec<Act>| p.into_iter().filter(|a| a.round == 0).collect::<Vec<_>>();
@@ -2366,7 +2364,7 @@ fn a_seg_followed_by_more_records_still_ends_lost() {
 
 // ---------------------------------------------------------------- 観戦者のEsc（観戦をやめる）
 
-/// Escの検査の対戦する側（`games()`のマッチを80フレームに伸ばしたもの。マッチの20フレーム目がマッチの途中になる）。
+/// Escの検査の対戦の1マッチの長さ（フレーム）。20フレーム目がマッチの途中になるように`games()`より長くした。
 const ESC_MATCH_FRAMES: u32 = 80;
 
 fn esc_games() -> (MenuGame, MenuGame) {
@@ -2381,7 +2379,7 @@ fn esc_watcher() -> MenuGame {
     watcher_game(ESC_MATCH_FRAMES, 2, 0)
 }
 
-/// 2回の短いEsc。`when`が真になったtickと、その`gap` tick後に1 tickずつ押す（マッチの中の一時停止と、その解除）。
+/// 短いEscを2回押す。1回目は`when`がtrueになったtick、2回目はその`gap` tick後。マッチの中では一時停止と、その解除になる。
 fn esc_taps(when: impl Fn(&MenuGame) -> bool + 'static, gap: u32) -> [Press; 2] {
     let at = Rc::new(Cell::new(None::<u32>));
     let first = Rc::clone(&at);
@@ -2432,13 +2430,11 @@ fn byes_of(o: &Out) -> Vec<(ByeReason, u32)> {
         .collect()
 }
 
-/// Escで抜けた実行に共通のチェック。抜けたEscのtickの番号を返す。
-/// - 終わりは`Quit`、段階は`Ended`。
-/// - BYEは1通（理由は取消）で、抜けたEscの次のフレーム（受信スレッドの次の周回）に出ている。
-/// - そのtickのEscはゲームへ届いている。
-/// - 以後のtickは全部`Local`。
-/// - ホストは観戦者を「自分で抜けた」で外している。
-/// - 観戦者の`on_input`は接続した後に確保していない。
+/// Escで抜けた実行に共通のチェック。戻り値: 抜けたtickの番号。
+/// - そのtickのEscはゲームへ届く。その後のtickは全部`Local`
+/// - BYE（理由は取消）は1通だけ。抜けたtickの次のフレームに、受信スレッドの代わりが送る
+/// - ホストは観戦者を、黙ったのではなく自分で抜けたとして外す
+/// - `on_input`は接続した後に確保しない
 fn assert_left_by_esc(o: &Out, tag: &str) -> u32 {
     let (wp, wg) = (&o.rig.wp, &o.rig.wg);
     assert_eq!(wp.end(), Some(WatchEnd::Quit), "{tag}: {:?}", wp.stats());
@@ -2474,7 +2470,7 @@ fn assert_left_by_esc(o: &Out, tag: &str) -> u32 {
 fn holding_esc_in_a_selection_screen_leaves_with_one_bye_and_short_escs_do_not() {
     let (a, _) = esc_games();
     let mut w = esc_watcher();
-    // 短いEsc 2回では終えない（前の作りの「3秒以内の2回」も終えない）。
+    // 短いEscは2回押しても抜けない。
     let tapped = Rc::new(Cell::new(None::<u32>));
     let first = Rc::clone(&tapped);
     w.presses.extend(esc_taps(
@@ -2540,9 +2536,8 @@ fn holding_esc_in_a_selection_screen_leaves_with_one_bye_and_short_escs_do_not()
     );
 }
 
-/// ポーズの状態を読み取れない偽のゲーム（`MenuGame`は`play_view`が無い）では、マッチの中のEscはゲームのポーズを開かない。
-/// 代わりに重ね描きの一時停止（描画だけのフレーム）にする。
-/// もう1回のEscで戻り、止めた間の記録を使って最後までAと同じ列になる。観戦は終えない。
+/// `MenuGame`には`play_view`がなく、ゲームがポーズ中かどうかを読めない。その場合、マッチの中のEscはゲームのポーズを開かずに重ね描きで一時停止する（描画だけのフレームにする）。
+/// もう1回Escを押すと戻り、止めた間の記録を使って最後までAと同じ列になる。観戦は終わらない。
 #[test]
 fn esc_in_a_match_without_a_readable_pause_holds_by_the_overlay_and_a_second_esc_resumes() {
     let mut w = esc_watcher();
@@ -2675,8 +2670,8 @@ fn a_watcher_leaving_changes_nothing_for_the_players() {
 
 // ---------------------------------------------------------------- 台本から押した観戦者のEsc（実機で台本から検証する経路）
 
-/// 台本のワードの検査に共通のチェック: 台本は毎tickちょうど1回進んだ（接続する前・接続している間・抜けた後のどのtickでも）。
-/// つまり進めた回数がtickの数と同じ。読みが2回進めていれば多くなり、進めないtickがあれば少なくなる。
+/// 台本がtickごとにちょうど1回進んだかを見る。接続する前・接続している間・抜けた後のどのtickでも1回。
+/// 進めた回数がtickの数より多ければ1 tickに2回進めていて、少なければ進めないtickがある。
 fn assert_script_stepped_once_per_tick(o: &Out, tag: &str) {
     let wg = &o.rig.wg;
     assert!(wg.tick_no > 100, "{tag}: 実行が短い {}", wg.tick_no);
@@ -2873,7 +2868,7 @@ fn the_watchers_line_shows_the_hosts_ping_latency_and_rollback() {
         );
         assert!(!l.as_str().contains("Rollback"), "{}", l.as_str());
         assert_eq!(
-            l.as_str().starts_with("ping "),
+            l.as_str().starts_with("Ping "),
             h.stats.is_some(),
             "{}",
             l.as_str()
@@ -2935,7 +2930,7 @@ fn a_format_switch_is_not_in_the_stream_and_the_watcher_does_not_stall() {
             .all(|r| !matches!(r, Record::Step(s) if s.kind == StepKind::Format)),
         "観戦の流れに形式の STEP が積まれた"
     );
-    // リングバッファの読み手（受信スレッド）が「読み取れない記録」として捨てたものも無い（ホストが形式のSTEPを積んでも読み手の守りが隠すので、リングバッファの異常の数で見る）。
+    // ホストが形式のSTEPを積んでも、リングバッファの読み手（受信スレッド）が捨てるので上の検査では分からない。捨てた数（`bad`）も0かを見る。
     assert_eq!(
         o.rig.ring.counts().bad,
         0,

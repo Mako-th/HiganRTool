@@ -1,13 +1,12 @@
-//! VPNの仮想LAN（Radmin VPN・Hamachi・ZeroTier）のネットワークの範囲（pure）。
+//! VPNの仮想LAN（Radmin VPN・Hamachi・ZeroTier）を範囲lan（`guard`）に加えるためのネットワークの範囲とツールの見分け方。
+//! これらのアダプターは私設でないアドレスを持つことがあり、そのままでは範囲lanに入らない。Radminは26/8、Hamachiは25/8、ZeroTierは利用者が選んだ範囲を使う。
 //!
-//! これらのアダプターは私設でないアドレス（Radminは26/8、Hamachiは25/8、ZeroTierは選んだ範囲）を持つことがある。
-//! そのため範囲lan（`guard`）には入らない。
-//! アダプターの名前でツールを見分け、そのアダプターのネットワーク1つだけを範囲lanに足す。
-//! 名前で決め打ちにするのは、会社のVPNのようにインターネットから届くアドレスを持つ仮想のアダプターで待ち受けないため。
+//! アダプターの名前でツールを見分け、そのアダプターのネットワーク1つだけを加える。
+//! ほかの仮想のアダプターは加えない。会社のVPNのようにインターネットから届くアドレスを持つアダプターで待ち受けないため。
 
 use std::net::Ipv4Addr;
 
-/// 使うネットワークの長さ（OnLinkPrefixLength）の下限と上限。これより広い（/8未満）・狭い（/31以上）ものは使わない。
+/// 使うネットワークの長さ（WindowsのOnLinkPrefixLength）の下限と上限。これより広い（/8未満）ものと狭い（/31以上）ものは使わない。
 pub const PREFIX_MIN: u8 = 8;
 pub const PREFIX_MAX: u8 = 30;
 
@@ -47,12 +46,12 @@ impl Net4 {
         v & m == self.base && host != 0 && host != !m
     }
 
-    /// アトミック変数に載せる形（bit 40 = 有効・bit 32..40 = 長さ・下位32 bit = 先頭のアドレス）。
+    /// アトミック変数に入れる1ワードの形。bit0〜31 = 先頭のアドレス、bit32〜39 = 長さ、bit40 = 有効（空きの0と区別する）。
     pub fn pack(self) -> u64 {
         1 << 40 | u64::from(self.prefix) << 32 | u64::from(self.base)
     }
 
-    /// `pack`の逆。有効ビットが無い・長さが範囲の外なら`None`。
+    /// `pack`の逆。有効のビットが0か、長さが範囲の外なら`None`。
     pub fn unpack(w: u64) -> Option<Net4> {
         if w >> 40 & 1 == 0 {
             return None;
@@ -70,7 +69,8 @@ pub enum VpnTool {
 }
 
 impl VpnTool {
-    /// アダプターの説明か接続の名前（小文字にして）に`radmin`・`hamachi`・`zerotier`が入るもの。どちらも画面にもログにも出さない。
+    /// アダプターの説明か接続の名前に`radmin`・`hamachi`・`zerotier`が入っていればそのツール。大文字と小文字は区別しない。
+    /// 渡された説明と名前は画面にもログにも出さない。
     pub fn of_names(description: &str, name: &str) -> Option<VpnTool> {
         let has = |w: &str| {
             description.to_ascii_lowercase().contains(w) || name.to_ascii_lowercase().contains(w)
@@ -95,7 +95,7 @@ impl VpnTool {
         }
     }
 
-    /// 札に詰める番号（0は無し）。
+    /// アドレスごとのツールをワードに詰めて渡すときの番号（0 = なし）。`net_menu`が2 bitずつ詰めるので3まで。
     pub fn code(self) -> u8 {
         match self {
             VpnTool::Radmin => 1,
@@ -114,17 +114,17 @@ impl VpnTool {
     }
 }
 
-/// `VpnSet`に入れる数の上限（3つのツールのうちZeroTierは複数のネットワークを同時に持てる）。
+/// `VpnSet`に入れる数の上限。ツールは3つだが、ZeroTierは複数のネットワークを同時に持てる。
 pub const VPN_SET_MAX: usize = 8;
 
-/// 自分のPCのVPNのネットワークの集まり（固定長。アドレスの入力の判定に使う）。
+/// 自分のPCにあるVPNのネットワークの一覧（固定長）。アドレスの入力の判定に使う。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct VpnSet([Option<Net4>; VPN_SET_MAX]);
 
 impl VpnSet {
     pub const NONE: VpnSet = VpnSet([None; VPN_SET_MAX]);
 
-    /// 重なりを除き、`VPN_SET_MAX`個まで追加する。
+    /// 同じネットワークは1つにまとめ、`VPN_SET_MAX`個まで入れる。
     pub fn from_nets(nets: impl IntoIterator<Item = Net4>) -> VpnSet {
         let mut s = VpnSet::NONE;
         let mut n = 0;

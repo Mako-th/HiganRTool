@@ -1,5 +1,5 @@
-//! 中継の木の観戦者の側の配線の検査。対象は`recv.rs`の振り分け・中継の配布する側・`leave_tree`・`WatchSlot`の中継の設定・断りの読み手。
-//! 仮のネットワークの模型は受け取り（`WatchRecv`）を中継役と子にする。ホストはcoreの`SpectateHost`を使う（便は失われない・片道2 ms）。
+//! 観戦者の中継の検査。`recv.rs`の振り分け・中継の配信側・`leave_tree`・`WatchSlot`の中継の設定・満員の断りの扱いを見る。
+//! 偽のネットワークの検査（`Model`）は中継役と子に`WatchRecv`、ホストにcoreの`SpectateHost`を使う。パケットは失われず、片道は2 ms。
 //! 本物の通信層（loopback）の検査はファイルの終わりにある。
 use std::net::{SocketAddr, UdpSocket};
 use std::sync::Arc;
@@ -23,6 +23,7 @@ use higanr_core::wire::{
 use super::*;
 use crate::net_udp::{self, GameNet, RecvThread, SecondStun};
 use crate::netplay::fake::FakeNet;
+use crate::udp_recv_win::UdpRecv;
 
 const SESSION: u32 = 0x5EC7_0B01;
 const SECRET: Secret = Secret(*b"relay-wiring-01!");
@@ -47,10 +48,10 @@ const REACHABLE: NatMark = NatMark {
     symmetry: Symmetry::No,
     upnp: false,
 };
-/// 中継役に向く上りの太さ。
+/// 中継役に選ばれる上り回線の速度。
 const THICK: u32 = 2 * RELAY_MIN_BPS;
 const ONE_WAY_US: u64 = 2_000;
-/// 仮のネットワークに置いておける便の数（送信時に確保しないよう前もって確保しておく）。
+/// 偽のネットワークに溜められるパケットの数。送信時に確保しないように先に確保しておく。
 const QUEUE_CAP: usize = 4_096;
 /// 子が動き始める時刻（ms。中継役がホストに接続した後）。
 const CHILD_START_MS: u64 = 400;
@@ -96,12 +97,12 @@ fn frame(n: u32) -> Record {
     }
 }
 
-/// ホストが観戦者`public`へ封じた1通（BYEの断りなどホストの決まりを通さずに作る）。
+/// ホストが観戦者`public`宛てに暗号化した1通。BYEの断りなどをホストの決まりを通さずに作る。
 fn from_host(public: &[u8; 32], msg: &Message) -> Vec<u8> {
     sealed_by(&HOST_SEED, public, &Seq::new(), msg)
 }
 
-/// 鍵の種`seed`の送り手（元のホストか中継役）が観戦者`public`へ封じた1通。
+/// 鍵の種`seed`の送信元（元のホストか中継役）が観戦者`public`宛てに暗号化した1通。
 fn sealed_by(seed: &KeySeed, public: &[u8; 32], seq: &Seq, msg: &Message) -> Vec<u8> {
     let keys = Ephemeral::from_seed(seed)
         .dir_keys(public, true, SESSION, &AuthKey::derive(&SECRET, SESSION))
@@ -145,14 +146,14 @@ struct Pkt {
     bytes: [u8; MAX_DATAGRAM],
 }
 
-/// 仮のネットワーク。置き場は前もって確保してある。送信時には確保しない。
+/// 偽のネットワーク。送信時に確保しないように置き場は先に確保しておく。
 struct Wire {
     q: Vec<Pkt>,
-    /// 中継役が出したBYEとREHOME（宛先と種類）の順。
+    /// 中継役が送ったBYEとREHOMEの（宛先, 種類）。送った順。
     order: Vec<(SocketAddr, PeekedType)>,
-    /// 送り元ごとの最初のJOIN。
+    /// 送信元ごとの最初のJOIN。
     joins: Vec<(SocketAddr, usize, [u8; MAX_DATAGRAM])>,
-    /// ホストへ送ったJOIN（送り元, 送った時刻µs）。
+    /// ホストへ送ったJOINの（送信元, 送った時刻µs）。
     join_log: Vec<(SocketAddr, u64)>,
     dropped: u64,
 }
@@ -234,7 +235,7 @@ fn node(addr: SocketAddr, relay: bool, nonce: u64, seed: u8, start_us: u64) -> N
     }
 }
 
-/// ホスト・中継役（`nodes[0]`）・子（`nodes[1]`）の模型。1歩1 ms。
+/// ホスト・中継役（`nodes[0]`）・子（`nodes[1]`）を偽のネットワークで動かす。1ステップは1 ms。
 struct Model {
     now_us: u64,
     host: SpectateHost,
@@ -245,9 +246,9 @@ struct Model {
     push_until_ms: u64,
     /// 受け取り（`WatchRecv`）の呼び出しの中で確保・解放した回数。
     recv_allocs: u64,
-    /// ホストが中継役の上りを知る時刻（ms。それまでは中継役に向かない）。
+    /// ホストが中継役の上り回線の速度を知る時刻（ms）。それまでは中継役に選ばない。
     uplink_from_ms: u64,
-    /// ホストが便を受け始める時刻（ms。それまでに着いた便は捨てる）。
+    /// ホストがパケットを受け始める時刻（ms）。それまでに着いたパケットは捨てる。
     host_from_ms: u64,
 }
 
@@ -298,7 +299,7 @@ impl Model {
             host.push(f).unwrap();
             log.push(f);
         }
-        // 中継役の上りの見積もり（測定はcoreの検査が見る）。
+        // 中継役の上り回線の速度をホストに教える。測定そのものはcoreの検査が見る。
         if uplink_known {
             host.note_uplink(RELAY, THICK);
         }
@@ -381,7 +382,7 @@ impl Model {
         self.nodes[i].recv.watcher_for_test().expect("観戦者")
     }
 
-    /// 中継役`nodes[0]`の受け取りをパニックの後や受信スレッドの停止のときと同じように手放させる。
+    /// 中継役`nodes[0]`の`WatchRecv`をパニックの後や受信スレッドの停止時と同じように手放させる。
     fn abandon_relay(&mut self) {
         let mut tx = Tx {
             w: &mut self.wire,
@@ -391,7 +392,7 @@ impl Model {
         self.nodes[0].recv.abandon(&mut tx);
     }
 
-    /// ホストから`to`へ1通届ける（次の歩で着く）。
+    /// ホストから`to`へ1通届ける。次のステップで着く。
     fn inject_from_host(&mut self, to: SocketAddr, bytes: &[u8]) {
         let mut buf = [0u8; MAX_DATAGRAM];
         buf[..bytes.len()].copy_from_slice(bytes);
@@ -426,7 +427,7 @@ fn relay_text(slot: &Arc<WatchSlot>, rc: &RelayCounts) -> String {
     status.text()
 }
 
-/// 中継役の下に子が接続した模型。
+/// 子が中継役の下に接続した状態を作る。
 fn with_child_under_relay() -> Model {
     let mut m = Model::new(true);
     m.run_until(CHILD_START_MS + 1_500);
@@ -651,7 +652,7 @@ fn a_cancel_bye_after_joining_marks_the_feed_refused_and_before_joining_marks_th
     );
     assert!(!m.nodes[0].slot.full_before_join());
     assert!(m.nodes[0].feed.relay_counts().unwrap().refused);
-    // 接続する前にホストから満員の断りが来たら満員の待ちになる。観戦は続け、時間切れのときに満員と数える。
+    // 接続する前にホストから満員の断りが来ても観戦は続ける。時間切れになったときに満員と数える。
     let mut n = node(CHILD, false, 0xA3, 0x23, 0);
     let mut sink = Sink::default();
     n.recv.service(1_000, &mut sink);
@@ -702,7 +703,7 @@ fn a_new_offer_drops_the_full_before_join_mark_of_the_one_it_replaces() {
     slot.mark_full_before_join();
     slot.offer(watcher_cfg(HOST, 1, 0x31));
     assert!(!slot.full_before_join(), "offer が印を下ろさない");
-    // 受信スレッドが古い受け取りのままフラグを立てた後に新しい受け取りへ替えても、フラグは残らない。
+    // 受信スレッドが前の`Watcher`のままフラグを立てた後に新しい`Watcher`へ替えてもフラグは残らない。
     let mut n = node(CHILD, false, 0xA3, 0x23, 0);
     let mut sink = Sink::default();
     n.recv.service(1_000, &mut sink);
@@ -780,7 +781,8 @@ fn the_slot_makes_a_relay_side_only_when_relay_is_enabled_and_a_key_seed_was_dra
 
 // ---------------- 照合のずれで戻る・UPnPの知らせ ----------------
 
-/// 中継役の上りが分かる前に子（`nodes[1]`）と葉（`nodes[2]`）が直接に入り、マッチの切れ目で子だけが中継役の下へ移った模型。
+/// 子（`nodes[1]`）と葉（`nodes[2]`）が元のホストに直接接続した後、マッチの切れ目で子だけが中継役の下へ移った状態を作る。
+/// 2台が接続するのはホストが中継役の上り回線の速度を知る前。
 /// 戻り値の2つ目は移った時点の子のack（前の親から連続で受けた数）。
 fn with_child_swapped() -> (Model, u32) {
     let mut m = Model::new(true);
@@ -885,9 +887,8 @@ fn stream_msg(first: u32, n: u32) -> Message {
     })
 }
 
-/// ホストが中継役を紹介した時点で組み立てがackより先に持っていた飛び飛びの記録は、前の親の分に数える。
-/// 後でいまの親が抜けを埋めて連続になっても同じ（その間の抜けも前の親の分）。
-/// 戻るのはいまの親がその先に運んだ記録にずれがあったときだけ。
+/// 中継役へ移った時点で先に届いていた飛び飛びの記録は前の親の分に数える。間の抜けを中継役が後で埋めても抜けの分も含めて前の親の分のまま。
+/// 元のホストへ戻るのはその先の中継役が運んだ記録にずれがあったときだけ。
 #[test]
 fn records_held_beyond_the_ack_at_the_intro_count_as_the_previous_parents() {
     let slot = Arc::new(WatchSlot::new());
@@ -980,7 +981,7 @@ fn upnp_own() -> Candidates {
     Candidates::from_addrs(&[RELAY, upnp_extra()]).unwrap()
 }
 
-/// 中継役の候補（`nodes[0]`）だけが動く模型（子は動かさない）。
+/// 中継役の候補（`nodes[0]`）だけを動かす。子は動かさない。
 fn relay_alone() -> Model {
     let mut m = Model::new(true);
     m.nodes[1].start_us = u64::MAX;
@@ -1091,10 +1092,11 @@ fn a_relay_with_a_child_or_one_that_had_children_does_not_announce() {
     assert_eq!(m.nodes[0].feed.relay_counts().unwrap().announces_skipped, 2);
 }
 
-/// 受け取りの最初のJOINが割り当てを載せる（受信スレッドが取る前に割り当てが出た・接続する前に受け取りを替えた）なら知らせない。
+/// 最初のJOINにUPnPの候補が載っていれば、接続した後に知らせない。
+/// 受信スレッドが`Watcher`を取る前に割り当てが出たときと、接続する前に`Watcher`を替えたときにこうなる。
 #[test]
 fn a_upnp_mapping_that_a_watchers_first_join_carries_is_not_announced() {
-    // 受け取りを受信スレッドが取る前。
+    // 受信スレッドが`Watcher`を取る前に割り当てが出た。
     let mut m = Model::new(true);
     m.nodes[1].start_us = u64::MAX;
     m.nodes[0].recv.note_upnp(UpnpNews::Asked);
@@ -1104,7 +1106,7 @@ fn a_upnp_mapping_that_a_watchers_first_join_carries_is_not_announced() {
     let rc = m.nodes[0].feed.relay_counts().unwrap();
     assert_eq!((rc.announces_sent, rc.announces_skipped), (0, 0));
     assert_eq!(rc.upnp, WatchUpnp::Mapped);
-    // 最初の受け取りのJOINの後、接続する前に受け取りを替えた。
+    // 最初の`Watcher`がJOINを送った後、接続する前に`Watcher`を替えた。
     let mut m = Model::new(true);
     m.nodes[1].start_us = u64::MAX;
     m.host_from_ms = 300;
@@ -1130,9 +1132,8 @@ fn a_upnp_mapping_that_a_watchers_first_join_carries_is_not_announced() {
     );
 }
 
-/// 最初のJOINの後に割り当てが出たら接続した後に知らせる。
-/// 接続する前に再送したJOINが割り当てを載せていても同じ。
-/// そのJOINが失われてホストが前のJOINで受け入れていることがあるため。
+/// 最初のJOINの後に割り当てが出たら接続した後に知らせる。接続する前に再送したJOINに載っていても知らせる。
+/// 再送したJOINが失われてホストが前のJOINで受け入れていることがあるため。
 #[test]
 fn a_upnp_mapping_after_the_first_join_is_announced_after_joining_even_if_a_resent_join_carried_it()
 {
@@ -1143,7 +1144,7 @@ fn a_upnp_mapping_after_the_first_join_is_announced_after_joining_even_if_a_rese
         m.run_until(1);
         assert!(!m.watcher(0).is_joined());
         m.nodes[0].recv.note_upnp(UpnpNews::Mapped(upnp_own()));
-        // 接続した歩より前に送ったJOINの数（接続した歩では送り直さない）。
+        // 接続したステップより前に送ったJOINの数。接続したステップでは再送しない。
         let mut before = 0;
         while !m.watcher(0).is_joined() {
             assert!(m.now_us < 2_000_000, "接続しない");
@@ -1172,7 +1173,8 @@ fn a_upnp_mapping_after_the_first_join_is_announced_after_joining_even_if_a_rese
     }
 }
 
-/// 中継する設定で配布する側を作れなかった受け取り: 接続するまでは割り当てを使うかどうか決めない。接続したら通信層へ割り当ての取り下げを1回だけ頼む。
+/// 中継する設定なのに配信側を作れなかった観戦者は接続するまでは割り当てを使うかどうか決めない。
+/// 接続したら割り当ての取り下げを通信層に1回だけ頼む。
 #[test]
 fn a_watcher_whose_relay_side_failed_asks_once_to_withdraw_the_mapping_after_joining() {
     let mut m = Model::new(true);
@@ -1251,17 +1253,18 @@ impl Outlet for UdpOut<'_> {
     }
 }
 
-fn bind_lo() -> UdpSocket {
-    let s = UdpSocket::bind("127.0.0.1:0").expect("loopback に bind できる");
-    s.set_read_timeout(Some(Duration::from_millis(1)))
-        .expect("待ちの上限を置ける");
-    s
+fn bind_lo() -> (Arc<UdpSocket>, UdpRecv) {
+    let s = Arc::new(UdpSocket::bind("127.0.0.1:0").expect("loopback に bind できる"));
+    let rx = UdpRecv::new(Arc::clone(&s)).expect("受信の用意ができる");
+    (s, rx)
 }
 
-/// 本物の受信スレッドの中継役（`GameNet` ＋ `WatchPlay`）と、検査のスレッドで回すホスト（coreの`SpectateHost`）と子（coreの`Watcher`）。
+/// 本物の受信スレッドで動く中継役（`GameNet`と`WatchPlay`）と、検査のスレッドで動かすホスト（coreの`SpectateHost`）と子（coreの`Watcher`）。
 struct Rig {
-    hsock: UdpSocket,
-    csock: UdpSocket,
+    hsock: Arc<UdpSocket>,
+    hrx: UdpRecv,
+    csock: Arc<UdpSocket>,
+    crx: UdpRecv,
     raddr: SocketAddr,
     host: SpectateHost,
     child: Watcher,
@@ -1277,14 +1280,14 @@ impl Rig {
         Self::new_with(true)
     }
 
-    /// `relay_side`: 中継の配布する側を作れるかどうか（falseは鍵の種を生成できなかった状態）。
+    /// `relay_side`: 中継の配信側を作れるかどうか。falseなら鍵の種を作れなかった状態にする
     fn new_with(relay_side: bool) -> (Rig, RecvThread) {
-        let hsock = bind_lo();
-        let csock = bind_lo();
+        let (hsock, hrx) = bind_lo();
+        let (csock, crx) = bind_lo();
         let haddr = hsock.local_addr().unwrap();
         let (net, rx) =
             net_udp::open_for_code(SocketAddr::from(([127, 0, 0, 1], 0))).expect("通信層を開ける");
-        // loopbackでは2か所目のSTUNを聞かないので届く側のネットワーク種別を設定する。
+        // loopbackでは2か所目のSTUNに問い合わせない。代わりに外から届くネットワーク種別を直接入れる。
         net.set_second_stun_for_test(SecondStun::Compared(higanr_core::stun::Mapping::Same));
         let raddr = net.local_addr().unwrap();
         let slot = Arc::new(WatchSlot::new());
@@ -1302,7 +1305,9 @@ impl Rig {
         host.push(Record::Seg { seg: 0 }).unwrap();
         let rig = Rig {
             hsock,
+            hrx,
             csock,
+            crx,
             raddr,
             host,
             child: Watcher::new(watcher_cfg(haddr, 0xB2, 0x42)),
@@ -1315,7 +1320,7 @@ impl Rig {
         (rig, rx)
     }
 
-    /// 1周: ゲームのスレッドの手入れ・ホストが受けて送る・（`with_child`なら）子が受けて送る。
+    /// 1周。ゲームのスレッドの`tend`を呼び、ホストが受けて送る。`with_child`なら子も受けて送る。
     fn round(&mut self, with_child: bool) {
         let now = self.t0.elapsed().as_millis() as u32;
         self.wp.tend(&mut self.net);
@@ -1324,16 +1329,16 @@ impl Rig {
             self.pushed += 1;
         }
         self.host.note_uplink(self.raddr, THICK);
-        let mut buf = [0u8; 2048];
-        while let Ok((n, from)) = self.hsock.recv_from(&mut buf) {
+        let poll = Duration::from_millis(1);
+        while let Ok((bytes, from)) = self.hrx.recv(poll) {
             self.host
-                .on_datagram(from, &buf[..n], now, &mut UdpOut(&self.hsock));
+                .on_datagram(from, bytes, now, &mut UdpOut(&self.hsock));
         }
         self.host.poll(now, &mut UdpOut(&self.hsock));
         if with_child {
-            while let Ok((n, from)) = self.csock.recv_from(&mut buf) {
+            while let Ok((bytes, from)) = self.crx.recv(poll) {
                 self.child
-                    .on_datagram(from, &buf[..n], now, &mut UdpOut(&self.csock));
+                    .on_datagram(from, bytes, now, &mut UdpOut(&self.csock));
             }
             self.child.poll(now, &mut UdpOut(&self.csock));
             while self.child.pop_indexed().is_some() {
@@ -1405,10 +1410,9 @@ fn stopping_the_receive_thread_sends_the_relays_child_home() {
     r.wait_child_home(left, "受信スレッドの止まり");
 }
 
-/// 本物の受信スレッドの中継役が開くときに頼んだUPnPの結果を接続した後に読み取り、STUNと突き合わせる。
-/// `outer`はルーターが答える外側のアドレス。
-/// `relay_side`は`Rig::new_with`と同じ。
-/// 戻り値は（Rig, 受信スレッド, 偽のルーターの数）。
+/// UPnPの結果を保留にしたまま中継役を接続させ、接続した後に結果が出るようにする。結果を読んでSTUNと突き合わせるのは本物の受信スレッド。
+/// `outer`: 偽のルーターが答える外側のアドレス / `relay_side`: `Rig::new_with`と同じ
+/// 戻り値は（`Rig`, 受信スレッド, 偽のルーターの数）。
 fn rig_with_upnp(
     outer: std::net::Ipv4Addr,
     relay_side: bool,

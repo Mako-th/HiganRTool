@@ -1,9 +1,12 @@
-//! ルーム名ごとの一覧へ試合中の1件を載せるスレッド`higanr-lobbypost`（ルーム名ごとの一覧から会ったマッチのホストだけ）。
+//! ルーム名ごとの一覧に、試合中の1件として自分たちのマッチを載せるスレッド`higanr-lobbypost`。
+//! 動かすのはその一覧から会ったマッチのホストだけ。
 //!
-//! 観戦を許可していないペアも`watch:false`で載せるので観戦の受付（`spectate_offer`）とは別に動く。観戦者の数は受付があればその数を送る。
-//! 切れたら間隔を空けて載せ直す（`spectate_offer::relist_delay`）。件数の上限（`list_full`）で断られたら載せ直さない。
-//! 監視の処理が接続の後の定期処理を終えるまで（試合の後のメニューと再戦の間も）持ち続ける。
-//! ゲームのスレッドは何も呼ばない。割り当てのルーム名・チケットは本ログに書かない。
+//! - 観戦を許可していないペアも`watch:false`で載せる。そのため観戦の受付（`spectate_offer`）とは別のスレッドにしてある
+//! - 観戦の受付があれば観戦者の数も送る
+//! - 切れたら間隔を空けて載せ直す（`spectate_offer::Relist`）。件数の上限（`list_full`）で断られたら載せ直さない
+//! - 監視の処理が接続の後の定期処理を終えるまで続ける。試合の後のメニューと再戦の間も載せたままにする
+//!
+//! ゲームのスレッドからは呼ばない。割り当てのルーム名とチケットは本ログに書かない。
 #![forbid(unsafe_code)]
 
 use std::panic::{AssertUnwindSafe, catch_unwind};
@@ -18,7 +21,7 @@ use higanr_core::watch_list::HostEvent;
 
 use crate::net_room::{HostListConn, RoomOptions};
 use crate::spectate_host;
-use crate::spectate_offer::relist_delay;
+use crate::spectate_offer::Relist;
 
 /// ポーリングの間隔（観戦の受付のスレッドと同じ50 ms）。
 const POLL: Duration = Duration::from_millis(50);
@@ -29,7 +32,7 @@ struct Shared {
     listed: AtomicU32,
     failed: AtomicU32,
     connect_errors: AtomicU32,
-    /// 件数の上限（`list_full`）で断られた（以後は載せ直さない）。
+    /// 件数の上限（`list_full`）で断られたかどうか。真なら以後は載せ直さない。
     gave_up: AtomicBool,
     panicked: AtomicBool,
 }
@@ -84,15 +87,12 @@ fn bump(a: &AtomicU32) {
 pub(crate) struct Runner {
     opts: RoomOptions,
     build: u32,
-    /// 打ったルーム名（一覧のパスの元）。
+    /// 打ったルーム名。どの一覧に載せるかを決める。
     name: RoomName,
     posting: LobbyPosting,
-    /// 観戦の受付の集計（観戦者の数を読む）。観戦を許可していないペアには受付が無い。
+    /// 観戦の受付の集計。観戦者の数を読む。受付のないペア（観戦を許可していないなど）では`None`。
     watchers: Option<Arc<spectate_host::Shared>>,
-    conn: Option<HostListConn>,
-    retry_at_ms: u64,
-    fails: u32,
-    sent: u8,
+    relist: Relist,
     shared: Arc<Shared>,
 }
 
@@ -111,10 +111,7 @@ impl Runner {
             name,
             posting,
             watchers,
-            conn: None,
-            retry_at_ms: 0,
-            fails: 0,
-            sent: 0,
+            relist: Relist::default(),
             shared,
         }
     }
@@ -127,76 +124,56 @@ impl Runner {
         })
     }
 
-    /// 1回のポーリング: 切れていれば間隔を空けて接続し直し、観戦者の数が変わったら送信し、届いたイベントを数える。
+    /// `POLL`ごとに呼ぶ。切れていれば間隔を空けて接続し直し、観戦者の数が変わったら送信し、届いたイベントを数える。
     pub(crate) fn step(&mut self, now_ms: u64) {
         if self.shared.gave_up.load(Ordering::Acquire) {
             return;
         }
         let watchers = self.watchers_now();
-        if self.conn.is_none() && now_ms >= self.retry_at_ms {
-            match HostListConn::start_lobby_post(
+        let connected = self.relist.connect(now_ms, watchers, || {
+            HostListConn::start_lobby_post(
                 &self.opts,
                 self.build,
                 &self.name,
                 self.posting,
                 watchers,
-            ) {
-                Ok(c) => {
-                    self.sent = watchers;
-                    self.conn = Some(c);
-                }
-                Err(_) => {
-                    bump(&self.shared.connect_errors);
-                    self.fails = self.fails.saturating_add(1);
-                    self.retry_at_ms = now_ms + relist_delay(self.fails);
-                }
-            }
+            )
+            .ok()
+        });
+        if !connected {
+            bump(&self.shared.connect_errors);
         }
-        let Some(conn) = self.conn.as_mut() else {
+        let Some(conn) = self.relist.live(watchers) else {
             return;
         };
-        if watchers != self.sent {
-            self.sent = watchers;
-            conn.set_watchers(watchers);
-        }
         let evs = conn.poll();
         for e in evs {
             match e {
                 HostEvent::Listed => {
                     bump(&self.shared.listed);
-                    self.fails = 0;
+                    self.relist.listed();
                 }
                 HostEvent::Failed(f) => {
                     bump(&self.shared.failed);
-                    self.fails = self.fails.saturating_add(1);
-                    // 見る接続の上限（409 `room_full`）は一時的な断りなので間隔を空けて載せ直す。
-                    match f {
-                        Failure::ListFull => self.shared.gave_up.store(true, Ordering::Release),
-                        Failure::RateLimited { retry_after_secs } => {
-                            self.retry_at_ms = now_ms + u64::from(retry_after_secs) * 1000;
-                        }
-                        _ => self.retry_at_ms = now_ms + relist_delay(self.fails),
+                    self.relist.failed(now_ms, f);
+                    // 一覧を見る接続の数の上限（409 `room_full`）は一時的な断りなので間隔を空けて載せ直す。
+                    if f == Failure::ListFull {
+                        self.shared.gave_up.store(true, Ordering::Release);
                     }
-                    if let Some(mut c) = self.conn.take() {
-                        c.cancel();
-                    }
+                    self.relist.close();
                     return;
                 }
             }
         }
-        if self.conn.as_ref().is_some_and(HostListConn::is_finished) {
-            self.conn = None;
-        }
+        self.relist.drop_finished();
     }
 
     fn close(&mut self) {
-        if let Some(mut c) = self.conn.take() {
-            c.cancel();
-        }
+        self.relist.close();
     }
 }
 
-/// 載せるスレッド。手放す（`finish`か`Drop`）と止めて待つ（最大でポーリング1回分）。
+/// 一覧に載せるスレッド。`finish`を呼ぶか値を破棄すると止まる。どちらもスレッドが終わるまで待つ（長くてポーリング1回分）。
 pub struct LobbyPoster {
     shared: Arc<Shared>,
     thread: Option<JoinHandle<()>>,
@@ -228,7 +205,7 @@ impl Drop for LobbyPoster {
     }
 }
 
-/// 載せるスレッドを作る（監視のスレッドが呼ぶ）。`name`は打ったルーム名。`watchers`は観戦の受付の集計（受付が無いペアは`None`）。
+/// 一覧に載せるスレッドを作る。監視の処理のスレッドが呼ぶ。`name`: 打ったルーム名 / `watchers`: 観戦の受付の集計（受付がなければ`None`）
 pub fn spawn(
     opts: RoomOptions,
     build: u32,
@@ -243,7 +220,7 @@ pub fn spawn(
         .name("higanr-lobbypost".into())
         .spawn(move || {
             let t0 = Instant::now();
-            // パニックは捕捉して外へ出さない（スレッドの入口）。捕捉したら載せるのだけをやめる。
+            // パニックをスレッドの外へ出さない。起きたら一覧に載せるのだけをやめる。
             let r = catch_unwind(AssertUnwindSafe(|| {
                 while !sh.stop.load(Ordering::Acquire) {
                     let now = u64::try_from(t0.elapsed().as_millis()).unwrap_or(u64::MAX);

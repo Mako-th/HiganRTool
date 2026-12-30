@@ -1,8 +1,8 @@
-//! 撮影の共有バッファの先頭の配置・コピーしてよいかの判断・読み取りのスレッドでのPNGと`_shots.csv`と集計（pure）。
-//! ゲームのスレッド（`shot_win::shot_on_draw`。描画の入口`0x0042DD51`の中）は、バックバッファを共有バッファ（640×480×4バイトを4枚）へコピーする。
-//! さらに共有バッファの先頭へ、各HRESULT・descの8ワード・present parametersの3ワードなどを書く。
-//! 形式の変換・PNGへの符号化・書き込みは読み取りのスレッド（ここ）が行う。
-//! 画素の変換とPNGは`higanr_core::shot`（`to_rgb`・`encode_png`）。
+//! 台本の実行で撮った画面をPNGと`_shots.csv`にして数える。
+//! 1. ゲームのスレッド（`shot_win::shot_on_draw`。描画の入口`0x0042DD51`から呼ぶ）: バックバッファを共有バッファへコピーし、結果をヘッダ（`H_*`）に書く
+//! 2. 読み取りのスレッド: ヘッダと画素を受け取り、形式を変換してPNGに書く。1枚ごとに`_shots.csv`へ1行足す
+//!
+//! PNGにする処理は遅いのでゲームのスレッドではしない。画素の変換とPNGの組み立ては`higanr_core::shot`。
 #![forbid(unsafe_code)]
 
 use std::collections::BTreeMap;
@@ -13,80 +13,85 @@ use higanr_core::shot::{bytes_per_pixel, encode_png, to_rgb};
 
 use crate::ticks::tsc_to_us;
 
+/// 共有バッファの枚数。
 pub const SHOT_SLOTS: usize = 4;
+/// 共有バッファ1枚のバイト数（640×480で1画素4バイト）。
 pub const SHOT_CAP: usize = 640 * 480 * 4;
+/// 1回の実行で書くPNGの上限（枚）。
 pub const SHOT_FILE_LIMIT: u32 = 400;
 
-// ---- 共有バッファの先頭（u32のワード。ゲームのスレッドが書いて読み取りのスレッドが読む）----
+// ---- ヘッダ。共有バッファ1枚に1つ。u32のワードの並びで、ゲームのスレッドが書いて読み取りのスレッドが読む ----
 pub const HEAD_WORDS: usize = 32;
-/// 撮った順の番号（1始まり。ゲームのスレッドが振る）。
+/// 撮った順の番号（1から）。
 pub const H_SERIAL: usize = 0;
 /// 撮影の理由のビット（`higanr_core::script`の`START`〜`WAIT`）。
 pub const H_REASON: usize = 1;
+/// 要求を出したときの台本の段階の番号。観戦の処理が出した要求では`spectate_watch::shot_step_code`の値。
 pub const H_STEP: usize = 2;
 /// 要求を出したtickの番号k。
 pub const H_K: usize = 3;
-/// 描画のときの`stub::SEQ`（tick kの後の描画なら k + 1。`render_only::draw_tag_after_tick`）。
+/// 描画した時点の`stub::SEQ`。入力の入口は番号を取るときに`SEQ`を進めるのでtick kの後の描画なら k + 1 になる。
 pub const H_DRAW_SEQ: usize = 4;
-/// 描画の前に要求がまとめられた回数（同じ描画の前に2つのtickが要求を出したら1）。
+/// 同じ描画の前に重なってまとめた要求の数。2つのtickが要求を出したら1。
 pub const H_MERGED: usize = 5;
-/// 失敗の理由（`Fail::code`。0はコピーできた）。
+/// 撮れなかった理由（`Fail::code`）。0 = コピーできた。
 pub const H_FAIL: usize = 6;
-/// 呼んだ関数のビット（`C_*`）。
+/// 呼んだD3D8の関数のビット（`C_*`）。
 pub const H_CALLS: usize = 7;
+// 各関数の戻り値（HRESULT）。
 pub const H_HR_GETBACKBUFFER: usize = 8;
 pub const H_HR_GETDESC: usize = 9;
 pub const H_HR_LOCKRECT: usize = 10;
 pub const H_HR_UNLOCKRECT: usize = 11;
-/// Releaseが返した参照の数。
+/// Releaseの戻り値（残りの参照の数）。
 pub const H_RELEASE: usize = 12;
 /// D3DSURFACE_DESCの8ワード（Format・Type・Usage・Pool・Size・MultiSampleType・Width・Height）。
 pub const H_DESC: usize = 13;
 /// present parametersの3ワード（幅・高さ・形式）。
 pub const H_PP: usize = 21;
-/// LockRectが返したpitch。
+/// LockRectが返したpitch（サーフェスの1行のバイト数）。
 pub const H_PITCH: usize = 24;
-/// コピーした幅・高さ・形式・バイト数（コピーできたときだけ。共有バッファの画素は幅 × 1画素のバイト数で詰めてある）。
+/// コピーした幅・高さ・形式・バイト数。コピーできたときだけ入る。共有バッファの画素は行の間を空けずに詰めてある。
 pub const H_WIDTH: usize = 25;
 pub const H_HEIGHT: usize = 26;
 pub const H_FORMAT: usize = 27;
 pub const H_BYTES: usize = 28;
-/// GetBackBufferからReleaseまでのTSCとLockRectの後のコピーだけのTSC（どちらも差。32ビットで飽和）。
+/// かかった時間（TSCの差。32ビットを越えたら最大値）。順に、GetBackBufferからReleaseまで / 画素のコピーだけ。
 pub const H_TSC_TOTAL: usize = 29;
 pub const H_TSC_COPY: usize = 30;
 /// デバイスのアドレス（`[D3D8_DEVICE_PTR]`の値）。
 pub const H_DEVICE: usize = 31;
 const _: () = assert!(H_DESC + 8 == H_PP && H_PP + 3 == H_PITCH && H_DEVICE < HEAD_WORDS);
 
-/// 呼んだ関数のビット（`H_CALLS`）。「GetBackBufferが通ったら、どの経路でもReleaseは1回だけ」を後から見るため。
+// `H_CALLS`のビット。GetBackBufferが成功したらReleaseをちょうど1回呼んだかを後から調べる（`release_balanced`）。
 pub const C_GETBACKBUFFER: u32 = 1;
 pub const C_GETDESC: u32 = 2;
 pub const C_LOCKRECT: u32 = 4;
 pub const C_UNLOCKRECT: u32 = 8;
 pub const C_RELEASE: u32 = 16;
 
-/// 撮れなかった理由（`H_FAIL`）。どの理由でもゲームのスレッドが共有バッファを「できた」にして出す（先頭だけが意味を持つ）。
+/// 撮れなかった理由（`H_FAIL`）。撮れなくてもヘッダは読み取りのスレッドへ渡す。そのときはヘッダだけに意味がある。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Fail {
     Ok,
     /// `[D3D8_DEVICE_PTR]`が0。
     NoDevice,
     GetBackBuffer,
-    /// GetBackBufferは通ったが面がNULL。
+    /// GetBackBufferは成功したがサーフェスがNULL。
     NullSurface,
     GetDesc,
     /// 幅・高さがpresent parametersと違う。
     SizeMismatch,
     /// 幅か高さが0。
     ZeroSize,
-    /// 読めない画素の形式。
+    /// PNGにできない画素の形式。
     UnknownFormat,
     /// 共有バッファに収まらない。
     TooBig,
-    /// 共有バッファが用意されていない（設置の前に確保していない）。
+    /// 共有バッファを確保していない。
     NoBuffer,
     LockRect,
-    /// LockRectは通ったが、pBitsがNULLかpitchが1行ぶんに満たない。
+    /// LockRectは成功したが、pBitsがNULLかpitchが1行のバイト数より小さい。
     BadLock,
 }
 
@@ -149,13 +154,13 @@ pub struct CopyPlan {
     pub width: u32,
     pub height: u32,
     pub format: u32,
-    /// 1行のバイト数（幅 × 1画素のバイト数。共有バッファではこの幅で詰める）。
+    /// 1行のバイト数（幅 × 1画素のバイト数）。
     pub row: u32,
     pub total: u32,
 }
 
-/// GetDescの8ワードとpresent parametersの3ワードからコピーしてよいかを決める。
-/// コピーしてよいのは、幅・高さがpresent parametersと同じで形式が分かり、共有バッファに収まるときだけ。
+/// コピーしてよいかを決める。`desc`は`H_DESC`、`pp`は`H_PP`の並び。
+/// 幅と高さがpresent parametersと同じで、形式が分かり、`cap`バイトに収まるときだけコピーしてよい。
 pub fn plan_copy(desc: &[u32; 8], pp: &[u32; 3], cap: usize) -> Result<CopyPlan, Fail> {
     let (format, width, height) = (desc[0], desc[6], desc[7]);
     if (width, height) != (pp[0], pp[1]) {
@@ -179,7 +184,7 @@ pub fn plan_copy(desc: &[u32; 8], pp: &[u32; 3], cap: usize) -> Result<CopyPlan,
     })
 }
 
-/// 撮影の理由の名前（ファイル名と`_shots.csv`）。ビットの小さい順に`+`で連結する（`pre+post`）。
+/// 撮影の理由の名前（ファイル名と`_shots.csv`に使う）。複数あればビットの小さい順に`+`でつなぐ（`pre+post`）。
 pub fn reason_name(bits: u32) -> String {
     let names = [
         (START as u32, "start"),
@@ -223,6 +228,7 @@ impl ShotHead {
     pub fn pp(&self) -> [u32; 3] {
         core::array::from_fn(|i| self.get(H_PP + i))
     }
+    /// Releaseを正しく呼んだかどうか。GetBackBufferがサーフェスを返したときは呼び、返さなかったときは呼んでいなければtrue。
     pub fn release_balanced(&self) -> bool {
         let c = self.get(H_CALLS);
         let gbb_ok = c & C_GETBACKBUFFER != 0 && (self.get(H_HR_GETBACKBUFFER) as i32) >= 0;
@@ -231,7 +237,7 @@ impl ShotHead {
         released == (gbb_ok && !null_surface)
     }
 
-    /// 共有バッファの画素（`pixels`。幅 × 1画素のバイト数で詰めたもの）をPNGへ。コピーできていない先頭なら`Err`。
+    /// 共有バッファの画素`pixels`をPNGにする。コピーできていなければ`Err`。
     pub fn to_png(self, pixels: &[u8]) -> Result<Vec<u8>, String> {
         if self.fail() != Some(Fail::Ok) {
             return Err("コピーできていない".to_string());
@@ -243,6 +249,9 @@ impl ShotHead {
     }
 }
 
+/// ゲームのスレッドの側の数。
+/// `placed`: 要求 / `merged`: 前の要求とまとめた要求 / `dropped_off`: 撮影が無効で捨てた要求
+/// `taken`: 描画の入口が取り出した要求 / `no_free`: 共有バッファに空きがなく撮れなかった要求
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct ShotCounters {
     pub placed: u32,
@@ -250,7 +259,7 @@ pub struct ShotCounters {
     pub dropped_off: u32,
     pub taken: u32,
     pub no_free: u32,
-    /// 描画の入口でパニックを受けた回数（1回で撮影は止まる）。
+    /// 撮影の中でパニックした回数。1回で撮影を止める。
     pub panicked: u32,
 }
 
@@ -266,36 +275,37 @@ fn us_text(tsc: u32, freq: Option<f64>) -> String {
     })
 }
 
+/// 読み取りのスレッドの側の数。
 #[derive(Debug, Clone, Default)]
 pub struct ShotStats {
-    /// 取り出した共有バッファ（撮れた・撮れなかったの両方）の数。`_shots.csv`の通し番号。
+    /// 受け取った数（撮れなかったものも含む）。`_shots.csv`の通し番号になる。
     pub taken: u32,
     pub ok: u32,
     pub written: u32,
-    /// 書き込めなかった数（PNGにできない・ファイルを開けない / 書き込めない）。
+    /// PNGにできないかファイルに書けなかった数。
     pub write_failed: u32,
-    /// 上限（400枚）を超えて書かなかった。
+    /// 上限（`SHOT_FILE_LIMIT`）を越えたので書かなかった数。
     pub over_limit: u32,
-    /// 失敗の理由ごとの数（コピーできなかったもの）。
+    /// 撮れなかった数（理由ごと）。
     pub fails: BTreeMap<&'static str, u32>,
     pub unlock_failed: u32,
-    /// 「Releaseは1回だけ」が崩れた先頭の数。
+    /// `release_balanced`がfalseだった数。
     pub release_unbalanced: u32,
     pub total_tsc: Vec<u32>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Taken {
-    /// 撮れたのでPNGに書く（本ログの名前の先頭に付ける接尾辞）。
+    /// PNGに書く。中身はファイル名の後ろの部分で、本ログの名前に続ける。
     Write(String),
-    /// 撮れたが上限（400枚）を超えたので書かない。
+    /// 撮れたが上限（`SHOT_FILE_LIMIT`）を越えたので書かない。
     OverLimit,
-    /// 撮れなかった（先頭の失敗の理由を数えた）。
+    /// 撮れなかった。
     Failed,
 }
 
 impl ShotStats {
-    /// 1枚ぶんを数えて、通し番号とどうするかを返す。書けたかどうかは呼び出し側が`written` / `write_failed`に足す。
+    /// 1枚分を数え、通し番号とどうするかを返す。書けたかどうかは呼び手が`written`か`write_failed`に足す。
     pub fn take(&mut self, head: &ShotHead) -> (u32, Taken) {
         self.taken += 1;
         let n = self.taken;
@@ -330,7 +340,7 @@ impl ShotStats {
         }
     }
 
-    /// `_shots.csv`の1行。`file`は書いたPNGの名前（書かなかったら空。上限なら`over_limit`）。
+    /// `_shots.csv`の1行。`file`は書いたPNGの名前。書かなければ空、上限を越えたなら`over_limit`。
     pub fn row(n: u32, head: &ShotHead, freq: Option<f64>, file: &str) -> String {
         let result = head.fail().map_or("unknown_code", Fail::name);
         let d = head.desc();

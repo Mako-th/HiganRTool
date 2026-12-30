@@ -1,14 +1,14 @@
-//! Ctrl+上段の数字（0〜9）・Ctrl+Tab・Ctrl+Cのキーの読み（`GetAsyncKeyState`の層。unsafeはこの中だけ）。押した瞬間の取り方は`digit_keys.rs`。
-//! 読んでよい間の判断は`net_game::NetGame::digit_keys`。
+//! Ctrl+数字・Ctrl+Tab・Ctrl+Cに使うキーの状態を`GetAsyncKeyState`で読む。数字は上段だけ。
+//! 押した瞬間を取り出すのは`digit_keys.rs`、読んでよいかを決めるのは`net_game::NetGame::digit_keys`。
 //!
-//! 読むだけ: OSへの入力の注入も前面を奪う呼び出しもしない。
-//! `GetAsyncKeyState`はゲームの入力の関数が読む表（`GetKeyboardState`）とは別の経路。
-//! IMEが開いていてもキーそのものの状態を返す（公開資料の仕様から。実機では検証していない）。
-//! 1 tickに12回問い合わせる（数字10個 ＋ Tab ＋ C。どれかが押されているtickだけCtrl・Alt・左右のWinの4回が足される）。ゲームのスレッドで走り、確保しない。
+//! - 状態を読むだけ。入力の注入も前面のウィンドウの変更もしない
+//! - ゲームの入力の関数が使う`GetKeyboardState`とは別の経路
+//! - IMEが開いていてもキーそのものの状態が返る（公開資料の仕様。実機では未検証）
+//! - ゲームのスレッドで1 tickに1回読む。確保しない。問い合わせは12回で、どれかが押されているtickだけ最大4回増える
 
 use crate::digit_keys::{ALL_HELD, C_BIT, CTRL_BIT, MOD_BIT, TAB_BIT};
 
-/// 検査用の偽の読み: `-1`は「読んではいけない間」（`held`が`None`）を表す。それ以外は押している集合。
+/// 検査用の偽のキー。-1 = 読んではいけない間（`held`が`None`）、0以上 = 押されているキーの集合
 #[cfg(test)]
 static TEST_HELD: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(-1);
 
@@ -26,18 +26,19 @@ pub(crate) fn test_set_foreground(mine: bool) {
     TEST_FOREGROUND.store(mine, std::sync::atomic::Ordering::SeqCst);
 }
 
-/// Windowsの前面のウィンドウがこのプロセス（ゲーム）のウィンドウかどうか。ほかのアプリが前面ならfalse。前面のウィンドウが無いときもfalse。
-/// HWNDでなく所有者のプロセスIDで比べる。
-/// `notify_win::game_window`は`EnumWindows`で全部のウィンドウを走査するので1 tickごとには重い。
-/// `text_input_win`の差し替えたウィンドウは最初の文字の入力まで無い。
-/// ゲームの主ウィンドウは1つなので、同じプロセスのウィンドウが前面ならゲームのウィンドウが前面とみなす。読むだけで前面は変えない。
+/// Windowsの前面のウィンドウがこのゲームのものかどうか。前面のウィンドウがないときもfalse。読むだけで前面は変えない。
+/// ウィンドウのハンドルでなく所有者のプロセスIDで比べる。ハンドルを得る方法は毎tickには使えないため:
+/// - `notify_win::game_window`: `EnumWindows`で全部のウィンドウを走査するので重い
+/// - `text_input_win`の差し替えたウィンドウ: 最初の文字の入力までない
+///
+/// ゲームの主ウィンドウは1つなので同じプロセスのウィンドウが前面ならゲームが前面とみなす。
 #[cfg(not(test))]
 pub fn foreground_is_game() -> bool {
     use windows_sys::Win32::System::Threading::GetCurrentProcessId;
     use windows_sys::Win32::UI::WindowsAndMessaging::{
         GetForegroundWindow, GetWindowThreadProcessId,
     };
-    // SAFETY: 引数の無い読み取りの問い合わせ。前面のウィンドウが消えていればNULLが返るだけ。
+    // SAFETY: 引数のない読み取りの問い合わせ。前面のウィンドウが消えていればNULLが返るだけ。
     let fg = unsafe { GetForegroundWindow() };
     if fg.is_null() {
         return false;
@@ -45,7 +46,7 @@ pub fn foreground_is_game() -> bool {
     let mut pid = 0u32;
     // SAFETY: `fg`は今取ったウィンドウ（消えていても0が返るだけ）。`pid`は書き込み可能なu32。
     let tid = unsafe { GetWindowThreadProcessId(fg, &mut pid) };
-    // SAFETY: 引数の無い問い合わせ。
+    // SAFETY: 引数のない問い合わせ。
     tid != 0 && pid == unsafe { GetCurrentProcessId() }
 }
 
@@ -67,9 +68,10 @@ pub(crate) fn key_down(vk: u16) -> bool {
     s < 0
 }
 
-/// 数字キー0〜9・Tab・Cのうち今押されているものの集合（bit `d` = 数字`d`・bit10 = Tab・bit13 = C）。
-/// どれかが押されているときだけCtrl（bit12）とAlt・Winのどれか（bit11）も読む（Ctrl+数字・Ctrl+Tab・Ctrl+Cだけを取り、Alt+Tabなどは取らない）。
-/// `down`はキー（仮想キーコード）が今押されているかの問い合わせ（本物は`key_down`、検査は偽物）。
+/// 今押されているキーの集合を作る。bitの並びは`digit_keys.rs`の`TAB_BIT`など。
+/// CtrlとAlt・Winは数字・Tab・Cのどれかが押されているときだけ読む。ふだんの問い合わせを減らすため。
+/// Alt・Winも読むのは、Alt+Tabのようにほかの用途で押したキーを後で除くため。
+/// `down`: 仮想キーが今押されているかどうかを返す関数（本物は`key_down`）
 fn held_with(mut down: impl FnMut(u16) -> bool) -> u16 {
     use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
         VK_CONTROL, VK_LWIN, VK_MENU, VK_RWIN, VK_TAB,
@@ -97,7 +99,7 @@ fn held_with(mut down: impl FnMut(u16) -> bool) -> u16 {
     set & ALL_HELD
 }
 
-/// `held_with`を本物のキーで読む。ルーム名などの文字の入力がウィンドウから文字を受けている間は読まず`None`。
+/// 今押されているキーの集合。ルーム名などの文字の入力を受けている間は`None`。打った文字を操作と取り違えないため。
 #[cfg(not(test))]
 pub fn held() -> Option<u16> {
     if crate::text_input_win::gate_open() {

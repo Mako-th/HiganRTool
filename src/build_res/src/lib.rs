@@ -1,15 +1,16 @@
-//! 配布するexe・DLLに付けるバージョン情報（VS_VERSIONINFO）の`.res`を作る。
-//! rc.exeは使わない。`.res`はlink.exeがそのまま受け付けるのでバイト列を自分で組んで`OUT_DIR`へ書く。
-//! これでWindows SDKの場所探しに依存せずLinuxでも同じバイト列を作れる（`tests/against_llvm_rc.rs`がllvm-rcの出力と比べる）。
-//! 開発側の資料を読む検査のためのcfg `dev_assets`を出す関数（`emit_dev_assets_cfg`）も各クレートのbuild.rsが共有する。
-//! build.rsからだけ呼ぶ。配布する成果物には入らない。
+//! 各クレートのbuild.rsが使う関数。配布する成果物には入らない。
+//! - `emit`: exeとDLLに付けるバージョン情報（VS_VERSIONINFO）の`.res`を`OUT_DIR`に作り、リンカーに渡す
+//! - `emit_dev_assets_cfg`: 開発リポジトリでだけcfg `dev_assets`を有効にする。公開側にない資料を読む検査を外すため
+//!
+//! `.res`はrc.exeを使わずに自分でバイト列を組む。Windows SDKの場所を探さなくてよく、Linuxでも同じバイト列を作れる。
+//! link.exeは`.res`をそのまま受け付ける。バイト列が正しいかは`tests/against_llvm_rc.rs`がllvm-rcの出力と比べる。
 #![forbid(unsafe_code)]
 
 use std::path::{Path, PathBuf};
 
 /// 製品名。配布するものすべてで同じ。
 pub const PRODUCT_NAME: &str = "HiganRTool";
-/// 会社名のフィールド。作者名の取り決めが無いので製品名と同じにしてある。
+/// 会社名のフィールド。作者名の取り決めがないので製品名と同じにしてある。
 pub const COMPANY_NAME: &str = "HiganRTool";
 /// LICENSEの先頭の著作権表示に合わせる。
 pub const LEGAL_COPYRIGHT: &str = "Copyright (C) 2026 HiganRTool contributors";
@@ -46,7 +47,7 @@ pub struct VersionInfo<'a> {
     pub kind: FileKind,
 }
 
-/// `major.minor.patch[-pre][+build]`を4要素の配列にする。Cargoのバージョンは3要素なので第4要素はいつも0。
+/// `major.minor.patch[-pre][+build]`の数の部分を取り出す。`-`と`+`から後ろは捨てる。Cargoのバージョンは3要素なので第4要素はいつも0。
 pub fn parse_version(s: &str) -> Result<[u16; 4], String> {
     let core = s.split(['-', '+']).next().unwrap_or("");
     let mut out = [0u16; 4];
@@ -88,9 +89,11 @@ fn push_wstr(v: &mut Vec<u8>, s: &str) {
     push_u16(v, 0);
 }
 
-/// VERSIONINFOの入れ子の1ブロック。
-/// `value_len`はwValueLength（文字列ならワード数・バイナリならバイト数）。`text`はwType。
-/// wLengthは「最後の子の中身の終わりまで」。子の間のパディングは含む。最後の子の後ろのパディングは含まない（rc.exe / llvm-rcの出力と同じ数え方）。
+/// VERSIONINFOの入れ子の1ブロック（ヘッダ・キー・値・子のブロック）を作る。
+/// `value_len`: wValueLength。値が文字列ならワード数、バイナリならバイト数
+/// `text`: wType。true = 文字列、false = バイナリ
+///
+/// wLengthは最後の子の中身の終わりまでの長さ。子の間のパディングは含み、最後の子の後ろのパディングは含まない（rc.exeとllvm-rcの出力と同じ）。
 fn block(key: &str, value: &[u8], value_len: u16, text: bool, children: &[Vec<u8>]) -> Vec<u8> {
     let mut b = vec![0, 0]; // wLengthは最後に書き込む
     push_u16(&mut b, value_len);
@@ -122,7 +125,7 @@ pub fn version_info_data(info: &VersionInfo<'_>, version: [u16; 4]) -> Vec<u8> {
     push_u32(&mut fixed, 0xFEEF_04BD); // dwSignature
     push_u32(&mut fixed, 0x0001_0000); // dwStrucVersion
     for _ in 0..2 {
-        // dwFileVersionMS/LSの次にdwProductVersionMS/LS（MS = major.minor・LS = patch.build）。FileVersionと同じ値にする
+        // 1回目がdwFileVersionMS/LS、2回目がdwProductVersionMS/LS。MS = major.minor、LS = patch.build
         push_u32(&mut fixed, (u32::from(a) << 16) | u32::from(b));
         push_u32(&mut fixed, (u32::from(c) << 16) | u32::from(d));
     }
@@ -176,7 +179,7 @@ pub fn version_res(info: &VersionInfo<'_>, version: [u16; 4]) -> Vec<u8> {
     const RT_VERSION: u16 = 16;
     const MOVEABLE_PURE: u16 = 0x0030;
     let mut out = Vec::new();
-    // 空のリソース: DataSize 0 / HeaderSize 32 / TYPE・NAMEは序数0 / 以降0。.resと分かるように必ず先頭に要る。
+    // 空のリソース（DataSize 0・HeaderSize 32・TYPEとNAMEは序数0・以降0）。`.res`と分かるように必ず先頭に要る。`0xFFFF`は次のワードが序数だという印。
     push_u32(&mut out, 0);
     push_u32(&mut out, 32);
     for v in [0xFFFFu16, 0, 0xFFFF, 0] {
@@ -213,9 +216,9 @@ pub enum Artifact {
     Cdylib,
 }
 
-/// build.rsから呼ぶ。MSVCでリンクするときだけ`.res`を書いてlink.exeに渡す。
-/// バージョンは呼び出し側のクレートの`CARGO_PKG_VERSION`（ワークスペースの1か所）から取る。
-/// mingw（Linuxの検査用）はリンカーが .resを読めない。配布するものでもないので何もしない。
+/// バージョン情報の`.res`を作り、link.exeに渡すようcargoに指示する。build.rsから呼ぶ。
+/// バージョンは呼び出し側のクレートの`CARGO_PKG_VERSION`から取る。
+/// MSVC以外では何もしない。mingw（Linuxの検査用）のリンカーは`.res`を読めず、その成果物は配布もしないため。
 pub fn emit(info: &VersionInfo<'_>, artifact: Artifact) {
     println!("cargo:rerun-if-changed=build.rs");
     let target_os = std::env::var("CARGO_CFG_TARGET_OS").unwrap_or_default();
@@ -235,8 +238,8 @@ pub fn emit(info: &VersionInfo<'_>, artifact: Artifact) {
     println!("cargo:rustc-link-arg-{kind}={}", out.display());
 }
 
-/// 開発リポジトリにだけある資料の場所（ルートからのパスの要素）。実機の検証の定義・解析のメモ・設計資料。
-/// 公開用に書き出したツリーには`scripts/dist`と`tests/fixtures`しか無いのでこれらの有無で見分ける。
+/// 開発リポジトリにだけある資料（ルートからのパスの要素）。実機の検証の定義・解析のメモ・設計資料。
+/// 公開用のツリーには`scripts/dist`と`tests/fixtures`しかないのでこれらがあるかどうかで見分ける。
 const DEV_DIRS: [&[&str]; 2] = [&["scripts", "runs"], &["analysis", "notes"]];
 const DEV_FILES: [&[&str]; 1] = [&["docs", "Design_Architecture.md"]];
 
@@ -250,9 +253,9 @@ pub fn dev_assets_present(repo_root: &Path) -> bool {
         && DEV_FILES.iter().all(|f| join_parts(repo_root, f).is_file())
 }
 
-/// build.rsから呼ぶ。`dev_assets_present`が真ならcfg `dev_assets`を立てる。
-/// その資料を`include_str!`で読む検査は`#[cfg(dev_assets)]`の下に書く。資料の無い公開側ではビルドしない。
-/// クレートは`<repo>/src/<name>/`にある前提（`CARGO_MANIFEST_DIR`の2つ上がリポジトリのルート）。
+/// 開発リポジトリの資料が全部あればcfg `dev_assets`を有効にする。build.rsから呼ぶ。
+/// 資料を`include_str!`で読む検査は`#[cfg(dev_assets)]`の下に書く。資料のない公開側ではビルドしない。
+/// クレートが`<repo>/src/<name>/`にある前提で`CARGO_MANIFEST_DIR`の2つ上をリポジトリのルートとみなす。
 pub fn emit_dev_assets_cfg() {
     println!("cargo::rerun-if-changed=build.rs");
     println!("cargo::rustc-check-cfg=cfg(dev_assets)");

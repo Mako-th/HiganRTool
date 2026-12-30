@@ -1,16 +1,23 @@
-//! 接続コード。接続を始める側が作って相手へコピペ（かルームサーバー）で渡す。相手も自分のコードを返す。
+//! 接続コード。接続に要る情報（秘密の乱数・アドレスの候補など）を1行の文字にしたもの。コピペかルームサーバーで相手に渡す。
+//! 種別（`Side`）は4つ。対戦の始める側・対戦の返す側・観戦用・観戦者の返答。
 //!
-//! 中身: proto_ver・build・種別・session_id・名前・有効期限（UNIX秒）・候補の列。**始める側のコードだけが秘密の乱数16 Bを持つ**。
-//! 末尾は始める側と返す側で違う。
-//! 始める側はコピーの間違いを見つける4 Bの検算（SHA-256の先頭）。
-//! 返す側は`HMAC-SHA256(K, 本文)`の先頭16 B。Kは秘密の乱数とsessionから導く鍵。このタグで第三者が返す側のコードを偽って候補を差し替えるのを防ぐ。
-//! 文字は自前のbase64url（`=`なしのRFC 4648 §5）。中身の大半が秘密の乱数とアドレスなので圧縮はしない。
-//! 読む順: 文字 → 長さ → バージョン → 種別 →（返す側: session_id）→ 検算かタグ → **ビルド** → 中身 → 長さの過不足 → 有効期限。
-//! 検算かタグを先に見るのはコピーの間違いを「候補のアドレスが変」と取り違えないため。
-//! ビルドを検算の後に見るのは「相手のバージョンが違う」と取り違えないため。
-//! 有効期限を最後に見るのは壊れたコードを「期限切れ」と言わないため。
+//! 中身の並び（数はリトルエンディアン）:
+//! - バージョン1 B・ビルドの識別4 B・種別1 B・session_id 4 B・有効期限8 B（UNIX秒）・名前の長さ1 B・名前
+//! - 秘密の乱数16 B（始める側と観戦用だけ）・ホストの公開鍵32 B（観戦用だけ）
+//! - ネットワーク種別のフラグ1 B・候補の並び
+//! - 末尾の検算4 B（秘密の乱数を持つ種別。本文のSHA-256の先頭）かタグ16 B（持たない種別。`HMAC-SHA256(K, 本文)`の先頭）
 //!
-//! コピペの読み書きでしか使わないので`String` / `Vec`を使う（ゲームスレッドでは呼ばない）。ネットや人から来た文字を読むのでパニックしうる添字は置かない。
+//! 検算はコピーの間違いを見つける。タグは秘密の乱数を知らない第三者が返答を偽って候補を差し替えるのを防ぐ。鍵Kは秘密の乱数とsession_idから作る。
+//! 文字はbase64url（`=`なし。RFC 4648 §5）。中身の大半が秘密の乱数とアドレスなので圧縮しない。
+//!
+//! 読むときは次の順に調べ、最初に見つけた誤りを返す。別の誤りに見せないための順。
+//! 1. 文字・長さ・バージョン・種別・session_id（返答だけ）
+//! 2. 検算かタグ。後にするとコピーの間違いが「候補のアドレスが変」になる
+//! 3. ビルドの識別。検算より先にするとコピーの間違いが「相手のバージョンが違う」になる
+//! 4. 中身と長さの過不足
+//! 5. 有効期限。先にすると壊れたコードが「期限切れ」になる
+//!
+//! `String`と`Vec`を使うのでゲームのスレッドでは呼ばない。人やネットワークから来た文字を読むのでパニックしうる添字は使わない。
 
 use sha2::{Digest, Sha256};
 
@@ -23,9 +30,9 @@ use crate::net_menu::{T_SPAN_MIN, T_SPAN_SEC};
 use crate::seal::PUBLIC_LEN;
 use crate::update::wire_build;
 use crate::wire::{NAME_MAX, PROTO_VER};
-/// 始める側の検算の長さ（B）。
+/// 検算の長さ（B）。始める側と観戦用の末尾に付く。
 pub const CHECK_LEN: usize = 4;
-/// 返す側のタグの長さ（B。パケットのタグと同じ）。
+/// タグの長さ（B。パケットのタグと同じ）。返す側と観戦者の返答の末尾に付く。
 pub const CODE_TAG_LEN: usize = auth::TAG_LEN;
 /// 名前より前の決まったフィールドの長さ（バージョン1・build 4・種別1・session 4・期限8・name_len 1）。
 const HEAD_LEN: usize = 19;
@@ -33,21 +40,20 @@ const HEAD_LEN: usize = 19;
 /// いちばん長いコード（観戦用・名前32 B・IPv6の候補8つ）は 19 + 32 + 16 + 32 + 1 + 1 + 20 × 8 + 4 = 265 B = 354文字。
 /// これを越える文字は中を読まずに断る。
 pub const MAX_CODE_CHARS: usize = 512;
-/// コードとして読める文字数の下限（base64で）。
+/// 接続コードとみなす文字数の下限（base64で）。これより短い文字は接続コードとして受け取らない。
 /// いちばん短いコード（返す側・名前0 B・IPv4の候補1つ）は 19 + 0 + 1 + 1 + 8 + 16 = 45 B = 60文字。
-/// これより短い文字はウィンドウが接続コードとして書き込まずに断る。
-/// 対戦の形を選ぶ文字`0` `delay`や打ち間違いを`peer_code.txt`へ書き込まないため。
+/// 同期方式を選ぶ文字`0`・`delay`や打ち間違いを`peer_code.txt`へ書き込まないために使う。
 pub const MIN_CODE_CHARS: usize = 60;
-/// 有効期限の既定の長さ（秒）。30分にする。コピペで渡して読むまでには切れず、古いコードが何日も使えることもない長さ。
+/// 有効期限の既定の長さ（秒）。コピペで渡して読むまでには切れず、古いコードが何日も使えることもない長さ。
 pub const DEFAULT_TTL_SECS: u64 = 30 * 60;
 
-/// 秒数を人が読む長さの文字にする（60の倍数なら「30 分」/ そうでなければ「45 秒」）。
-/// ウィンドウの文の数字を定数から作る。`DEFAULT_TTL_SECS`を変えても古いままにならない。
+/// 秒数を表示用の文字にする。60の倍数なら「30分」の形。ほかは「45秒」の形。
+/// 画面の文の数字をこの関数で定数から作れば`DEFAULT_TTL_SECS`を変えても古い数字が残らない。
 pub fn span_text(secs: u64) -> String {
     span_text_in(Lang::Ja, secs)
 }
 
-/// `span_text`の言語つきバージョン（英語は「30 min」「45 s」）。単位の文字は`net_menu`の表と同じ。
+/// `span_text`の言語を選べる形。英語は「30 min」「45 s」。
 pub fn span_text_in(lang: Lang, secs: u64) -> String {
     if secs >= 60 && secs.is_multiple_of(60) {
         format!("{}{}", secs / 60, T_SPAN_MIN.get(lang))
@@ -56,19 +62,18 @@ pub fn span_text_in(lang: Lang, secs: u64) -> String {
     }
 }
 
+/// 接続コードの種別。値はコードの種別の1 Bにそのまま入る。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Side {
-    /// 接続を始める側（秘密を持つ。末尾は検算）。
+    /// 対戦の始める側。秘密の乱数を持つ。末尾は検算。
     Initiator = 1,
-    /// 返す側（秘密を持たない。末尾はタグ）。
+    /// 対戦の返す側。秘密の乱数を持たない。末尾はタグ。
     Responder = 2,
-    /// 観戦用。形は始める側と同じ（秘密を持ち末尾は検算）。
-    /// 種別の1 Bで分けてある。対戦の答えや対戦のコードの読みには使えない（`WrongSide` / `Inconsistent`）。
-    /// 秘密の乱数とsessionは対戦のものとは**別に**生成する（同じだと観戦者が対戦の鍵を作れてしまう）。
+    /// 観戦用。形は始める側と同じでホストの公開鍵が加わる。種別が違うので対戦のコードとしては読めない。
+    /// 秘密の乱数とsession_idは対戦のものとは別に生成すること。同じにすると観戦者が対戦の鍵を作れてしまう。
     Spectate = 3,
-    /// 観戦者の返答。インターネット越しの観戦で観戦者が観戦用のコードへのanswerとしてルームサーバーへ登録する。
-    /// 形は返す側と同じ（秘密を持たず末尾は`HMAC-SHA256(K, 本文)`の先頭16 B）。Kとsession_idは観戦用のコードのもの。
-    /// 中身は観戦者の名前と候補。対戦の返答とは読み合えない（`WrongSide`）。
+    /// 観戦用のコードへの観戦者の返答。観戦者の名前と候補を持つ。インターネット越しの観戦で観戦者がルームサーバーへ登録する。
+    /// 形は返す側と同じ。タグの鍵とsession_idは観戦用のコードのもの。種別が違うので対戦の返答としては読めない。
     SpectateReply = 4,
 }
 
@@ -76,10 +81,10 @@ pub enum Side {
 pub struct Code {
     pub side: Side,
     pub session_id: u32,
-    /// 始める側だけSome。
+    /// 始める側と観戦用だけ`Some`。
     pub secret: Option<Secret>,
     pub name: Name,
-    /// 書いた側のネットワーク種別のフラグ（相手が接続できなかったときの文を選ぶのに読む）。
+    /// コードを書いた側のネットワーク種別のフラグ。接続できなかったときに相手が出す文を選ぶのに使う。
     pub nat: NatMark,
     pub candidates: Candidates,
     /// 有効期限（UNIX秒。この秒までは使える）。
@@ -88,27 +93,27 @@ pub struct Code {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CodeError {
-    /// base64urlにない文字（`pos`は0からの文字の位置。前後の空白は除いた後）。
+    /// base64urlにない文字がある。`pos`は前後の空白を除いた文字の中の位置（0から）。
     BadChar { pos: usize },
-    /// 文字の数がbase64として成り立たない（4で割って1余る）か`MAX_CODE_CHARS`を越える。
+    /// 文字の数が`MAX_CODE_CHARS`を越えるかbase64としてありえない（4で割って1余る）。
     BadLength,
-    /// 最後の文字の使わないビットが0でない（同じ中身に2通りの文字を許さない）。
+    /// 最後の文字の使わないビットが0でない。同じ中身に2通りの文字を許さない。
     NonCanonical,
     /// 決まったフィールドを読むのにバイトが足りない。
     TooShort,
-    /// 候補まで読んだ後、末尾の検算かタグの前にバイトが余る・足りない。
+    /// 候補の並びの終わりが末尾（検算かタグ）の始まりと合わない。
     LengthMismatch { expected: usize, actual: usize },
-    /// バージョンが`wire::PROTO_VER`でない（中はコードのバージョン）。読む順はバージョンが検算より先。
+    /// バージョンが`wire::PROTO_VER`でない。値はコードのバージョン。検算より先に調べる。
     BadVersion(u8),
-    /// ビルド番号が自分と違う（中はコードの値）。検算・タグの後に見るのでコピーの間違いではない。
+    /// ビルドの識別（`wire_build`）が自分と違う。`theirs`はコードの値。検算かタグが合った後で調べるのでコピーの間違いではない。
     OtherBuild { theirs: u32 },
-    /// 種別が違う（始める側のコードを読むところに返す側のコード、など）か知らない値。
+    /// 種別が読みたいものと違うか知らない値。値はコードの種別の1 B。
     WrongSide(u8),
     /// 返す側のコードのsession_idが自分の始めた接続のものと違う。
     WrongSession { got: u32, want: u32 },
-    /// 始める側の検算が合わない（コピーの間違い）。
+    /// 検算が合わない（コピーの間違い）。
     BadCheck,
-    /// 返す側のタグが合わない（秘密の乱数を知らない人が作った・書き換えた）。
+    /// 返答のタグが合わない。コピーの間違いか、秘密の乱数を知らない人が作った・書き換えたコード。
     BadTag,
     /// 名前が32 Bを越える・UTF-8でない。
     BadName,
@@ -122,7 +127,7 @@ pub enum CodeError {
     BadCandidate { index: u8, err: Option<CandError> },
     /// 有効期限を過ぎた。
     Expired { expires: u64, now: u64 },
-    /// 書くとき: 種別と秘密の乱数の有無が合わない（始める側なのに秘密の乱数が無い、など）。
+    /// 種別と渡した値が合わない（始める側なのに秘密の乱数がないなど）。主にコードを書くときの誤り。
     Inconsistent,
 }
 
@@ -194,9 +199,8 @@ pub fn b64_decode(text: &str) -> Result<Vec<u8>, CodeError> {
 
 // ---------------- バイト列 ----------------
 
-/// 末尾（検算かタグ）の前までを作る。
-/// `build`はふつう`wire_build()`。
-/// `host_public`は観戦用だけ（他の種別はNone）。合わなければ`Inconsistent`。
+/// 末尾（検算かタグ）より前の部分を作る。
+/// `host_public`は観戦用のときだけ渡す。種別と合わなければ`Inconsistent`。
 fn body_bytes(
     c: &Code,
     build: u32,
@@ -244,23 +248,13 @@ fn check_of(body: &[u8]) -> [u8; CHECK_LEN] {
     out
 }
 
-fn tag_of(secret: &Secret, session_id: u32, body: &[u8]) -> [u8; CODE_TAG_LEN] {
-    let key = AuthKey::derive(secret, session_id);
-    let full = auth::hmac_sha256(key.k(), &[body]);
-    let mut out = [0u8; CODE_TAG_LEN];
-    for (o, s) in out.iter_mut().zip(full.iter()) {
-        *o = *s;
-    }
-    out
-}
-
 /// 始める側のコードを書く（`c.side`は`Initiator`、`c.secret`はSome）。
 pub fn write_initiator(c: &Code) -> Result<String, CodeError> {
     want_side(c, Side::Initiator)?;
     write_with_build(c, wire_build(), None, None)
 }
 
-/// 書く関数と`c.side`が違えば書かない（取り違えを書く側で止める）。
+/// `c.side`が書く関数の種別と違えば断る。
 fn want_side(c: &Code, want: Side) -> Result<(), CodeError> {
     if c.side == want {
         Ok(())
@@ -269,8 +263,7 @@ fn want_side(c: &Code, want: Side) -> Result<(), CodeError> {
     }
 }
 
-/// 観戦用のコードを書く（`c.side`は`Spectate`、`c.secret`はSome）。
-/// 形は始める側と同じ。違うのは種別とホストの公開鍵`host_public`。
+/// 観戦用のコードを書く（`c.side`は`Spectate`、`c.secret`はSome）。`host_public`はホストの観戦用の公開鍵。
 pub fn write_spectate(c: &Code, host_public: &[u8; PUBLIC_LEN]) -> Result<String, CodeError> {
     want_side(c, Side::Spectate)?;
     write_with_build(c, wire_build(), None, Some(host_public))
@@ -282,17 +275,15 @@ pub fn write_reply(c: &Code, secret: &Secret) -> Result<String, CodeError> {
     write_with_build(c, wire_build(), Some(secret), None)
 }
 
-/// 観戦者の返答を書く（`c.side`は`SpectateReply`、`c.secret`はNone）。
-/// `secret`と`c.session_id`は観戦用のコードのもの。
+/// 観戦者の返答を書く（`c.side`は`SpectateReply`、`c.secret`はNone）。`secret`と`c.session_id`は観戦用のコードのもの。
 /// 普通は[`write_spectate_reply_to`]を使う。
 pub fn write_spectate_reply(c: &Code, secret: &Secret) -> Result<String, CodeError> {
     want_side(c, Side::SpectateReply)?;
     write_with_build(c, wire_build(), Some(secret), None)
 }
 
-/// 任意の種別を`build`指定で書く。
-/// `tag_secret`は返す側・観戦者の返答だけ。`host_public`は観戦用だけ。
-/// **`wire_build()`以外の`build`は検査が別ビルドのコードを作るためだけ**。種別と引数が合わなければ`Inconsistent`。
+/// 種別ごとの書く関数の共通部分。`tag_secret`は返す側と観戦者の返答だけ、`host_public`は観戦用だけ渡す。合わなければ`Inconsistent`。
+/// `build`に`wire_build()`以外を渡すのは検査で別のビルドのコードを作るときだけ。
 #[doc(hidden)]
 pub fn write_with_build(
     c: &Code,
@@ -308,7 +299,7 @@ pub fn write_with_build(
         }
         // 秘密の乱数を持たず末尾がタグの形（種別2・4）。
         (Side::Responder | Side::SpectateReply, Some(secret)) => {
-            let tag = tag_of(secret, c.session_id, &v);
+            let tag = AuthKey::derive(secret, c.session_id).tag(&v);
             v.extend_from_slice(&tag);
         }
         _ => return Err(CodeError::Inconsistent),
@@ -340,13 +331,13 @@ fn le_u32(s: &[u8]) -> u32 {
     u32::from_le_bytes(a)
 }
 
-/// 前後の空白と先頭のBOMを除いた文字。
+/// 前後の空白（コピペで付きやすい）と先頭のBOM（U+FEFF）を除く。
+/// BOMはメモ帳で保存したファイルの先頭に付く。`str::trim`はBOMを空白とみなさない。
 fn bare(text: &str) -> &str {
     text.trim().trim_start_matches('\u{FEFF}').trim()
 }
 
-/// 文字 → バイト列。前後の空白（コピペで付きがち）と先頭のBOM（U+FEFF）を除く。
-/// BOMはメモ帳で保存したファイルの先頭に付く。`str::trim`はBOMを空白と見ない。
+/// 文字をバイト列に戻す。長すぎる文字は中を読まずに断る。
 fn text_bytes(text: &str) -> Result<Vec<u8>, CodeError> {
     let t = bare(text);
     if t.len() > MAX_CODE_CHARS {
@@ -355,9 +346,9 @@ fn text_bytes(text: &str) -> Result<Vec<u8>, CodeError> {
     b64_decode(t)
 }
 
-/// バージョンと種別まで（検算・タグの前に見る）。
+/// バージョンと種別を調べる。検算やタグより先に呼ぶ。
 fn head(b: &[u8], want: Side) -> Result<(), CodeError> {
-    // 19 Bが無ければどのフィールドも読み取れない。バージョンだけは1 Bあれば先に見る（バージョン違いの短いコードを「短い」でなく「バージョンが違う」と言うため）。
+    // バージョンは1 Bあれば調べる。長さを先に見ると形の違う別バージョンの短いコードが「短い」になってしまう。
     if let Some(&v) = b.first()
         && v != PROTO_VER
     {
@@ -380,7 +371,7 @@ fn same_build(body: &[u8]) -> Result<(), CodeError> {
     Ok(())
 }
 
-/// 末尾を外した本文の中身を読む。観戦用は秘密の乱数の後ろのホストの公開鍵も返す。
+/// 末尾を除いた本文を読む。先頭の6 B（バージョン・ビルド・種別）は調べ済みなので飛ばす。観戦用ならホストの公開鍵も返す。
 fn parse_body(
     body: &[u8],
     side: Side,
@@ -417,7 +408,7 @@ fn parse_body(
     let nat_byte = r.u8()?;
     let nat = NatMark::from_byte(nat_byte).ok_or(CodeError::BadNat(nat_byte))?;
     let rest = r.b.get(r.at..).unwrap_or(&[]);
-    // 並びを読む関数は0個を通すので0個はここで断る。
+    // `read_list`は候補0個を通すのでここで断る。
     if rest.first() == Some(&0) {
         return Err(CodeError::NoCandidates);
     }
@@ -469,6 +460,7 @@ pub fn read_spectate(text: &str, now: u64) -> Result<SpectateCode, CodeError> {
     Ok(SpectateCode { code, host_public })
 }
 
+/// 末尾が検算の種別（始める側・観戦用）を読む。
 fn read_checked(
     text: &str,
     side: Side,
@@ -480,7 +472,7 @@ fn read_checked(
         return Err(CodeError::TooShort);
     };
     let (body, chk) = b.split_at(split);
-    // 検算はコピーの間違いを見つけるためのもの。秘密を守るものではない（秘密の乱数はコードの中にある）。
+    // 検算はコピーの間違いを見つけるだけで書き換えは防げない。秘密の乱数もコードの中にある。
     if check_of(body) != chk {
         return Err(CodeError::BadCheck);
     }
@@ -488,7 +480,7 @@ fn read_checked(
     parse_body(body, side, now)
 }
 
-/// 返す側のコードを読む。`secret`と`session_id`は自分が始めた接続のもの（自分の始める側のコードの中身）。
+/// 返す側のコードを読む。`secret`と`session_id`は自分が作った始める側のコードの値。
 pub fn read_reply(
     text: &str,
     secret: &Secret,
@@ -498,7 +490,7 @@ pub fn read_reply(
     read_tagged(text, secret, session_id, now, Side::Responder)
 }
 
-/// 観戦者の返答を読む。`secret`と`session_id`は配信する側が出した観戦用のコードのもの。読む順は`read_reply`と同じ。
+/// 観戦者の返答を読む。`secret`と`session_id`は配信する側が作った観戦用のコードの値。
 pub fn read_spectate_reply(
     text: &str,
     secret: &Secret,
@@ -508,6 +500,7 @@ pub fn read_spectate_reply(
     read_tagged(text, secret, session_id, now, Side::SpectateReply)
 }
 
+/// 末尾がタグの種別（返す側・観戦者の返答）を読む。
 fn read_tagged(
     text: &str,
     secret: &Secret,
@@ -528,53 +521,45 @@ fn read_tagged(
         return Err(CodeError::TooShort);
     };
     let (body, tag) = b.split_at(split);
-    // タグの比べは定数時間で。
-    let key = AuthKey::derive(secret, session_id);
-    if !code_tag_ok(&key, body, tag) {
+    // パケットのタグと同じ計算。比較は定数時間で行う（`AuthKey::verify`）。
+    if !AuthKey::derive(secret, session_id).verify(body, tag) {
         return Err(CodeError::BadTag);
     }
     same_build(body)?;
     parse_body(body, side, now).map(|(c, _)| c)
 }
 
-fn code_tag_ok(key: &AuthKey, body: &[u8], tag: &[u8]) -> bool {
-    // Kを鍵にしたHMACの先頭16 B。パケットのタグ（`AuthKey::verify`）と同じ式なので同じK・本文なら同じ値になる。
-    key.verify(body, tag)
-}
-
 // ---------------- 相手のコードのファイル ----------------
-// dllは接続コードをDLLのフォルダの`code\`のファイルで受け渡す。人が相手のコードを`peer_code.txt`に貼る。
-// ここは貼られた文字を読む。取り違え（自分のコードを貼った・2人とも同じ側を選んだ）は文字の誤りと分けて返す。
+// 対戦の接続コードはDLLのフォルダの`code\`のファイルで受け渡す。相手のコードは`peer_code.txt`に貼られる。
+// 下の関数は貼られた文字を読む。自分のコードを貼った・2人とも同じ側を選んだという取り違えは壊れたコードと分けて返す。
 
 #[derive(Debug, Clone, Copy)]
 pub enum Mine<'a> {
-    /// 自分が始める側（offer）。自分のコードの中身（返す側のタグを検証する）と文字（自分のコードを貼った取り違えを見分ける）。
+    /// 自分が始める側。`own`は返す側のタグの検証に使う。`own_text`は自分のコードを貼った取り違えを見分けるのに使う。
     Offer { own: &'a Code, own_text: &'a str },
-    /// 自分が返す側（answer）。返す側のコードをもう書いたならその文字。
+    /// 自分が返す側。`own_text`は自分の返答をもう書いていればその文字。
     Answer { own_text: Option<&'a str> },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PeerError {
-    /// 空白とBOMしか無い（まだ貼っていない）。
+    /// 空白とBOMしかない（まだ貼っていない）。
     Empty,
     /// 自分のコードをそのまま貼った（相手のコードでない）。
     OwnCode,
-    /// 2人とも始める側（相手のファイルも始める側のコードで検算まで合う）。片方が返す側に直す。
+    /// 2人とも始める側。相手のコードも始める側のコードで検算まで合う。片方を返す側に直す。
     BothOffer,
-    /// 2人とも返す側（相手のファイルも返す側のコード）。片方が始める側に直す。
+    /// 2人とも返す側。相手のコードも返す側のコード。片方を始める側に直す。
     BothAnswer,
-    /// そのほか（文字・長さ・検算・タグ・session・期限など。`CodeError`の理由のまま）。
+    /// そのほか。理由は`CodeError`のまま。
     Code(CodeError),
 }
 
-/// 相手のファイルの文字`text`を自分の側`mine`から読む（`now`は今のUNIX秒）。
-/// 始める側は返す側のコードを、返す側は始める側のコードを読む。
+/// 貼られた相手のコード`text`を読む。自分が始める側なら返す側のコードとして読む。自分が返す側なら始める側のコードとして読む。`now`は今のUNIX秒。
 ///
-/// 「両方が始める側」は種別1が来て始める側のコードとして検算まで合うときだけ言う。
-/// 期限切れも含める（種別の取り違えの方が先に直すこと）。
-/// 検算が合わない種別1はコピーの間違いと見て`Code(WrongSide(1))`のまま返す。
-/// 返す側のコードは秘密の乱数が無いと検証できないので「両方が返す側」は種別2を見ただけで言う。
+/// 2人とも同じ側を選んでいたとき:
+/// - 始める側どうし: 相手のコードの検算まで合えば`BothOffer`。期限切れやビルド違いでも先に直すのは側なので`BothOffer`にする。検算が合わなければコピーの間違いとみて`Code(WrongSide(1))`にする
+/// - 返す側どうし: 種別だけを見て`BothAnswer`。返す側のコードは秘密の乱数がないと検証できない
 pub fn read_peer(text: &str, mine: Mine<'_>, now: u64) -> Result<Code, PeerError> {
     let t = bare(text);
     if t.is_empty() {
@@ -614,8 +599,7 @@ pub fn read_peer(text: &str, mine: Mine<'_>, now: u64) -> Result<Code, PeerError
     }
 }
 
-/// 始める側のコード`init`への返す側のコードを書く。sessionは`init`のものを使う。タグの鍵は`init`の秘密の乱数から作る。
-/// 有効期限は`now`から`DEFAULT_TTL_SECS`。
+/// 始める側のコード`init`への返答を書く。session_idとタグの鍵は`init`から取る。有効期限は`now`から`DEFAULT_TTL_SECS`秒。
 pub fn write_reply_to(
     init: &Code,
     name: Name,
@@ -640,10 +624,8 @@ pub fn write_reply_to(
     )
 }
 
-/// 観戦用のコード`spec`への観戦者の返答（種別4）を書く。sessionとタグの鍵は`spec`のもの。
-/// 有効期限は`spec`の期限をそのまま使う。
-/// 配信する側は返答の期限を自分の時計で比べる。
-/// 配信する側の時計で付いた値にしておけば観戦者のPCの時計がずれていても期限切れで捨てられない。
+/// 観戦用のコード`spec`への観戦者の返答を書く。session_idとタグの鍵は`spec`から取る。
+/// 有効期限も`spec`のものをそのまま使う。期限は配信する側が自分の時計で調べるので観戦者のPCの時計がずれていても期限切れにならない。
 pub fn write_spectate_reply_to(
     spec: &Code,
     name: Name,
@@ -738,9 +720,9 @@ mod tests {
     const INIT_TEXT_V7: &str = "BwAAAAABRDMiEQDSSWsAAAAAAmFiAAECAwQFBgcICQoLDA0ODwYCAQR_AAABmbcEBiABDbgAAAAAAAAAAAAAAAFYG6w7Or0";
     /// バージョン6の始める側のコードの文字（形はバージョン10と同じで、先頭の1 Bと検算だけが違う）。
     const INIT_TEXT_V6: &str = "BgAAAAABRDMiEQDSSWsAAAAAAmFiAAECAwQFBgcICQoLDA0ODwYCAQR_AAABmbcEBiABDbgAAAAAAAAAAAAAAAFYG7UpLvs";
-    /// バージョン5の始める側のコードの文字（ネットワーク種別のフラグの1 Bが無い形）。
+    /// バージョン5の始める側のコードの文字（ネットワーク種別のフラグの1 Bがない形）。
     const INIT_TEXT_V5: &str = "BQAAAAABRDMiEQDSSWsAAAAAAmFiAAECAwQFBgcICQoLDA0ODwIBBH8AAAGZtwQGIAENuAAAAAAAAAAAAAAAAVgb7NLang";
-    /// バージョン4の始める側のコードの文字（buildの4 Bが無い形）。
+    /// バージョン4の始める側のコードの文字（buildの4 Bがない形）。
     const INIT_TEXT_V4: &str =
         "BAFEMyIRANJJawAAAAACYWIAAQIDBAUGBwgJCgsMDQ4PAgEEfwAAAZm3BAYgAQ24AAAAAAAAAAAAAAABWBtTz18H";
     /// ビルド403920の始める側のコードの文字（`INIT_BODY`のbuildだけを変えて検算を付け直した）。
@@ -1101,7 +1083,7 @@ mod tests {
             read_peer(&other_init_text(EXPIRES - 1), mine_offer(), now),
             Err(PeerError::BothOffer)
         );
-        // 種別1だが検算が合わない（コピーの間違い）: 言い切らない。
+        // 種別1だが検算が合わない。コピーの間違いなので`BothOffer`にはしない。
         let mut v = INIT_BODY.to_vec();
         v[24] ^= 0x04;
         v.extend_from_slice(&INIT_CHECK);
@@ -1221,84 +1203,42 @@ mod tests {
     fn version_0_codes_are_refused_with_their_version() {
         // 観戦用は中身にホストの公開鍵が付くので比べるのは中身の`Code`だけ。
         let read_spectate = |t: &str, now: u64| read_spectate(t, now).map(|s| s.code);
-        let old = Err(CodeError::BadVersion(0));
-        assert_eq!(read_initiator(INIT_TEXT_V0, EXPIRES), old);
-        assert_eq!(read_reply(REPLY_TEXT_V0, &secret(), SID, EXPIRES), old);
-        assert_eq!(read_spectate(SPECTATE_TEXT_V0, EXPIRES), old);
-        assert_eq!(
-            read_peer(REPLY_TEXT_V0, mine_offer(), EXPIRES),
-            Err(PeerError::Code(CodeError::BadVersion(0)))
-        );
-        assert_eq!(
-            read_peer(INIT_TEXT_V0, Mine::Answer { own_text: None }, EXPIRES),
-            Err(PeerError::Code(CodeError::BadVersion(0)))
-        );
-        let v1 = Err(CodeError::BadVersion(1));
-        assert_eq!(read_initiator(INIT_TEXT_V1, EXPIRES), v1);
-        assert_eq!(read_reply(REPLY_TEXT_V1, &secret(), SID, EXPIRES), v1);
-        assert_eq!(read_spectate(SPECTATE_TEXT_V1, EXPIRES), v1);
-        let v2 = Err(CodeError::BadVersion(2));
-        assert_eq!(read_initiator(INIT_TEXT_V2, EXPIRES), v2);
-        assert_eq!(read_reply(REPLY_TEXT_V2, &secret(), SID, EXPIRES), v2);
-        assert_eq!(read_spectate(SPECTATE_TEXT_V2, EXPIRES), v2);
-        let v3 = Err(CodeError::BadVersion(3));
-        assert_eq!(read_initiator(INIT_TEXT_V3, EXPIRES), v3);
-        assert_eq!(read_reply(REPLY_TEXT_V3, &secret(), SID, EXPIRES), v3);
-        assert_eq!(read_spectate(SPECTATE_TEXT_V3, EXPIRES), v3);
-        // バージョンの1 Bはbuildのフィールドより前なのでバージョン4の短い形でも「短い」でなく「バージョンが違う」。
-        let v4 = Err(CodeError::BadVersion(4));
-        assert_eq!(read_initiator(INIT_TEXT_V4, EXPIRES), v4);
-        assert_eq!(read_reply(REPLY_TEXT_V4, &secret(), SID, EXPIRES), v4);
-        assert_eq!(read_spectate(SPECTATE_TEXT_V4, EXPIRES), v4);
-        assert_eq!(
-            read_peer(INIT_TEXT_V4, Mine::Answer { own_text: None }, EXPIRES),
-            Err(PeerError::Code(CodeError::BadVersion(4)))
-        );
-        // バージョン5（ネットワーク種別のフラグが無い形）は文字が合っていてもバージョンで断る（フラグの1 Bぶんフィールドがずれるので読み進めない）。
-        let v5 = Err(CodeError::BadVersion(5));
-        assert_eq!(read_initiator(INIT_TEXT_V5, EXPIRES), v5);
-        assert_eq!(read_reply(REPLY_TEXT_V5, &secret(), SID, EXPIRES), v5);
-        assert_eq!(read_spectate(SPECTATE_TEXT_V5, EXPIRES), v5);
-        assert_eq!(
-            read_peer(INIT_TEXT_V5, Mine::Answer { own_text: None }, EXPIRES),
-            Err(PeerError::Code(CodeError::BadVersion(5)))
-        );
-        // バージョン6は形が同じでもHELLOの +3のbit2を読み取れない相手なのでバージョンで断る。
-        let v6 = Err(CodeError::BadVersion(6));
-        assert_eq!(read_initiator(INIT_TEXT_V6, EXPIRES), v6);
-        assert_eq!(read_reply(REPLY_TEXT_V6, &secret(), SID, EXPIRES), v6);
-        assert_eq!(read_spectate(SPECTATE_TEXT_V6, EXPIRES), v6);
-        assert_eq!(
-            read_peer(REPLY_TEXT_V6, mine_offer(), EXPIRES),
-            Err(PeerError::Code(CodeError::BadVersion(6)))
-        );
-        // バージョン7も形は同じだがMENUの末尾の4 Bを持たない相手なのでバージョンで断る。
-        let v7 = Err(CodeError::BadVersion(7));
-        assert_eq!(read_initiator(INIT_TEXT_V7, EXPIRES), v7);
-        assert_eq!(read_reply(REPLY_TEXT_V7, &secret(), SID, EXPIRES), v7);
-        assert_eq!(read_spectate(SPECTATE_TEXT_V7, EXPIRES), v7);
-        assert_eq!(
-            read_peer(REPLY_TEXT_V7, mine_offer(), EXPIRES),
-            Err(PeerError::Code(CodeError::BadVersion(7)))
-        );
-        // バージョン8も形は同じだが観戦のACKの形（受け取れた範囲の長さ）が違う相手なのでバージョンで断る。
-        let v8 = Err(CodeError::BadVersion(8));
-        assert_eq!(read_initiator(INIT_TEXT_V8, EXPIRES), v8);
-        assert_eq!(read_reply(REPLY_TEXT_V8, &secret(), SID, EXPIRES), v8);
-        assert_eq!(read_spectate(SPECTATE_TEXT_V8, EXPIRES), v8);
-        assert_eq!(
-            read_peer(REPLY_TEXT_V8, mine_offer(), EXPIRES),
-            Err(PeerError::Code(CodeError::BadVersion(8)))
-        );
-        // バージョン9も形は同じだがHELLO_ACK・SPECTATE_STREAM・SPECTATE_ACKの形が違う相手なのでバージョンで断る。
-        let v9 = Err(CodeError::BadVersion(9));
-        assert_eq!(read_initiator(INIT_TEXT_V9, EXPIRES), v9);
-        assert_eq!(read_reply(REPLY_TEXT_V9, &secret(), SID, EXPIRES), v9);
-        assert_eq!(read_spectate(SPECTATE_TEXT_V9, EXPIRES), v9);
-        assert_eq!(
-            read_peer(REPLY_TEXT_V9, mine_offer(), EXPIRES),
-            Err(PeerError::Code(CodeError::BadVersion(9)))
-        );
+        // (バージョン, 始める側, 返す側, 観戦用)
+        // フィールドが足りない形も「短い」でなく「バージョンが違う」と返す。
+        // 形が同じでもパケットの形が違う相手はバージョンで断る。
+        let rows = [
+            (0, INIT_TEXT_V0, REPLY_TEXT_V0, SPECTATE_TEXT_V0),
+            (1, INIT_TEXT_V1, REPLY_TEXT_V1, SPECTATE_TEXT_V1),
+            (2, INIT_TEXT_V2, REPLY_TEXT_V2, SPECTATE_TEXT_V2),
+            (3, INIT_TEXT_V3, REPLY_TEXT_V3, SPECTATE_TEXT_V3),
+            (4, INIT_TEXT_V4, REPLY_TEXT_V4, SPECTATE_TEXT_V4),
+            (5, INIT_TEXT_V5, REPLY_TEXT_V5, SPECTATE_TEXT_V5),
+            (6, INIT_TEXT_V6, REPLY_TEXT_V6, SPECTATE_TEXT_V6),
+            (7, INIT_TEXT_V7, REPLY_TEXT_V7, SPECTATE_TEXT_V7),
+            (8, INIT_TEXT_V8, REPLY_TEXT_V8, SPECTATE_TEXT_V8),
+            (9, INIT_TEXT_V9, REPLY_TEXT_V9, SPECTATE_TEXT_V9),
+        ];
+        for (v, init, reply, spectate) in rows {
+            let old = Err(CodeError::BadVersion(v));
+            assert_eq!(read_initiator(init, EXPIRES), old, "始める側 V{v}");
+            assert_eq!(
+                read_reply(reply, &secret(), SID, EXPIRES),
+                old,
+                "返す側 V{v}"
+            );
+            assert_eq!(read_spectate(spectate, EXPIRES), old, "観戦用 V{v}");
+            let peer = Err(PeerError::Code(CodeError::BadVersion(v)));
+            assert_eq!(
+                read_peer(init, Mine::Answer { own_text: None }, EXPIRES),
+                peer,
+                "始める側を読む V{v}"
+            );
+            assert_eq!(
+                read_peer(reply, mine_offer(), EXPIRES),
+                peer,
+                "返す側を読む V{v}"
+            );
+        }
         assert_eq!(read_initiator(INIT_TEXT, EXPIRES), Ok(init_code()));
         assert_eq!(read_spectate(SPECTATE_TEXT, EXPIRES), Ok(spectate_code()));
     }
@@ -1683,7 +1623,7 @@ mod tests {
             Err(CodeError::BadTag)
         );
         // バージョン違い（タグも合わなくなるがバージョンが先）。
-        for ver in [0u8, 1, 2, 3, 4, 5, 6, 7, 8] {
+        for ver in 0..PROTO_VER {
             let mut v = SPECTATE_REPLY_BODY.to_vec();
             v[0] = ver;
             v.extend_from_slice(&SPECTATE_REPLY_TAG);
@@ -1694,7 +1634,7 @@ mod tests {
         }
         let signed = |body: &[u8]| {
             let mut v = body.to_vec();
-            v.extend_from_slice(&tag_of(&secret(), SID, body));
+            v.extend_from_slice(&AuthKey::derive(&secret(), SID).tag(body));
             b64_encode(&v)
         };
         let mut long = SPECTATE_REPLY_BODY.to_vec();
@@ -1815,7 +1755,7 @@ mod tests {
             Err(CodeError::TooShort)
         );
         // バージョン違い（検算は付け直してあるのでバージョンのガードだけが落とす）。
-        for v in [0u8, 1, 2, 3, 4, 5, 6, 7, 8] {
+        for v in 0..PROTO_VER {
             let mut b = INIT_BODY;
             b[0] = v;
             assert_eq!(
@@ -2199,7 +2139,7 @@ mod tests {
 
     fn reply_text_of_any(body: &[u8]) -> String {
         let mut v = body.to_vec();
-        v.extend_from_slice(&tag_of(&secret(), le_u32_or0(body), body));
+        v.extend_from_slice(&AuthKey::derive(&secret(), le_u32_or0(body)).tag(body));
         b64_encode(&v)
     }
 }

@@ -1,12 +1,16 @@
-//! 設置の後の計測（pure）。100 msごとにリングバッファからtickごとの記録を読む。
-//! 1秒ごとにファイルへ追記し、入口を通った回数も1秒ごとに本ログへ書く。「始めからここまで」の集計は60秒ごとに本ログへ書く。
-//! 読み取りのスレッド（ゲームのスレッドではない）で走るので待ちもログのI/Oも構わない。
+//! フックを設置した後の計測。ゲームのスレッドがリングバッファに残した記録を読み、CSVと本ログに書く。
+//! 読み取りのスレッドで走る。ゲームのスレッドではないので待ってもファイルに書いてもよい。
 //!
-//! - 計測の長さは`render_only::TOTAL_SECONDS`（180秒）。ゲームを途中で閉じても残るよう1秒ごとに追記する（`_ticks.csv` / `_changes.csv` / `_snap.bin`。メニューとライフの`_menu.csv`は別のスレッドが自分で追記する）。
-//! - TSCの周波数は始めの1秒のQueryPerformanceCounterとのペアで決める（CSVの時刻の列はTSCの差をこの周波数で換算して書く）。集計のたびに「始めから今まで」のペアとの差をppmで書く。集計（`ticks::summarize`）は60秒ごとに始めからここまでを本ログへ追記する。
-//! - メモリには全件の1024バイトを貯めない。持つのは集計に要る先頭（`Record`）と次の追記までの1秒ぶんだけ。
+//! 間隔ごとの仕事（`run_len`）:
+//! - 100 msごと: tick・描画・台本の入力などの記録をリングバッファから読む
+//! - 1秒ごと: 読んだ分をファイルへ追記する。入口を通った回数とネットワークの節目を本ログに書く
+//! - 60秒ごと: 始めからここまでの集計を本ログに書く
 //!
-//! Win32は`RecordEnv`の向こうへ分ける（本物は`record_win::RealRecord`）。時計・待ち・回数は`HookEnv`のもの。
+//! 利用者がゲームを閉じるとこのスレッドもプロセスごと消え、終わりの処理は走らない。そのため途中で何度も書いて残す。
+//!
+//! 全部の記録をメモリに貯めない。持つのは集計に使う1件の先頭（`Record`）と次の追記までの1秒分だけ。
+//! 記録の時刻はTSC（CPUのカウンタ）。周波数は始めの1秒で測ったQueryPerformanceCounterとのペアから決める。集計のたびに始めから今までのペアで求めた値とのずれをppmで書く。
+//! Win32の呼び出しは`RecordEnv`の先（`record_win::RealRecord`）にある。時計・待ち・入口を通った回数は`HookEnv`。
 #![forbid(unsafe_code)]
 
 use std::io::Write;
@@ -14,15 +18,13 @@ use std::io::Write;
 use crate::copies::{
     self, CHANGES_HEADER, change_rows, change_words, csv_columns, row_text, snap_header,
 };
-use crate::draw::{DrawRead, DrawRecord};
+use crate::draw::{DRAWS_HEADER, DrawCsv, DrawRead, DrawRecord};
 use crate::feeds::FeedRead;
 use crate::hook::HookEnv;
 use crate::log_mode::detail_out;
-use crate::menu::TickStats;
+use crate::menu_watch::TickStats;
 use crate::net_watch::{NetFrameRing, NetSnapshot};
-use crate::render_only::{
-    self, DRAWS_HEADER, DrawCsv, RENDERONLY_HEADER, burst_at, renderonly_row,
-};
+use crate::ring_read::{self, RingRead};
 use crate::script_watch::ScriptWatch;
 use crate::scripted::Progress;
 use crate::shots::{ShotCounters, ShotHead};
@@ -33,40 +35,46 @@ use crate::ticks::{
 };
 use crate::trial_summary::{self, Facts, GameFacts, HostFacts, PaceEnd, Stage};
 
-/// 集計を本ログへ書く間隔（秒）。180秒の実験では60秒・120秒・終わりの3回書く。
+/// 台本もネットワークもない実行の計測の長さ（秒）。
+pub const FIXED_SECONDS: u32 = 180;
+/// 集計を本ログへ書く間隔（秒）。
 pub const SUMMARY_EVERY: u32 = 60;
-/// リングバッファを読む間隔（ms）。4096件のリングバッファは60 fpsで約68秒分なので上書きは起きない見込み。
+/// リングバッファを読む間隔（ms）。リングバッファは4096件で60 fpsの約68秒分あるので読む前の上書きは起きない見込み。
 pub const POLL_MS: u32 = 100;
 pub const POLLS_PER_SECOND: u32 = 1000 / POLL_MS;
 
+// 書き出すファイルの名前の終わり。本ログの名前の先頭の後に付ける。
+// - `_ticks.csv`: tickごとの記録
+// - `_changes.csv`: コピーしたゲームのメモリのうち前のtickから変わったワード
+// - `_snap.bin`: tickごとの記録の生のバイト（1件1024バイト）
+// - `_menu.csv`: メニューとライフの値。変わったときだけ書く
+// - `_draws.csv`: 描画ごとの記録
 pub const TICKS_SUFFIX: &str = "_ticks.csv";
 pub const CHANGES_SUFFIX: &str = "_changes.csv";
 pub const SNAP_SUFFIX: &str = "_snap.bin";
 pub const MENU_SUFFIX: &str = "_menu.csv";
-/// 描画のリングバッファと、描画だけのフレームの件ごとの差のCSV。
 pub const DRAWS_SUFFIX: &str = "_draws.csv";
-pub const RENDERONLY_SUFFIX: &str = "_renderonly.csv";
 
-/// 観戦者のセッションの本ログの材料（`RecordEnv::watch_log`）。
-/// 観戦者の実行は計測が終了処理に入らず、閉じたときに書く経路も無い（`write_link_end`の注）。
-/// そのため数は途中で本ログへ残す。ルーム名・アドレス・接続コードは含まない。
+/// 観戦者のセッションについて本ログに書く文（`RecordEnv::watch_log`）。
+/// 観戦者の実行は計測が終わる前にゲームが閉じられ、閉じるときに書く機会もない（`write_link_end`）。そのため途中で書いて残す。
+/// ルーム名・アドレス・接続コードは含まない。
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct WatchLog {
-    /// 前のポーリングの後に終了した観戦の節（番号と中身）。
+    /// 前に取り出した後に終わった観戦の番号と本文。
     pub ended: Vec<(u32, String)>,
-    /// いまのルームの数の行と観戦者の集計（観戦者のセッションがある間）。セッションが無ければ`None`。
+    /// 今のルームの数の行と観戦者の集計。観戦者のセッションがなければ`None`。
     pub live: Option<String>,
 }
 
-/// 観戦の節と途中経過を本ログへ書く。終了した節は取り出した次のポーリングで1回だけ書く。
-/// 途中経過は`interim`（`SUMMARY_EVERY`の秒）のときだけ書く。セッションが無い実行は何も書かない。
+/// 観戦の終わりの節と途中経過を本ログに書く。`k`は計測を始めてからの秒数。
+/// 終わりの節は取り出したときに1回だけ書く。途中経過は`interim`がtrueのとき（`SUMMARY_EVERY`秒ごと）に書く。
 fn write_watch_log(out: &mut dyn Write, k: u32, log: &WatchLog, interim: bool) {
     for (n, body) in &log.ended {
         let _ = writeln!(
             out,
             "==== {n} 回目の観戦の終わり（観戦者として。{k} 秒の時点。計測は続ける） ===="
         );
-        // 簡潔なログには観戦の終わりの理由とルームの数の行を残す。受信の数のdump（`受信 …`）は詳細なログだけにする。
+        // 受信の数の行（`受信 …`）は詳細なログだけに書く。終わりの理由とルームの数の行は簡潔なログにも残す。
         for l in body.lines() {
             if l.starts_with("受信 ") {
                 let _ = writeln!(detail_out(out), "{l}");
@@ -83,27 +91,29 @@ fn write_watch_log(out: &mut dyn Write, k: u32, log: &WatchLog, interim: bool) {
     }
 }
 
+/// 計測が読む値と書き込み先。本物は`record_win::RealRecord`。
 pub trait RecordEnv {
+    /// tickのリングバッファに次に書かれる番号。
     fn next_seq(&self) -> u32;
-    /// 番号の枠をタグ・中身・タグの順に読んだ結果。
+    /// 番号`seq`の記録を読む。中身の前と後でタグを読むので書きかけと上書き済みが分かる。
     fn read_slot(&self, seq: u32) -> SlotRead;
     /// TSCとQueryPerformanceCounterを続けて読んだペア（TSCはQPCの前後で2回読んだ中点）。
     fn tsc_qpc(&mut self) -> (u64, i64);
     fn qpc_frequency(&self) -> i64;
-    /// CPUIDのinvariant TSC（`0x80000007`のEDX bit 8）。その葉が無ければ`None`。
+    /// TSCがいつも同じ速さで進むCPUかどうか（invariant TSC。CPUIDの`0x80000007`のEDX bit 8）。CPUIDにその番号がなければ`None`。
     fn invariant_tsc(&self) -> Option<bool>;
-    /// ゲームの時計の分母`[0x4B30C4]`（ウィンドウ`+0x14`）。読めなければ`None`。
+    /// ゲームの時計の分母（`[0x4B30C4]` = ウィンドウ`+0x14`）。QPCの周波数の下位32ビット。0ならゲームはtimeGetTimeで時刻を測る。読めなければ`None`。
     fn game_clock_divisor(&mut self) -> Option<u32>;
     fn copy_table(&self) -> Vec<CopyRow>;
-    /// 本ログの隣に本ログの名前の先頭 ＋ `suffix`のファイルを開く（回ごとに別名。既存を上書きしない）。
-    /// 表示用の名前と書き込み先。
+    /// 書き出すファイルを開く。名前は本ログの名前の先頭 ＋ `suffix`。同じ名前のファイルがあれば上書きせずに失敗する。
+    /// 戻り値: 表示用の名前と書き込み先
     fn open_output(&mut self, suffix: &str) -> Result<(String, Box<dyn Write>), String>;
-    /// メニューとライフの読み取りのスレッドを作る（`_menu.csv`に自分で追記する）。表示用のファイル名。
+    /// メニューとライフの値を読むスレッドを作る。スレッドは`_menu.csv`へ自分で追記する。戻り値: 表示用のファイル名
     fn start_menu(&mut self) -> Result<String, String>;
     fn menu_stats(&mut self) -> Option<TickStats>;
     fn stop_menu(&mut self) -> Option<TickStats>;
 
-    // ---- 描画のリングバッファ・描画だけのフレーム。既定は「何もしない」。
+    // ---- 描画のリングバッファ。既定は「何もしない」。
     fn draw_next_seq(&self) -> u32 {
         0
     }
@@ -113,15 +123,8 @@ pub trait RecordEnv {
     fn draw_calls(&self) -> u32 {
         0
     }
-    /// 描画だけのフレームを`n`回作るよう入口に頼む（残りが0のときだけセットできる）。セットできたらtrue。既定は「頼めない」。
-    fn start_render_only(&mut self, _n: u32) -> bool {
-        false
-    }
-    /// いま入口に頼んである、残りの描画だけのフレームの数。
-    fn render_only_left(&self) -> u32 {
-        0
-    }
-    /// 文字の描画が止まった理由の本ログの行。止めたあと最初に呼んだ1回だけ返す（ゲームのスレッドはアトミック変数へ値を書くだけ。本ログへ書くのはこの側）。
+    /// 文字の描画が止まったことを書く本ログの行。止まった後の最初の1回だけ返す。
+    /// ゲームのスレッドは止まった理由をアトミック変数に残すだけにし、本ログへの書き込みは読み取りのスレッドがする。
     fn overlay_stop_line(&mut self) -> Option<String> {
         None
     }
@@ -136,11 +139,11 @@ pub trait RecordEnv {
     fn script_progress(&self) -> Progress {
         Progress::default()
     }
-    /// 「できた」撮影のバッファ（撮った順で最も古いもの）の番号と先頭。
+    /// 撮影が済んだバッファのうち最も古いものの番号と先頭の情報。
     fn take_shot(&mut self) -> Option<(usize, ShotHead)> {
         None
     }
-    /// 「できた」バッファの画素の先頭`len`バイトのコピー。
+    /// 撮影が済んだバッファの画素の先頭`len`バイトのコピー。
     fn copy_shot(&self, _slot: usize, _len: usize) -> Vec<u8> {
         Vec::new()
     }
@@ -149,20 +152,19 @@ pub trait RecordEnv {
         ShotCounters::default()
     }
 
-    // ---- ネットワークの使ったフレームのリングバッファと数。既定は「ネットワークなし」。
+    // ---- ネットワークで使ったフレームのリングバッファとネットワークの数。既定は「ネットワークなし」。
     fn net_frames(&self) -> Option<&NetFrameRing> {
         None
     }
-    /// ネットワークの数と、ネットワークの外の数（ログ用の文。受信スレッド・開始のフック）。
+    /// ネットワークの数と本ログの「ネットワークの外」に書く文（受信スレッド・開始のフックなど）。
     fn net_status(&self) -> Option<(NetSnapshot, String)> {
         None
     }
-    /// 観戦者のセッションの本ログの材料（1秒に1回）。`ended`は取り出したら空になる（1つの節は1回だけ返る）。観戦者のセッションが無い実行は何も返さない（既定）。
+    /// 観戦者のセッションについて本ログに書く文。1秒に1回呼ぶ。`ended`は取り出すと空になるので1つの節は1回だけ返る。
     fn watch_log(&mut self) -> WatchLog {
         WatchLog::default()
     }
-    /// 試験のまとめの材料のうちゲームの中の静的な値から取得するもの（ネットワークを開いたときのこと・接続コードの監視の状態・パニック・自動保存）。
-    /// 既定は「何も無い」。
+    /// 試験のまとめの材料のうちDLLの静的変数から取るもの（ネットワークを開いたときの結果・接続コードの監視の状態・パニック・自動保存など）。
     fn host_facts(&mut self) -> HostFacts {
         HostFacts::default()
     }
@@ -185,13 +187,12 @@ pub fn trial_facts(
     }
 }
 
-/// 巻き戻しの要約の行の先頭（`rollback_play::summary_lines` / `hold_lines` / `core_stats_lines`と`script_win::rollback_text`の行はどれもこれで始まる）。
+/// 巻き戻しの要約の行はどれもこの文で始まる（`rollback_play`の`summary_lines`・`hold_lines`・`core_stats_lines`と`script_win::log_text::rollback_text`）。
 const ROLLBACK_LINE_HEAD: &str = "巻き戻し（";
 
-/// 途中経過の巻き戻しの要約。`net_text`は`RecordEnv::net_status`の文。
-/// 終わりの要約と同じ行をそのまま選んで書く。
-/// 巻き戻しの行が無い実行（delay方式・rollbackの入口を書いていない）は何も書かない。
-/// 前の途中経過と同じ行（数が1つも変わらない。マッチの間やメニューにいる間）は書かない。
+/// 巻き戻しの要約の途中経過を書く。`net_text`（`RecordEnv::net_status`の文）から要約の行だけを選ぶ。
+/// 前の途中経過と同じなら書かない。メニューにいる間やマッチとマッチの間は数が変わらないため。
+/// 要約の行がない実行（delay方式・rollbackのフックを書いていない）でも書かない。
 fn write_rollback_interim(out: &mut dyn Write, k: u32, net_text: &str, last: &mut Option<String>) {
     let body = rollback_body(net_text);
     if last.as_deref() == Some(body.as_str()) {
@@ -201,7 +202,7 @@ fn write_rollback_interim(out: &mut dyn Write, k: u32, net_text: &str, last: &mu
     *last = Some(body);
 }
 
-/// 巻き戻しの要約の行だけを改行で連結したもの（途中経過が前と同じかを比べる）。
+/// 巻き戻しの要約の行だけをつないだ文。前の途中経過と同じかを比べるのに使う。
 fn rollback_body(net_text: &str) -> String {
     net_text
         .lines()
@@ -210,7 +211,7 @@ fn rollback_body(net_text: &str) -> String {
         .join("\n")
 }
 
-/// 巻き戻しの要約のヘッダと行（途中経過と接続の終わりの節が使う）。`what`はヘッダの括弧の先頭。
+/// 巻き戻しの要約をヘッダ付きで書く。要約の行がなければ何も書かない。`what`はヘッダの括弧の始めに入れる文。
 fn write_rollback_lines(out: &mut dyn Write, what: &str, k: u32, net_text: &str) {
     let mut lines = net_text
         .lines()
@@ -228,13 +229,12 @@ fn write_rollback_lines(out: &mut dyn Write, what: &str, k: u32, net_text: &str)
     }
 }
 
-/// 再接続できる実行（ゲーム内のメニューの実行。`NetSnapshot::relink`）で接続が1本終わった時点に「終わり」相当のまとめを書く（接続が終わったのを初めて見た秒に1回）。
-/// この実行の計測はゲームを閉じるまで終了処理に入らず、閉じたときに書く経路も無い（`DllMain`はATTACHだけ）。
-/// そのため接続ごとに同じ中身をここで書く。
-/// ネットワークが終わってから10秒待たずに見た秒で書くのは次の理由による。
-/// 人が次の接続を開くとネットワークの数が0から作り直される（`NetStatus::reset`）。待つと次の接続の数を書いてしまう。
-/// 試験のまとめは終わりの節（`Stage::Final`）で判定し、ヘッダだけ差し替える。
-/// 終わりの節のヘッダは計測の終わりの1回だけにしておく（検査がそのヘッダで終わりの節を探す）。
+/// 接続が1本終わったときのまとめを本ログに書く。接続し直せる実行（ゲーム内のメニューの実行。`NetSnapshot::relink`）だけで使う。
+/// この実行の計測はゲームを閉じるまで終わらず、閉じるときに書く機会もない（`DllMain`はATTACHしか処理しない）。計測の終わりを待つとまとめが残らない。
+/// 接続の終わりを初めて見た秒にすぐ書く。待っている間に次の接続を開かれると数が0に戻り（`NetStatus::reset`）、次の接続の数を書いてしまう。
+/// 試験のまとめは計測の終わりと同じ判定（`Stage::Final`）で作り、ヘッダだけを替える。検査は計測の終わりのヘッダを目印に終わりの節を探すので同じヘッダを途中で出さない。
+///
+/// `n`: 何本目の接続か / `k`: 計測を始めてからの秒数 / `net_text`: `RecordEnv::net_status`の文
 #[allow(clippy::too_many_arguments)] // 終わりの段階と同じ材料を1か所で渡す
 fn write_link_end(
     out: &mut dyn Write,
@@ -256,23 +256,16 @@ fn write_link_end(
         out,
         "==== {what}（{k} 秒の時点。計測は続ける。次の接続を待つ） ===="
     );
-    let pair = rec.tsc_qpc();
-    let menu = rec.menu_stats();
-    write_progress(
-        &mut detail_out(out),
-        &what,
-        col,
-        freq0,
-        start_pair,
-        pair,
-        qpf,
-        streams,
-        menu,
-        None,
-    );
+    if crate::log_mode::detail() {
+        let pair = rec.tsc_qpc();
+        let menu = rec.menu_stats();
+        write_progress(
+            out, &what, col, freq0, start_pair, pair, qpf, streams, menu, None,
+        );
+    }
     let facts = trial_facts(game, rec, Some(snap), None, Stage::Final);
     let text = trial_summary::render(&facts);
-    // ヘッダの行（`render`の1行目）を落としてこの節のヘッダに替える。
+    // 1行目は計測の終わりのヘッダなので捨ててこの節のヘッダを書く。
     let body = text.split_once('\n').map_or("", |(_, b)| b);
     let _ = write!(
         out,
@@ -281,8 +274,8 @@ fn write_link_end(
     for l in link_log.end_lines(&snap) {
         let _ = writeln!(out, "{l}");
     }
-    // 接続が終わった時点ではまだ受信スレッドが生きているので観戦者のツリー・観戦者の上り回線速度の測定の行はここで読み取れる。
-    // 後始末した後の値は終わりの全文の「回目の接続（片づけ済み」の節に出る。
+    // 観戦者のツリーと観戦者の上り回線速度の測定の行。受信スレッドがまだ動いているのでここで読める。
+    // 後始末した後の値は本ログの終わりの「回目の接続（片づけ済み」の節に出る。
     for l in net_text
         .lines()
         .filter(|l| TREE_LINE_HEADS.iter().any(|h| l.starts_with(h)))
@@ -297,30 +290,30 @@ const TREE_LINE_HEADS: [&str; 2] = [
     crate::spectate_host::MEASURE_ROW_HEAD,
 ];
 
-/// 台本が終わるか止まってから計測を終えるまでの秒数。
-/// 台本のある実行の上限は1200秒（10分の台本はマッチまでの段階と読み込みを足すと600秒を越える）。
-/// 上限に着くと読み取りのスレッドが先に終わり`_net_frames.csv`の終わりが欠ける。
-/// 台本の無いネットワークの実行（人が遊ぶ実行）はこの上限を使わない（`RunLen::Net`の`max`が`None`）。
+/// 台本やネットワークが終わってから計測を終えるまでの秒数。
 pub const SCRIPT_TAIL_SECONDS: u32 = 10;
+/// 台本のある実行の計測の上限（秒）。10分の台本でもマッチまでの段階と読み込みを足すと600秒を越えるので余裕を持たせた。
+/// 上限に着くと読み取りのスレッドが先に終わり、`_net_frames.csv`の終わりが欠ける。
+/// 人が遊ぶ実行（台本のないネットワークの実行）では使わない。`RunLen::Net`の`max`が`None`になる。
 pub const SCRIPT_MAX_SECONDS: u32 = 1200;
 
+/// 計測をいつ終えるか。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RunLen {
-    /// 決まった秒数（台本なしの実行。本物は`render_only::TOTAL_SECONDS`）。描画だけのフレームの予定を作る。
+    /// 決まった秒数で終える。動かす台本もネットワークもない実行（本物は`FIXED_SECONDS`）。
     Fixed(u32),
-    /// 台本のある実行: 台本が終わるか止まってから`tail`秒で終える（上限`max`秒）。描画だけのフレームは作らない。
-    /// `steps`は台本の段階の数（ログ用）。`feed_first`は台本を動かす前のfeedのリングバッファの次の番号（そこから読む）。
+    /// 台本が終わるか止まってから`tail`秒で終える。長くても`max`秒。
+    /// `steps`: 台本の段階の数（ログ用） / `feed_first`: feedのリングバッファを読み始める番号。台本を動かす前に取っておく
     Script {
         tail: u32,
         max: u32,
         steps: usize,
         feed_first: u32,
     },
-    /// ネットワークの実行（台本の無いネットワーク。または`after_script = keep`の台本のネットワーク）。
-    /// 台本が終わり、かつネットワークが終わってから`tail`秒で終える（上限`max`秒）。
-    /// ネットワークのセッションを組み込んでいなければネットワークは終わっているとみる。
-    /// 描画だけのフレームは作らない。フィールドの意味は`Script`と同じ。
-    /// `max`が`None`なのは台本の無いネットワークの実行（人が遊ぶ実行）だけ。ネットワークが開いている間は上限で止めない（約26分の7マッチで上限1200秒に着き、後半のマッチの記録が残らなかった）。
+    /// 台本とネットワークの両方が終わってから`tail`秒で終える。台本のないネットワークの実行と`after_script = keep`の台本のネットワークの実行。
+    /// ネットワークのセッションを組み込んでいなければネットワークは終わっているとみなす。
+    /// `max`: 上限の秒数。`None`なら上限なし。人が遊ぶ実行（台本なし）だけが`None`。長く遊んでも後半のマッチの記録が残る
+    /// `steps`と`feed_first`は`Script`と同じ。
     Net {
         tail: u32,
         max: Option<u32>,
@@ -329,67 +322,37 @@ pub enum RunLen {
     },
 }
 
-/// この実行で描画だけのフレームを作るかどうか。
-/// 作るのは台本なしの実行（`Fixed`）だけ。配布バージョン（feature `dist`）ではそれも作らない（ネットワークなしで起動した配布バージョンの花映塚が3秒ごとに止まって見えるため）。
-/// `dist`を引数で受けるのは配布バージョンの形を開発用のビルドの検査でも見るため。
-fn makes_render_only(len: RunLen, dist: bool) -> bool {
-    matches!(len, RunLen::Fixed(_)) && !dist
-}
-
-/// リングバッファから新しい件を読む。`next`は次に読む番号で、読んだ分だけ進める。
-/// 採った件の先頭を`c`に、枠の全部を`batch`（次の追記まで持つ）に入れる。
-/// - 一周以上遅れていたら（入口が`next`から`RING_LEN`を越えて先まで書いた）、もう上書きされた分は読まずに飛ばして読み落としに数える。
-/// - タグが大きい（読む前に上書きされた）件は読み落としに数えて進む。
-/// - まだ書き終わっていない件で止め、次の読みでその件からやり直す。
+/// tickのリングバッファから新しい記録を読む。`next`は次に読む番号。読んだ分だけ進める。
+/// 集計用に記録の先頭を`c`へ、ファイルに書くために全部を`batch`へ入れる。
 pub fn drain(rec: &dyn RecordEnv, next: &mut u32, c: &mut Collected, batch: &mut Vec<Snap>) {
-    let end = rec.next_seq();
-    let behind = end.wrapping_sub(*next);
-    if behind > RING_LEN {
-        let skip = behind - RING_LEN;
-        c.lost += skip as u64;
-        *next = next.wrapping_add(skip);
-    }
-    while *next != end {
-        match rec.read_slot(*next) {
-            SlotRead::Record(s) => {
-                c.push(s.rec);
-                batch.push(s);
-            }
-            SlotRead::Overwritten => c.lost += 1,
-            SlotRead::NotYet => break,
-        }
-        *next = next.wrapping_add(1);
-    }
+    let read = |seq| match rec.read_slot(seq) {
+        SlotRead::Record(s) => RingRead::Record(s),
+        SlotRead::NotYet => RingRead::NotYet,
+        SlotRead::Overwritten => RingRead::Overwritten,
+    };
+    let lost = ring_read::drain(rec.next_seq(), RING_LEN, next, read, |s| {
+        c.push(s.rec);
+        batch.push(s);
+    });
+    c.lost += lost;
 }
 
-/// 描画のリングバッファから新しい件を読む（`drain`の描画バージョン。読み落としの数え方も同じ）。採った件は`batch`に入れる。
-/// 番号ごとの集計は呼び出し側が`render_only::Collector::feed_draw`でする。
+/// 描画のリングバッファから新しい記録を`batch`に読む。読み落とした件数は`lost`に足す。
 pub fn drain_draws(
     rec: &dyn RecordEnv,
     next: &mut u32,
     lost: &mut u64,
     batch: &mut Vec<DrawRecord>,
 ) {
-    let end = rec.draw_next_seq();
-    let behind = end.wrapping_sub(*next);
-    if behind > RING_LEN {
-        let skip = behind - RING_LEN;
-        *lost += skip as u64;
-        *next = next.wrapping_add(skip);
-    }
-    while *next != end {
-        match rec.read_draw_slot(*next) {
-            DrawRead::Record(r) => batch.push(r),
-            DrawRead::Overwritten => *lost += 1,
-            DrawRead::NotYet => break,
-        }
-        *next = next.wrapping_add(1);
-    }
+    let read = |seq| rec.read_draw_slot(seq);
+    *lost += ring_read::drain(rec.draw_next_seq(), RING_LEN, next, read, |r| batch.push(r));
 }
 
-/// 1秒ごとの回数の集計。増分は「前に読んだときからの増え方」。1回の間隔はおよそ1000 ms（`GetTickCount64`の更新間隔は約16 ms）。
+/// 入口を通った回数の集計。`min_step`と`max_step`は約1秒ごとの増え方。
+/// 間隔はちょうど1000 msではない。`GetTickCount64`が約16 msごとにしか進まないため。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ObserveSummary {
+    /// 回数を読んだ数（約1秒に1回）。
     pub samples: u32,
     /// 最初に読んだ値から最後に読んだ値までの増え方。
     pub total: u32,
@@ -405,19 +368,19 @@ fn yes_no(b: Option<bool>) -> &'static str {
     }
 }
 
-/// 追記の書き込み先1つ。開けない・書けなくなったら理由を持つ。以後は書かない（計測は続ける）。
+/// 追記するファイル1つ。開けないか書けなくなったら理由を残して以後は書かない。計測は止めない。
 pub(crate) struct Sink {
     name: String,
     w: Option<Box<dyn Write>>,
-    /// 書いた行（`_snap.bin`は件）の数。ヘッダは数えない。
+    /// 書いた行の数（`_snap.bin`は件数）。ヘッダは数えない。
     count: u64,
     err: Option<String>,
-    /// 初めから開かない書き込み先（配布バージョンの観測用のファイル。`Sink::off`）。
+    /// 始めから開かないと決めたファイルかどうか（`Sink::off`）。
     off: bool,
 }
 
 impl Sink {
-    /// 開かない書き込み先。ファイルを作らず書いても何もしない（`write`はfalse）。
+    /// 開かないファイル。作らず、書いても何もしない。
     pub(crate) fn off(suffix: &str) -> Sink {
         Sink {
             name: suffix.to_string(),
@@ -428,7 +391,7 @@ impl Sink {
         }
     }
 
-    /// 書く先があるかどうか（開けなかった・書けなくなった・開かない書き込み先ならfalse）。行を組む手間を省くのに使う。
+    /// 書き込めるかどうか。falseなら行を作る手間を省ける。
     pub(crate) fn is_on(&self) -> bool {
         self.w.is_some()
     }
@@ -492,40 +455,41 @@ impl Sink {
     }
 }
 
-/// 追記のファイルと、行を渡して作る状態。描画だけのフレームの差`_renderonly.csv`は最後にまとめて書くので集める`collector`だけ持つ。
+/// 観測用の4つのファイルと行を作るのに使う値。
 struct Streams {
     rows: Vec<CopyRow>,
     csv: TickCsv,
+    /// 前のtickのワード。変わったものだけを`_changes.csv`に書くために比べる。
     prev_words: Option<Vec<(u32, Option<u32>)>>,
     ticks: Sink,
     changes: Sink,
     snap: Sink,
     draws: Sink,
     draw_csv: DrawCsv,
-    /// 描画だけのフレームと次の件・描画の番号ごとの数え（最後に`_renderonly.csv`と集計へ）。
-    collector: render_only::Collector,
     draw_lost: u64,
-    /// `_snap.bin`に書く件の上限（製品は`SNAP_MAX_RECORDS`。検査は小さくする）。
+    /// `_snap.bin`に書く件数の上限（製品は`SNAP_MAX_RECORDS`。検査は小さくする）。
     snap_cap: u64,
-    /// `_snap.bin`の上限を越えて書かなかった件。
+    /// 上限を越えたので`_snap.bin`に書かなかった件数。
     snap_skipped: u64,
 }
 
-/// `_snap.bin`に書く件の上限（計測の上限`SCRIPT_MAX_SECONDS` × 60 tick。約70 MB）。
+/// `_snap.bin`に書く件数の上限。計測の上限`SCRIPT_MAX_SECONDS`と同じ長さの分（60 fpsで約70 MB）。
+/// 台本のないネットワークの実行は計測に上限がないので止めないとファイルが大きくなり続ける。
 const SNAP_MAX_RECORDS: u64 = SCRIPT_MAX_SECONDS as u64 * 60;
 
-/// 観測用の4つ（`_ticks.csv`・`_changes.csv`・`_snap.bin`・`_draws.csv`）を書くかどうか。配布バージョンでは書かない（配布したバージョンを使う人の1回の起動のログの約88%がこの4つだった）。
-/// 集計（本ログ）・`_net_frames.csv`・`_pacing.csv`・`_menu.csv`は、配布バージョンでも詳細なログ（iniの`[log] detail = 1`）なら書く。
+/// 観測用の4つのファイル（`_ticks.csv`・`_changes.csv`・`_snap.bin`・`_draws.csv`）を書くかどうか。ログの大半を占めるので配布バージョンでは書かない。
+/// 本ログの集計・`_net_frames.csv`・`_pacing.csv`・`_menu.csv`は配布バージョンでも詳細なログ（iniの`[log] detail = 1`）なら書く。
 fn writes_observe_files(dist: bool) -> bool {
     !dist
 }
 
-/// 台本の実行の2つ（`_feed.csv`・`_shots.csv`）を作るかどうか。配布バージョンでは作らない（台本の実行でしか中身が入らずヘッダだけの空のファイルになる）。
+/// 台本の記録の2つのファイル（`_feed.csv`・`_shots.csv`）を作るかどうか。
+/// 中身が入るのは台本の実行だけ。ほかではヘッダだけのファイルが残る。そのため配布バージョンでは作らない。
 fn writes_script_files(dist: bool) -> bool {
     !dist
 }
 
-/// 途中経過の1秒ごとの判断。
+/// その秒に途中経過のどの節を書くか。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct InterimDue {
     /// 試験のまとめの途中経過の節を書くかどうか。
@@ -534,10 +498,9 @@ struct InterimDue {
     rollback: bool,
 }
 
-/// 途中経過を書くかどうか。
-/// 試験のまとめはRTT以外の印の並びが変わったときと`SUMMARY_EVERY`秒ごとに書く。
-/// RTTの印はrollbackで片道がDの時間をまたいで 〇 ⇄ － と揺れる（1起動で印の変わり2,319回のうち2,240回）。そのため比べから外す。
-/// 巻き戻しの要約は累積なので`SUMMARY_EVERY`秒ごとだけ書く（1節が約28 KB）。
+/// 途中経過を書くかどうかを1秒ごとに決める。`last`は前の秒の印の並び、`now`は今の印の並び。
+/// 試験のまとめ: RTT以外の印が変わったときと`SUMMARY_EVERY`秒ごと。RTTの印はrollbackで片道がディレイの時間をまたぐたびに 〇 ⇄ － と変わるので比べない
+/// 巻き戻しの要約: `SUMMARY_EVERY`秒ごとだけ。長いうえに数は累積なので変わるたびに書かなくてよい
 fn interim_due(
     last: Option<&[trial_summary::Mark]>,
     now: &[trial_summary::Mark],
@@ -576,7 +539,6 @@ impl Streams {
             snap,
             draws,
             draw_csv: DrawCsv::new(None),
-            collector: render_only::Collector::default(),
             draw_lost: 0,
             snap_skipped: 0,
             snap_cap: SNAP_MAX_RECORDS,
@@ -590,7 +552,6 @@ impl Streams {
 
     fn write_batch(&mut self, batch: &[Snap], draws: &[DrawRecord]) {
         for s in batch {
-            // 書く先が無いときは行を組まない（配布バージョン。集めの`collector`には下で渡す）。
             if self.ticks.is_on() {
                 let line = format!("{},{}", self.csv.row(&s.rec), csv_columns(&self.rows, s));
                 self.ticks.line(&line);
@@ -602,8 +563,7 @@ impl Streams {
                 }
                 self.prev_words = Some(words);
             }
-            // コピーの生のバイト（1件1024 B。約61 KB/s）は計測の上限と同じ長さぶんで書くのをやめる。
-            // 台本の無いネットワークの実行は計測が上限を越えて続くので、止めないと1時間で約221 MBになる。
+            // 上限を越えた分は書かずに数える（`SNAP_MAX_RECORDS`）。
             if self.snap.is_on() {
                 if self.snap.count < self.snap_cap {
                     if self.snap.write(&s.bytes()) {
@@ -613,14 +573,12 @@ impl Streams {
                     self.snap_skipped += 1;
                 }
             }
-            self.collector.feed_tick(s);
         }
         for r in draws {
             if self.draws.is_on() {
                 let line = self.draw_csv.row(r);
                 self.draws.line(&line);
             }
-            self.collector.feed_draw(r);
         }
         self.ticks.flush();
         self.changes.flush();
@@ -653,25 +611,44 @@ impl Streams {
     }
 }
 
-/// 途中経過の集計で前に書いた節と変わらない行を繰り返さないための覚え。
-/// tickの集計は取れた件が上限（`MAX_RECORDS`）に達すると中身が変わらなくなる（1時間13分で262,144件。以後60秒ごとに同じ行が並んだ）。
-/// 書き出しの行は書かない設定だと毎回同じになる。
-/// 持ちきれなかった件数のように増え続ける値は比べから外して終わりの節に書く。終わりの集計と接続の終わりの節は覚えを使わず全部書く。
+/// 接続の作り直しのうち本ログにまだ書いていないものが何回目か。`logged`は書いた回数。この関数が`count`まで進める。
+/// `count`が`logged`より少なければ次のセッションに替わったとみなして1回目から数え直す。
+fn new_restarts(logged: &mut u32, count: u32) -> std::ops::RangeInclusive<u32> {
+    if count < *logged {
+        *logged = 0;
+    }
+    let first = *logged + 1;
+    *logged = count;
+    first..=count
+}
+
+/// 前に書いた途中経過の集計。変わらない行を繰り返さないために持つ。
+/// tickの集計は持てる件数の上限（`MAX_RECORDS`）に達すると変わらなくなる。書き出しの行はファイルに書かない設定だといつも同じになる。
+/// 終わりの集計と接続の終わりの節では使わずに全部書く。
 #[derive(Default)]
 struct ProgressEcho {
     ticks: Option<crate::ticks::TickSummary>,
     status: Option<String>,
-    /// 省略したことを示す行を書いたかどうか（1本の計測で1回）。
+    /// 行を省いたという断りを書いたかどうか。1回の計測で1回だけ書く。
     noted: bool,
 }
 
-/// `overflow`（持ちきれなかった件数。上限に達した後は増え続ける）以外が同じかどうか。
+/// `overflow`以外が同じかどうか。`overflow`は持ちきれなかった件数。上限に達した後も増え続けるので比べない。終わりの節に書く。
 fn same_but_overflow(a: &crate::ticks::TickSummary, b: &crate::ticks::TickSummary) -> bool {
     let mut a = a.clone();
     a.overflow = b.overflow;
     a == *b
 }
 
+#[cfg(test)]
+thread_local! {
+    /// このスレッドで`write_progress`がtickの集計を計算した回数。出力を捨てる実行は本ログの文では見分けられないので数える。
+    static SUMMARIZED: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+
+/// 始めからここまでの集計を本ログに書く。戻り値: tickの集計
+/// `freq0`: 始めの1秒で求めたTSCの周波数 / `start_pair`・`now_pair`: 始めと今のTSCとQPCのペア / `qpf`: QPCの周波数
+/// `echo`: 渡すと前の節と変わらない行を省く。`None`なら全部書く
 #[allow(clippy::too_many_arguments)] // 集計に要るものを1か所で渡す
 fn write_progress(
     out: &mut dyn Write,
@@ -710,6 +687,8 @@ fn write_progress(
             )),
         ),
     };
+    #[cfg(test)]
+    SUMMARIZED.with(|c| c.set(c.get() + 1));
     let ticks = summarize(col, freq0);
     let status = streams.status_text();
     let (same_ticks, same_status) = echo.as_deref().map_or((false, false), |e| {
@@ -751,34 +730,7 @@ fn write_progress(
     ticks
 }
 
-fn write_render_only(
-    out: &mut dyn Write,
-    rec: &mut dyn RecordEnv,
-    streams: &mut Streams,
-    freq0: Option<f64>,
-) {
-    streams.collector.finish();
-    let (frames, summary) = render_only::analyze(&streams.collector.frames, &streams.rows, |seq| {
-        streams.collector.draws_for(seq)
-    });
-    // 簡潔なログでは`_renderonly.csv`を作らない。
-    let mut ro = if crate::log_mode::detail() {
-        Sink::open(rec, RENDERONLY_SUFFIX)
-    } else {
-        Sink::off(RENDERONLY_SUFFIX)
-    };
-    ro.write(format!("{RENDERONLY_HEADER}\n").as_bytes());
-    for f in &frames {
-        let line = renderonly_row(f, freq0);
-        ro.line(&line);
-    }
-    ro.flush();
-    render_only::write_summary(out, &summary, rec.draw_calls(), rec.draw_next_seq());
-    let _ = writeln!(out, "描画だけのフレーム: 書き出し {}", ro.status("行"));
-}
-
-/// 設置の後の計測。`first_seq`は設置の直前に読んだ次の番号（そこから読む）。`seconds`は計測の長さ（検査では短くする）。
-/// 台本の無い実行（`RunLen::Fixed`）。
+/// 台本のない実行の計測（`RunLen::Fixed`）。検査が短い`seconds`で呼ぶ。引数は`run_len`と同じ。
 #[cfg(test)]
 pub fn run(
     hook: &mut dyn HookEnv,
@@ -797,13 +749,12 @@ pub fn run(
     )
 }
 
-/// 設置の後の計測（長さは`len`）。
-/// 台本のある実行（`RunLen::Script`）では100 msごとにfeedのリングバッファと撮影のバッファも読む（`script_watch::ScriptWatch`）。
-/// 描画だけのフレームの予定は作らず、台本が終わるか止まってから`tail`秒で終える（上限`max`秒）。
+/// フックを設置した後の計測の本体。`len`が決めた所で終わる。
+/// `first_seq`: tickのリングバッファを読み始める番号。設置の直前に取ったもの / `game`: 設置までに分かったこと（試験のまとめに使う）
+/// 台本かネットワークのある実行では100 msごとにfeedのリングバッファと撮影のバッファなども読む（`script_watch::ScriptWatch`）。
 ///
-/// 試験のまとめ（`trial_summary`）: 1秒ごとに材料を集める。項目の印の並びが変わったとき（と60秒ごと）に「途中経過」の節を本ログへ書く。
-/// 途中経過を書くのは、使う人がゲームを閉じて終えるとこの関数が終わりの節を書く前にプロセスごと消えるため。
-/// 終わりの節は呼び出し元（`session::run`）がペースなどの終わりの集計の後（本ログの最後）に書く。`game`は設置までに分かったこと。
+/// 試験のまとめ（`trial_summary`）は1秒ごとに材料を集めて判定し、印が変わったときと60秒ごとに途中経過を書く（簡潔なログでは印が変わったときだけ）。利用者がゲームを閉じると終わりの節を書く前にプロセスごと消えるため。
+/// 終わりの節はここでは書かない。本ログの最後に置くため呼び出し元（`session::run`）がペースなどの集計の後に書く。
 pub fn run_len(
     hook: &mut dyn HookEnv,
     rec: &mut dyn RecordEnv,
@@ -855,7 +806,7 @@ pub fn run_len(
         rows,
         writes_observe_files(cfg!(feature = "dist")) && crate::log_mode::detail(),
     );
-    // 簡潔なログでは`_menu.csv`を書かないので1 msごとに読むこのスレッドも作らない。
+    // 簡潔なログでは`_menu.csv`を書かないので1 msごとに読むスレッドも作らない。
     if crate::log_mode::detail() {
         let _ = match rec.start_menu() {
             Ok(name) => writeln!(
@@ -868,14 +819,14 @@ pub fn run_len(
             ),
         };
     }
-    // 台本のある実行だけfeedのリングバッファと撮影のバッファを読む処理（`_feed.csv` / `_shots.csv`）。
-    // 計測の上限（秒）。Noneは台本の無いネットワークの実行。ネットワークが終わるまで回す（`RunLen::Net`の注）。
+    // 計測の上限（秒）。`None`なら上限なし（`RunLen::Net`）。
     let max_seconds: Option<u32> = match len {
         RunLen::Fixed(s) => Some(s),
         RunLen::Script { max, .. } => Some(max),
         RunLen::Net { max, .. } => max,
     };
     let max_text = max_seconds.map_or("上限なし".to_string(), |m| m.to_string());
+    // 台本の入力・撮影・ネットワークのフレームを読んでファイルに書く処理。台本もネットワークもない実行では使わない。
     let mut watch = match len {
         RunLen::Fixed(_) => None,
         RunLen::Script {
@@ -918,31 +869,6 @@ pub fn run_len(
             "計測: {POLL_MS} ms ごとにリングバッファから tick ごとの記録・feed の記録・撮影を読み（seq {first_seq} から）、1000 ms ごとに入口を通った回数を読んでファイルへ追記します。ネットワークが終わってから {tail} 秒で終了します（台本のない実行なので、ネットワークが開いている間は計測の上限で止めません。ネットワークは計測の後も続きます）。{SUMMARY_EVERY} 秒ごとに集計します（始めの値 {first}）"
         ),
     };
-    let render_only_on = makes_render_only(len, cfg!(feature = "dist"));
-    let _ = match len {
-        RunLen::Fixed(_) if render_only_on => writeln!(
-            detail_out(out),
-            "描画だけのフレームの予定: 設置の後 {} 秒は作らず（基準）、その後 3 秒ごとに N = 1, 2, 3, 10, 60 を繰り返し、{} 秒で終了します",
-            render_only::BASELINE_SECONDS,
-            render_only::TOTAL_SECONDS
-        ),
-        RunLen::Fixed(_) => writeln!(
-            detail_out(out),
-            "描画だけのフレームの予定: 未作成（配布バージョン）"
-        ),
-        RunLen::Script { .. } => {
-            writeln!(
-                detail_out(out),
-                "描画だけのフレームの予定: 未作成（台本のある実行）"
-            )
-        }
-        RunLen::Net { .. } => {
-            writeln!(
-                detail_out(out),
-                "描画だけのフレームの予定: 未作成（ネットワークの実行）"
-            )
-        }
-    };
     let mut next = first_seq;
     let mut draw_next = rec.draw_next_seq();
     let mut col = Collected::default();
@@ -955,30 +881,32 @@ pub fn run_len(
     let mut measured = 0;
     let mut script_ended: Option<u32> = None;
     let mut restarts_logged = 0u32;
-    // CHECKのズレを本ログへ書いたかどうか（1回だけ。全部のフィールドを書く）と最後に書いた試験のまとめの印の並び。
+    // CHECKのズレを本ログに書いたかどうか。全部の値を1回だけ書く。
     let mut desync_logged = false;
-    // 同期ズレでマッチを止めたことを本ログへ書いたか（止めた秒に1回と、自分のEscで戻った秒に1回）。
+    // 同期ズレでマッチを止めたことを本ログに書いたかどうか。順に、止めたとき・自分のEscで戻ったとき。
     let mut stop_logged = (false, false);
+    // 前の秒の試験のまとめの印の並び（RTTを除く）。
     let mut last_marks: Option<Vec<trial_summary::Mark>> = None;
-    // 簡潔なログの「状態の変化」は前に判定した項目との差で書く。マッチの始まりと終わりの1行ずつは`MatchWatch`。
+    // 前の秒の試験のまとめの項目。簡潔なログの「状態の変化」はこれとの差で書く。
     let mut last_items: Option<Vec<trial_summary::Item>> = None;
-    // rollbackがマッチをやめた行（回数が変わるたびに1回。簡潔なログにも残す）。
+    // 前に書いた「rollbackがマッチをやめた」の行。やめた回数が変わるたびに1回書く。簡潔なログにも残す。
     let mut last_abort_line: Option<String> = None;
     let mut matches = crate::match_events::MatchWatch::default();
-    // 接続ごとの観戦者の出入り・RTTのサンプル（終わりの節にstallの内訳と一緒に書く）。
+    // 接続ごとの観戦者の出入りとRTTのサンプル。接続の終わりの節にstallの内訳と一緒に書く。
     let mut link_log = crate::link_log::LinkLog::default();
     let mut last_net: Option<NetSnapshot> = None;
-    // 途中経過の集計・巻き戻しの要約で前と変わらないものを繰り返さないための覚え。
+    // 前と変わらない途中経過を繰り返さないために持つ。
     let mut echo = ProgressEcho::default();
     let mut last_rollback_interim: Option<String> = None;
-    // 再接続できる実行で前の秒に見た接続が終わっていたかどうか（終わりの節を1本に1回だけ書くためのエッジ検出）と書いた本数。
-    // ネットワークの数を読めなかった秒は前の値のまま（後始末の後は次のセッションを組み込むまでネットワークの数が前の接続の終わりのまま残る）。
+    // 接続し直せる実行で前の秒に接続が終わっていたかどうか。終わった瞬間を見つけて終わりの節を接続ごとに1回だけ書く。
+    // ネットワークの数を読めなかった秒は変えない。後始末した後も次のセッションを組み込むまでは前の接続の終わりの数が残る。
     let mut link_end_seen = false;
+    // 終わりの節を書いた接続の数。
     let mut links_ended = 0u32;
-    // 上限の無い実行もリングバッファの回数はu32に収める（1秒10回で約13年。終わりは下の`last`が決める）。
+    // 上限なしの実行でもループの回数はu32に収める（1秒10回で約13年分）。終わりは下の`last`が決める。
     let polls = max_seconds.map_or(u32::MAX, |m| m.saturating_mul(POLLS_PER_SECOND));
     for p in 1..=polls {
-        // 予定の時刻は始めの時刻からの倍数で決める。これで待ちの延びが次の回へ積もらない。
+        // 次に読む時刻は始めの時刻から数える。1回の待ちが延びても次の回に積もらない。
         let due = start + p as u64 * POLL_MS as u64;
         let now = hook.now_ms();
         if due > now {
@@ -994,20 +922,6 @@ pub fn run_len(
         }
         let k = p / POLLS_PER_SECOND;
         measured = k;
-        // 描画だけのフレームの予定: この秒の区切りでNを頼む（残りが0のときだけセットできる）。台本・ネットワークの実行と配布バージョンでは作らない。
-        if let (true, Some(n)) = (render_only_on, burst_at(k)) {
-            let placed = rec.start_render_only(n);
-            let _ = writeln!(
-                detail_out(out),
-                "描画だけのフレーム: {k} 秒で N={n} を{}（残り {}）",
-                if placed {
-                    "頼みました"
-                } else {
-                    "頼めませんでした（前の分が残っている）"
-                },
-                rec.render_only_left()
-            );
-        }
         if k == 1 {
             let pair = rec.tsc_qpc();
             freq0 = tsc_frequency(start_pair, pair, qpf);
@@ -1033,7 +947,7 @@ pub fn run_len(
             w.flush();
         }
         let c = hook.counter();
-        // 回数は32ビットで回り込むので増分はwrappingで取る。
+        // 回数は32ビットで一周するのでwrappingで引く。
         let step = c.wrapping_sub(prev);
         prev = c;
         min_step = min_step.min(step);
@@ -1046,9 +960,9 @@ pub fn run_len(
         if let Some(l) = rec.overlay_stop_line() {
             let _ = writeln!(out, "{l}（{k} 秒の時点）。");
         }
-        // 別のスレッドが本ログへ頼んだ行を簡潔なログでも1秒以内に書く。
+        // ここでflushすると別のスレッドが本ログへ頼んだ行が簡潔なログでも1秒以内に残る。
         let _ = out.flush();
-        // ネットワークの数は1秒ごとに読む（作り直しの行とネットワークの実行の終わりの判定）。ネットワークのセッションを組み込んでいなければNone。
+        // ネットワークのセッションを組み込んでいなければ`None`。ただしゲーム内のメニューの実行ではネットワークを開く前でも`Some`。
         let net_now = rec.net_status();
         let net_snap = net_now.as_ref().map(|(snap, _)| *snap);
         if let Some(snap) = net_snap {
@@ -1059,13 +973,8 @@ pub fn run_len(
                 let _ = writeln!(out, "{l}");
             }
             last_net = Some(snap);
-            while restarts_logged < snap.hs_restarts {
-                restarts_logged += 1;
-                let _ = writeln!(
-                    out,
-                    "{}（{k} 秒の時点）",
-                    snap.restart_line(restarts_logged)
-                );
+            for nth in new_restarts(&mut restarts_logged, snap.hs_restarts) {
+                let _ = writeln!(out, "{}（{k} 秒の時点）", snap.restart_line(nth));
             }
             if !desync_logged && let Some(l) = snap.desync_line() {
                 desync_logged = true;
@@ -1075,7 +984,7 @@ pub fn run_len(
                     trial_summary::compare_frames_hint()
                 );
             }
-            // 止めた行は止めた秒に1回と自分のEscで戻った秒にもう1回書く（途中の秒は描画だけのフレームの数が増えるだけなので書かない）。
+            // 止めた秒と自分のEscで戻った秒（`stop`のbit1が1）の2回だけ書く。間の秒は描画だけのフレームの数が増えるだけなので書かない。
             if let Some(l) = snap.stop_line() {
                 let released = snap.stop & 2 != 0;
                 if !stop_logged.0 || (released && !stop_logged.1) {
@@ -1130,8 +1039,8 @@ pub fn run_len(
                 k >= max || script_ended.is_some_and(|e| k >= e.saturating_add(tail))
             }
         };
-        // 再接続できる実行で接続が1本終わったのを初めて見た秒に書く（`write_link_end`）。計測は終了しない。
-        // この秒で計測を終えるなら書かない（すぐ後の終わりの段階が同じ中身を書く）。
+        // 接続し直せる実行で接続が終わったのを初めて見た秒に終わりの節を書く（`write_link_end`）。計測は続ける。
+        // この秒で計測も終えるなら書かない。すぐ後の終わりの処理が同じ中身を書く。
         let mut link_end_written = false;
         if let Some(s) = net_snap {
             let ended_now = s.relink && s.link_ended();
@@ -1157,9 +1066,13 @@ pub fn run_len(
             }
             link_end_seen = ended_now;
         }
-        // 接続の終わりの節を書いた秒は途中経過（集計・試験のまとめ・巻き戻しの要約）を重ねて書かない（同じ秒の同じ数が2回並ぶだけ）。
-        // 印の並びは覚えておき、次の秒からは変わったときだけ書く。
-        if k.is_multiple_of(SUMMARY_EVERY) && !last && !link_end_written {
+        // 接続の終わりの節を書いた秒は同じ数が2回並ぶので途中経過を書かない。
+        // 途中経過の集計は詳細なログにしか出ないので簡潔なログでは計算もしない。
+        if k.is_multiple_of(SUMMARY_EVERY)
+            && !last
+            && !link_end_written
+            && crate::log_mode::detail()
+        {
             let pair = rec.tsc_qpc();
             let menu = rec.menu_stats();
             write_progress(
@@ -1180,6 +1093,7 @@ pub fn run_len(
             let items = trial_summary::judge(&facts);
             let now_marks = trial_summary::marks_without_rtt(&items);
             if link_end_written {
+                // 途中経過は書かないが次の秒に比べるために印と項目を残す。
                 last_marks = Some(now_marks);
                 last_items = Some(items);
             } else {
@@ -1189,15 +1103,14 @@ pub fn run_len(
                         let _ = write!(out, "{}", trial_summary::render(&facts));
                     }
                 } else if last_marks.as_deref() != Some(&now_marks) {
-                    // 簡潔なログは印が変わったときだけ変わった項目の行を書く（60秒ごとの全文は書かない）。
+                    // 簡潔なログには印が変わったときに変わった項目の行だけを書く。
                     let _ = write!(
                         out,
                         "{}",
                         trial_summary::render_changes(k, &items, last_items.as_deref())
                     );
                 }
-                // 巻き戻しの要約は`SUMMARY_EVERY`秒ごとだけ書く。
-                // 終わりの要約は計測の終わりにしか出ないのでゲームを閉じると残らない。ただし累積なので最後の節があれば足りる。
+                // ゲームを閉じると終わりの要約は残らない。数は累積なので`SUMMARY_EVERY`秒ごとの最後の1つがあれば足りる。
                 if due.rollback
                     && let Some((_, text)) = &net_now
                 {
@@ -1206,8 +1119,7 @@ pub fn run_len(
                 last_marks = Some(now_marks);
                 last_items = Some(items);
             }
-            // 観戦者のセッションの数（終了した節と途中経過）。
-            // 最後の秒は取り出さない。終わりの全文（ネットワークの外）が終了した節を全部書くので、取り出すと同じ行が2回並ぶ。
+            // 計測の最後の秒には取り出さない。終わった観戦の節は本ログの終わりの「ネットワークの外」に全部出るので取り出すと同じ行が2回並ぶ。
             write_watch_log(out, k, &rec.watch_log(), k.is_multiple_of(SUMMARY_EVERY));
         }
         if last {
@@ -1235,29 +1147,25 @@ pub fn run_len(
         menu,
         None,
     );
-    // 再接続できない実行（接続が終わると計測も終わる）の接続の終わりの行。再接続できる実行は終わりを見た秒に`write_link_end`が書いている。
+    // 接続が終わると計測も終わる実行（接続し直せない）の接続の終わりの行。接続し直せる実行では`write_link_end`が書いている。
     if let Some(s) = last_net.filter(|s| !s.relink) {
         for l in link_log.end_lines(&s) {
             let _ = writeln!(out, "{l}");
         }
     }
-    // 描画だけのフレームの実験の集計（`_renderonly.csv`と本ログ）。
-    // 台本のある実行では作っていないので描画の回数だけを書く（撮影の描画の番号と突き合わせるため）。
+    // 撮影の記録にある描画の番号と突き合わせるために書く。
+    let _ = writeln!(
+        detail_out(out),
+        "描画: 描画のフック地点を通った回数 {}、描画のリングバッファに書いた件 {}",
+        rec.draw_calls(),
+        rec.draw_next_seq()
+    );
     match watch.as_ref() {
+        // 台本のない実行でもゲーム内のメニューの実行なら「ネットワークの外」の行（メニューの数）を書く。
         None => {
-            write_render_only(&mut detail_out(out), rec, &mut streams, freq0);
-            // 台本の無い実行でもゲーム内のメニューの実行は「ネットワークの外」の行（メニューの数え）を出す。
             crate::script_watch::write_outside_net(&*rec, &mut detail_out(out));
         }
-        Some(w) => {
-            let _ = writeln!(
-                detail_out(out),
-                "描画: 描画のフック地点を通った回数 {}、描画のリングバッファに書いた件 {}（台本のある実行なので描画だけのフレームは作っていません）",
-                rec.draw_calls(),
-                rec.draw_next_seq()
-            );
-            w.write_summary(rec, &mut detail_out(out), freq0);
-        }
+        Some(w) => w.write_summary(rec, &mut detail_out(out), freq0),
     }
 
     let summary = ObserveSummary {
@@ -1284,7 +1192,7 @@ pub(crate) mod tests {
     #[cfg(not(feature = "dist"))]
     use crate::copies::tests::snap_with;
     use crate::hook::tests::FakeHook;
-    use crate::menu::TimerMode;
+    use crate::menu_watch::TimerMode;
     use crate::script_watch::{FEED_SUFFIX, SHOTS_SUFFIX};
     use crate::ticks::tests::sixty_fps;
     #[cfg(not(feature = "dist"))]
@@ -1322,8 +1230,8 @@ pub(crate) mod tests {
         Snap::from_words(r.seq, words)
     }
 
-    /// 偽のリングバッファ。`records[i]`が番号`base + i`。
-    /// `next_seq`を呼ぶたび（= 1回の読みごと）に`per_poll`件ずつ見えるようになる。
+    /// 偽のリングバッファ。`records[i]`が番号`base + i`の記録。
+    /// `next_seq`を呼ぶたびに（= 1回読むごとに）`per_poll`件ずつ見えるようになる。
     pub(crate) struct FakeRecord {
         pub(crate) records: Vec<Snap>,
         pub(crate) base: u32,
@@ -1352,12 +1260,10 @@ pub(crate) mod tests {
         /// ネットワークの外の文（`net_status`を呼んだ回数 → 文）。Noneなら空の文。
         pub(crate) net_text: Option<fn(u32) -> String>,
         pub(crate) net_calls: Cell<u32>,
-        /// `start_render_only`で頼まれたNの列（呼ばれた順。配線の検査`run_asks_for_render_only_frames_…`）。
-        pub(crate) render_only_asks: Vec<u32>,
-        /// 観戦者のセッションの材料（`watch_log`を呼んだ回数1, 2, … → 材料）。Noneなら観戦者のセッションが無い実行（既定の空）。
+        /// 観戦者のセッションの材料（`watch_log`を呼んだ回数1, 2, … → 材料）。Noneなら観戦者のセッションがない実行（既定の空）。
         pub(crate) watch: Option<fn(u32) -> WatchLog>,
         pub(crate) watch_calls: u32,
-        /// `overlay_stop_line`を呼んだ回数とその何回目に返すか・返す行（1回だけ返す本物と同じ）。
+        /// `overlay_stop_line`を呼ばれた回数と何回目にどの行を返すか。本物と同じで1回だけ返す。
         pub(crate) overlay_stop_calls: u32,
         pub(crate) overlay_stop: Option<(u32, String)>,
         /// 試験のまとめの材料（パニックなど）。
@@ -1399,7 +1305,6 @@ pub(crate) mod tests {
                 net: None,
                 net_text: None,
                 net_calls: Cell::new(0),
-                render_only_asks: Vec::new(),
                 watch: None,
                 watch_calls: 0,
                 overlay_stop_calls: 0,
@@ -1408,7 +1313,7 @@ pub(crate) mod tests {
             }
         }
 
-        // 中身を読むのは`_ticks.csv`などを前提にした検査だけ（配るバージョンでは走らない）。
+        // `_ticks.csv`などの中身を読む検査だけが使う。その検査は配布バージョンでは走らない。
         #[cfg(not(feature = "dist"))]
         pub(crate) fn output(&self, suffix: &str) -> String {
             self.outputs
@@ -1498,11 +1403,16 @@ pub(crate) mod tests {
             self.watch
                 .map_or_else(WatchLog::default, |f| f(self.watch_calls))
         }
-        /// 計測のループから頼まれたNを覚えておく（セットできたかは「頼めない」のまま。既存の検査の本ログの文を変えない）。
-        fn start_render_only(&mut self, n: u32) -> bool {
-            self.render_only_asks.push(n);
-            false
-        }
+    }
+
+    #[test]
+    fn each_restart_is_logged_once_and_a_new_session_starts_over() {
+        let mut logged = 0;
+        let got: Vec<Vec<u32>> = [0, 2, 2, 3, 1, 0, 1]
+            .map(|count| new_restarts(&mut logged, count).collect())
+            .into();
+        let want: [&[u32]; 7] = [&[], &[1, 2], &[], &[3], &[1], &[], &[1]];
+        assert_eq!(got, want);
     }
 
     #[test]
@@ -1684,11 +1594,6 @@ pub(crate) mod tests {
             "{log}"
         );
         assert!(log.contains("計測の集計: 8 回"), "{log}");
-        assert!(
-            log.contains("描画だけのフレームの予定: 未作成（ネットワークの実行）"),
-            "{log}"
-        );
-        assert!(!log.contains("描画だけのフレーム: "), "{log}");
         let mut h = clock_hook();
         let mut rec = FakeRecord::new(Vec::new(), 0);
         let mut out = Vec::new();
@@ -2003,10 +1908,10 @@ pub(crate) mod tests {
             1,
             "{log}"
         );
-        // 書いていないCSVを見比べろとは案内しない。詳細で再現する案内になる。
+        // 簡潔なログでは書いていないCSVを見比べるようには案内せず、詳細なログで再現するよう案内する。
         assert!(!log.contains("_net_frames"), "{log}");
         assert!(log.contains("detail を 1 にして再現してください"), "{log}");
-        // 開いたファイルは無い。1 msごとのスレッドも作らない。
+        // 開いたファイルはない。1 msごとのスレッドも作らない。
         assert!(rec.outputs.is_empty(), "{:?}", rec.outputs.keys());
         assert!(!rec.menu_started);
     }
@@ -2100,22 +2005,12 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn a_fixed_run_writes_the_render_only_csv_only_when_detailed() {
-        for (detail, want) in [(false, false), (true, true)] {
-            let mut h = clock_hook();
-            let mut rec = FakeRecord::new(Vec::new(), 0);
-            let mut out = Vec::new();
-            crate::log_mode::with_detail(detail, || run(&mut h, &mut rec, 0, &mut out, 3));
-            assert_eq!(
-                rec.outputs.contains_key(RENDERONLY_SUFFIX),
-                want,
-                "detail = {detail}: {:?}",
-                rec.outputs.keys()
-            );
-            if !detail {
-                assert!(rec.outputs.is_empty(), "{:?}", rec.outputs.keys());
-            }
-        }
+    fn a_brief_fixed_run_opens_no_files() {
+        let mut h = clock_hook();
+        let mut rec = FakeRecord::new(Vec::new(), 0);
+        let mut out = Vec::new();
+        crate::log_mode::with_detail(false, || run(&mut h, &mut rec, 0, &mut out, 3));
+        assert!(rec.outputs.is_empty(), "{:?}", rec.outputs.keys());
     }
 
     #[test]
@@ -2145,6 +2040,38 @@ pub(crate) mod tests {
             log.contains("× パニック: 対戦の通信の入口 でパニックを受けて"),
             "{log}"
         );
+    }
+
+    #[test]
+    fn brief_log_does_not_compute_the_interim_tick_summary() {
+        let go = |detail: bool| {
+            let mut h = clock_hook();
+            let mut rec = FakeRecord::new(sixty_fps(180), 6);
+            let mut out = Vec::new();
+            SUMMARIZED.with(|c| c.set(0));
+            let (_, ticks) = crate::log_mode::with_detail(detail, || {
+                run(&mut h, &mut rec, 0, &mut out, SUMMARY_EVERY * 2 + 1)
+            });
+            (SUMMARIZED.with(std::cell::Cell::get), ticks)
+        };
+        let (detail_runs, detail_ticks) = go(true);
+        let (brief_runs, brief_ticks) = go(false);
+        assert_eq!(detail_runs, 3, "途中経過の2回と終わり");
+        assert_eq!(brief_runs, 1, "終わりの1回だけ");
+        // 試験のまとめが使う終わりの集計は同じ。
+        assert_eq!(brief_ticks, detail_ticks);
+    }
+
+    #[test]
+    fn brief_log_does_not_compute_the_tick_summary_when_a_link_ends() {
+        let go = |detail: bool| {
+            SUMMARIZED.with(|c| c.set(0));
+            let log = crate::log_mode::with_detail(detail, || run_relink(|i| relink_snap(i, true)));
+            assert!(log.contains("==== 2 回目の接続の終わり（"), "{log}");
+            SUMMARIZED.with(std::cell::Cell::get)
+        };
+        assert_eq!(go(true), 3, "接続の終わりの2回と計測の終わり");
+        assert_eq!(go(false), 1, "計測の終わりの1回だけ");
     }
 
     #[test]
@@ -2258,9 +2185,9 @@ pub(crate) mod tests {
         );
     }
 
-    /// 再接続できる実行（`relink`）のネットワークの数。呼んだ回数`i`（1秒に1回）で決める。
-    /// 1本目は0〜2回目に接続して進み、3〜7回目は終わったまま。
-    /// 8〜10回目は次のセッションで0から作り直されて接続する。11回目から2本目も終わる。`ends`が偽なら1本も終わらない。
+    /// 接続し直せる実行（`relink`）のネットワークの数。`i`は呼んだ回数（1秒に1回）。
+    /// 1本目: 0〜2回目は接続中、3〜7回目は終わったまま
+    /// 2本目: 8〜10回目は接続中（数は0から数え直し）、11回目から終わり。`ends`がfalseならどちらも終わらない
     fn relink_snap(i: u32, ends: bool) -> NetSnapshot {
         let ended = ends && ((3..8).contains(&i) || i >= 11);
         NetSnapshot {
@@ -2276,7 +2203,7 @@ pub(crate) mod tests {
         }
     }
 
-    /// ネットワークの外の文: 巻き戻しの行の数をその回の番号にする（どの時点の文を書いたかを見る）。
+    /// ネットワークの外の文。どの回の文が書かれたかを見分けられるように巻き戻しの行の数に回の番号を入れる。
     fn relink_text(i: u32) -> String {
         format!(
             "受信 合成\n巻き戻し（製品の処理フロー）: コピー {i}0\nネットワークの外の別の行 {i}"
@@ -2445,7 +2372,7 @@ pub(crate) mod tests {
             assert!(sec.contains(want), "{want}\n---\n{sec}");
         }
         assert_eq!(log.matches("接続: stall の内訳").count(), 1, "{log}");
-        // 試合の始まりと終わりの番号が揃い、終わりに接続の終わりの理由が付く。
+        // マッチの始まりと終わりの番号が揃い、終わりの行に接続の終わりの理由が付く。
         assert!(log.contains("マッチ: 1 マッチ目が始まりました"), "{log}");
         assert!(
             log.contains("マッチ: 1 マッチ目が終わりました（接続が終わったため（自分から終えた）"),
@@ -2913,50 +2840,5 @@ pub(crate) mod tests {
         let mut out = Vec::new();
         let (s, _) = run(&mut h, &mut r, 0, &mut out, 60);
         assert_eq!((s.total, s.min_step, s.max_step), (3600, 60, 60));
-    }
-
-    #[test]
-    fn render_only_frames_only_in_the_dev_build_without_script_or_net() {
-        let script = RunLen::Script {
-            tail: 1,
-            max: 2,
-            steps: 0,
-            feed_first: 0,
-        };
-        let net = RunLen::Net {
-            tail: 1,
-            max: Some(2),
-            steps: 0,
-            feed_first: 0,
-        };
-        assert!(makes_render_only(RunLen::Fixed(180), false));
-        assert!(!makes_render_only(RunLen::Fixed(180), true));
-        for dist in [false, true] {
-            assert!(!makes_render_only(script, dist));
-            assert!(!makes_render_only(net, dist));
-        }
-    }
-
-    #[test]
-    fn run_uses_the_render_only_decision_for_what_it_asks_and_what_it_logs() {
-        let mut h = clock_hook();
-        let mut r = FakeRecord::new(sixty_fps(6), 6);
-        let mut out = Vec::new();
-        run(&mut h, &mut r, 0, &mut out, 26);
-        let log = String::from_utf8(out).unwrap();
-        let dist = cfg!(feature = "dist");
-        assert_eq!(makes_render_only(RunLen::Fixed(26), dist), !dist);
-        if dist {
-            assert!(r.render_only_asks.is_empty(), "{:?}", r.render_only_asks);
-            assert!(
-                log.contains("描画だけのフレームの予定: 未作成（配布バージョン）"),
-                "{log}"
-            );
-            assert!(!log.contains("秒で N="), "{log}");
-        } else {
-            assert_eq!(r.render_only_asks, vec![1, 2, 3], "{log}");
-            assert!(log.contains("描画だけのフレームの予定: 設置の後"), "{log}");
-            assert!(!log.contains("未作成"), "{log}");
-        }
     }
 }

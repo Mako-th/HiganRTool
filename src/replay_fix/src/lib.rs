@@ -1,8 +1,11 @@
-//! 古いリプレイのチャージ型を直すウィンドウのツール（`HiganRTool_replay_fix.exe`）の、Win32に依存しない部分。
+//! 古いリプレイのチャージ型を直すツール（`HiganRTool_replay_fix.exe`）のうちWin32に依存しない部分。Linuxでも`cargo test`できるように分けている。
+//! - `model`: 画面の状態と出力先の決め方
+//! - `text`: 画面の文
+//! - `scan`: リプレイの一覧
+//! - `work`: リプレイの読み書き
+//! - `cli`: 引数と`--batch`
 //!
-//! 画面の状態（`model`）・文言（`text`）・リプレイの一覧（`scan`）・読み書き（`work`）・引数（`cli`）を、ここへ分ける。Linuxでも`cargo test`できるようにするため。
-//! ウィンドウそのもの（`win`）はmain.rs側のWindows専用のモジュール。
-//! リプレイの中身の書き換えは`higanr_core::replay_rewrite`。
+//! ウィンドウは`main.rs`側の`win`（Windowsだけ）にある。リプレイの中身の書き換えは`higanr_core::replay_rewrite`。
 #![forbid(unsafe_code)]
 
 pub mod cli;

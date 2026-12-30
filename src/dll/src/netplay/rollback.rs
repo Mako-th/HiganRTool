@@ -1,20 +1,22 @@
-//! rollbackのモードのマッチの経路（pure。unsafe無し）。
-//! `NetPlay`のLockstepのphaseを走査の包み（`0x0042DCA9`）のフックからrollbackのステートマシン（`Rollback`）で進める。
-//! delay方式の`lockstep_tick`（取得 → 待ち → 使う）の代わりになる。
-//! 呼び出しは`script_win.rs`が配線する。
+//! rollback方式のマッチを進める。delay方式の`lockstep_tick`の代わりに`NetPlay`の入力と通信でrollbackのステートマシン（`Rollback`）を動かす。
+//! フックからの呼び出しは`script_win/rb_hooks.rs`にある。
 //!
-//! - 走査の包みのフック（[`NetPlay::rollback_scan`]）: do_frameの走査のcallの直前。
-//!   処理の順は、相手から届いたパケットの受信と生存確認の処理 → 自分の入力ワードの取得と送信 → 入力の地点（止まっていれば書き戻しと進め直しもここ）→ 更新1回か描画だけのフレーム（どちらもフックが走査を呼ぶ）。
-//!   [`RbScan::Ran`]ならフックが走査を呼び終えたので`ret`をdo_frameへ返す。[`RbScan::Pass`]なら走査を普段どおり1回呼ぶ。
-//! - Presentの後（[`NetPlay::rollback_post_present`]）: コピーする / 届いた語でFを進める。先に受信処理を1回回す（進め直しが1フレーム遅れないように）。
-//!   出るたびに確定した (frame, p1, p2)だけを観戦・記録・CHECKへ渡す（[`NetPlay::rb_drain`]）。予測の入力ワードはここを通らない。
-//! - 場面の境目が確定するとフックは`Pass`を返す。
-//!   走査の中の`on_input` → `lockstep_tick`が再戦・退出の要求を見て`leave_seg`でマッチを出る（`Connected::begin_seg`と`rb_epoch`を進める）。
-//!   次の入口が`rb_epoch`の差を見て`PlayState::begin_seg`を呼ぶ。
-//!   `lockstep_tick`がrollbackの接続で下まで来たら`rb_abort`でマッチをやめる。
-//! - delay方式の実行では[`NetPlay::rollback_ready`]がfalseになり、フックは何も触らない。
-//!   rollbackのモードで入力 → Presentの間に足すのは、走査の包み1層と受信処理だけ。
-//!   止まっている間はdelay方式と同じ予算つきの待ちをフックが行う（`Machine::wait`）。
+//! 1フレームの流れ:
+//! 1. do_frameが更新の走査を呼ぶ直前（`0x0042DCA9`）のフックが[`NetPlay::rollback_scan`]を呼ぶ
+//!    - 受信と生存確認 → 自分の入力の取得と送信 → 入力の地点の順に進める。待っている間に相手の入力が届いたら巻き戻しと進め直しもここでする
+//!    - 走査を呼んで更新を1回するか描画だけのフレームにする。呼び終えたら[`RbScan::Ran`]、呼んでいなければ[`RbScan::Pass`]を返す
+//! 2. 画面の差し替え（Present）の後のフックが[`NetPlay::rollback_post_present`]を呼ぶ
+//!    - 受信してから、状態をコピーするか届いた入力で進め直す
+//!
+//! 1と2はどちらも最後に、確定した入力だけを観戦・記録・CHECKへ渡す（[`NetPlay::rb_drain`]）。予測の入力は渡さない。
+//!
+//! マッチの終わり:
+//! 1. 場面の境目が確定すると`rollback_scan`は`Pass`を返し、走査は普段どおり1回呼ばれる
+//! 2. 走査の中の`on_input`が再戦か退出の要求を見て`leave_seg`でマッチを出る。このとき`rb_epoch`が進む
+//! 3. 次の`rollback_scan`が`rb_epoch`の差を見て`PlayState::begin_seg`を呼ぶ
+//!
+//! delay方式では[`NetPlay::rollback_ready`]がfalseになり、走査は普段どおり呼ばれる。
+//! 遅延: rollback方式で入力からPresentまでの間に足すのは走査のフック1段と受信処理（ほかの短い読みは`rollback_play.rs`の先頭）。相手の入力を待つ時間の上限はdelay方式と同じ（`wait_budget_us`）。
 #![forbid(unsafe_code)]
 
 use higanr_core::rollback::{After, GlideParams, SYNC_HEAD_FRAMES, Step, Wait, Window};
@@ -23,20 +25,22 @@ use super::*;
 use crate::pacing::glide;
 use crate::rollback_play::{self, Machine, PlayMem, PlayState, PostFrame, ScanFrame};
 
+/// `rollback_scan`の結果。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RbScan {
-    /// フックが走査を呼び終えた（更新1回か描画だけ）。`ret`をdo_frameへ返す。
+    /// 走査を呼び終えた（更新1回か描画だけのフレーム）。フックは`ret`をdo_frameへ返す。
     Ran { ret: i32 },
-    /// フックは走査を呼んでいない。走査を普段どおり1回呼ぶ（delay方式の実行・場面の境目・マッチをやめた後・ネットワークの外）。
+    /// 走査を呼んでいない。フックは走査を普段どおり1回呼ぶ。delay方式・場面の境目・マッチをやめた後・ネット対戦の外で返す。
     Pass,
 }
 
+/// rollbackを続けられずにマッチをやめた理由。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RbAbort {
     CoreFault,
     ScanBroken,
     PostBroken,
-    /// フックが走査を呼ばなかったtickに走査の中の入力の地点が今までの経路（`lockstep_tick`）まで来た。
+    /// フックが走査を呼ばなかったtickに、再戦でも退出でもないのに`lockstep_tick`が呼ばれた。delay方式の処理を重ねると予測で進めた分と食い違う。
     Stray,
 }
 
@@ -51,11 +55,14 @@ impl RbAbort {
     }
 }
 
+/// `rollback_play`の手順に渡す[`Machine`]の実装。`rollback_scan`を1回呼ぶ間だけ使う。
 struct NpMachine<'a, G: Game, N: Net> {
     np: &'a mut NetPlay,
     game: &'a mut G,
     net: &'a mut N,
+    /// 相手からの入力やDを待ち始めた時刻（µs）。待っていなければNone。
     wait_start: Option<u64>,
+    /// 待ちの予算を使い切ったかどうか。
     timed_out: bool,
 }
 
@@ -64,8 +71,8 @@ impl<G: Game, N: Net> Machine for NpMachine<'_, G, N> {
         self.np.link.connected().map_or(Mode::Delay, |c| c.mode())
     }
 
-    /// 穴埋めの判定のD（マッチの始まりのD。`Rollback::seg_delay`）。
-    /// 今のDで読むとマッチの始まりの語を0と読む（`rollback.rs`のモジュールdocの「唯一の本物の危険」）。
+    /// マッチの始まりのD（`Rollback::seg_delay`）。取った入力がない始まりのフレームの判定（`is_prefill`）に使う。
+    /// マッチの途中でDが増えていると、今のDでは取った入力のあるフレームまで入力0とみなしてしまう。
     fn delay(&self) -> u8 {
         self.np
             .link
@@ -96,50 +103,21 @@ impl<G: Game, N: Net> Machine for NpMachine<'_, G, N> {
 
     fn capture(&mut self) -> Result<(), CaptureError> {
         let now = ms(self.net.now_us());
-        // 数字キー（0〜8がその値・9がauto）: 取得の前に1回読み、押した瞬間をネットワークの側へ渡す。
+        // Ctrl+数字などのキーは入力を取る前に1回読む。
         self.np.digit_tick(&mut *self.game);
-        let np = &mut *self.np;
-        let Some(c) = np.link.connected_mut() else {
+        let Some(c) = self.np.link.connected_mut() else {
             return Err(CaptureError::Full);
         };
         if c.captured() {
             return Err(CaptureError::AlreadyCaptured);
         }
-        // ゲストはこのマッチのDをホストのINPUTで知るまで取らない。
-        // 自分の入力も読まない（読んで持ち越すと数フレーム前の入力を使うことになる。台本も進めない）。
-        // 語0個のINPUTを再送して待つ。
+        // ゲストはこのマッチのDをホストのINPUTで知るまで自分の入力を読まない。読んで持ち越すと数フレーム前の入力を使うことになる。台本も進めない。
+        // その間は入力ワードが0個のINPUTを再送して待つ。
         if !c.delay_known() {
             c.wait_delay(now, &mut *self.net);
             return Err(CaptureError::NoDelay);
         }
-        // latencyの切替の予定はセッションが断る（`LatError::RollbackMode`）ので`lat_refused`に数えて飛ばす。
-        NetPlay::lat_plan_step(c, &np.cfg, &mut np.lat_next, &mut np.stats);
-        // 溢れて入らなかった前の語は読み直さない（台本を二重に進めない）。
-        let local = match np.held_local {
-            Some(w) => w,
-            None => {
-                np.stats.local_reads = np.stats.local_reads.saturating_add(1);
-                self.game.local_input(c.seat()) & MATCH_SEND_MASK
-            }
-        };
-        // 初めの値をネットワークの側へ渡す（この取得の前に）。
-        // ホストはマッチの途中のDの予定（`SWITCH_LEAD`フレーム先から）を渡す。
-        // ゲストはホストへの要求（`Rollback::press_delay`）を渡す。
-        NetPlay::deliver_pick(&mut np.pick, c, &mut np.stats);
-        match c.capture(local, now, &mut *self.net) {
-            Ok(()) => {
-                np.held_local = None;
-                Ok(())
-            }
-            Err(CaptureError::AlreadyCaptured) => {
-                np.held_local = None;
-                Err(CaptureError::AlreadyCaptured)
-            }
-            Err(e @ (CaptureError::Full | CaptureError::NoDelay)) => {
-                np.held_local = Some(local);
-                Err(e)
-            }
-        }
+        self.np.capture_local(&mut *self.game, &mut *self.net, now)
     }
 
     fn input_point<W: Window>(&mut self, w: &mut W) -> Step {
@@ -156,7 +134,7 @@ impl<G: Game, N: Net> Machine for NpMachine<'_, G, N> {
     }
 
     fn wait(&mut self, _why: Wait) -> bool {
-        // 待つ理由かどうかは`rollback_play::retry_after_wait`が決める。呼ぶ前にそれを見ている。ここはネットワークの側の条件だけ。
+        // 待つ理由かどうかは`rollback_play`の側が先に見ている（`retry_after_wait`）。ここで見るのはネットワークの側の条件だけ。
         if self.np.phase != Phase::Lockstep {
             return false;
         }
@@ -167,20 +145,13 @@ impl<G: Game, N: Net> Machine for NpMachine<'_, G, N> {
             self.timed_out = true;
             return false;
         }
-        let left = (deadline - now).min(u64::from(lockstep::RESEND_MS) * 1_000);
-        if self.net.wait(left as u32) {
-            let over = self.net.now_us().saturating_sub(now).saturating_sub(left);
-            self.np.count_wait_over(over);
-        }
-        self.np.stats.wakes = self.np.stats.wakes.saturating_add(1);
-        self.np.pump(&mut *self.net);
-        self.np.watch_end();
+        self.np.wait_step(&mut *self.net, now, deadline);
         self.np.phase == Phase::Lockstep
     }
 }
 
 impl NetPlay {
-    /// マッチのtickをrollbackのステートマシンで動かすphaseかどうか（Lockstepで、決定したモードがrollback）。falseならフックは何も触らず`Pass`を返す。
+    /// マッチをrollbackのステートマシンで進めている間かどうか。`Phase::Lockstep`で同期方式がrollbackのときだけtrue。
     pub fn rollback_ready(&self) -> bool {
         self.phase == Phase::Lockstep
             && self
@@ -189,7 +160,7 @@ impl NetPlay {
                 .is_some_and(|c| c.rollback().is_some())
     }
 
-    /// rollbackのステートマシンのカウンタ。rollbackの接続でなければ`None`。カウンタは接続の合計。
+    /// rollbackのステートマシンのカウンタ（接続の合計）。rollbackの接続でなければ`None`。
     pub fn rollback_core_stats(&self) -> Option<higanr_core::rollback::Stats> {
         self.link
             .connected()
@@ -197,11 +168,11 @@ impl NetPlay {
             .map(|r| r.stats())
     }
 
-    /// 前の入口の後にマッチを出ていたらコピーとアドレスの表を捨てる。
+    /// 前に呼んだ後にマッチを出ていたら、状態のコピーとアドレスの表を捨てる。
     fn rb_sync_seg(&mut self, st: &mut PlayState) {
         if !self.rb_bound {
-            // この接続の最初の入口。`PlayState`は静的で前の接続の食い違いの印が残りうるので消す
-            // （`rb_epoch`はこの`NetPlay`で0から数えるので差では見分けられない）。
+            // この接続の最初の呼び出し。`PlayState`は静的なので前の接続の食い違いのフラグが残っていることがある。
+            // `rb_epoch`は`NetPlay`ごとに0から数えるので差を見ても新しい接続と分からない。
             st.begin_conn();
             self.rb_bound = true;
             self.rb_seen = self.rb_epoch;
@@ -214,8 +185,8 @@ impl NetPlay {
         }
     }
 
-    /// rollbackを続けられないのでマッチをやめる（BYE(中止)を出し、以後は自分の入力で続く）。
-    /// 最初の1回の経路と、そのときまでに確定したフレームの数を控える。
+    /// rollbackを続けられないのでマッチをやめる。相手へBYE(取消)を送り、その後は自分の入力で続ける。
+    /// 最初の1回だけ、理由とそれまでに確定したフレームの数を残す。
     pub(super) fn rb_abort(&mut self, why: RbAbort) {
         self.stats.rb_aborts = self.stats.rb_aborts.saturating_add(1);
         if self.rb_abort_first.is_none() {
@@ -233,12 +204,13 @@ impl NetPlay {
         self.rb_glide_last
     }
 
-    /// 最初にマッチをやめた経路とそのときまでに確定したフレームの数。
+    /// 最初にマッチをやめた理由と、それまでに確定したフレームの数。
     pub fn rb_abort_first(&self) -> Option<(RbAbort, u64)> {
         self.rb_abort_first
     }
 
-    /// 走査の包みのフック（`0x0042DCA9`の直前）。`game`はゲームのウィンドウ（自分の入力ワードの取得）、`sink`は確定した1フレームごとの記録の受け手。
+    /// do_frameが更新の走査を呼ぶ直前（`0x0042DCA9`）のフックから呼ぶ。
+    /// `game`: 自分の入力を読むゲーム / `sink`: 確定した1フレームごとの記録を受け取る関数
     pub fn rollback_scan<G: Game, N: Net>(
         &mut self,
         game: &mut G,
@@ -248,12 +220,12 @@ impl NetPlay {
         sink: &mut dyn FnMut(&FrameRec, &FrameTiming),
     ) -> RbScan {
         if !self.rollback_ready() {
-            // delay方式の実行・マッチの外・マッチをやめた後。確保の向け先が開いたままなら閉じる。
+            // delay方式・マッチの外・マッチをやめた後。ゲームの確保をDLLの領域へ向けたままなら元に戻す。
             st.set_redirect(mem, false);
             return RbScan::Pass;
         }
         self.rb_sync_seg(st);
-        // フックが走査を呼ぶtickは走査の中の入力の地点が`on_input`を通らないので、その分の処理をここでする。
+        // `Ran`を返すtickは走査の中の入力の地点が`on_input`を通らない。`on_input`がする受信などをここでする。
         self.stats.ticks = self.stats.ticks.saturating_add(1);
         self.pump(net);
         self.watch_end();
@@ -275,7 +247,8 @@ impl NetPlay {
             (out, m.timed_out, waited.min(u64::from(u32::MAX)) as u32)
         };
         self.rb_drain(net, st, waited_us, sink);
-        // 時刻合わせの寄せ幅を次の枠の始まり（ウィンドウのb-spinの格子）へ渡す。1フレームに1回。フルスクリーン（ゲーム自身の時計）の区間では頭が捨てる。
+        // 時刻合わせで変えるフレームの長さ（ppm）を次のフレームの待ちへ渡す。1フレームに1回。
+        // 効くのはこのツールがフレームの間隔を決めるときだけ。ゲーム自身が待つ区間（フルスクリーン）では先頭のフックが捨てる。
         if let Some(c) = self.link.connected_mut() {
             let ppm = c.rollback_glide_ppm(&GlideParams::DEFAULT, glide().frame_us());
             let open = c.rollback().is_some_and(|r| r.glide_on());
@@ -291,7 +264,7 @@ impl NetPlay {
                         self.rb_abort(RbAbort::CoreFault);
                     }
                     Step::Wait(why) => {
-                        self.stats.stalls = self.stats.stalls.saturating_add(1);
+                        self.note_stall();
                         let kind = match why {
                             Wait::Sync => &mut self.stats.stalls_sync,
                             Wait::Ahead => &mut self.stats.stalls_ahead,
@@ -299,8 +272,6 @@ impl NetPlay {
                             Wait::NotCaptured | Wait::Fault => &mut self.stats.stalls_other,
                         };
                         *kind = kind.saturating_add(1);
-                        self.stall_run = self.stall_run.saturating_add(1);
-                        self.stats.max_stall_run = self.stats.max_stall_run.max(self.stall_run);
                         if timed_out && self.peer_finished {
                             self.finish(End::PeerBye(ByeReason::Finished));
                         }
@@ -309,7 +280,7 @@ impl NetPlay {
                 }
                 RbScan::Ran { ret }
             }
-            // 境目が確定した。走査を普段どおり呼ぶと`on_input`が再戦か退出を見てマッチを出る。
+            // 境目が確定した。走査を普段どおり呼ぶと`on_input`が再戦か退出の要求を見てマッチを出る。
             ScanFrame::SceneEnd => RbScan::Pass,
             ScanFrame::Broken(_) => {
                 st.set_redirect(mem, false);
@@ -319,7 +290,7 @@ impl NetPlay {
         }
     }
 
-    /// Presentの後。コピーする / 届いた語でFを進める。マッチを動かしていなければ`None`。
+    /// 画面の差し替え（Present）の後に呼ぶ。状態をコピーするか、届いた相手の入力で確定の前線を進める。rollbackで進めている間でなければ`None`。
     pub fn rollback_post_present<N: Net>(
         &mut self,
         net: &mut N,
@@ -330,7 +301,7 @@ impl NetPlay {
         if !self.rollback_ready() {
             return None;
         }
-        // 描画の間に届いた語を先に受信する（受信しないと進め直しが次のフレームの入口まで1フレーム遅れる）。
+        // 描画の間に届いた入力を先に受信する。受信しないと進め直しが次のフレームまで遅れる。
         self.pump(net);
         self.watch_end();
         if !self.rollback_ready() {
@@ -355,10 +326,12 @@ impl NetPlay {
         Some(r)
     }
 
-    /// 確定した (frame, p1, p2)を古い方から、観戦のリングバッファ・CHECK・`sink`・カウンタへ渡す。
-    /// 渡すのは確定した行だけ（予測の入力ワードは`PlayState`の控えに入らない）。
-    /// CHECKはdelay方式と同じ作り方で、確定した行を使った後のダイジェスト（`CheckSource::InputDigest`）か、確定のtickの始まりで読んだゲームの値（`CheckSource::Game`）。
-    /// `waited_us`はこの入口で相手の語を待った時間。
+    /// 確定した入力(frame, p1, p2)を古い順に観戦のリングバッファ・CHECK・`sink`・カウンタへ渡す。`PlayState`は予測の入力を溜めないので混ざらない。
+    /// CHECKの作り方はdelay方式と同じ:
+    /// - `CheckSource::InputDigest`: そのフレームまでの確定した入力のダイジェスト
+    /// - `CheckSource::Game`: 確定したtickの始まりに読んだゲームの値
+    ///
+    /// `waited_us`: この呼び出しで相手の入力を待った時間
     fn rb_drain<N: Net>(
         &mut self,
         net: &mut N,
@@ -386,7 +359,7 @@ impl NetPlay {
             return;
         };
         let seg = c.seg();
-        // 確定した行に添えるDは渡す時点の今のD（マッチの途中で替えた直後の数行は1つ前のDの行にも新しいDが付きうる）。
+        // 記録に付けるDは渡す時点の値。マッチの途中でDを変えた直後の数行は、前のDで取った入力にも新しいDが付くことがある。
         let delay = c.cur_delay();
         let source = cfg.check;
         let mut mismatch = None;
@@ -397,44 +370,37 @@ impl NetPlay {
             NetPlay::spec_digest_push(spec, spec_digest, frame, p1, p2);
             NetPlay::spec_to(spec, Record::Frame { frame, p1, p2 });
             stats.played = stats.played.saturating_add(1);
-            let slot = arrivals
-                .get(frame as usize % ARRIVAL_SLOTS)
-                .copied()
-                .unwrap_or(NO_ARRIVAL);
-            let margin_us = (slot.seg == seg && slot.frame == frame)
-                .then(|| now_us.saturating_sub(slot.t_us).min(u64::from(u32::MAX)) as u32);
-            if margin_us.is_none() {
-                stats.margin_unknown = stats.margin_unknown.saturating_add(1);
-            }
             let t = FrameTiming {
                 delay,
-                margin_us,
+                margin_us: NetPlay::margin_us(
+                    arrivals,
+                    seg,
+                    frame,
+                    now_us,
+                    &mut stats.margin_unknown,
+                ),
                 wait_us: waited_us,
-                // rollbackは待たない作りで、始まりの待ちもしない。
+                // rollbackはフレームの始まりの待ち（`head_wait`）をしない。
                 head_wait_us: 0,
             };
             *timing = t;
             sink(&FrameRec { seg, frame, p1, p2 }, &t);
             if source == CheckSource::InputDigest && is_check_frame(frame) {
                 let chk = check_from_input_digest(seg, frame, *digest);
-                NetPlay::spec_check(spec, source, &chk, *spec_digest);
                 #[cfg(test)]
                 sent_checks.push(chk);
-                if let Some(CheckResult::Mismatch { local, remote }) = c.submit_check(chk, net) {
-                    mismatch.get_or_insert((local, remote));
-                }
+                let bad = NetPlay::send_check(c, spec, source, chk, *spec_digest, net);
+                mismatch = mismatch.or(bad);
             }
         });
         st.drain_checks(&mut |chk| {
-            // 確定した行を使った後のダイジェストで作るときは確定のtickの始まりの値は使わない。
+            // `InputDigest`のCHECKは上で送ったのでゲームの値は使わない。
             if source == CheckSource::Game {
-                // 確定のtickの始まりの値（予測で進めた状態の値ではない）。観戦の照合にもこれを積む。
-                NetPlay::spec_check(spec, source, chk, 0);
+                // 確定したtickの始まりの値。予測で進めた状態の値ではない。観戦の照合にも同じ値を使う。
                 #[cfg(test)]
                 sent_checks.push(*chk);
-                if let Some(CheckResult::Mismatch { local, remote }) = c.submit_check(*chk, net) {
-                    mismatch.get_or_insert((local, remote));
-                }
+                let bad = NetPlay::send_check(c, spec, source, *chk, 0, net);
+                mismatch = mismatch.or(bad);
             }
         });
         if let Some((local, remote)) = mismatch {

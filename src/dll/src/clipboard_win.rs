@@ -1,7 +1,8 @@
-//! 本物のクリップボード（Win32）。ゲームの中のメニューが接続コードをコピーする・貼るときだけ監視のスレッドから呼ぶ。
-//! unsafeはこのファイルだけ。形式は`CF_UNICODETEXT`（UTF-16）。ウィンドウの所有者は付けない（`OpenClipboard(NULL)`）。他のプロセスのウィンドウ・入力・前面には触らない。
-//! 別のアプリが開いている間は`OpenClipboard`が失敗するので、数回だけ短く待ち直す。
-//! 変換はpureな関数に分けて検査する（本物を呼ぶ検査は利用者のクリップボードを書き換えるので書かない）。
+//! 本物のクリップボード（Win32）。メニューで接続コードか入力欄の中身をコピーするか貼るときだけ、ゲームのスレッドの外から呼ぶ。
+//! 文字の形式は`CF_UNICODETEXT`（UTF-16）。
+//! ウィンドウを所有者にしない（`OpenClipboard(NULL)`）。ほかのプロセスのウィンドウ・入力・前面には触らない。
+//! 別のアプリが開いている間は`OpenClipboard`が失敗するので短く待って数回試す。
+//! 検査するのは文字の変換だけ。本物を呼ぶと利用者のクリップボードを書き換えてしまう。
 
 use windows_sys::Win32::Foundation::GlobalFree;
 use windows_sys::Win32::System::DataExchange::{
@@ -24,7 +25,7 @@ pub(crate) fn to_wide_nul(text: &str) -> Vec<u16> {
     text.encode_utf16().chain(core::iter::once(0)).collect()
 }
 
-/// 最初の0まで。`MAX_READ_CHARS`単位まで。壊れたサロゲートペアは`U+FFFD`。
+/// 最初の0の手前までを文字列にする。長さは`MAX_READ_CHARS`ワードまで。壊れたサロゲートペアは`U+FFFD`にする。
 pub(crate) fn from_wide(units: &[u16]) -> String {
     let end = units
         .iter()
@@ -72,18 +73,18 @@ impl Clipboard for SystemClipboard {
         if h.is_null() {
             return Ok(None);
         }
-        // SAFETY: `h`は`CF_UNICODETEXT`の全域メモリ。`GlobalLock`は失敗でNULL、`GlobalSize`はバイト数。
+        // SAFETY: `h`は`CF_UNICODETEXT`のグローバルメモリ。`GlobalLock`は失敗するとNULLを返す。
         let p = unsafe { GlobalLock(h) }.cast::<u16>();
         if p.is_null() {
             return Err(
                 "クリップボードの文字列を固定できませんでした（GlobalLock が NULL）".to_string(),
             );
         }
-        // SAFETY: 同上。
+        // SAFETY: `h`は上で固定したグローバルメモリ。戻り値はバイト数。
         let bytes = unsafe { GlobalSize(h) };
         let units = (bytes / 2).min(MAX_READ_CHARS + 1);
-        // SAFETY: `GlobalSize`の範囲内を固定している間だけ読み、`from_wide`が自分のヒープへコピーする。
-        // UTF-16の並びは2バイト境界（全域メモリは8バイト境界）。
+        // SAFETY: 読むのは固定している間の`GlobalSize`の範囲内だけで、`from_wide`が自分のヒープへコピーする。
+        // グローバルメモリは8バイト境界なのでUTF-16の2バイト境界を満たす。
         let text = from_wide(unsafe { core::slice::from_raw_parts(p, units) });
         // SAFETY: 上で固定したハンドルを1回だけ解く。
         unsafe { GlobalUnlock(h) };
@@ -94,7 +95,7 @@ impl Clipboard for SystemClipboard {
         let wide = to_wide_nul(text);
         let bytes = wide.len() * 2;
         let _open = Open::new()?;
-        // SAFETY: 移動可能な全域メモリを確保する。成功したら`SetClipboardData`へ渡し、渡せないときだけ`GlobalFree`する。
+        // SAFETY: 移動可能なグローバルメモリを確保する。成功したら`SetClipboardData`へ渡し、渡せないときだけ`GlobalFree`で解放する。
         let h = unsafe { GlobalAlloc(GMEM_MOVEABLE, bytes) };
         if h.is_null() {
             return Err(
@@ -105,7 +106,7 @@ impl Clipboard for SystemClipboard {
         // SAFETY: 今取った`h`を固定する。
         let p = unsafe { GlobalLock(h) }.cast::<u16>();
         if p.is_null() {
-            // SAFETY: 誰にも渡していない`h`を返す。
+            // SAFETY: 誰にも渡していない`h`を解放する。
             unsafe { GlobalFree(h) };
             return Err(
                 "クリップボードに入れるメモリを固定できませんでした（GlobalLock が NULL）"
@@ -118,15 +119,15 @@ impl Clipboard for SystemClipboard {
         unsafe { GlobalUnlock(h) };
         // SAFETY: クリップボードは開いている。所有者なしなので今の中身を空にするだけ。
         if unsafe { EmptyClipboard() } == 0 {
-            // SAFETY: 渡していない`h`を返す。
+            // SAFETY: 渡していない`h`を解放する。
             unsafe { GlobalFree(h) };
             return Err("クリップボードを空にできませんでした（EmptyClipboard が 0）".to_string());
         }
-        // SAFETY: `h`は`CF_UNICODETEXT`の形（0で終わるUTF-16）を書き込んだ全域メモリ。成功したら所有者はクリップボードになり、こちらは触らない。
-        // 失敗したらこちらのものなので解放する。
+        // SAFETY: `h`は0で終わるUTF-16（`CF_UNICODETEXT`の形）を書いたグローバルメモリ。
+        // 成功すると所有者がクリップボードに移るのでこちらは触らない。失敗したら自分のもののままなので解放する。
         let set = unsafe { SetClipboardData(CF_UNICODETEXT, h) };
         if set.is_null() {
-            // SAFETY: 渡せなかった`h`を返す。
+            // SAFETY: 渡せなかった`h`を解放する。
             unsafe { GlobalFree(h) };
             return Err(
                 "クリップボードへコピーできませんでした（SetClipboardData が NULL）".to_string(),

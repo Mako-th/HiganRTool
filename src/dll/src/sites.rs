@@ -1,30 +1,33 @@
-//! 地点の表の型と表そのものの検査・実物のバイト列の判定（pure。unsafe無し）。
+//! フック地点の表の型・表そのものの検査・実物のバイト列との照合。
+//! アドレスと期待するバイト列は`th09_addr.rs`にだけ書く。
 //!
-//! 実物の値（アドレス・期待バイト列）は`th09_addr.rs`にだけ書く。照合の芯は`higanr_core::patch`（`check_site` / `check_disjoint` / `verify`）。
-//! `check_site`は相対の分岐を含む地点を断る。そのため地点を使い方で3つに分け、当てるのはinline detourで書く地点だけにする。
-//! 他は「call先の差し替え」の規則（`E8`と元の飛び先）と禁止の範囲・地点どうしの重なりで検証する。
+//! 表の検査（`check_table`）は地点の使い方（`Use`）ごとに違う:
+//! - inline detourで書く地点: `higanr_core::patch::check_site`の全部の条件
+//! - callの飛び先を差し替える地点: `E8 rel32`の形と元の飛び先が表と合うこと。相対の分岐を断る`check_site`は通らないので使わない
+//! - 照合だけの地点: 命令の長さの合計（書いてある行だけ）
+//!
+//! どの地点も書いてはいけない範囲やほかの地点と重なってはいけない。
 #![forbid(unsafe_code)]
 
 use higanr_core::patch::{self, AddrRange, DisjointError, Site, SiteError};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Use {
-    /// inline detour（5バイトJMP ＋ トランポリン）で書く予定の地点。
-    /// `check_site`（命令の境目の和・5バイト以上・相対の分岐なし・禁止の範囲）を通す。
+    /// inline detour（5バイトの`jmp`とトランポリン）で書く。`instr_lens`は期待するバイト列の命令ごとの長さ。
     Detour { instr_lens: &'static [u8] },
-    /// call先の差し替え。`addr`は **オペコード`E8`の位置**。期待バイト列は`E8 rel32`の5バイト。
+    /// callの飛び先を差し替える。`addr`は **オペコード`E8`の位置**。期待するバイト列は`E8 rel32`の5バイト。
     /// 書き換えるのはrel32（`addr + 1`から4バイト）だけ。
-    /// `original_target`はrel32から計算した元の飛び先がこれと一致することを検証する値。
+    /// `original_target`: 元の飛び先。rel32から計算した値と一致するかを調べる。
     CallRel32 { original_target: u32 },
-    /// 書かない。照合だけ（観測・戻りアドレス・呼ぶ前の関数の入口）。
-    /// `instr_lens`は期待バイト列の末尾が命令の境目で終わるときだけ持つ（関数の入口の先頭8バイトは命令の途中で切れるので`None`）。
+    /// 書かずに照合だけをする。読むだけの所・戻りアドレス・呼ぶ関数の入口に使う。
+    /// `instr_lens`は期待するバイト列が命令の区切りで終わるときだけ入れる。関数の入口の先頭8バイトのように命令の途中で切れるなら`None`。
     VerifyOnly { instr_lens: Option<&'static [u8]> },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SiteDef {
     pub name: &'static str,
-    /// image base `0x400000`を前提にしたVA。
+    /// アドレス。image base `0x400000`に読み込まれた前提。
     pub addr: u32,
     pub expected: &'static [u8],
     pub kind: Use,
@@ -40,8 +43,8 @@ impl SiteDef {
         }
     }
 
-    /// `check_disjoint`に渡すcoreの`Site`。
-    /// アドレスと長さしか見ないので境目を持たない行は空の列にしておく（`check_site`には渡さない）。
+    /// `check_disjoint`に渡すcoreの`Site`にする。
+    /// `check_disjoint`はアドレスと長さしか見ないので命令の長さがない行は空のままでよい。`check_site`には渡さない。
     fn as_core_site(&self) -> Site {
         let instr_lens: &'static [u8] = match self.kind {
             Use::Detour { instr_lens } => instr_lens,
@@ -67,23 +70,23 @@ impl SiteDef {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TableError {
-    /// inline detourの行が`check_site`に落ちた（境目の和・短すぎ・相対の分岐・禁止の範囲）。
+    /// inline detourの行が`check_site`の条件に合わない。
     Detour { name: &'static str, err: SiteError },
-    /// 照合だけの行で命令の境目の和が期待バイト列の長さと食い違う。
+    /// 照合だけの行で命令の長さの合計が期待するバイト列の長さと違う。
     LenSumMismatch {
         name: &'static str,
         sum: usize,
         expected_len: usize,
     },
-    /// call先の差し替えの行が`E8 rel32`の5バイトの形をしていない。
+    /// callの行が`E8 rel32`の5バイトの形ではない。
     CallShape { name: &'static str },
-    /// rel32から計算した飛び先が表に書いた元の飛び先と食い違う。
+    /// callの行でrel32から計算した飛び先が表の元の飛び先と違う。
     CallTarget {
         name: &'static str,
         computed: u32,
         original_target: u32,
     },
-    /// inline detour以外の行が禁止の範囲と重なった（inline detourの行は`Detour`の中で返る）。
+    /// inline detour以外の行が書いてはいけない範囲と重なった。inline detourの行なら`Detour`になる。
     Forbidden {
         name: &'static str,
         range: AddrRange,
@@ -92,7 +95,7 @@ pub enum TableError {
     Overlap(DisjointError),
 }
 
-/// 表そのものの検査。1つ目に見つかった誤りで止める。
+/// 表そのものを検査する。最初に見つけた誤りを返す。
 pub fn check_table(sites: &[SiteDef], forbidden: &[AddrRange]) -> Result<(), TableError> {
     for def in sites {
         match def.kind {
@@ -139,7 +142,7 @@ pub fn check_table(sites: &[SiteDef], forbidden: &[AddrRange]) -> Result<(), Tab
             }
         }
     }
-    // 照合だけの行も重なりの検査の対象に含める。書く地点と重なっていたら書いた後の照合が必ず落ちる。
+    // 照合だけの行も重なりを調べる。書く地点と重なっていると書いた後の照合が必ず合わなくなる。
     let core_sites: Vec<Site> = sites.iter().map(SiteDef::as_core_site).collect();
     let refs: Vec<&Site> = core_sites.iter().collect();
     patch::check_disjoint(&refs).map_err(TableError::Overlap)
@@ -159,14 +162,15 @@ fn check_forbidden(def: &SiteDef, forbidden: &[AddrRange]) -> Result<(), TableEr
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SiteOutcome {
     Match,
-    /// 実際に読み取れたバイト列（期待バイト列と同じ長さ）。
+    /// 違っていた。`actual`は実際のバイト列（期待するバイト列と同じ長さ）。
     Mismatch {
         actual: Vec<u8>,
     },
-    /// その範囲がコミット済みで読み取り可能なページではなかった。
+    /// 読めなかった。コミット済みで読み取り可能なページではない。
     Unreadable,
 }
 
+/// 実物のバイト列を照合する。`actual`は読めなかったら`None`。
 pub fn judge(def: &SiteDef, actual: Option<&[u8]>) -> SiteOutcome {
     match actual {
         None => SiteOutcome::Unreadable,

@@ -23,7 +23,7 @@
 - `src/shape.rs`: 本物の花映塚2台の間に挟む、遅延とロスを掛ける中継（`--shape`）。
 - `src/spectate_host.rs`・`src/watch.rs`・`src/spectate_code.rs`: 観戦の配る側・観戦者・観戦用のコードの書き換え。
 - `src/compare.rs`・`src/compare2.rs`・`src/compare_spectate.rs`・`src/csv_input.rs`: 記録の突き合わせ（`--compare`・`--compare2`・`--compare-spectate`）。
-- `src/stun_fake.rs`・`src/stun_probe.rs`: 検査用の偽のSTUNと、ルーターの見え方を測る道具。
+- `src/stun_fake.rs`: 検査用の偽のSTUN。
 - `src/keys.rs`: 使い捨ての鍵の種の用意。
 - `tests/`: 組み上がりの検査です。実時間の待ちを使うものは`#[ignore]`にしてあり、`cargo test -p peer_sim --test loopback -- --ignored`で走らせます。
 
@@ -40,6 +40,7 @@ peer_sim --bind 127.0.0.1:47002 --peer 127.0.0.1:47001 --name B --seed 6 --frame
 - 2つの記録の`#`で始まらない行（seg・フレーム・1P・2P・ディレイ）が一致していれば、両者が同じ入力の列を使ったことになります。
 - 要約に、相手を待ったフレームの数・「到着 → 適用」の時間の分布・捨てたパケットの数が出ます。
 - `--nonce`を省くと、どちらがホストになるかは毎回変わります（大きい方がホストです）。
+- `--mask N`は、送る入力に掛けるマスクです。省くとDLLが送るのと同じ範囲（Z・X・Shift・Esc・方向・Ctrl）になります。
 - 全部のパケットに認証タグが付きます。`--secret`を片方だけ変えると、相手のパケットはすべて捨てられ、接続の手順の時間切れで終わります。
 
 ## 回線を模す
@@ -49,7 +50,7 @@ peer_sim --bind 127.0.0.1:47002 --peer 127.0.0.1:47001 --name B --seed 6 --frame
 - `--drop`・`--delay`・`--delay-max`・`--dup`: パケットごとに、落とす・遅らせる・重ねる割合（%）。4msごとの送り直しの一番早いコピーで打ち消されるので、遅れを模すなら上の2つを使います。
 - `--fps N`: 1フレームの枠をN fpsにします。
 
-既定から変えた回は、要約に「検査用」の行が出ます。
+`--one-way-ms`か`--fps`を既定から変えた走行は、要約に「検査用」の行が出ます。
 
 ## 遅延とロスを揺らす中継（`--shape`）
 
@@ -67,7 +68,7 @@ peer_sim --shape --a 127.0.0.1:47001 --b 127.0.0.1:47002 --via-a 127.0.0.1:47011
 
 ## rollback方式（`--mode rollback`）
 
-両者が`--mode rollback`を望んだときだけ、rollback方式で試合をします（片方でもdelayならdelay方式です）。
+どちらかがrollbackを望めば、rollback方式で試合をします。delay方式で試合をするのは2人とも`--mode delay`のときだけです。
 決まりは`higanr_core`の`handshake.rs`・`link.rs`・`rollback.rs`にあり、ここは呼ぶだけです。
 
 - `--rb-delay N`（0〜9）: 入力の遅れD。ホストの値を使います。`peer_sim`は試合の途中でDを変えません。途中でDを変える経路は、DLLどうしの対戦か、`src/core/tests/rollback_sim.rs`の模型で確かめます。
@@ -101,7 +102,6 @@ peer_sim --compare-spectate logs/<観戦者の…_watch_frames.csv> logs/<ホス
 - `--wait-sec N`: 接続の手順が時間切れになっても、起動からN秒までは作り直して待ちます（相手の花映塚の起動が遅いとき）。
 - `--max-sec N`: 打ち切ります。接続していれば、相手へ終了の合図を1通出してから終えます。
 - `--proto-ver N`: 別のバージョンのHiganRToolを名乗ります。バージョンの違う相手を接続の前に断る経路を、loopbackで確かめられます。
-- `--stun-probe A B`: 1つの受信ソケットから2か所のSTUNサーバーへ問い合わせ、ルーターが外側のポートを宛先ごとに変えるかを出して終わります。外のサーバーへ問い合わせるので、`--scope internet`と一緒に書きます。
 - `--stun-fake ADDR`: 検査用の偽のSTUNを立てて待ちます。外のSTUNサーバーへは何も送りません。
 
 ## 選択の台本（`--menu <ファイル>`）

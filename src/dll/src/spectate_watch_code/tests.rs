@@ -10,6 +10,7 @@ use higanr_core::handshake::Name;
 
 use super::*;
 use crate::net_code::{MY_CODE_FILE, replace_file};
+use crate::test_dir::temp_dir;
 
 const SECRET: Secret = Secret([0x33; 16]);
 const SESSION: u32 = 0x5EC7_1234;
@@ -54,16 +55,6 @@ fn spectate_text(addrs: &[SocketAddr], expires: u64) -> String {
     .unwrap()
 }
 
-fn temp_dir(tag: &str) -> PathBuf {
-    let d = std::env::temp_dir().join(format!(
-        "higanrtool_watch_code_{tag}_{}",
-        std::process::id()
-    ));
-    let _ = std::fs::remove_dir_all(&d);
-    std::fs::create_dir_all(&d).unwrap();
-    d
-}
-
 #[test]
 fn a_spectate_code_becomes_a_watcher_config_once() {
     let mut r = Reader::new(&settings("loopback"), 0xFEED);
@@ -73,9 +64,8 @@ fn a_spectate_code_becomes_a_watcher_config_once() {
     };
     let c = cfg.0;
     assert_eq!((c.session_id, c.secret, c.nonce), (SESSION, SECRET, 0xFEED));
-    // 配信する側の公開鍵はコードの値。
-    // 観戦者の種は読むたびにOSの乱数になる（同じ中身を別の読み手が読んでも種は別）。
     assert_eq!(c.host_public, HOST_PUBLIC);
+    // 観戦者の鍵の種は読むたびにOSの乱数で作るので同じコードを別の読み手が読むと違う値になる。
     let Step::Ready(again, _, _) =
         Reader::new(&settings("loopback"), 0xFEED).on_peer_file(Some(text.as_bytes()), NOW)
     else {
@@ -201,13 +191,13 @@ fn ipv6_host_candidates_follow_the_viewers_socket_and_the_scope() {
     // IPv6のソケットがある観戦者はIPv4もIPv6も宛先にする。
     let mut r = Reader::new(&settings("internet"), 1).with_v6(true);
     assert_eq!(hosts_of(&mut r, &both), vec![v4, v6]);
-    // 既定(`Reader::new`)はIPv6のソケットが無い扱い: IPv4が残るかぎりIPv6は宛先にしない。
+    // 既定(`Reader::new`)はIPv6のソケットがない扱い: IPv4が残るかぎりIPv6は宛先にしない。
     let mut r = Reader::new(&settings("internet"), 1);
     assert_eq!(hosts_of(&mut r, &both), vec![v4]);
     // 明示しても同じ。
     let mut r = Reader::new(&settings("internet"), 1).with_v6(false);
     assert_eq!(hosts_of(&mut r, &both), vec![v4]);
-    // IPv6しか無いコードはそのまま通す（ソケットが無い観戦者は時間切れで知る）。
+    // IPv6しかないコードはそのまま通す（ソケットがない観戦者は時間切れで知る）。
     let mut r = Reader::new(&settings("internet"), 1).with_v6(false);
     assert_eq!(hosts_of(&mut r, &[v6]), vec![v6]);
     // 範囲の外のIPv6はIPv6のソケットがあっても宛先にしない（対戦の候補と同じ範囲のガード）。

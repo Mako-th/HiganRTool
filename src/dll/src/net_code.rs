@@ -1,19 +1,20 @@
-//! 接続コードの受け渡し（iniの`code_side = offer | answer`）。
+//! 接続コードをファイルで受け渡す（iniの`code_side = offer | answer`）。
+//! 監視スレッドが相手のコードのファイルを`POLL`ごとに読み、読めたら接続の設定を作ってゲームのスレッドへ渡す。
 //!
-//! 人が接続コードをファイルで受け渡す。置き場はDLLのフォルダの`code\`（iniの`code_dir`で変えられる。同じPCで2台を起動するときにゲームごとに分けるため）:
-//! - `my_code.txt` … 自分のコード（dllが書く。人がこれを相手へ渡す）。始める側（offer）はネットワークを開くときに書き、返す側（answer）は相手の始める側のコードが読めたときに書く。接続したら消す（始める側のコードは秘密の乱数16 Bを含む）。接続できずに終わったときと諦めたときも消す（期限30分を過ぎたコードは使えない）。
-//! - `peer_code.txt` … 相手のコード（人が貼って保存する。dllは読むだけで、消さない）。
-//! - `status.txt` … いまの状態（dllが書き直す。ローダーのウィンドウが「状態」の行に1行で出す）。文は2本に分ける（`Say`）。
-//!   本ログにはファイル名・アドレス・内部の語のままの詳しい文を書く。`status.txt`には接続コードを受け取った人が読む文（内部の語を使わず次にすることを1つ）を書く。
+//! 流れ:
+//! 1. 始める側（offer）はネットワークを開くときに自分のコードを`my_code.txt`に書く。人が相手へ渡す
+//! 2. 返す側（answer）は人が相手のコードを`peer_code.txt`に保存すると返答コードを`my_code.txt`に書いて接続を始める
+//! 3. 始める側は人が返答コードを`peer_code.txt`に保存すると接続を始める
+//! 4. 接続したら`my_code.txt`を消し、ウィンドウの文を書き直してから人に知らせて（`Notify`）監視を終える。接続できずに終わったときと諦めたときも`my_code.txt`を消す
 //!
-//! 監視スレッド（`higanr-code`）が`POLL`（250 ms）ごとに`peer_code.txt`を読む。中身が前に見たものと違えば読み直す。
-//! 読めたら接続のセッションの設定を`netplay::LinkSlot`に登録する。ゲームのスレッドはファイルに触らない（`LinkSlot`のアトミック変数と待たないロックだけ）。
-//! 取り違え（自分のコードを貼った・2人ともofferかanswerを選んだ）は文字の誤りと分けてログと`status.txt`に出す（`higanr_core::code::read_peer`）。
-//! 相手の候補はネットワークのガード（`guard::check_peer`。iniの`scope`の範囲。既定はloopback）を通したものだけをセッションへ渡す。
-//! 接続したのを見たらウィンドウの文を書き直し、その後で接続の知らせ（`Notify`。本物は`notify_win::connected`）を1回呼んで終わる。
-//! ローダーのウィンドウで選んだ対戦の形（`mode.txt`。`code_files::MODE_FILE`）は、セッションの設定を登録する直前に読む（`ModeCtx::choose`）。pidが自分の実行と合うときだけHELLOで名乗る形をiniより先に採る。
-//! 遅延への影響: 接続する前はファイルの監視だけ。接続した後のフレームへの影響は0。
-//! 接続するまでの時間は「人がコードを貼るまで ＋ 最大`POLL` ＋ 1 tick」。
+//! ファイル（置き場はDLLのフォルダの`code\`。同じPCで2台を起動するときはiniの`code_dir`で分ける）:
+//! - `my_code.txt`: 自分のコード。始める側のコードは秘密の乱数（16 B）を含むので残さない
+//! - `peer_code.txt`: 相手のコード。DLLは読むだけで消さない。中身が前と同じなら読み直さない
+//! - `status.txt`: 今の状態。ローダーのウィンドウが「状態」の行に出す
+//! - `mode.txt`: ローダーのウィンドウで選んだ同期方式。接続の設定を渡す直前に読み、pidが自分の実行と合うときだけiniより優先する（`ModeCtx`）
+//!
+//! 相手の候補のアドレスはiniの`scope`の範囲にあるものだけを使う（`gate`）。
+//! ゲームのスレッドはファイルに触らない。受け渡しは`netplay::LinkSlot`のアトミック変数と待たないロックだけなので接続した後のフレームは遅れない。
 #![forbid(unsafe_code)]
 
 use std::io::{ErrorKind, Read};
@@ -46,25 +47,26 @@ use crate::show_text as st;
 use crate::trial_summary::{CodeFacts, Refusal, Stun};
 use crate::ui_lang;
 
-// ファイルの名前・置き場・見る間隔・読む上限はローダーのウィンドウ（`src/loader/src/code_relay.rs`）と同じでなければならない。
-// そのためcoreの`higanr_core::code_files`に置いてある。ここは同じ名前で使うための再公開。
+// ローダーのウィンドウ（`src/loader/src/code_relay.rs`）も同じ値を使うので定義は`higanr_core::code_files`にある。
 pub use higanr_core::code_files::{
     MAX_FILE_BYTES as MAX_PEER_FILE, MODE_FILE, MY_CODE_FILE, PEER_CODE_FILE, POLL, STATUS_FILE,
 };
 const NOTES_MAX: usize = 64;
 
-/// 置き場（pure）。決め方はcoreの`code_files::code_dir`。
+/// ファイルの置き場。
 pub fn code_dir(dll_dir: Option<&Path>, setting: Option<&str>) -> Result<PathBuf, String> {
     code_files::code_dir(dll_dir, setting)
         .ok_or_else(|| "DLL のフォルダが不明なので接続コードの場所が決まりません".to_string())
 }
 
-/// 監視の処理が出す文。`log`は本ログへ出す（詳しいまま）。`show`は`status.txt`へ出す（ウィンドウで人が読む）。
+/// 監視スレッドが出す文。同じことを2通りに書く。
+/// - `log`: 本ログに出す。ファイル名・アドレス・内部の語も書く
+/// - `show`: `status.txt`に出す。接続コードを受け取った人が読むので内部の語を使わず次にすることを1つ書く
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Say {
     pub log: String,
     pub show: String,
-    /// 何があったか（試験のまとめ用）。文を読み直さない。
+    /// 何があったか。試験のまとめが文を読まずに数えるための分類。
     pub(crate) kind: Kind,
 }
 
@@ -93,11 +95,12 @@ impl Say {
     }
 }
 
+/// 相手のファイルを1回見た結果。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Step {
     Same,
     Refused(Say),
-    /// 読めた: セッションに登録する設定、書く自分のコード（返す側だけ）、ログと`status.txt`の文。
+    /// 相手のコードを読めた。`my_code`は書き出す返答コード。返す側だけにある。
     Ready {
         link: Box<link::Config>,
         my_code: Option<String>,
@@ -105,10 +108,11 @@ pub enum Step {
     },
 }
 
+/// 相手のコードを読んで接続の設定を作る。ファイルの読み書きはしない。
 #[derive(Debug, Clone)]
 pub struct Swapper {
     side: CodeSide,
-    /// ネットワークの範囲（iniの`scope`）。相手のコードの候補をこの範囲でガードに通す。
+    /// iniの`scope`。相手の候補のうちこの範囲のものだけを使う。
     scope: Scope,
     name: Name,
     own_cands: Candidates,
@@ -117,14 +121,13 @@ pub struct Swapper {
     reply: Option<String>,
     seen: Option<Vec<u8>>,
     peer_name: Option<Name>,
-    /// 自分のコードに載せるネットワーク種別のフラグ。
     nat: NatMark,
     /// 最後に読めた相手のコードのネットワーク種別のフラグ。
     peer_nat: Option<NatMark>,
 }
 
 impl Swapper {
-    /// 始める側。ネットワーク種別のフラグを`UNKNOWN`にした`offer_with_nat`（検査の略記）。
+    /// 検査用。ネットワーク種別のフラグを`UNKNOWN`にした`offer_with_nat`。
     #[cfg(test)]
     pub fn offer(
         s: &NetSettings,
@@ -145,7 +148,7 @@ impl Swapper {
         )
     }
 
-    /// 始める側。自分のコード（`secret`・`session_id`・自分の候補`own_cands`・ネットワーク種別のフラグ`nat`。有効期限は`now`から30分）を作る。
+    /// 始める側。自分のコードをここで作る。有効期限は`now`から30分。
     pub fn offer_with_nat(
         s: &NetSettings,
         role_nonce: u64,
@@ -172,18 +175,17 @@ impl Swapper {
         Ok(sw)
     }
 
-    /// 返す側。自分のコードは相手の始める側のコードが読めてから作る。
+    /// 返す側。自分のコード（返答コード）は相手のコードを読んだときに作る。
     pub fn answer(s: &NetSettings, role_nonce: u64, own_cands: Candidates) -> Swapper {
         Swapper::new(CodeSide::Answer, s, role_nonce, own_cands)
     }
 
-    /// 返すコードに載せるネットワーク種別のフラグを決める（返す側。コードを書く前に呼ぶ）。
+    /// 返答コードに載せるネットワーク種別のフラグを設定する。相手のコードを読む前に呼ぶ。
     pub fn with_nat(mut self, nat: NatMark) -> Swapper {
         self.nat = nat;
         self
     }
 
-    /// 最後に読めた相手のコードのネットワーク種別のフラグ。
     pub fn peer_nat(&self) -> Option<NatMark> {
         self.peer_nat
     }
@@ -212,25 +214,25 @@ impl Swapper {
         match self.side {
             CodeSide::Offer => self.offer.as_ref().map(|(_, t)| t.as_str()),
             CodeSide::Answer => self.reply.as_deref(),
-            // 見るだけの側は自分のコードを持たない（`Swapper`は作らない）。`Game`は`Swapper`を作るときに始める側か返す側に決める。
+            // 観戦する側は`Swapper`を作らない。ゲーム内のメニューは始める側か返す側のどちらかで作る。
             CodeSide::Spectate | CodeSide::Game => None,
         }
     }
 
-    /// 最後に読めた相手の名前（ゲーム内のメニューが「相手「名前」のコードを読みました」に使う）。
+    /// 最後に読めた相手の名前。ゲーム内のメニューが画面に出す。
     pub fn peer_name(&self) -> Option<Name> {
         self.peer_name
     }
 
-    /// 前に見た相手の中身を忘れる。ゲーム内のメニューの「貼る」は人が選ぶ操作なので断った文字をもう一度貼られたら黙らずに同じ断りをもう一度言う。
-    /// ファイルの監視は同じ中身を読み直さない。
+    /// 前に見た相手のコードを忘れる。ゲーム内のメニューの「貼る」で使う。
+    /// 忘れないと断ったコードをもう一度貼ったときに前と同じ中身とみなして何も表示されない。
     pub fn forget_peer_seen(&mut self) {
         self.seen = None;
     }
 
-    /// 相手のファイルの中身（無ければNone）を見る。中身が前に見たものと同じなら何もしない。
+    /// 相手のファイルの中身を見る。`bytes`はファイルがなければ`None`。中身が前と同じなら`Step::Same`。
     pub fn on_peer_file(&mut self, bytes: Option<&[u8]>, now: u64) -> Step {
-        // ファイルが消えた（人が消した）だけなら前に見た中身は忘れない（同じ文字を貼り直しても再接続しない）。
+        // ファイルが消えても前の中身は忘れない。同じコードを貼り直しただけで接続をやり直さないため。
         let Some(b) = bytes else {
             return Step::Same;
         };
@@ -267,7 +269,7 @@ impl Swapper {
                 now,
             ),
             (None, CodeSide::Offer) => Err(PeerError::Code(CodeError::Inconsistent)),
-            // 見るだけの側は`Swapper`を作らない（観戦用のコードは`spectate_watch_code.rs`が読む）。
+            // 観戦する側は`Swapper`を作らない。観戦用のコードは`spectate_watch_code.rs`が読む。
             (_, CodeSide::Spectate | CodeSide::Game) => {
                 Err(PeerError::Code(CodeError::Inconsistent))
             }
@@ -318,7 +320,7 @@ impl Swapper {
             }
             CodeSide::Answer => {
                 let Some(secret) = peer.secret else {
-                    // 読めた始める側のコードには必ず秘密の乱数がある（`code::read_peer`が検証する）。ここへ来たら実装の誤り。
+                    // 始める側のコードに秘密の乱数があることは`code::read_peer`が検証済み。ここに来たらこのプログラムの不具合。
                     return Step::Refused(internal("相手の始める側のコードに秘密がありません"));
                 };
                 let reply =
@@ -348,15 +350,15 @@ impl Swapper {
                     .kind(Kind::PeerRead),
                 }
             }
-            // 上の`read`で断っている（ここへは来ない）。
+            // 上の`read`で断っているのでここには来ない。
             CodeSide::Spectate | CodeSide::Game => {
                 Step::Refused(internal("見るだけの側・ゲーム内の側に Swapper は不要です"))
             }
         }
     }
 
-    /// 接続のセッションの設定。使い捨ての鍵のシードはここでOSの乱数から生成する（セッションの設定を作るたびに新しく）。生成できなければ断る。
-    /// 決まった値のシードで接続するとルームサーバーの所有者にも中身を読める接続になる。
+    /// 接続の設定を作る。使い捨ての鍵のシードは毎回OSの乱数から作り、作れなければ断る。
+    /// 決まった値のシードを使うとルームサーバーの所有者にも通信の中身を読める接続になる。
     fn link_config(
         &self,
         session_id: u32,
@@ -376,7 +378,7 @@ impl Swapper {
     }
 }
 
-/// ファイルの中身 → 文字。メモ帳の「Unicode」（UTF-16）で保存したものは読まずに直し方を言う（UTF-8のBOMは`code`が除く）。
+/// ファイルの中身を文字列にする。メモ帳の「Unicode」（UTF-16）で保存されていたら保存し直すように伝える。UTF-8のBOMは`code`が除く。
 pub(crate) fn text_of(b: &[u8]) -> Result<&str, String> {
     if b.starts_with(&[0xFF, 0xFE]) || b.starts_with(&[0xFE, 0xFF]) {
         return Err("UTF-16 で保存されています（UTF-8 で保存し直してください）".to_string());
@@ -394,12 +396,11 @@ fn offer_waiting(ttl_secs: u64) -> Say {
     )
 }
 
-/// 接続したときの文。`seat`は接続したセッションが決めた自分のサイド（`LinkSlot::seat`）。サイドは画面から読み取れない値なのでウィンドウに出す。
-/// 本ログには「接続しました」だけを残す（ローダーのウィンドウの検査と本ログの文はこの語で終わりを見ている）。
+/// 接続したときの文。
+/// `seat`: 自分のサイド。画面からは分からないのでウィンドウに出す
+/// `shape`: 2人の取り決め（AGREE）で決まった同期方式と、rollbackのDかdelay方式の始めの遅れ。どちらかがrollbackを望めばrollbackになるので自分が選んだ形とは違うことがある
 ///
-/// `shape`は接続したセッションのAGREEで決まった形（モードと、rollbackならD・delay方式なら始めの遅れ。`LinkSlot::shape`）。
-/// ウィンドウで選んだ形やiniの形ではなく決まった形を言う。
-/// 両者がrollbackを望んだときだけrollbackになるので、自分がrollbackを選んでも相手次第でdelay方式になる。
+/// 本ログの文は「接続しました」から変えない。ローダーの検査と実機の検証がこの文で接続を判定している。
 pub(crate) fn connected_say(seat: Option<Seat>, shape: Option<(Mode, u8)>) -> Say {
     Say::new(
         "接続しました",
@@ -408,9 +409,8 @@ pub(crate) fn connected_say(seat: Option<Seat>, shape: Option<(Mode, u8)>) -> Sa
     .kind(Kind::Connected)
 }
 
-/// 接続したときに本ログへ1行残す。AGREEで決まった形を書く。
-/// ウィンドウの文は本ログに残らない。実機の検証の合格条件が「決まった形がrollbackかdelayか」を本ログで見られるように別の行にする。
-/// 「対戦の形: …で名乗る」の行（iniやウィンドウの選択）とは語が違う。
+/// 接続したときに決まった同期方式を本ログに残す1行。実機の検証がこの行で合否を判定する。
+/// 「対戦の形: …で名乗る」の行は自分が望んだ形なのでこれとは別。
 pub(crate) fn decided_shape_log(shape: Option<(Mode, u8)>) -> String {
     match shape {
         Some((Mode::Rollback, d)) => format!("対戦の形が決まった: rollback（D {d}）"),
@@ -423,8 +423,8 @@ fn internal(log: impl Into<String>) -> Say {
     Say::new(log, st::INTERNAL.get(ui_lang::current())).kind(Kind::Refused(Refusal::Internal))
 }
 
-/// 相手のコードを読めなかった理由を試験のまとめの分類に変える（空は「まだ貼っていない」なので数えない）。
-/// ウィンドウの文（`peer_error_text`）と同じ区分: タグの誤りは文字の誤りと同じ扱い。
+/// 相手のコードを読めなかった理由を試験のまとめの分類に変える。空のファイルは「まだ貼っていない」なので数えない。
+/// タグの誤りは`peer_error_text`と同じく文字の誤りに含める。
 fn refusal_of(e: PeerError) -> Option<Refusal> {
     Some(match e {
         PeerError::Empty => return None,
@@ -440,7 +440,7 @@ fn refusal_of(e: PeerError) -> Option<Refusal> {
     })
 }
 
-/// 取り違えと文字の誤りの文（人が次にすることを1つ添える）。戻り値は（本ログの文, ウィンドウの文）。
+/// 相手のコードを読めなかったときの文。人が次にすることを1つ添える。戻り値は（本ログの文, ウィンドウの文）。
 fn peer_error_text(e: PeerError) -> (String, String) {
     let lang = ui_lang::current();
     let (log, show) = match e {
@@ -468,7 +468,7 @@ fn peer_error_text(e: PeerError) -> (String, String) {
                 st::expired(lang, code::DEFAULT_TTL_SECS),
             );
         }
-        // 相手のHiganRToolのバージョンが違う（コードのバージョンはパケットのバージョンと同じ数）。本ログは日本語。ウィンドウは今の言語。
+        // 相手のHiganRToolのバージョンが違う。コードのバージョンはパケットのバージョンと同じ数。
         PeerError::Code(CodeError::BadVersion(theirs)) => {
             let log = higanr_core::net_menu::other_version_text(higanr_core::wire::PROTO_VER, theirs);
             let show = higanr_core::net_menu::other_version_text_in(
@@ -478,7 +478,7 @@ fn peer_error_text(e: PeerError) -> (String, String) {
             );
             return (log, show);
         }
-        // 相手のビルドが違う。本ログは日本語。ウィンドウは今の言語（文字の原本は`net_menu`の表）。
+        // 相手のビルドが違う。
         PeerError::Code(CodeError::OtherBuild { theirs }) => {
             let log =
                 higanr_core::net_menu::other_build_text(higanr_core::update::wire_build(), theirs);
@@ -497,8 +497,7 @@ fn peer_error_text(e: PeerError) -> (String, String) {
             format!("相手のコードの種別かタグが一致しません（{e:?}。相手に今のコードを頼んでください）"),
             st::WRONG_KIND.get(lang),
         ),
-        // タグが合わないのは途中で切れたときと文字をコピーし間違えたときがいちばん多い（半分だけ貼ると検算で落ちる）。
-        // そのためウィンドウでは文字の誤りと同じ文にする。
+        // タグが合わない原因で多いのはコードが途中で切れているか文字をコピーし間違えたとき。そのためウィンドウには文字の誤りと同じ文を出す。
         PeerError::Code(e @ CodeError::BadTag) => (
             format!("相手のコードの種別かタグが一致しません（{e:?}。相手に今のコードを頼んでください）"),
             st::BROKEN.get(lang),
@@ -511,15 +510,14 @@ fn peer_error_text(e: PeerError) -> (String, String) {
     (log, show.to_string())
 }
 
-/// 相手の候補のうちネットワークのガード（範囲`scope`）を通るものだけを返す。1つも無ければ断る。
-/// 範囲の外の候補は黙って落とす。
-/// 相手は自分のアドレスを全部載せるのでLANのアドレスと外のアドレスが混ざるのは普通。通るものが1つでもあれば接続しに行く。
+/// 相手の候補のうち`scope`の範囲にあるものだけを返す。1つもなければ断る。
+/// 相手は自分のアドレスを全部載せるので範囲の外のものが混ざるのは普通。1つでも使えれば外れた候補のことは伝えない。
 pub(crate) fn gate(cands: &Candidates, scope: Scope) -> Result<Candidates, Say> {
     let mut ok = Candidates::EMPTY;
     let mut refused = Vec::new();
     for c in cands.as_slice() {
         if guard::check_peer(c.addr, scope).is_ok() {
-            // 読んだコードの候補は重ならず数の上限の中（`code`が検証した）ので、足せないことは無い。
+            // 候補の重複と数は`code`が検証済みなので必ず足せる。
             let _ = ok.push(*c);
         } else {
             refused.push(c.addr);
@@ -536,7 +534,7 @@ pub(crate) fn gate(cands: &Candidates, scope: Scope) -> Result<Candidates, Say> 
                     .join(" "),
                 scope.name()
             ),
-            // アドレスはウィンドウに出さない（本ログには残る）。
+            // アドレスはウィンドウに出さない。本ログには出る。
             st::no_route(ui_lang::current(), scope.name()),
         )
         .kind(Kind::Refused(Refusal::NoRoute)));
@@ -552,9 +550,9 @@ pub(crate) fn addrs_text(c: &Candidates) -> String {
         .join(" ")
 }
 
-/// 相手のファイルを`MAX_PEER_FILE`まで読む。無ければNone。
-pub fn read_peer_file(dir: &Path) -> Result<Option<Vec<u8>>, String> {
-    let p = dir.join(PEER_CODE_FILE);
+/// `dir`のファイル`name`を読む。`MAX_PEER_FILE`を超えた分は読まない。ファイルがなければ`None`。
+pub(crate) fn read_small_file(dir: &Path, name: &str) -> Result<Option<Vec<u8>>, String> {
+    let p = dir.join(name);
     let f = match std::fs::File::open(&p) {
         Ok(f) => f,
         Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
@@ -567,26 +565,11 @@ pub fn read_peer_file(dir: &Path) -> Result<Option<Vec<u8>>, String> {
     Ok(Some(b))
 }
 
-/// ウィンドウで選んだ対戦の形`mode.txt`（ローダーが書く）を読む。無ければNone。上限は他のファイルと同じ。
-pub fn read_mode_file(dir: &Path) -> Result<Option<Vec<u8>>, String> {
-    let p = dir.join(MODE_FILE);
-    let f = match std::fs::File::open(&p) {
-        Ok(f) => f,
-        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
-        Err(e) => return Err(format!("{} を開けない: {e}", p.display())),
-    };
-    let mut b = Vec::new();
-    f.take(MAX_PEER_FILE)
-        .read_to_end(&mut b)
-        .map_err(|e| format!("{} を読めない: {e}", p.display()))?;
-    Ok(Some(b))
-}
-
-/// 監視の処理がHELLOで名乗る形を決めるための材料（ウィンドウで選んだ形`mode.txt`を採るかどうか）。ゲームのスレッドには渡さない。
-/// ファイルを読むのは監視スレッドだけ。
+/// HELLOで相手へ伝える希望（同期方式とディレイ）を決める。ローダーのウィンドウで選んだもの（`mode.txt`）があればiniより優先する。
+/// `mode.txt`を読むので監視スレッドだけで使う。
 #[derive(Debug, Clone)]
 pub struct ModeCtx {
-    /// Noneならウィンドウの選択を見ない（検査の古い経路。`mode_wish`は`Config`の値のまま）。
+    /// `None`ならウィンドウの選択もiniも見ない（検査用）。望む形は`netplay::Config`の値のままになる。
     inner: Option<ModeInner>,
 }
 
@@ -594,18 +577,18 @@ pub struct ModeCtx {
 struct ModeInner {
     settings: NetSettings,
     pid: u32,
-    /// rollbackのマッチの経路の入口を全部書き込めた実行かどうか（`rollback_play_win::armed`）。
+    /// rollbackに要るフックを全部書き込めたかどうか（`rollback_play_win::armed`）。falseならrollbackを望まない。
     wired: bool,
 }
 
 impl ModeCtx {
-    /// ウィンドウの選択を見ない（検査の古い経路。本物は`new`）。
+    /// 検査用。ウィンドウの選択を見ない。
     #[cfg(test)]
     pub fn none() -> ModeCtx {
         ModeCtx { inner: None }
     }
 
-    /// ウィンドウの選択を見る。`pid`は自分のプロセス番号。`wired`は`rollback_play_win::armed()`の値。
+    /// `pid`は自分のプロセス番号。`wired`は`rollback_play_win::armed()`の値。
     pub fn new(settings: &NetSettings, pid: u32, wired: bool) -> ModeCtx {
         ModeCtx {
             inner: Some(ModeInner {
@@ -616,12 +599,12 @@ impl ModeCtx {
         }
     }
 
-    /// `dir`の`mode.txt`を読んで名乗る形を決める。戻り値は（決まった形, 本ログに足す文）。ウィンドウの選択を見ない形ではNone。
-    /// 読めないファイルと別の実行のファイルは使わずiniの形にして、その旨を文に足す。
+    /// `dir`の`mode.txt`を読んで望む形を決める。戻り値は（決まった形, 本ログに足す文）。
+    /// ファイルを読めないか別の実行のものならiniの形にして理由を文に足す。
     fn choose(&self, dir: &Path) -> Option<(ModeChoice, Vec<String>)> {
         let m = self.inner.as_ref()?;
         let mut notes = Vec::new();
-        let pick = match read_mode_file(dir) {
+        let pick = match read_small_file(dir, MODE_FILE) {
             Ok(None) => None,
             Ok(Some(b)) => match mode_pick::read_for(&b, m.pid) {
                 FileRead::Mine(p) => Some(p),
@@ -647,10 +630,9 @@ impl ModeCtx {
         Some((choice, notes))
     }
 
-    /// 接続する前に決めた遅延。接続の始まりに対戦のホストの初めの値になる（`DelayPick::set_start`）。
-    /// メニューの「対戦の遅延」で選んだ値`menu`があればそれを使う。無ければiniの`delay`（autoか数。名乗る形`named`の方式の値を見るが、どちらも同じ`delay`から作る）を使う。
-    /// 数も初めの値にするのはメニューに出した数のまま始めるため（設定しないとdelay方式は最初のマッチで推奨値へ替わる）。
-    /// ウィンドウの選択を見ない形はメニューの値だけ。
+    /// 対戦のホストになったときに使い始めるディレイ（`DelayPick::set_start`）。
+    /// メニューで選んだ値`menu`があればそれ、なければiniの`delay`を使う。`named`は望む同期方式。iniのどちらの値を見るかを決める（どちらも同じ`delay`から作られる）。
+    /// 固定の値も渡すのはメニューに出した値のまま始めるため。渡さないとdelay方式では最初のマッチで推奨値に替わる。
     pub(crate) fn start_delay(
         &self,
         menu: Option<DelayChoice>,
@@ -671,7 +653,7 @@ impl ModeCtx {
         menu.or(ini)
     }
 
-    /// ゲーム内のメニューで選んだ形`pick`（変えていなければ `None` = ini の形）から名乗る形を決める（ファイルは読まない）。
+    /// ゲーム内のメニューで選んだ形から望む形を決める。`pick`が`None`ならiniの形。ファイルは読まない。
     pub(crate) fn choose_pick(&self, pick: Option<Pick>) -> Option<(ModeChoice, Vec<String>)> {
         let m = self.inner.as_ref()?;
         let choice = m.settings.mode_choice(m.wired, pick);
@@ -680,7 +662,7 @@ impl ModeCtx {
     }
 }
 
-/// `status.txt`の中身（ヘッダの行と、ウィンドウの「状態」の行に出す1行）。ローダーは最後の行だけを出す（`code_relay::status_line`）。
+/// `status.txt`の中身。ヘッダの行と文の2行。ローダーのウィンドウは最後の行だけを出す（`code_relay::status_line`）。
 pub(crate) fn status_text(side: CodeSide, secs: f32, show: &str) -> String {
     let side = match side {
         CodeSide::Offer => st::Side::Offer,
@@ -689,19 +671,19 @@ pub(crate) fn status_text(side: CodeSide, secs: f32, show: &str) -> String {
         CodeSide::Game => st::Side::Game,
     };
     let head = st::status_header(ui_lang::current(), side, secs);
-    // `show`には接続コードの相手の名前が入ることがある。制御文字のままファイルに書くとローダーのコンソールへ素通しになる。
+    // `show`には相手の名前が入ることがある。制御文字を残すとローダーのコンソールにそのまま出てしまう。
     let show = code_files::plain_line(show);
     format!("{head}\r\n{show}\r\n")
 }
 
-/// ネットワークを開けなかった（監視を開始する前に断った）ときのウィンドウの文。監視が止められたときの文（`Watcher::run`）と同じ。
+/// ネットワークを開けずに監視を始められなかったときのウィンドウの文。
 pub fn show_not_started() -> &'static str {
     st::NOT_STARTED.get(ui_lang::current())
 }
 
-/// 監視を開始する前にネットワークを開けなかったとき（`bind = auto`でアドレスを決められない・受信ソケットを開けないなど）に`status.txt`へウィンドウの文を書く。
-/// 書かないとローダーのウィンドウは`my_code.txt`も`status.txt`も来ないまま黙って待ち続ける。利用者は何が起きたか分からない。
-/// 書き込めなくてもネットワークの結果は変えない。
+/// 監視を始める前にネットワークを開けなかったとき（自分のアドレスを決められない・受信ソケットを開けないなど）に`status.txt`へ文を書く。
+/// 書かないとローダーのウィンドウは何も出さずに待ち続ける。
+/// 書けなくても無視する。ネットワークを開けなかったという結果は変わらない。
 pub fn say_not_started(dir: &Path, side: CodeSide) {
     let _ = std::fs::create_dir_all(dir);
     let _ = replace_file(
@@ -711,19 +693,19 @@ pub fn say_not_started(dir: &Path, side: CodeSide) {
     );
 }
 
-/// 名前`name`のファイルを書き直す（一時の名前に書いてから置き換える。人が書きかけのコードをコピーしないように）。
+/// ファイルを書き直す。一時の名前に書いてから置き換えるので書きかけの中身を人やローダーが読むことはない。
 pub(crate) fn replace_file(dir: &Path, name: &str, text: &str) -> Result<(), String> {
     let tmp = dir.join(code_files::tmp_name(name));
     std::fs::write(&tmp, text).map_err(|e| format!("{} に書けない: {e}", tmp.display()))?;
     std::fs::rename(&tmp, dir.join(name)).map_err(|e| format!("{name} へ置き換えられない: {e}"))
 }
 
-/// 自分のコードを`my_code.txt`に書く（末尾に改行。メモ帳で開いてコピーしやすいように）。
+/// 自分のコードを`my_code.txt`に書く。メモ帳で開いてコピーしやすいように末尾に改行を付ける。
 pub fn write_my_code(dir: &Path, text: &str) -> Result<(), String> {
     replace_file(dir, MY_CODE_FILE, &format!("{text}\r\n"))
 }
 
-/// `my_code.txt`を消す。中身が`own`（自分の書いたコード）でなければ消さない（人が別のものを書いた）。戻り値は消したかどうか。
+/// `my_code.txt`を消す。中身が自分の書いたコード（`own`）と違えば人が別のものを書いたとみなして消さずに誤りを返す。戻り値: 消したかどうか。
 pub fn remove_my_code(dir: &Path, own: Option<&str>) -> Result<bool, String> {
     let p = dir.join(MY_CODE_FILE);
     let b = match std::fs::read(&p) {
@@ -742,6 +724,7 @@ pub fn remove_my_code(dir: &Path, own: Option<&str>) -> Result<bool, String> {
     Ok(true)
 }
 
+/// 監視スレッドと外で共有する値。`notes`は本ログに出す文（新しい`NOTES_MAX`個）、`facts`は試験のまとめの材料。
 #[derive(Debug)]
 pub(crate) struct Shared {
     pub(crate) notes: Mutex<Vec<String>>,
@@ -769,7 +752,7 @@ impl Shared {
         n.push(line);
     }
 
-    /// 数値のコンテナを書き換える。ゲーム内のメニューの監視の処理が、選んだ項目・ランダムマッチの待ち列の順・自分の側を設定する。
+    /// `facts`を書き換える。ゲーム内のメニューの監視（`net_code_game`）が使う。入れるのは選んだ項目・ランダムマッチの待ち列の順・始める側か返す側か。
     pub(crate) fn update(&self, f: impl FnOnce(&mut CodeFacts)) {
         f(&mut self.facts.lock().unwrap_or_else(|e| e.into_inner()));
     }
@@ -798,9 +781,8 @@ impl Shared {
     }
 }
 
-/// 監視の処理のハンドル。落とすと止めて待つ。
-/// 本物の経路では落とさない。`script_win`がプロセスの終わりまで持つ。
-/// 監視は接続した・ネットワークが終わった・諦めたときに自分で終わる。
+/// 監視スレッドのハンドル。破棄すると監視を止めて終わるまで待つ。
+/// 製品では`script_win`がプロセスの終わりまで持ち続ける。監視は接続した・ネットワークが終わった・諦めたときに自分で終わる。
 pub struct Watch {
     shared: Arc<Shared>,
     join: Option<JoinHandle<()>>,
@@ -835,8 +817,8 @@ impl Watch {
         self.join.as_ref().is_none_or(JoinHandle::is_finished)
     }
 
-    /// 止めて待つ（ゲーム内のメニューの再接続の後始末。`net_code_game::close_parts`）。
-    /// 監視の文と数は残る（試験のまとめが次の接続を開くまで最後の接続の値を読む）。2回目からは何もしない。
+    /// 監視を止めて終わるまで待つ。ゲーム内のメニューが接続を閉じるときに使う（`net_code_game::close_parts`）。2回目からは何もしない。
+    /// 文と数は残る。試験のまとめが次の接続を開くまで最後の接続の値を読むため。
     pub fn stop(&mut self) {
         self.halt();
     }
@@ -855,14 +837,14 @@ impl Drop for Watch {
     }
 }
 
-/// 接続したのを見た1回だけ監視スレッドが呼ぶ知らせ（本物は`notify_win::connected` —— ウィンドウの点滅と音）。
-/// 戻り値の文は本ログの「ネットワークの外」の行へ足す。検査は数えるだけの偽物を渡す。
+/// 接続したことを人に知らせる関数（製品は`notify_win::connected`。ウィンドウの点滅と音）。監視スレッドが接続したときに1回だけ呼ぶ。
+/// 戻り値は本ログに足す文。
 pub type Notify = fn() -> String;
 
 #[derive(Debug, Clone, Copy)]
 pub struct Timing {
     pub poll: Duration,
-    /// セッションの設定を1度も登録できないままこれだけ経ったら諦める（ゲームのスレッドのネットワークは「1通も届かない」で終わる）。
+    /// 使える相手のコードを1つも読めないままこの時間が経ったら諦める。ゲームのスレッドの側は「1通も届かない」で終わる。
     pub window: Duration,
 }
 
@@ -875,12 +857,14 @@ impl Default for Timing {
     }
 }
 
-/// 開く（読み取りのスレッドが`script_win::open_net`から呼ぶ。ネットワークを動かす前）。
-/// 置き場を作り、自分の候補（受信ソケットと、iniの`stun`があれば見えたアドレス）を決める。
-/// 始める側なら秘密の乱数とsession（iniに無ければOSの乱数）で自分のコードを`my_code.txt`に書く。
-/// 監視のスレッドを作る。戻り値の文は本ログの「ネットワーク: 開いた」の行に足す（コードの文字は書かない。秘密の乱数を含むのでファイルだけに書く）。
-/// `mode`はウィンドウで選んだ対戦の形を採るための材料（`ModeCtx`）。
-// 検査が個別に差し替える部品（監視の間隔・接続した知らせ・ウィンドウの選択）を引数で受ける入口。本物は1回しか呼ばない。
+/// 自分のコードの用意をして監視スレッドを始める。読み取りのスレッドがネットワークを動かす前に呼ぶ（`script_win::open_net`）。
+/// 1. ファイルの置き場を作る
+/// 2. 自分の候補のアドレスを決める。受信ソケットのアドレスのほか、設定に応じてSTUN・UPnP・IPv6で分かったものも載せる
+/// 3. 始める側なら自分のコードを`my_code.txt`に書く。秘密の乱数とsessionはiniになければOSの乱数で作る。返す側なら前の実行のコードを消す
+/// 4. 監視スレッドを作る
+///
+/// 戻り値の文は本ログの「ネットワーク: 開いた」の行に足す。コードは秘密の乱数を含むので文には入れない。
+// 引数が多いのは監視の間隔・知らせ・同期方式の決め方を検査が差し替えるため。
 #[allow(clippy::too_many_arguments)]
 pub fn start(
     s: &NetSettings,
@@ -899,14 +883,13 @@ pub fn start(
         .map_err(|e| format!("接続コードの場所 {} の作成不能: {e}", dir.display()))?;
     let mut note = String::new();
     let local = net.local_addr().ok_or("受信ソケットが不明")?;
-    // UPnPはSTUNと並行に走らせる（結果は`nat_settle`で待つ）。
+    // UPnPはSTUNと同時に進める。結果は`nat_settle`で待つ。
     net_udp::upnp_begin(s, net, &mut note);
     let (mapped, stun) = net_udp::stun_state(s, net, &mut note);
     let v6 = net_udp::open_ipv6(s, net, &mut note);
     let nat = net_udp::nat_settle(s, net, mapped, &mut note);
-    // `candidates = mapped`でSTUNの答えが無いときはここで断る。
-    // Errは`script_win::open_net`がウィンドウの文`say_not_started`と本ログへ出す。
-    // 理由はSTUNの側の文（`note`）を付けて返す。
+    // iniが`candidates = mapped`でSTUNの答えがなければここで断る。
+    // 理由が分かるようにSTUNの結果の文（`note`）を付けて返す。
     let own_cands = s
         .candidates_for_upnp(local, mapped, v6, nat.upnp_port)
         .map_err(|e| format!("{e}{note}"))?;
@@ -943,7 +926,7 @@ pub fn start(
             sw
         }
         CodeSide::Answer => {
-            // 前の実行で書いた返すコードが残っていたら消す（人が古いものを渡さないように。自分の置き場の自分のファイル）。
+            // 前の実行の返答コードが残っていると人が間違えて渡すので消す。
             match std::fs::remove_file(dir.join(MY_CODE_FILE)) {
                 Ok(()) => note.push_str(&format!(" / 前の回の {MY_CODE_FILE} を消した")),
                 Err(e) if e.kind() == ErrorKind::NotFound => {}
@@ -957,13 +940,13 @@ pub fn start(
         }
         CodeSide::Spectate => {
             return Err(
-                "見るだけの側（code_side = spectate）は接続コードの受け渡しの見張りを使いません"
+                "見るだけの側（code_side = spectate）は接続コードの受け渡しの監視を使いません"
                     .to_string(),
             );
         }
         CodeSide::Game => {
             return Err(
-                "ゲーム内のメニューの側（code_side = game）は `start_game` の見張りを使います"
+                "ゲーム内のメニューの側（code_side = game）は `start_game` の監視を使います"
                     .to_string(),
             );
         }
@@ -995,10 +978,10 @@ pub fn start(
     let join = std::thread::Builder::new()
         .name("higanr-code".into())
         .spawn(move || {
-            // パニックは受けて外へ出さない（スレッドの入口）。受けたら監視をやめる（ネットワークは相手の沈黙か時間切れで終わる）。
+            // パニックはスレッドの外へ出さない。受けたら監視だけをやめる。ネットワークは相手の沈黙か時間切れで終わる。
             let _ = catch_unwind(AssertUnwindSafe(|| w.run()));
         })
-        .map_err(|e| format!("接続コードの見張りのスレッドの作成不能: {e}"))?;
+        .map_err(|e| format!("接続コードの監視の開始不能: {e}"))?;
     Ok((
         Watch {
             shared,
@@ -1044,10 +1027,10 @@ impl Watcher {
     fn run(&mut self) {
         loop {
             if self.shared.stop.load(Ordering::Relaxed) {
-                // ハンドルが落とされた（本物の経路ではネットワークのセッションを登録できずに`open_net`が断ったときだけ）。
-                // コードは使われないので、秘密の乱数の載った`my_code.txt`を残さない。
+                // `Watch`が破棄された。製品で起きるのは接続の設定を登録できずに`open_net`が断ったときだけ。
+                // コードはもう使われない。秘密の乱数を残さないように`my_code.txt`を消す。
                 self.finish(Say::new(
-                    "見張りを止めた（ネットワークを開けなかった）",
+                    "監視を止めた（ネットワークを開けなかった）",
                     show_not_started(),
                 ));
                 return;
@@ -1060,7 +1043,7 @@ impl Watcher {
                     "接続コード（{secs:.1} 秒）: {}",
                     decided_shape_log(shape)
                 ));
-                // ウィンドウの文を書き直した後で知らせる（音は鳴り終わるまで待つ。待つのはこのスレッドだけ）。秒は知らせ始めた時点の値。
+                // 音が鳴り終わるまで戻らないのでウィンドウの文を書き直してから知らせる。待つのはこのスレッドだけ。`secs`は知らせ始めた時刻。
                 let secs = self.t0.elapsed().as_secs_f32();
                 let n = (self.notify)();
                 self.shared.note(format!("接続コード（{secs:.1} 秒）: {n}"));
@@ -1096,7 +1079,7 @@ impl Watcher {
     }
 
     fn poll_once(&mut self) {
-        let bytes = match read_peer_file(&self.dir) {
+        let bytes = match read_small_file(&self.dir, PEER_CODE_FILE) {
             Ok(b) => {
                 self.last_error = None;
                 b
@@ -1122,8 +1105,7 @@ impl Watcher {
                 {
                     self.say(&reply_write_say(ui_lang::current(), &e));
                 }
-                // 名乗る形はセッションの設定を登録する直前にここで決める。
-                // ウィンドウで選んだ形のファイルを読むのはこのスレッドだけ。ゲームのスレッドは設定された値を取るだけ。
+                // 望む形はウィンドウで選び直した分も入るように渡す直前に決める。`mode.txt`はここで読み、ゲームのスレッドには決まった値だけを渡す。
                 let wish = match self.mode.choose(&self.dir) {
                     Some((choice, lines)) => {
                         let secs = self.t0.elapsed().as_secs_f32();
@@ -1144,25 +1126,25 @@ impl Watcher {
         }
     }
 
-    /// 終わり: `my_code.txt`を消して文を残す。消せたことと無かったことはウィンドウに出さない（ウィンドウは消えたことで終わりを知る）。
-    /// 消せなかったときだけウィンドウにも出す（秘密の乱数を含むファイルが残る）。
+    /// 監視の終わり。`my_code.txt`を消して最後の文を出す。
+    /// 消せなかったときだけウィンドウにも出す。秘密の乱数を含むファイルが残るため。
     fn finish(&mut self, why: Say) {
         let removed = remove_my_code(&self.dir, self.sw.own_text());
         self.say(&finished_say(ui_lang::current(), why, removed));
     }
 }
 
-/// 相手のコードのファイルを読めなかった。`e`（日本語の誤りの文）は本ログに必ず残す。ウィンドウには言語に合う文だけを出す。
+/// 相手のコードのファイルを開けないか読めないときの文。日本語の誤りの文`e`は本ログに必ず残す。ウィンドウには今の言語の文だけを出す。
 fn peer_file_say(lang: Lang, e: &str) -> Say {
     Say::new(e, st::peer_file_unreadable(lang, e)).kind(Kind::Refused(Refusal::Unreadable))
 }
 
-/// 返すコードをファイルに書けなかった。`e`の扱いは`peer_file_say`と同じ。
+/// 返答コードをファイルに書けなかったときの文。`e`の扱いは`peer_file_say`と同じ。
 fn reply_write_say(lang: Lang, e: &str) -> Say {
     Say::new(e, st::reply_not_written(lang, e)).kind(Kind::Refused(Refusal::Internal))
 }
 
-/// 終わりの文（`why`）に`my_code.txt`を消した結果を足す。消せなかった誤り`e`は本ログに必ず残す。ウィンドウには言語に合う文だけを足す。
+/// 監視の終わりの文`why`に`my_code.txt`を消した結果を足す。消せなかった理由は本ログに必ず残す。ウィンドウには今の言語の文だけを足す。
 fn finished_say(lang: Lang, why: Say, removed: Result<bool, String>) -> Say {
     let (removed, show) = match removed {
         Ok(true) => (format!("{MY_CODE_FILE} を消しました"), why.show),
@@ -1179,6 +1161,7 @@ fn finished_say(lang: Lang, why: Say, removed: Result<bool, String>) -> Say {
 mod tests {
     //! ファイルは一時フォルダだけ（ゲームのフォルダは使わない）。接続コード・秘密・名前・アドレスは合成の値だけ。
     use super::*;
+    use crate::test_dir::temp_dir;
     use std::net::SocketAddr;
     use std::sync::atomic::AtomicU32;
 
@@ -1241,7 +1224,7 @@ mod tests {
         }
     }
 
-    /// ウィンドウの文に本ログ向けの語が無いこと: ファイル名・ネットワーク・候補・秘密・session・アドレス・RustのDebugの形。ウィンドウを読むのは接続コードを受け取った人。
+    /// ウィンドウの文に本ログ向けの語がないこと。読むのは接続コードを受け取った人なのでファイル名・アドレス・内部の語・RustのDebugの形を出さない。
     fn for_people(show: &str) {
         for w in [
             PEER_CODE_FILE,
@@ -1281,7 +1264,7 @@ mod tests {
             assert_eq!(write.kind, Kind::Refused(Refusal::Internal));
             assert_eq!(kept.kind, Kind::EndedUnconnected);
         }
-        // 消せたときと無かったときはウィンドウの文を変えずに本ログに結果だけを足す。
+        // 消せたときとなかったときはウィンドウの文を変えずに本ログに結果だけを足す。
         let ok = finished_say(Lang::En, Say::new("l", "shown"), Ok(true));
         assert_eq!(
             (ok.log.as_str(), ok.show.as_str()),
@@ -1625,7 +1608,7 @@ mod tests {
             assert_eq!(say.show, want);
             assert_eq!(say.log, "接続しました");
             for_people(&say.show);
-            // 本ログの1行（実機の合格条件が読む文字列。変えたらscripts/runs/m8_4_*.runも直す）。
+            // `scripts/runs/m8_4_*.run`の合格条件がこの文字列を読む。変えたら両方を直す。
             assert_eq!(
                 decided_shape_log(Some((Mode::Rollback, 0))),
                 "対戦の形が決まった: rollback（D 0）"
@@ -1678,9 +1661,9 @@ mod tests {
         assert_eq!(slot.shape(), Some((Mode::Delay, 2)));
     }
 
-    /// ウィンドウで選んだ形（`LinkSlot::offer_with_mode`の上書き）が、ゲームのスレッドのセッションの望むモードになることを検査するための2人。
-    /// Aは接続コードの形。Bは相手の候補を知っている今までの形。
-    /// 偽のゲームは選択の画面に居続けて、決まったモード・Dだけを見る。
+    /// ウィンドウで選んだ形がゲームのスレッドのセッションにも使われるかを見るための2人。
+    /// Aは`LinkSlot`から接続の設定を受け取る側。Bは初めから相手の候補を知っている。
+    /// 偽のゲームは選択の画面から進まない。見るのは決まった同期方式とDだけ。
     fn duo_with_wishes(slot: &Arc<LinkSlot>, cfg_a: ModeWish, wish_b: ModeWish) -> Duo {
         let (mut na, mut nb, clock) = FakeNet::pair(lo(1), lo(2), 2_000);
         let cfg = |w: ModeWish| netplay::Config {
@@ -1705,11 +1688,9 @@ mod tests {
         }
     }
 
-    /// 監視の処理が`set_host_pick`でホストの決め方を有効にした接続だけ、ゲームのスレッドのセッションがPROBEを交わして役を決める。
-    /// 決まった役と材料は監視の処理へ渡る。
-    /// A（接続コードの形・nonceが大きい）は検査用の値を持たない。BはAを細いと測る（検査用の値）。
-    /// 偽のネットワークは同じ時刻に届けるので、AはBの列を上限の値（`UP_CAP`）と見る。
-    /// 決め方を使えばBがホスト。使わなければnonceでAがホスト。
+    /// 監視スレッドが`set_host_pick`を設定した接続だけ、2人がPROBEを交わして回線の速さでホストを決める。決まった役と材料は監視スレッドから読める。
+    /// Bは検査用の値でAの回線を細いと測る。偽のネットワークは同時に届けるのでAはBの回線を上限の値（`UP_CAP`）と測る。
+    /// そのため設定したときはBがホスト、設定しないときはnonceの大きいAがホストになる。
     #[test]
     fn the_slot_turns_on_host_pick_and_hands_the_result_to_the_watcher() {
         use higanr_core::host_pick::{Basis, Setup, UP_CAP};
@@ -1764,15 +1745,17 @@ mod tests {
     #[test]
     fn the_game_side_names_the_window_pick_instead_of_the_ini_shape() {
         let (rb, dl) = (ModeWish::rollback, ModeWish::DELAY);
-        // (設定A, 上書きA, 望むB, 決まる形)。Aはnonceが大きいのでホスト（DはAの値）。
+        // (Aの設定, ウィンドウで選んだ形, Bの設定, 決まる形)。Aはnonceが大きいのでホストになり、DはAの値になる。
         type Case = (ModeWish, Option<ModeWish>, ModeWish, (Mode, u8));
-        let cases: [Case; 6] = [
+        let cases: [Case; 8] = [
             (rb(1), None, rb(1), (Mode::Rollback, 1)),
-            (dl, None, rb(1), (Mode::Delay, 2)),
+            (dl, None, dl, (Mode::Delay, 2)),
+            (dl, None, rb(3), (Mode::Rollback, dl.rollback_delay)),
             (dl, Some(rb(0)), rb(1), (Mode::Rollback, 0)),
             (rb(1), Some(rb(2)), rb(1), (Mode::Rollback, 2)),
-            (rb(1), Some(dl), rb(1), (Mode::Delay, 2)),
-            (rb(1), Some(rb(0)), dl, (Mode::Delay, 2)),
+            (rb(3), Some(dl), rb(3), (Mode::Rollback, dl.rollback_delay)),
+            (rb(1), Some(dl), dl, (Mode::Delay, 2)),
+            (rb(1), Some(rb(0)), dl, (Mode::Rollback, 0)),
         ];
         for (i, (cfg_a, over, wish_b, want)) in cases.into_iter().enumerate() {
             let slot = Arc::new(LinkSlot::new());
@@ -1798,13 +1781,11 @@ mod tests {
     #[test]
     fn the_menu_and_the_start_show_the_ini_delay_in_both_modes() {
         use higanr_core::delay_pick::DelayChoice::{self, Auto, Fixed};
-        let cases: [(&str, DelayChoice); 6] = [
+        let cases: [(&str, DelayChoice); 4] = [
             ("", Auto),
             ("delay = auto\n", Auto),
             ("delay = 3\n", Fixed(3)),
             ("delay = 0\n", Fixed(0)),
-            ("latency = 6\nrollback_delay = 5\n", Auto),
-            ("latency = 6\nrollback_delay = 5\ndelay = 4\n", Fixed(4)),
         ];
         for mode in [Mode::Rollback, Mode::Delay] {
             let word = if mode == Mode::Rollback {
@@ -1835,8 +1816,6 @@ mod tests {
         let unwritten = mode_settings("");
         let three = mode_settings("delay = 3\n");
         let zero = mode_settings("mode = delay\ndelay = 0\n");
-        // 古いキーは読まない（どちらの方式でも`delay`を書いていない形と同じauto）。
-        let old = mode_settings("latency = 5\nrollback_delay = 4\n");
         let ctx = |s: &NetSettings| ModeCtx::new(s, 1, true);
         assert_eq!(
             ctx(&auto).start_delay(Some(Fixed(3)), Mode::Rollback),
@@ -1850,7 +1829,6 @@ mod tests {
                 Some(Auto),
                 "{named:?}"
             );
-            assert_eq!(ctx(&old).start_delay(None, named), Some(Auto), "{named:?}");
             assert_eq!(
                 ctx(&three).start_delay(None, named),
                 Some(Fixed(3)),
@@ -1925,7 +1903,7 @@ mod tests {
             assert!(notes.contains("読めない形"), "{bad:?}: {notes}");
         }
 
-        // ウィンドウでrollbackを選んでも入口を書き込めていない実行やiniがdelayの実行はrollbackを名乗らない。
+        // フックを書き込めていない実行ではウィンドウでrollbackを選んでもrollbackを望まない。書けていればiniがdelayでも望む。
         put(&mine("1"));
         let (got, notes) = wish(&ctx(&rb, false));
         assert_eq!(
@@ -1935,11 +1913,11 @@ mod tests {
         );
         assert!(notes.contains("使えない"), "{notes}");
         let dl = mode_settings("mode = delay\ndelay = 3\n");
-        for wired in [false, true] {
-            let (got, notes) = wish(&ctx(&dl, wired));
-            assert_eq!(got, (Mode::Delay, 3), "wired={wired}: {notes}");
-            assert!(notes.contains("mode = delay"), "{notes}");
-        }
+        let (got, notes) = wish(&ctx(&dl, true));
+        assert_eq!(got, (Mode::Rollback, 1), "{notes}");
+        let (got, notes) = wish(&ctx(&dl, false));
+        assert_eq!(got, (Mode::Delay, 3), "{notes}");
+        assert!(notes.contains("使えない"), "{notes}");
         let (ch, _) = ctx(&dl, false).choose(&d).unwrap();
         assert!(
             ch.show_text(higanr_core::lang::Lang::Ja).is_some(),
@@ -1976,7 +1954,7 @@ mod tests {
         };
         use mode_pick::Pick;
         let me = std::process::id();
-        // (名前, mode.txt（pidと選択。無ければNone）, wired, 期待する名乗り（モードとD）, ウィンドウの文に出る語)。iniは既定（rollback・D 1）。
+        // (名前, `mode.txt`のpidと選択, wired, 望む形（同期方式とD）, ウィンドウの文に出る語)。iniは既定（rollback・D 1）。
         type Case = (
             &'static str,
             Option<(u32, Pick)>,
@@ -2038,7 +2016,7 @@ mod tests {
             wait_until("セッションの設定が置かれる", 10, || {
                 slot.generation() > 0
             });
-            // 監視の処理はセッションに登録してから「状態」の行を書く。設定されたのを見た直後に読むと書く前の行を読みうるので、読んだ旨の行が出るまで待つ。
+            // 監視スレッドは設定を渡した後に`status.txt`を書く。渡した直後に読むと前の文が見えることがあるので書かれるまで待つ。
             wait_until("状態の行が書かれる", 10, || {
                 std::fs::read_to_string(d.join(STATUS_FILE))
                     .is_ok_and(|s| s.contains("コードを読みました"))
@@ -2181,7 +2159,7 @@ mod tests {
                 g => panic!("{scope:?}: {g:?}"),
             }
         }
-        // VPNの候補しか無いコードは範囲lanでは断り、VPNのネットワークを足した範囲では通す。
+        // VPNの候補しかないコードは範囲lanでは断り、VPNのネットワークを足した範囲では通す。
         let only = Swapper::offer(
             &settings("offer", "o"),
             1,
@@ -2198,14 +2176,6 @@ mod tests {
             let got = ans.on_peer_file(Some(only.own_text().unwrap().as_bytes()), NOW);
             assert_eq!(matches!(got, Step::Ready { .. }), ok, "{scope:?}: {got:?}");
         }
-    }
-
-    fn temp_dir(tag: &str) -> PathBuf {
-        let d =
-            std::env::temp_dir().join(format!("higanrtool_net_code_{tag}_{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&d);
-        std::fs::create_dir_all(&d).unwrap();
-        d
     }
 
     #[test]
@@ -2244,10 +2214,12 @@ mod tests {
         std::fs::write(d.join(MY_CODE_FILE), "\u{FEFF}CCCC\r\n").unwrap();
         assert_eq!(remove_my_code(&d, Some("CCCC")), Ok(true));
 
-        assert_eq!(read_peer_file(&d), Ok(None));
+        assert_eq!(read_small_file(&d, PEER_CODE_FILE), Ok(None));
         std::fs::write(d.join(PEER_CODE_FILE), vec![b'A'; 10_000]).unwrap();
         assert_eq!(
-            read_peer_file(&d).unwrap().map(|b| b.len() as u64),
+            read_small_file(&d, PEER_CODE_FILE)
+                .unwrap()
+                .map(|b| b.len() as u64),
             Some(MAX_PEER_FILE)
         );
         let _ = std::fs::remove_dir_all(&d);
@@ -2375,7 +2347,7 @@ mod tests {
         "（検査: 知らせない）".to_string()
     }
 
-    /// ウィンドウで選んだ形を見ない`start`（本物の`start`は最後の引数に`ModeCtx`を取る。ウィンドウの選択を見る検査は`super::start`を直に呼ぶ）。
+    /// ウィンドウの選択を見ない`start`。見る検査は`super::start`を直接呼ぶ。
     fn start(
         s: &NetSettings,
         dir: PathBuf,
@@ -2397,7 +2369,7 @@ mod tests {
         )
     }
 
-    // 呼ばれた数は検査ごとに別のstaticで数える（並んで走る検査と混ざらないように）。
+    // 検査は並んで走るので呼ばれた回数は検査ごとに別のstaticで数える。
     static PAIR_NOTIFIES: AtomicU32 = AtomicU32::new(0);
     fn pair_notify() -> String {
         PAIR_NOTIFIES.fetch_add(1, Ordering::Relaxed);
@@ -2703,8 +2675,11 @@ mod tests {
         ga.menu_before_decide = 20;
         gb.menu_before_decide = 20;
         let (mut closed_a, mut closed_b) = (false, false);
-        // 人の手: 0 → 返す側のpeer_code.txtに始める側のコードの前半だけ（保存の途中）→ 1 → 100 ms後に全部（BOM・
-        // CRLFつき）→ 2 → 返す側のmy_code.txtが出たら始める側のpeer_code.txtへ → 3。
+        // 人の操作を`hand`で進める:
+        // 0: 返す側の`peer_code.txt`に始める側のコードの前半だけを書く（保存の途中）
+        // 1: 100 ms後に全部を書く（BOMとCRLFつき）
+        // 2: 返す側の`my_code.txt`が出たら始める側の`peer_code.txt`へコピーする
+        // 3: 終わり
         let mut hand = 0;
         let mut half_at = Instant::now();
         let mut connected_at = None;
@@ -2836,7 +2811,7 @@ mod tests {
             notes_b.contains("返すコードを my_code.txt に書きました"),
             "{notes_b}"
         );
-        // 試験のまとめ（本ログの最後の節）: 接続してマッチを終えた実行は両側とも ネットワーク・接続コード・接続したか・選択・マッチ・同期・終わりの理由が 〇 になる。
+        // 接続してマッチを終えた実行は試験のまとめ（本ログの最後の節）の全部の項目が両側とも〇になる。
         for (who, np, w, net) in [("A", &npa, &wa, &na), ("B", &npb, &wb, &nb)] {
             use crate::net_watch::NetStatus;
             use crate::trial_summary::{self as ts, Facts, HostFacts, OpenInfo, Stage, Stun};

@@ -1,35 +1,42 @@
-//! 本ログへ行を頼む入口（pure）。
+//! 本ログを開いていない所から本ログへ行を頼むキュー。
+//! 本ログを書くのは読み取りのスレッド（`win.rs`）だけ。`DllMain`の中やほかのスレッドで出た行もここを通して同じファイルに書く。`logs\`の中のファイルを増やさないため。
 //!
-//! ウィンドウの差し替え（`window_win.rs`）とパッドの十字キー（`pad_extra_win.rs`）は本ログの書き手（`win.rs`の読み取りのスレッド）ではない。
-//! これらは`DllMain`の下でも走る。
-//! `logs\`の中を増やさないよう別ファイルは作らない。行をここへ頼み本ログの書き手が書く。頼む側はメモリに積むだけ（ファイルを開かない・書かない・待たない）。
-//! 書き手は`Draining`で本ログを包む。書き込みが行の先頭から始まるたびに積んだ行を先に書く（`writeln!`は文字列を何度かに分けて書くので「直前が改行か」で行の先頭を見分ける）。
-//! 包みの下の`ScrubWrite`が1行を1回の書き込みにまとめる（ローダーが読んでも行の途中で切れにくいように）。各行の先頭には出どころ（`ウィンドウ:`・`pad:`）を付ける。
-//! 最後の1回は書き手が終わるときに`Draining::drain_now`で書き出す。ゲームのプロセスが先に終わるとその間に積んだ行は残らない。
+//! - 頼む側（`push`・`push_detail`・`push_when`）: メモリに積むだけで、ファイルを開かず書き込みも待たない。行の頭に出どころ（`ウィンドウ:`・`pad:`など）を付ける
+//! - 書き手: 本ログを`wrap`で包む。包んだ`Draining`は行の先頭から書き始めるたびに積んである行を先に書く
+//! - 終わり: 書き手が最後に`drain_now`を呼ぶ。ゲームのプロセスが先に終わるとその間に積んだ行は残らない
+//!
+//! `writeln!`は1行を何度かに分けて書く。行の途中に割り込まないよう直前に書いたバイトが改行かどうかで行の先頭を見分ける。
+//! 包みの下の`ScrubWrite`が1行を1回の書き込みにまとめる。書いている途中でローダーが読んでも行が切れにくい。
 
 #![forbid(unsafe_code)]
 
 use std::io::{self, Write};
 use std::sync::Mutex;
 
-/// 積んでおける行の数。書き手が先に終わった後も頼む側は走り続けるので上限を設ける。溢れたら捨てて数える（次の書き出しの1行に出る）。
+/// 積んでおける行の数。書き手が先に終わっても頼む側は動き続けるので上限を設ける。溢れた行は捨てて数え、次に書き出すときにその数を1行で書く。
 pub const MAX_QUEUED_LINES: usize = 64;
 
 struct Inner {
-    /// （詳細だけの行か, 行）。
+    /// （詳細だけの行かどうか, 行）。
     lines: Vec<(bool, String)>,
-    /// 上限で捨てた行の数（書き出すと0に戻す）。
+    /// 上限で捨てた行の数。書き出すと0に戻す。
     dropped: usize,
 }
 
-/// 頼まれた行の待ち行列。製品は`QUEUE`を1つだけ使う（検査は自前のものを作る）。
+/// 頼まれた行のキュー。製品で使うのは`QUEUE`だけ。検査は自前のものを作る。
 pub struct LineQueue {
+    limit: usize,
     inner: Mutex<Inner>,
 }
 
 impl LineQueue {
     pub const fn new() -> Self {
+        Self::with_limit(MAX_QUEUED_LINES)
+    }
+
+    const fn with_limit(limit: usize) -> Self {
         LineQueue {
+            limit,
             inner: Mutex::new(Inner {
                 lines: Vec::new(),
                 dropped: 0,
@@ -41,7 +48,7 @@ impl LineQueue {
         self.push_as(false, line.into());
     }
 
-    /// 詳細のときだけ書く行。簡潔か詳細かは書くときの`log_mode::detail()`で選ぶ（頼む側はDllMainの中でまだiniを読んでいない）。
+    /// 詳細のときだけ書く行を頼む。`DllMain`の中では簡潔か詳細かがまだ決まっていないので書き出すときに`log_mode::detail()`で選ぶ。
     pub fn push_detail(&self, line: impl Into<String>) {
         self.push_as(true, line.into());
     }
@@ -53,14 +60,14 @@ impl LineQueue {
 
     fn push_as(&self, detail_only: bool, line: String) {
         let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        if g.lines.len() >= MAX_QUEUED_LINES {
+        if g.lines.len() >= self.limit {
             g.dropped += 1;
         } else {
             g.lines.push((detail_only, line));
         }
     }
 
-    /// 積んである行を足した順に`out`へ書く。書けなかった行は戻さない。ロックは取り出す間だけ持つ（頼む側を待たせない）。
+    /// 積んである行を頼まれた順に`out`へ書く。書けなかった行は戻さない。頼む側を待たせないようロックは取り出す間だけ持つ。
     pub fn drain_into(&self, out: &mut dyn Write) {
         let (lines, dropped) = {
             let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
@@ -75,7 +82,8 @@ impl LineQueue {
         if dropped > 0 {
             let _ = writeln!(
                 out,
-                "本ログへ一度に書き込む行が多すぎます、{dropped} 行を捨てました（上限 {MAX_QUEUED_LINES} 行）。"
+                "本ログへ一度に書き込む行が多すぎます、{dropped} 行を捨てました（上限 {} 行）。",
+                self.limit
             );
         }
     }
@@ -111,9 +119,12 @@ impl Default for LineQueue {
     }
 }
 
-static QUEUE: LineQueue = LineQueue::new();
+/// 検査では全部の検査が1つのキューに積むので大きくする。
+const SHARED_LIMIT: usize = if cfg!(test) { 4096 } else { MAX_QUEUED_LINES };
 
-/// 本ログへ1行頼む（どのスレッドからでも。`DllMain`の中からでもよい）。
+static QUEUE: LineQueue = LineQueue::with_limit(SHARED_LIMIT);
+
+/// 本ログへ1行頼む。どのスレッドからでも`DllMain`の中からでも呼べる。
 pub fn push(line: impl Into<String>) {
     QUEUE.push(line);
 }
@@ -142,10 +153,11 @@ pub fn peek_brief() -> Vec<String> {
     QUEUE.peek_brief()
 }
 
+/// 本ログの包み。行の先頭から書き始めるたびにキューに積んである行を先に書く。
 pub struct Draining<'a, W: Write> {
     inner: W,
     queue: &'a LineQueue,
-    /// 直前に書いたバイトが改行なら（またはまだ何も書いていなければ）いま行の先頭。
+    /// 今が行の先頭かどうか。まだ何も書いていないか、直前に書いたバイトが改行なら真。
     at_line_start: bool,
 }
 
@@ -158,7 +170,7 @@ impl<'a, W: Write> Draining<'a, W> {
         }
     }
 
-    /// いま行の先頭なら積んである行を書く（書き手が終わるときの最後の1回）。行の途中なら何もしない。
+    /// 行の先頭ならキューの行を書く。行の途中なら何もしない。書き手が終わるときにも呼ぶ。
     pub fn drain_now(&mut self) {
         if self.at_line_start {
             self.queue.drain_into(&mut self.inner);
@@ -181,7 +193,7 @@ impl<W: Write> Write for Draining<'_, W> {
         Ok(n)
     }
 
-    /// 行の先頭なら積んである行も先に書く（簡潔なログは1秒ごとの行が無いので頼まれた行が次の書き込みまで残らないように）。
+    /// 行の先頭ならキューの行も書く。簡潔なログには1秒ごとの行がないので次の書き込みまで待たせると頼まれた行がなかなか出ない。
     fn flush(&mut self) -> io::Result<()> {
         self.drain_now();
         self.inner.flush()
@@ -291,9 +303,7 @@ mod tests {
 
     #[test]
     fn a_real_log_file_gets_the_lines_and_no_other_file_appears() {
-        let dir = std::env::temp_dir().join(format!("main_log_real_{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
+        let dir = crate::test_dir::temp_dir("main_log");
         let path = dir.join("dll_test.log");
         let q = LineQueue::new();
         q.push("ウィンドウ: 前に積んだ");

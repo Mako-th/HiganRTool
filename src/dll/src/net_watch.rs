@@ -1,10 +1,10 @@
-//! ゲームのスレッドから読み取りのスレッドへのネットワーク情報の受け渡し（pure。アトミック変数だけ）と、読み取りのスレッドが書き出すもの（`_net_frames.csv`と終わりの集計）。
+//! ネットワークの記録をゲームのスレッドから読み取りのスレッドへ渡し、ログの文にする。
 //!
-//! ゲームのスレッドはlockstepのフレームを使うたびに (seg, frame, 1P, 2P)と時間（使った後のdelay・余裕・待ち）を`NET_FRAMES`へ書く。
-//! これは単一書き手のリングバッファで、チケットの読み方は`feeds::FeedRing`と同じ。
-//! ゲームのスレッドはtickごとに数を`NET_STATUS`へコピーする。
-//! 読み取りのスレッドは100 msごとにリングバッファを読んでCSVへ書き出し（peer_simの記録と突き合わせる）、終わりに集計をログへ書く。
-//! ゲームのスレッドの側（`push` / `publish`）は確保しない・パニックしない。
+//! 渡すものは2つ。どちらもアトミック変数だけでできている:
+//! - `NET_FRAMES`: 使ったフレームの入力と時間。1フレーム1件のリングバッファ。読み取りのスレッドが100 msごとに読んで`_net_frames.csv`へ書く。peer_simの記録と突き合わせるため
+//! - `NET_STATUS`: 接続と対戦の様子を表す数。tickごとに上書きする。読み取りのスレッドが`snapshot`で読み、本ログと試験のまとめの文にする
+//!
+//! ゲームのスレッドで呼ぶ`push`と`publish`は確保もパニックもしない。
 #![forbid(unsafe_code)]
 
 use core::sync::atomic::{AtomicU32, Ordering, fence};
@@ -20,20 +20,28 @@ use higanr_core::selection::Agreed;
 use higanr_core::wire::{ByeReason, Check, Mode, PROTO_VER, Select};
 
 use crate::netplay::{
-    End, FrameRec, FrameTiming, NetPlay, Phase, STEP_LOG_LEN, WAIT_OVER_BOUNDS_US,
+    End, FrameRec, FrameTiming, NetPlay, Phase, STEP_LOG_LEN, StepLog, WAIT_OVER_BOUNDS_US,
 };
+use crate::ring_read::{self, RingRead};
 use crate::spectate_watch::{WatchEnd, WatchPlay};
-use crate::ticks::{SlotState, classify};
+use crate::ticks::classify;
 use crate::trial_summary::desync_text;
 
-/// リングバッファの長さ（4096件 ≈ 68秒ぶん）。
+/// リングバッファの件数。約68秒分。
 pub const NET_RING_LEN: u32 = 4096;
 const NET_RING_MASK: u32 = NET_RING_LEN - 1;
 const _: () = assert!(NET_RING_LEN.is_power_of_two());
 
-/// 1件のワード: チケット・frame・seg << 16 | 1P・delay << 16 | 2P・余裕（無ければ`NO_MARGIN`）・待ち・始まりの待ち（`FrameTiming::head_wait_us`）。
+/// 1件のワードの数。並び:
+/// - 0: チケット（書き終わった件の番号 + 1。0 = 書いている途中）
+/// - 1: frame
+/// - 2: seg << 16 | 1P
+/// - 3: delay << 16 | 2P
+/// - 4: 余裕（`FrameTiming::margin_us`。なければ`NO_MARGIN`）
+/// - 5: 待った時間（`wait_us`）
+/// - 6: フレームの始まりで待った時間（`head_wait_us`）
 const SLOT_WORDS: usize = 7;
-/// 余裕が分からないことを示す値（リングバッファの中だけ）。
+/// 値がないことを示すワード。余裕とRTTに使う。
 const NO_MARGIN: u32 = u32::MAX;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -48,12 +56,7 @@ pub struct NetFrameRing {
     next: AtomicU32,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum FrameRead {
-    Record(NetFrame),
-    NotYet,
-    Overwritten,
-}
+pub type FrameRead = RingRead<NetFrame>;
 
 impl NetFrameRing {
     pub const fn new() -> Self {
@@ -63,7 +66,7 @@ impl NetFrameRing {
         }
     }
 
-    /// 1件書く（チケットを0 → 中身 → チケット = 番号 + 1。`feeds::FeedRing::push`と同じ順）。
+    /// 1件書く。書いている間はチケットを0にして、読み手が途中の値を使わないようにする（`feeds::FeedRing::push`と同じ順）。
     pub fn push(&self, r: &FrameRec, t: &FrameTiming) {
         let seq = self.next.load(Ordering::Relaxed);
         let slot = &self.slots[(seq & NET_RING_MASK) as usize];
@@ -102,43 +105,26 @@ impl NetFrameRing {
         );
         fence(Ordering::Acquire);
         let t2 = slot[0].load(Ordering::Relaxed);
-        match classify(seq, t1, t2) {
-            SlotState::Complete => FrameRead::Record(NetFrame {
-                rec: FrameRec {
-                    seg: (a >> 16) as u16,
-                    frame,
-                    p1: a as u16,
-                    p2: b as u16,
-                },
-                timing: FrameTiming {
-                    delay: (b >> 16) as u8,
-                    margin_us: (margin != NO_MARGIN).then_some(margin),
-                    wait_us: wait,
-                    head_wait_us: head_wait,
-                },
-            }),
-            SlotState::NotYet => FrameRead::NotYet,
-            SlotState::Overwritten => FrameRead::Overwritten,
-        }
+        FrameRead::of(classify(seq, t1, t2), || NetFrame {
+            rec: FrameRec {
+                seg: (a >> 16) as u16,
+                frame,
+                p1: a as u16,
+                p2: b as u16,
+            },
+            timing: FrameTiming {
+                delay: (b >> 16) as u8,
+                margin_us: (margin != NO_MARGIN).then_some(margin),
+                wait_us: wait,
+                head_wait_us: head_wait,
+            },
+        })
     }
 
-    /// 新しい件を読む（読み落としの数え方は`feeds::drain_feeds`と同じ）。
+    /// `next`から後の件を`out`へ足す。読む前に上書きされた件は`lost`に数える。
     pub fn drain(&self, next: &mut u32, lost: &mut u64, out: &mut Vec<NetFrame>) {
-        let end = self.next_seq();
-        let behind = end.wrapping_sub(*next);
-        if behind > NET_RING_LEN {
-            let skip = behind - NET_RING_LEN;
-            *lost += u64::from(skip);
-            *next = next.wrapping_add(skip);
-        }
-        while *next != end {
-            match self.read(*next) {
-                FrameRead::Record(r) => out.push(r),
-                FrameRead::Overwritten => *lost += 1,
-                FrameRead::NotYet => break,
-            }
-            *next = next.wrapping_add(1);
-        }
+        let read = |seq| self.read(seq);
+        *lost += ring_read::drain(self.next_seq(), NET_RING_LEN, next, read, |r| out.push(r));
     }
 }
 
@@ -150,11 +136,14 @@ impl Default for NetFrameRing {
 
 pub static NET_FRAMES: NetFrameRing = NetFrameRing::new();
 
-/// ゲームのスレッドがtickごとにコピーする数（読み取りのスレッドはログにだけ使う）。フィールドごとにアトミック変数で、フィールドどうしは同じtickの値とは限らない。
+/// ゲームのスレッドがtickごとに書く数。読み取りのスレッドがログに使う。
+/// 値ごとに別のアトミック変数なので、読んだ値が全部同じtickのものとは限らない。
 pub struct NetStatus {
     w: [AtomicU32; STATUS_WORDS],
 }
 
+// ---- `NetStatus`のワードの位置 ----
+// `S_*`は各グループの最初の位置。説明の「+n」はそこからn番目のワード。
 const STATUS_WORDS: usize = S_SPLIT + SPLIT_WORDS;
 const S_PHASE: usize = 0;
 const S_END: usize = 1;
@@ -170,86 +159,97 @@ const S_SEGS: usize = 10;
 const S_CHARGE_FAIL: usize = 11;
 const S_CHECK_OK: usize = 12;
 const S_DELAY: usize = 13;
-// ネットの選択。
+// 選択の画面（難易度・キャラ・マップ）。
 const S_MENU_FRAMES: usize = 14;
 const S_MENU_APPLIED: usize = 15;
 const S_MENU_HELD: usize = 16;
 const S_MENU_ALIGN_MISS: usize = 17;
 const S_MENU_LOST: usize = 18;
-/// 書いた自分のSELECT（2ワード）と揃った値（2ワード）。`pack_select` / `pack_agreed`。
+/// 自分のSELECT（`pack_select`の2ワード）と、両者でそろった値（`pack_agreed`の2ワード）。
 const S_OWN_SELECT: usize = 19;
 const S_AGREED: usize = 21;
-/// 入った押下の数と押下ごとの2ワード（`StepLog`のリングバッファの並びのまま）。
+/// 入った押下の数と、最後の`STEP_LOG_LEN`個の押下（1つ2ワード。`store_steps`）。
 const S_STEP_COUNT: usize = 23;
 const S_STEPS: usize = 24;
-/// latencyの切替と時間: 要求した・Busyで回した・断られた・使った切替・余裕が分からなかった・待ちが時刻で戻った・その遅れの最大（µs）・
-/// 遅れの目盛り5枠。
+/// ディレイの切替と待ち時間:
+/// - +0〜3: 切替を要求した数・前の切替が済んでおらず次のフレームへ回した数・断られた数・使った切替の数
+/// - +4: 余裕が分からなかったフレームの数
+/// - +5・+6: 時刻が来て待ちが終わった数と、頼んだ時刻からの遅れの最大（µs）
+/// - +7〜11: その遅れの分布（`WAIT_OVER_BOUNDS_US`で区切った5枠）
 const S_TIMING: usize = S_STEPS + 2 * STEP_LOG_LEN;
 const TIMING_WORDS: usize = 12;
-/// 接続の手順の作り直し: 回数と直前の1回（`restart_code`）。
+/// 接続の手順を作り直した回数と、最後の1回の内容（`restart_code`）。
 const S_HS: usize = S_TIMING + TIMING_WORDS;
-/// ネットワークの選択の合意なしに場面2へ移ったtick数（`Stats::local_scene2`。タイトルのデモなど）。
+/// ネットワークの選択の合意がないまま場面2へ移ったtickの数。タイトルのデモなど。
 const S_LOCAL_SCENE2: usize = S_HS + 2;
-/// セッションの受信の数（`link::RecvCounts`）: 届いた数・候補に無い送信元・タグの誤り・別のセッションと、最後に捨てた送信元（`pack_from`の2ワード）。
-/// 「来なかった」と「来たが捨てた」を見分けるため。
+/// 受信の数（`link::RecvCounts`）。「来なかった」と「来たが捨てた」を見分けるため。
+/// - +0〜3: 届いた数・候補にない送信元の数・タグの誤りの数・別のセッションの数
+/// - +4・+5: 最後に捨てた送信元（`pack_from`）
+/// - +6・+7: 候補にない送信元を学んだ候補に足した数と、上限で断った数
 const S_RECV: usize = S_HS + 3;
-/// ワード6・7は学んだ候補（`RecvCounts::learned` / `learn_refused`）の数。
 const RECV_WORDS: usize = 8;
-/// キャラ選択の立ち絵を追わせた回数と、書いたカーソルが前と違うのに呼ばなかった回数（`Stats::menu_portrait_called` / `menu_portrait_refused`）。
+/// キャラ選択でカーソルを書いたとき、立ち絵も追わせた回数と追わせなかった回数。
 const S_PORTRAIT: usize = S_RECV + RECV_WORDS;
-/// 接続する前に選択の画面で落とした決定の押下の回数（`Stats::menu_pre_link_decides`）。
+/// 接続する前の選択の画面で捨てた決定の押下の数。
 const S_PRE_LINK: usize = S_PORTRAIT + 2;
-/// 接続したか・経路の種類・接続するまでのms・RTT。
-/// ワード 0 = 接続した | rollbackに決まった << 1 | 採った経路が学んだ候補 << 2 | 経路の種類（`CandKind`の番号）<< 8（bit3は観戦者の実行）。
-/// ワード 1 = セッションを作ってから接続したのを見るまでのms。
-/// ワード 2 = 最後に測ったRTTのms（無ければ`NO_MARGIN`）。
-/// ワード 3 = 今までに測れたPONGの数（`Counters::pongs_received`。読み取りのスレッドが同じPONGを2度サンプリングしないために使う）。
+/// 接続の状態:
+/// - +0: bit0 = 接続したかどうか、bit1 = rollbackかどうか、bit2 = 経路が学んだ候補かどうか、bit3 = `CONN_WATCHER`、bit4 = `CONN_VPN`、bit8以上 = 経路の種類（`CandKind`の値）
+/// - +1: セッションを作ってから接続するまでの時間（ms）
+/// - +2: 最後に測ったRTT（ms。測れていなければ`NO_MARGIN`）
+/// - +3: 今までに測れたPONGの数
 const S_CONN: usize = S_PRE_LINK + 1;
 const CONN_WORDS: usize = 4;
-/// CHECKのズレのときの自分と相手のCHECKの全部のフィールド（`pack_check`の4ワードずつ。ゲームのスレッドが`End::Desync`を見たときだけ書く）。
+/// 同期ズレが見つかったときの自分と相手のCHECK（`pack_check`の4ワードずつ）。`End::Desync`になったときだけ書く。
 const S_DESYNC: usize = S_CONN + CONN_WORDS;
 const DESYNC_WORDS: usize = 8;
-/// 対戦の成立（READY。`higanr_core::match_gate`。`code_side = game`の実行だけ）。
-/// ワード 0 = フラグ（`gate_flags`）。
-/// ワード 1〜3 = READY を送った数・受けた数・そのうち重複の数。
+/// 対戦の成立の手順（READY。`higanr_core::match_gate`）。`code_side = game`の実行だけで使う。
+/// - +0: `gate_flags`
+/// - +1〜3: READYを送った数・受けた数・そのうち重複の数
 const S_GATE: usize = S_DESYNC + DESYNC_WORDS;
 const GATE_WORDS: usize = 4;
-/// 遅れの量の選択（`higanr_core::delay_pick`）。
-/// ワード 0 = フラグ（1 = 持っている・2 = ホスト・4 = 値を選択済み）。
-/// ワード 1 = 選んだ値。
-/// ワード 2 = Ctrl＋数字で変えた回数。
+/// ディレイの選択（`higanr_core::delay_pick`）:
+/// - +0: bit0 = 選択の処理があるかどうか、bit1 = ホストかどうか、bit2 = 値を選択済みかどうか
+/// - +1: 最後に選んだ値（9 = auto）
+/// - +2: Ctrl+数字を押した回数
 const S_PICK: usize = S_GATE + GATE_WORDS;
 const PICK_WORDS: usize = 3;
-/// 接続のセッションのINPUTの受信の数（`link::ConnCounts`）: 受理・前のseg・前のsegのバックアップを相手へ返した数・別のseg・そのほかで捨てた数（うち切替つきの`GuestLat`・取り決めに合わない`BadLat`）。
-/// delay方式でもrollbackでもコピーする。
+/// INPUTの受信の数（`link::ConnCounts`）。どちらの同期方式でも書く。
+/// - +0〜3: 受け入れた数・前のマッチのINPUTの数・それに前のマッチの最後のINPUTを送り返した数・別のマッチの数
+/// - +4〜6: ほかの理由で捨てた数・そのうち`GuestLat`・そのうち`BadLat`
 const S_INPUT: usize = S_PICK + PICK_WORDS;
 const INPUT_WORDS: usize = 7;
-/// フレームの始まりの待ち（`NetPlay::head_wait`）。
-/// ワード 0 = 上限（µs。0 = 無効）。
-/// ワード 1 = 始まりで待った回数。
-/// ワード 2 = 待った時間の合計（µs。u32で頭打ち）。
-/// ワード 3 = 上限に当たって戻った回数。
+/// フレームの始まりの待ち（`NetPlay::head_wait`）:
+/// - +0: 待つ時間の上限（µs。0 = 待たない）
+/// - +1・+2: 待った回数と時間の合計（µs）
+/// - +3: 上限まで待っても届かなかった回数
 const S_HEAD: usize = S_INPUT + INPUT_WORDS;
 const HEAD_WORDS: usize = 4;
-/// 接続できなかった理由を読むための診断: 送ったHELLOの数（候補の種類ごとに4ワード。`link::kind_slot`の並び）・相手の候補の数（4ワード）・今のセッションを作った時刻（ms）。
-/// 自分の候補・相手へ送るときの誤り・STUNサーバーへの聞き直しは受信側が持つ。
-/// そのため読み取りのスレッドが`NetSnapshot::diag`へ足す（`script_win::net_status`）。
-/// 最後の1ワードは学んだ候補（`Link::hello_sent_learned`）へ送ったHELLOの数（種類の枠には混ぜない）。
+/// 接続できなかった理由を調べるための数。候補の種類ごとの4ワードは`link::kind_slot`の並び。
+/// - +0〜3: 送ったHELLOの数
+/// - +4〜7: 相手の候補の数
+/// - +8: 今のセッションを作った時刻（ms）
+/// - +9: 学んだ候補へ送ったHELLOの数。+0〜3には入らない
+///
+/// 自分の候補・送信の誤り・STUNの結果は受信側が持っているので、読み取りのスレッドが`NetSnapshot::diag`に足す。
 const S_DIAG: usize = S_HEAD + HEAD_WORDS;
 const DIAG_WORDS: usize = 2 * link::KIND_SLOTS + 2;
-/// 同期ズレでマッチを止めたこと（`NetPlay::stop_flags`）。
-/// ワード 0 = フラグ（bit0止めた・bit1 Escで戻った・bit2相手のBYE(同期ズレ)で止めた）。
-/// ワード 1 = 止めた間の描画だけのフレームの数。
-/// ワード 2 = 止めるまでに使ったフレームの数。
+/// 同期ズレでマッチを止めた記録:
+/// - +0: `STOP_*`のビット（`NetPlay::stop_flags`）
+/// - +1: 止めている間に描画だけをしたフレームの数
+/// - +2: 止めるまでに使ったフレームの数
 const S_STOP: usize = S_DIAG + DIAG_WORDS;
 const STOP_WORDS: usize = 3;
-/// 遅れの量の切替（両者のCtrl＋数字。`rollback::Stats`のsegの途中のDの予定 / delay方式の`lockstep::Stats`の要求）。
-/// ワード0〜10 = ネットワークへ渡した押下・そのうち同じ値・要求した・諦めた・要求を取った・要求の重ね・予定の数（rollback）・埋めた・捨てた・遅れて替えた・取り消した。
-/// ワード 11 = ゲートの前に持った押下。
-/// ワード12・13 = segの始まりのDを直接替えた数・autoを使った数（rollbackの実行。delay方式は0）。
-/// ワード14・15 = 数字キーで渡した押下・そのうち今の値・フラグと同じ（両形式）。
-/// ワード 16 = auto のsegの始まりの見直しで変わりにくくして据え置いた数。
-/// ワード17〜 = 予定の記録（新しい`DSW_SHOWN`個。1件3ワード: `pack_dsw`）。
+/// ディレイの切替の記録。値は`rollback::Stats`か`lockstep::Stats`から取る（`dsw_words`）。
+/// - +0・+1: 始まりの値を渡した数と、そのうち今と同じ値だった数
+/// - +2・+3: ゲストが要求した数と、通ったと分からないまま諦めた数
+/// - +4・+5: ホストが要求を受け取った数と、同じ要求がまた届いた数
+/// - +6: マッチの途中の予定の数（rollbackだけ）
+/// - +7・+8: 増やしたときに埋めた入力の数と、減らしたときに捨てた取得の数。delay方式で書くのは捨てた数だけ
+/// - +9〜11: 遅れて変えた数・使う前に取り消した数・ゲストがディレイを知るまで送らずに持った押下の数（rollbackだけ）
+/// - +12・+13: マッチの始まりの値を直接変えた数とautoを使った数（rollbackだけ）
+/// - +14・+15: 数字キーの押下を渡した数と、そのうち今の状態と同じだった数
+/// - +16: autoの見直しで推奨値が違うのに変えなかった数
+/// - +17から: 新しい方から`DSW_SHOWN`件の予定。古い順に並べる（`pack_dsw`）
 const S_DSW: usize = S_STOP + STOP_WORDS;
 const DSW_HEAD_SETS: usize = 12;
 const DSW_AUTO: usize = 13;
@@ -258,18 +258,18 @@ const DSW_DIGIT_UNCHANGED: usize = 15;
 const DSW_AUTO_HELD: usize = 16;
 const DSW_COUNTS: usize = 17;
 const _: () = assert!(DSW_AUTO_HELD < DSW_COUNTS, "数の欄の後に予定の記録を置く");
-/// 本ログに出す予定の記録の数（`rollback::D_SWITCH_LOG`の新しい方から）。
+/// 本ログに出す予定の数。
 const DSW_SHOWN: usize = 8;
-/// 予定の記録1件のワードの数（`pack_dsw`）。
 const DSW_REC_WORDS: usize = 3;
 const DSW_WORDS: usize = DSW_COUNTS + DSW_REC_WORDS * DSW_SHOWN;
 const _: () = assert!(DSW_SHOWN <= higanr_core::rollback::D_SWITCH_LOG);
-/// 対戦の形式の切替（キャラセレクトのTab）とホストの表示用の状態（HOST_STATE）の数。
-/// ワード 0〜5 = Tab の押下・効かなかったTab・形式の切替を求めた数・STEPに追加した形式の切替・断った数・valueが読めなかった数（`netplay::Stats::tab_presses`ほか）。
-/// ワード 6 = フラグ（bit0両者がrollbackができる・bit1今の形式がrollback）。
-/// ワード7〜9 = セッションが入れ替えた数・形式が実際に替わった数・セッションが断った数（`link::FormatStats`）。
-/// ワード10〜12 = ホストが送ったHOST_STATE・ゲストが受けたHOST_STATE・古いパケットとして捨てたHOST_STATE。
-/// ワード13〜 = 切替の記録（新しい`FORMAT_LOG`件。1件2ワード: `pack_fmt`）。
+/// キャラ選択での同期方式の切替（Ctrl+Tab）と、ホストの表示用の状態（HOST_STATE）の数。`F_*`が位置。
+/// - `F_TABS`・`F_TAB_IGNORED`・`F_ASKED`: Tabを押した数・そのうち効かなかった数・切替を求めた数
+/// - `F_STEPS`・`F_REFUSED`・`F_BAD`: 切替のSTEPを適用した数・断った数・値を読めなかった数
+/// - `F_FLAGS`: `FMT_ABLE` = 両者ともrollbackが使える、`FMT_ROLLBACK` = 今の同期方式がrollback
+/// - `F_APPLIED`・`F_CHANGED`・`F_CORE_REFUSED`: セッションが切替を適用した数・同期方式が実際に変わった数・断った数（`link::FormatStats`）
+/// - `F_HS_SENT`・`F_HS_RX`・`F_HS_STALE`: HOST_STATEを送った数・受けた数・古いので捨てた数
+/// - `F_LOG`から: 最近の`FORMAT_LOG`件の切替。古い順に並べる（`pack_fmt`）
 const S_FMT: usize = S_DSW + DSW_WORDS;
 const F_TABS: usize = 0;
 const F_TAB_IGNORED: usize = 1;
@@ -289,28 +289,34 @@ const FMT_REC_WORDS: usize = 2;
 const FMT_WORDS: usize = F_LOG + FMT_REC_WORDS * higanr_core::link::FORMAT_LOG;
 const FMT_ABLE: u32 = 1;
 const FMT_ROLLBACK: u32 = 2;
-/// 観戦者が受けた対戦する側の状態（`pack_peer`）。
+/// 観戦者が受けた、対戦する2人の間の通信の状態（`pack_peer`）。
 const S_PEER: usize = S_FMT + FMT_WORDS;
 const PEER_WORDS: usize = 2;
-/// キャラ選択で相手のサイドを相手の位置へ書いた回数・カーソルの音を積んだ回数・積めなかった回数（`Stats::menu_peer_writes` / `menu_cursor_se` / `menu_cursor_se_failed`）。
+/// キャラ選択で相手のサイドのカーソルを書いた数・カーソルの音を鳴らした数・鳴らせなかった数。
 const S_SEAT_CURSOR: usize = S_PEER + PEER_WORDS;
 const SEAT_CURSOR_WORDS: usize = 3;
-/// stallの内訳5ワード（`Stats::stalls_sync` / `stalls_ahead` / `stalls_boundary` / `stalls_other` / `stalls_peer`。和が`S_STALLS`）。
-/// 選択が揃った回数・ホストの値と食い違ったフィールドごとの回数4ワード（`Stats::selects_agreed` / `select_diff_map` / `select_diff_difficulty` / `select_diff_digest`）。
+/// - +0〜4: `S_STALLS`の内訳（時刻合わせ・先に進みすぎ・場面の境目・ほか・相手の入力待ち）
+/// - +5〜8: 選択がそろった数と、ホストの値と違った数（マップ・難易度・オプションのダイジェスト）
 const S_SPLIT: usize = S_SEAT_CURSOR + SEAT_CURSOR_WORDS;
 const SPLIT_WORDS: usize = 9;
-/// `S_CONN`のワード0のbit3: 観戦者の実行。
+/// `S_CONN`の+0のビット: 観戦者の実行かどうか。
 const CONN_WATCHER: u32 = 8;
-/// `S_CONN`のワード0のbit4: VPNの範囲で開いた実行（外側の候補のフィールドを「VPN」と書く。インターネットのアドレスと見分けるため）。
+/// `S_CONN`の+0のビット: VPNで開いた実行かどうか。
 const CONN_VPN: u32 = 16;
 
 fn vpn_bit(vpn: bool) -> u32 {
     if vpn { CONN_VPN } else { 0 }
 }
 
-/// 形式の切替の記録1件を2ワードに詰める。
-/// ワード 0 = 使った枠のフラグ（bit31。空の枠0と区別する）| 相手の押下 << 15 | autoのフラグ << 14 | 前の形式（rollback = 1）<< 13 | 新しい形式 << 12 | 新しいD（0〜8なので下位4ビット）。
-/// ワード 1 = seg。
+/// 同期方式の切替1件を2ワードに詰める。
+/// ワード0:
+/// - bit31: いつも1。空の枠（0）と区別する
+/// - bit15: 相手の押下かどうか
+/// - bit14: autoかどうか
+/// - bit13・bit12: 前と新しい同期方式（1 = rollback）
+/// - bit0〜3: 新しいディレイ
+///
+/// ワード1: マッチの番号
 fn pack_fmt(r: &higanr_core::link::FormatRec) -> [u32; FMT_REC_WORDS] {
     let is_rb = |m: Mode| u32::from(m == Mode::Rollback);
     [
@@ -348,7 +354,7 @@ fn fmt_rec_text(w: [u32; FMT_REC_WORDS]) -> Option<String> {
     ))
 }
 
-/// 形式の切替とHOST_STATEのフィールド（`S_FMT`からの並び）を作る。接続する前は`conn`が`None`で全部0。純粋な関数なのでネットワークを作らずに並びを検査できる。
+/// `S_FMT`のワードを作る。接続する前（`conn`が`None`）はTabの数だけが入る。
 fn fmt_words(
     s: &crate::netplay::Stats,
     conn: Option<&higanr_core::link::Connected>,
@@ -396,21 +402,22 @@ fn fmt_words(
     v
 }
 
+// `S_STOP`の+0のビット: 止めた・Escで戻った・相手が同期ズレを知らせてきたので止めた。
 const STOP_HELD: u32 = 1;
 const STOP_RELEASED: u32 = 2;
 const STOP_BY_PEER: u32 = 4;
+// `S_GATE`の+0のビット: 成立の手順がある・自分が対戦を選んだ・相手が対戦を選んだ・成立しないまま時間切れ。
 const GATE_ON: u32 = 1;
 const GATE_LOCAL: u32 = 2;
 const GATE_PEER: u32 = 4;
 const GATE_EXPIRED: u32 = 8;
-/// 相手にゲートが無いと見て閉じた（`NoMatch::PeerHasNoGate`。READYが来ないまま成立後の通信が来た）。
+/// 相手がREADYを送らないまま成立後の通信を始めたので閉じた（`NoMatch::PeerHasNoGate`）。
 const GATE_NO_GATE: u32 = 16;
 
-/// 予定の記録1件の3ワード。
-/// ワード 0 = seg << 16 | 相手の押下 << 12 | 前のD << 4 | 新しいD（Dは0〜9なので4ビットずつ）。
-/// ワード 1 = 替える取得のフレーム。
-/// ワード 2 = ネットワークに載ったF（ゲストが遅れて受けたらワード1より小さい）。
-/// 両台の記録を (seg, ネットワークのF, 前のD, 新しいD)で突き合わせるため。
+/// ディレイの予定1件を3ワードに詰める。
+/// - ワード0: seg << 16 | 相手の押下かどうか << 12 | 前の値 << 4 | 新しい値
+/// - ワード1: 自分が値を変える取得のフレーム
+/// - ワード2: ホストが送ったフレーム。ゲストが遅れて受けたときはワード1より小さい。2台の記録はこの値で突き合わせる
 fn pack_dsw(x: &higanr_core::rollback::DSwitch) -> [u32; DSW_REC_WORDS] {
     [
         u32::from(x.seg) << 16
@@ -433,8 +440,7 @@ fn unpack_dsw(w: [u32; DSW_REC_WORDS]) -> higanr_core::rollback::DSwitch {
     }
 }
 
-/// 遅れの量の切替のフィールド（`S_DSW`からの並び）を作る。rollbackの実行は`r`、delay方式の実行は`l`（rollbackのフィールドは0のまま）。
-/// 数字キーのフィールドは両形式とも`s`からコピーする。確保しない。純粋な関数なのでネットワークを作らずに並びを検査できる。
+/// `S_DSW`のワードを作る。rollbackなら`r`、delay方式なら`l`を渡す。接続する前は両方`None`。
 fn dsw_words(
     s: &crate::netplay::Stats,
     r: Option<&higanr_core::rollback::Stats>,
@@ -498,7 +504,7 @@ fn gate_flags(g: Option<&higanr_core::match_gate::Gate>) -> u32 {
     })
 }
 
-/// CHECKを4ワードに詰める: seg | 乱数の状態 << 16、frame、抽選回数、1Pライフ | 2Pライフ << 8 | 1 << 16（値があることを示すフラグ）。
+/// CHECKを4ワードに詰める。最後のワードのbit16は値があることを示す。
 fn pack_check(c: &Check) -> [u32; 4] {
     [
         u32::from(c.seg) | u32::from(c.rng_state) << 16,
@@ -508,7 +514,7 @@ fn pack_check(c: &Check) -> [u32; 4] {
     ]
 }
 
-/// `pack_check`の逆（フラグが無ければNone）。
+/// `pack_check`の逆。値がなければ`None`。
 fn unpack_check(w: [u32; 4]) -> Option<Check> {
     (w[3] & 1 << 16 != 0).then_some(Check {
         seg: w[0] as u16,
@@ -520,8 +526,8 @@ fn unpack_check(w: [u32; 4]) -> Option<Check> {
     })
 }
 
-/// 最後に捨てた送信元を2ワードに詰める: IPv4のアドレス、ポート | 1 << 16（値があることを示すフラグ）| IPv6なら 1 << 17（IPv6はアドレスを運ばない）。
-/// 2ワードは別々に読まれるので送信元が変わった瞬間はアドレスとポートが別の送信元のものになりうる（ログ用）。
+/// 送信元を2ワード（IPv4のアドレス, ポート）に詰める。ポートのワードのbit16は値があること、bit17はIPv6を示す。IPv6のアドレスは入れない。
+/// 2ワードは別々に読むので、送信元が変わった瞬間は違う送信元のアドレスとポートの組み合わせになりうる。使うのはログだけ。
 fn pack_from(a: Option<SocketAddr>) -> [u32; 2] {
     match a {
         None => [0, 0],
@@ -540,7 +546,7 @@ fn from_text(ip: u32, port: u32) -> Option<String> {
     Some(format!("{}:{}", Ipv4Addr::from(ip), port & 0xFFFF))
 }
 
-/// 自分のSELECTを2ワードに詰める: キャラ | 色 << 8 | 初期ライフ << 16 | チャージ型 << 24、マップ | 難易度 << 8 | 1 << 16（値があることを示すフラグ）。
+/// 自分のSELECTを2ワードに詰める。2ワード目のbit16は値があることを示す。
 fn pack_select(s: Option<Select>) -> [u32; 2] {
     s.map_or([0, 0], |s| {
         [
@@ -550,7 +556,8 @@ fn pack_select(s: Option<Select>) -> [u32; 2] {
     })
 }
 
-/// 揃った値を2ワードに詰める: 相手のキャラ・色・初期ライフ・チャージ型、マップ | 難易度 << 8 | 1 << 16 | 食い違いのフラグ << 24（bit0マップ・bit1難易度・bit2ダイジェスト）。
+/// 両者でそろった選択を2ワードに詰める。2ワード目のbit16は値があることを示す。
+/// bit24からはホストの値との食い違い: bit24 = マップ、bit25 = 難易度、bit26 = オプションのダイジェスト
 fn pack_agreed(a: Option<Agreed>) -> [u32; 2] {
     a.map_or([0, 0], |a| {
         let m = &a.mismatch;
@@ -565,14 +572,14 @@ fn pack_agreed(a: Option<Agreed>) -> [u32; 2] {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct NetSnapshot {
     pub phase: u32,
-    /// 終わりの種類（0 = まだ。`end_code`）とその中身の数（理由の番号・フレーム・値）。
+    /// 終わりの種類（`END_*`。0 = まだ終わっていない）と、種類ごとの値。
     pub end: u32,
     pub end_detail: u32,
     pub ticks: u32,
     pub played: u32,
     pub zero: u32,
     pub stalls: u32,
-    /// `stalls`の内訳（和が`stalls`。観戦者の実行は0）。
+    /// `stalls`の内訳。足すと`stalls`になる。観戦者の実行では0。
     pub stalls_sync: u32,
     pub stalls_ahead: u32,
     pub stalls_boundary: u32,
@@ -585,104 +592,103 @@ pub struct NetSnapshot {
     pub charge_write_failures: u32,
     pub check_matches: u32,
     pub delay: u32,
-    /// 接続の手順を作り直した回数と直前の1回（`restart_code`。0 = まだ）。
+    /// 接続の手順を作り直した回数と、最後の1回の内容（`restart_code`）。
     pub hs_restarts: u32,
     pub hs_restart_last: u32,
     pub local_scene2: u32,
-    /// セッションの受信の数（`link::RecvCounts`。セッションを作り直した後の分は数え直し）。
+    /// 受信の数（`link::RecvCounts`）。セッションを作り直すと0から数え直す。
     pub recv_in: u32,
     pub recv_foreign: u32,
     pub recv_bad_tag: u32,
     pub recv_wrong_session: u32,
-    /// 候補に無い送信元を学んだ数と上限で断った数（`link::RecvCounts::learned` / `learn_refused`）。
+    /// 候補にない送信元を学んだ候補に足した数と、上限で断った数。
     pub recv_learned: u32,
     pub recv_learn_refused: u32,
-    /// 最後に捨てた送信元（`pack_from`の2ワード。読むなら`last_foreign_text`）。
+    /// 最後に捨てた送信元（`pack_from`）。文字列は`last_foreign_text`で取る。
     pub last_foreign_ip: u32,
     pub last_foreign_port: u32,
-    /// 接続のセッションのINPUTの受信の数（`link::ConnCounts`。`input_text`で読む）。
+    /// INPUTの受信の数（`link::ConnCounts`）。
     pub input_accepted: u32,
     pub input_prev_seg: u32,
     pub input_prev_replies: u32,
     pub input_other_seg: u32,
-    /// 捨てたINPUTの全部（`input_guest_lat` / `input_bad_lat`を含む）。
+    /// 捨てたINPUTの数。下の2つを含む。
     pub input_rejected: u32,
     pub input_guest_lat: u32,
     pub input_bad_lat: u32,
     // ---- 試験のまとめ（`trial_summary`）----
     /// 接続したことがあるかどうか。
     pub connected: bool,
-    /// AGREEで決まった対戦の形がrollbackかどうか（false = delay方式か接続する前）。
+    /// 同期方式がrollbackかどうか。接続する前はfalse。
     pub rollback: bool,
     pub path_kind: u32,
-    /// 採った経路が学んだ候補（接続コードに無かった送信元。`Link::path_is_learned`）かどうか。
+    /// 使った経路が、接続コードになかった送信元（学んだ候補）かどうか。
     pub path_learned: bool,
     pub connect_wait_ms: u32,
-    /// 最後に測ったRTT（ms。測れていなければNone）。
+    /// 最後に測ったRTT（ms）。測れていなければ`None`。
     pub rtt_ms: Option<u32>,
-    /// 今までに測れたPONGの数。読み取りのスレッドが1秒ごとに`rtt_ms`をサンプリングするときに使う。同じPONGを2度採らず取りこぼした数も言えるようにするため。
+    /// 今までに測れたPONGの数。読み取りのスレッドは1秒ごとに`rtt_ms`を集める。同じPONGを2度数えず、見逃した数も分かるようにする。
     pub rtt_pongs: u32,
-    // ---- 接続できなかった理由を読むための診断（`diag_text`）----
-    /// 今のセッションが送ったHELLOの数と相手の候補の数（どちらも候補の種類ごと。`link::kind_slot`の並び）。セッションを作る前は相手の候補が全部0。
+    // ---- 接続できなかった理由を調べるための数（`diag_text`）----
+    /// 今のセッションが送ったHELLOの数と相手の候補の数。候補の種類ごと（`link::kind_slot`の並び）。セッションを作る前は`peer_cands`が全部0。
     pub hello_sent: [u32; link::KIND_SLOTS],
     pub peer_cands: [u32; link::KIND_SLOTS],
-    /// 学んだ候補へ送ったHELLOの数（`hello_sent`の種類の枠には含めない）。
+    /// 学んだ候補へ送ったHELLOの数。`hello_sent`には入らない。
     pub hello_sent_learned: u32,
     /// 今のセッションを作った時刻（ネットワークを開いてからのms）。
     pub link_started_ms: u32,
-    /// 受信側が持つ診断。`NET_STATUS`のワードには無い。読み取りのスレッドが`script_win::net_status`で足す（既定は全部0 / なし）。
+    /// 受信側が持つ記録。`NetStatus`にはなく、`script_win::net_status`が足す。
     pub diag: crate::net_udp::NetDiag,
-    /// ネットの選択で入った押下・カーソルを合わせられなかった数・押下なしで選択を出た数・接続する前に落とした決定の数。
+    /// 選択の画面でゲームに入れた押下の数・カーソルを合わせられなかった数・押下なしで選択を出た数・接続する前に捨てた決定の数。
     pub menu_applied: u32,
     pub menu_align_miss: u32,
     pub menu_lost: u32,
     pub menu_pre_link_decides: u32,
-    /// 揃った値の食い違いのフラグ（bit0マップ・bit1難易度・bit2ダイジェスト。揃っていなければNone）。
+    /// 最後にそろった選択とホストの値の食い違い。bit0 = マップ、bit1 = 難易度、bit2 = オプションのダイジェスト。まだそろっていなければ`None`
     pub agreed_mismatch: Option<u8>,
-    /// 選択が揃った回数と、そのうちホストの値と食い違った欄ごとの回数（`agreed_mismatch`は最後の1回の印）。
+    /// 選択がそろった数と、そのうちホストの値と違った数。
     pub selects_agreed: u32,
     pub select_diff_map: u32,
     pub select_diff_difficulty: u32,
     pub select_diff_digest: u32,
-    /// CHECKのズレ（自分のCHECKと相手のCHECK。ズレていなければNone）。
+    /// 同期ズレが見つかったときの（自分のCHECK, 相手のCHECK）。
     pub desync: Option<(Check, Check)>,
-    /// 同期ズレでマッチを止めたこと（`NetPlay::stop_flags`のフラグ）と、止めた間の描画だけのフレームの数・止めるまでに使ったフレームの数。
+    /// 同期ズレでマッチを止めた記録: `STOP_*`のビット・止めている間に描画だけをしたフレームの数・止めるまでに使ったフレームの数
     pub stop: u32,
     pub stop_ticks: u32,
     pub stop_played: u32,
-    /// 対戦の成立のフラグ（`gate_flags`。0 = ゲートが無い・接続する前）と、READYを送った数・受けた数・そのうち重複の数。
+    /// 対戦の成立の手順（`gate_flags`。0 = 手順がないか接続する前）と、READYを送った数・受けた数・そのうち重複の数。
     pub gate: u32,
     pub ready_sent: u32,
     pub ready_received: u32,
     pub ready_dup: u32,
-    /// この実行は接続が終わってもネットワークを開き直せる（ゲーム内のメニューの実行）。
-    /// `NetStatus`のワードには無い。読み取りのスレッドが`script_win::net_status`で設定する。
+    /// 接続が終わってもネットワークを開き直せるかどうか。ゲーム内のメニューの実行でtrueになる。`NetStatus`にはなく、`script_win::net_status`が足す。
     pub relink: bool,
-    /// 観戦者の実行（`publish_watch`が設定する）。遅延とrollbackのフィールドは対戦する側の設定ではないので読まない。
+    /// 観戦者の実行かどうか。trueならディレイとrollbackの値は対戦する側の設定ではないので使わない。
     pub watcher: bool,
-    /// VPNの範囲で開いた実行（`publish`が設定する）。外側の候補のフィールドを「VPN」と書く。
+    /// VPNで開いた実行かどうか。trueなら外側の候補を「VPN」と書く。
     pub vpn: bool,
-    /// 対戦する2人の間の状態（観戦の流れで受けたもの。観戦者の実行だけ。まだ受けていなければNone）。
+    /// 観戦者の実行だけ: 対戦する2人の間の通信の状態。まだ受けていなければ`None`。
     pub peer: Option<PeerStats>,
-    /// 観戦のホストの集計（観戦者へ試合の記録を配信する側（`spectate_offer`）の用意がある実行だけ。`NET_STATUS`のワードには無い。読み取りのスレッドが`script_win::net_status`で足す）。
+    /// 観戦者へ配信できる実行だけ: 観戦者の数。`NetStatus`にはなく、`script_win::net_status`が足す。
     pub spectators: Option<SpectatorCounts>,
 }
 
-/// 観戦のホスト（`spectate_host::Snapshot`）のうち接続ごとのログに出す数。
+/// 接続ごとのログに出す観戦者の数（`spectate_host::Snapshot`から取る）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct SpectatorCounts {
-    /// いま接続している観戦者。
+    /// 今接続している人数。
     pub now: u32,
-    /// 入った数・自分で抜けた数・応答が無く外した数・上限で断った数の累計（観戦のホストを作ってから）。
+    /// 観戦のホストを作ってからの数: 入った・自分で抜けた・応答がないので外した・上限で断った
     pub joined: u32,
     pub left: u32,
     pub silenced: u32,
     pub refused_full: u32,
 }
 
-/// 観戦者が受けた対戦する側の状態（`PeerStats`）を2ワードに詰める。
-/// ワード 0 = 受けた | ping が測れている << 1 | rollback のマッチ << 2。
-/// ワード 1 = ping | 遅れ << 16 | rollback << 24。
+/// `PeerStats`を2ワードに詰める。
+/// - ワード0: bit0 = 受けたかどうか、bit1 = pingが測れているかどうか、bit2 = rollbackのマッチかどうか
+/// - ワード1: ping | ディレイ << 16 | rollbackの値 << 24
 fn pack_peer(p: Option<PeerStats>) -> [u32; PEER_WORDS] {
     p.map_or([0; PEER_WORDS], |p| {
         [
@@ -702,14 +708,16 @@ fn unpack_peer(w: [u32; PEER_WORDS]) -> Option<PeerStats> {
     })
 }
 
-/// 作り直しの直前の1回を1ワードに詰める（0 = まだ。下位4ビットはやめた理由: 1 = 同じnonce・2 = 1通も届かない・3 = 届いたが接続できない。次の4ビットは形: 1 = 最初から・2 = 引き継ぐ）。
+/// 接続の手順の最後の作り直しを1ワードに詰める。0 = まだ作り直していない
+/// - bit0〜3: やめた理由。1 = 相手のnonceが自分と同じ、2 = 1通も届かない、3 = 届いたが接続できない、4 = ほか
+/// - bit4から: 作り直し方。1 = 最初から、2 = 役割と相手の値を引き継ぐ
 pub fn restart_code(last: Option<(FailReason, Restart)>) -> u32 {
     last.map_or(0, |(why, kind)| {
         let w = match why {
             FailReason::SameNonce => 1,
             FailReason::NothingReceived => 2,
             FailReason::NoHandshake => 3,
-            // バージョン違い・ビルド違いは作り直さない（`Handshake::restart`が断る）のでここへは来ない。来ても「分からない」の側に倒す。
+            // バージョン違いとビルド違いでは作り直さない（`Handshake::restart`が断る）のでここには来ない。
             FailReason::OtherVersion { .. } | FailReason::OtherBuild { .. } => 4,
         };
         let k = match kind {
@@ -720,11 +728,7 @@ pub fn restart_code(last: Option<(FailReason, Restart)>) -> u32 {
     })
 }
 
-/// `S_CONN`のワード0のビット。
-/// bit0 = 接続した。
-/// bit1 = AGREE で決まった形がrollback（試験のまとめのRTTの言い方が変わる）。
-/// bit2 = 採った経路が学んだ候補（コードに無かった送信元）。
-/// bit8以上 = 経路の種類。
+/// `S_CONN`の+0のうち、`CONN_WATCHER`と`CONN_VPN`以外を作る。
 fn pack_conn(connected: bool, rollback: bool, learned: bool, kind: u32) -> u32 {
     u32::from(connected) | u32::from(rollback) << 1 | u32::from(learned) << 2 | kind << 8
 }
@@ -740,9 +744,7 @@ pub(crate) fn phase_code(p: Phase) -> u32 {
     }
 }
 
-/// 接続の手順をやめた理由の番号（終わりの種類1の中身。`text`の行と試験のまとめの`link_failure`が読む）。
-/// 同じnonce 0・1通も届かない1・届いたが接続できない2。
-/// バージョン違いは中身に相手のバージョンを持つので別の種類`END_OTHER_VERSION`にする。
+/// 接続の手順をやめた理由を終わりの値にする。`END_NO_LINK`では0〜2、`END_OTHER_VERSION`と`END_OTHER_BUILD`では相手のバージョンかビルド番号。
 fn fail_code(r: FailReason) -> u32 {
     match r {
         FailReason::SameNonce => 0,
@@ -753,31 +755,50 @@ fn fail_code(r: FailReason) -> u32 {
     }
 }
 
-/// 終わりの種類: 相手のHiganRToolのバージョンが違うので接続する前にやめた（中身は相手のバージョン）。`end_code`の11。
+// 終わりの種類（`NetSnapshot::end`）。0 = まだ終わっていない。`NetSnapshot::text`の`ENDS`と同じ順にすること。括弧の中は`end_detail`の値。
+/// 接続できなかった（`fail_code`）。
+pub(crate) const END_NO_LINK: u32 = 1;
+/// 相手のBYEを受けた（BYEの理由の番号）。
+pub(crate) const END_PEER_BYE: u32 = 2;
+/// 相手から何も届かなくなった。
+pub(crate) const END_DEAD: u32 = 3;
+/// 同期ズレ（食い違ったCHECKのフレーム）。
+pub(crate) const END_DESYNC: u32 = 4;
+/// 自分から終えた（BYEの理由の番号）。
+pub(crate) const END_CLOSED: u32 = 5;
+/// 相手のSELECTの値が範囲の外だった（その値）。
+pub(crate) const END_BAD_SELECT: u32 = 6;
+/// 相手の押下をゲームに入れられないまま時間が過ぎた。2台の画面が合っていない（押下のstep）。
+pub(crate) const END_MENU_STUCK: u32 = 7;
+/// 対戦が成立しないまま時間切れになった。
+pub(crate) const END_GATE_TIMED_OUT: u32 = 8;
+/// 相手が対戦の成立の手順（READY）に対応していないので閉じた。
+pub(crate) const END_PEER_NO_GATE: u32 = 9;
+/// 対戦が成立する前に相手が閉じた（BYEの理由の番号）。
+pub(crate) const END_GATE_PEER_LEFT: u32 = 10;
+/// 相手のHiganRToolのバージョンが違うので接続しなかった（相手のバージョン）。
 pub(crate) const END_OTHER_VERSION: u32 = 11;
-/// 終わりの種類: 相手のビルドが違うので接続する前にやめた（中身は相手のビルド番号）。`end_code`の12。
+/// 相手のHiganRToolのビルドが違うので接続しなかった（相手のビルド番号）。
 pub(crate) const END_OTHER_BUILD: u32 = 12;
 
-/// 観戦者の終わりを対戦の終わりの表（`NetSnapshot::text`の`ENDS`）の番号にコピーする。
-/// 観戦のホストの終わりは「相手のBYE」。
-/// 黙った・流れが切れたは「相手が黙った」。
-/// コードが貼られなかったは「接続できなかった（1通も届かない）」。
+/// 観戦者の終わりを対戦と同じ番号（`END_*`）にする。同じ番号がないものは近いものに当てる。
+/// 例: 接続コードが貼られなかった = 接続できなかった（1通も届かない）、記録の流れが切れた = 相手から何も届かなくなった
 fn watch_end_code(e: Option<WatchEnd>) -> (u32, u32) {
     match e {
         None => (0, 0),
-        Some(WatchEnd::HostEnded(r)) => (2, r as u32),
-        Some(WatchEnd::HostSilent | WatchEnd::Lost) => (3, 0),
-        Some(WatchEnd::GaveUp) => (1, fail_code(FailReason::NothingReceived)),
-        Some(WatchEnd::BadSelect(b)) => (6, b.value as u32),
-        Some(WatchEnd::Stuck(st)) => (7, u32::from(st.step)),
-        Some(WatchEnd::HoldTimeout) => (7, 0),
+        Some(WatchEnd::HostEnded(r)) => (END_PEER_BYE, r as u32),
+        Some(WatchEnd::HostSilent | WatchEnd::Lost) => (END_DEAD, 0),
+        Some(WatchEnd::GaveUp) => (END_NO_LINK, fail_code(FailReason::NothingReceived)),
+        Some(WatchEnd::BadSelect(b)) => (END_BAD_SELECT, b.value as u32),
+        Some(WatchEnd::Stuck(st)) => (END_MENU_STUCK, u32::from(st.step)),
+        Some(WatchEnd::HoldTimeout) => (END_MENU_STUCK, 0),
         Some(WatchEnd::Quit | WatchEnd::BufferFull | WatchEnd::Broken) => {
-            (5, higanr_core::wire::ByeReason::Cancelled as u32)
+            (END_CLOSED, ByeReason::Cancelled as u32)
         }
     }
 }
 
-/// 終わりの種類と中身の数。
+/// 終わり方を（`END_*`, 種類ごとの値）にする。
 pub fn end_code(e: Option<End>) -> (u32, u32) {
     match e {
         None => (0, 0),
@@ -787,17 +808,19 @@ pub fn end_code(e: Option<End>) -> (u32, u32) {
         Some(End::HandshakeFailed(r @ FailReason::OtherBuild { .. })) => {
             (END_OTHER_BUILD, fail_code(r))
         }
-        Some(End::HandshakeFailed(r)) => (1, fail_code(r)),
-        Some(End::PeerBye(r)) => (2, r as u32),
-        Some(End::Dead) => (3, 0),
-        Some(End::Desync { local, .. }) => (4, local.frame),
-        Some(End::Closed(r)) => (5, r as u32),
-        Some(End::BadSelect(b)) => (6, b.value as u32),
-        Some(End::MenuStuck(st)) => (7, u32::from(st.step)),
-        // 成立しないまま閉じた。理由ごとに種類を分ける（中身の数は0。相手のBYEで閉じたものだけBYEの理由の番号）。
-        Some(End::Unmatched(NoMatch::TimedOut)) => (8, 0),
-        Some(End::Unmatched(NoMatch::PeerHasNoGate)) => (9, 0),
-        Some(End::Unmatched(NoMatch::PeerLeft)) => (10, ByeReason::Cancelled as u32),
+        Some(End::HandshakeFailed(r)) => (END_NO_LINK, fail_code(r)),
+        Some(End::PeerBye(r)) => (END_PEER_BYE, r as u32),
+        Some(End::Dead) => (END_DEAD, 0),
+        Some(End::Desync { local, .. }) => (END_DESYNC, local.frame),
+        Some(End::Closed(r)) => (END_CLOSED, r as u32),
+        Some(End::BadSelect(b)) => (END_BAD_SELECT, b.value as u32),
+        Some(End::MenuStuck(st)) => (END_MENU_STUCK, u32::from(st.step)),
+        // 成立しないまま閉じたときは値を0にする。相手が閉じたときだけBYEの理由の番号を入れる。
+        Some(End::Unmatched(NoMatch::TimedOut)) => (END_GATE_TIMED_OUT, 0),
+        Some(End::Unmatched(NoMatch::PeerHasNoGate)) => (END_PEER_NO_GATE, 0),
+        Some(End::Unmatched(NoMatch::PeerLeft)) => {
+            (END_GATE_PEER_LEFT, ByeReason::Cancelled as u32)
+        }
     }
 }
 
@@ -808,12 +831,40 @@ impl NetStatus {
         }
     }
 
-    /// コピーする（ゲームのスレッド。確保しない）。
+    /// `base`から順に書く。配列からはみ出す分は書かない。
+    fn put(&self, base: usize, vals: impl IntoIterator<Item = u32>) {
+        for (a, v) in self.w.iter().skip(base).zip(vals) {
+            a.store(v, Ordering::Relaxed);
+        }
+    }
+
+    fn at(&self, i: usize) -> u32 {
+        self.w.get(i).map_or(0, |a| a.load(Ordering::Relaxed))
+    }
+
+    /// 入った押下を書く。1つ2ワード:
+    /// - ワード0: step << 16 | 画面 << 8 | value
+    /// - ワード1: 種類 | 自分の押下かどうか << 4
+    fn store_steps(&self, log: &StepLog) {
+        self.put(S_STEP_COUNT, [log.count]);
+        for (i, r) in log.iter().enumerate() {
+            let st = r.step;
+            self.put(
+                S_STEPS + 2 * i,
+                [
+                    u32::from(st.step) << 16 | u32::from(st.screen) << 8 | u32::from(st.value),
+                    u32::from(st.kind.to_u8()) | u32::from(r.own) << 4,
+                ],
+            );
+        }
+    }
+
+    /// 対戦する側の数を書く。ゲームのスレッドで呼ぶ。確保しない。
     pub fn publish(&self, np: &NetPlay, vpn: bool) {
         let s = np.stats();
         let (end, detail) = end_code(np.end());
         let c = |v: u64| v.min(u64::from(u32::MAX)) as u32;
-        // rollbackの実行ではDは今のD（`cur_delay`。segの途中でCtrl＋数字の予定で替わる）。待たない作りなのでlockstepの遅れとは別物。
+        // rollbackでもdelay方式でも今のディレイを書く。rollbackではマッチの途中でも変わる。
         let (check_ok, delay) = np.connected().map_or((0, 0), |c| {
             (c.counts().check_matches, u32::from(c.cur_delay()))
         });
@@ -833,9 +884,7 @@ impl NetStatus {
             check_ok,
             delay,
         ];
-        for (a, v) in self.w.iter().zip(vals) {
-            a.store(v, Ordering::Relaxed);
-        }
+        self.put(S_PHASE, vals);
         let (own, agreed) = np.selects();
         let [o0, o1] = pack_select(own);
         let [a0, a1] = pack_agreed(agreed);
@@ -850,9 +899,7 @@ impl NetStatus {
             a0,
             a1,
         ];
-        for (a, v) in self.w.iter().skip(S_MENU_FRAMES).zip(menu) {
-            a.store(v, Ordering::Relaxed);
-        }
+        self.put(S_MENU_FRAMES, menu);
         let [h0, h1, h2, h3, h4] = s.wait_over_hist;
         let timing = [
             s.lat_requested,
@@ -868,80 +915,73 @@ impl NetStatus {
             c(h3),
             c(h4),
         ];
-        for (a, v) in self.w.iter().skip(S_TIMING).zip(timing) {
-            a.store(v, Ordering::Relaxed);
-        }
-        for (a, v) in self
-            .w
-            .iter()
-            .skip(S_HS)
-            .zip([s.hs_restarts, restart_code(s.hs_restart_last)])
-        {
-            a.store(v, Ordering::Relaxed);
-        }
-        self.w[S_LOCAL_SCENE2].store(s.local_scene2, Ordering::Relaxed);
-        self.w[S_PORTRAIT].store(s.menu_portrait_called, Ordering::Relaxed);
-        self.w[S_PORTRAIT + 1].store(s.menu_portrait_refused, Ordering::Relaxed);
-        self.w[S_PRE_LINK].store(s.menu_pre_link_decides, Ordering::Relaxed);
-        for (a, v) in self.w.iter().skip(S_SEAT_CURSOR).zip([
-            s.menu_peer_writes,
-            s.menu_cursor_se,
-            s.menu_cursor_se_failed,
-        ]) {
-            a.store(v, Ordering::Relaxed);
-        }
+        self.put(S_TIMING, timing);
+        self.put(S_HS, [s.hs_restarts, restart_code(s.hs_restart_last)]);
+        self.put(S_LOCAL_SCENE2, [s.local_scene2]);
+        self.put(
+            S_PORTRAIT,
+            [s.menu_portrait_called, s.menu_portrait_refused],
+        );
+        self.put(S_PRE_LINK, [s.menu_pre_link_decides]);
+        self.put(
+            S_SEAT_CURSOR,
+            [
+                s.menu_peer_writes,
+                s.menu_cursor_se,
+                s.menu_cursor_se_failed,
+            ],
+        );
         let conn = np.connected();
         let kind = np.link_path().map_or(0, |a| u32::from(kind_of(a).to_u8()));
         let rtt = conn
             .and_then(|c| c.liveness().rtt_ms())
             .map_or(NO_MARGIN, |m| m.min(NO_MARGIN - 1));
-        for (a, v) in self.w.iter().skip(S_CONN).zip([
-            pack_conn(
-                conn.is_some(),
-                conn.is_some_and(|c| c.mode() == Mode::Rollback),
-                np.link_path_is_learned(),
-                kind,
-            ) | vpn_bit(vpn),
-            np.connect_wait_ms().unwrap_or(0),
-            rtt,
-            conn.map_or(0, |c| c.liveness().counters().pongs_received),
-        ]) {
-            a.store(v, Ordering::Relaxed);
-        }
-        for (a, v) in self.w.iter().skip(S_SPLIT).zip([
-            c(s.stalls_sync),
-            c(s.stalls_ahead),
-            c(s.stalls_boundary),
-            c(s.stalls_other),
-            c(s.stalls_peer),
-            s.selects_agreed,
-            s.select_diff_map,
-            s.select_diff_difficulty,
-            s.select_diff_digest,
-        ]) {
-            a.store(v, Ordering::Relaxed);
-        }
-        // CHECKのズレは1回だけ起きて終わる（`End::Desync`）のでそのときだけ8ワードを書く（書いた後は変わらない）。
+        self.put(
+            S_CONN,
+            [
+                pack_conn(
+                    conn.is_some(),
+                    conn.is_some_and(|c| c.mode() == Mode::Rollback),
+                    np.link_path_is_learned(),
+                    kind,
+                ) | vpn_bit(vpn),
+                np.connect_wait_ms().unwrap_or(0),
+                rtt,
+                conn.map_or(0, |c| c.liveness().counters().pongs_received),
+            ],
+        );
+        self.put(
+            S_SPLIT,
+            [
+                c(s.stalls_sync),
+                c(s.stalls_ahead),
+                c(s.stalls_boundary),
+                c(s.stalls_other),
+                c(s.stalls_peer),
+                s.selects_agreed,
+                s.select_diff_map,
+                s.select_diff_difficulty,
+                s.select_diff_digest,
+            ],
+        );
+        // 同期ズレは1回だけ起きて接続が終わるので、書いた後に変わることはない。
         if let Some(End::Desync { local, remote }) = np.end() {
-            for (a, v) in self
-                .w
-                .iter()
-                .skip(S_DESYNC)
-                .zip(pack_check(&local).into_iter().chain(pack_check(&remote)))
-            {
-                a.store(v, Ordering::Relaxed);
-            }
+            self.put(
+                S_DESYNC,
+                pack_check(&local).into_iter().chain(pack_check(&remote)),
+            );
         }
         let gate = conn.and_then(|c| c.match_gate());
         let gc = gate.map(|g| g.counts()).unwrap_or_default();
-        for (a, v) in self.w.iter().skip(S_GATE).zip([
-            gate_flags(gate),
-            gc.ready_sent,
-            gc.ready_received,
-            gc.ready_dup,
-        ]) {
-            a.store(v, Ordering::Relaxed);
-        }
+        self.put(
+            S_GATE,
+            [
+                gate_flags(gate),
+                gc.ready_sent,
+                gc.ready_received,
+                gc.ready_dup,
+            ],
+        );
         let pick = np.delay_pick().map_or([0; PICK_WORDS], |p| {
             [
                 1 | if p.is_host() { 2 } else { 0 } | if p.chosen().is_some() { 4 } else { 0 },
@@ -949,14 +989,10 @@ impl NetStatus {
                 p.digits(),
             ]
         });
-        for (a, v) in self.w.iter().skip(S_PICK).zip(pick) {
-            a.store(v, Ordering::Relaxed);
-        }
+        self.put(S_PICK, pick);
         self.publish_dsw(np, &s);
-        for (a, x) in self.w.iter().skip(S_FMT).zip(fmt_words(&s, np.connected())) {
-            a.store(x, Ordering::Relaxed);
-        }
-        // セッションが無い（接続する前）間は0のまま。セッションを作り直すと数え直し（受信の数と同じ）。
+        self.put(S_FMT, fmt_words(&s, np.connected()));
+        // 接続する前は0。セッションを作り直すと0から数え直す。
         let ic = np.connected().map(|c| c.counts()).unwrap_or_default();
         let input = [
             c(ic.input_accepted),
@@ -967,38 +1003,25 @@ impl NetStatus {
             c(ic.input_guest_lat),
             c(ic.input_bad_lat),
         ];
-        for (a, v) in self.w.iter().skip(S_INPUT).zip(input) {
-            a.store(v, Ordering::Relaxed);
-        }
+        self.put(S_INPUT, input);
         let head = [
             np.head_wait_cap_us(),
             c(s.head_waits),
             c(s.head_wait_us_total),
             c(s.head_wait_caps),
         ];
-        for (a, v) in self.w.iter().skip(S_HEAD).zip(head) {
-            a.store(v, Ordering::Relaxed);
-        }
-        // 止めたときだけ書く（止めないマッチの毎tickは分岐1回だけ。フラグは戻らず再接続の`reset`が消す）。
+        self.put(S_HEAD, head);
+        // 止めたことがなければ書かない。一度立ったビットは`reset`まで消えない。
         let stop = np.stop_flags();
         if stop != 0 {
-            for (a, v) in self
-                .w
-                .iter()
-                .skip(S_STOP)
-                .zip([stop, c(s.stop_ticks), c(s.stop_played)])
-            {
-                a.store(v, Ordering::Relaxed);
-            }
+            self.put(S_STOP, [stop, c(s.stop_ticks), c(s.stop_played)]);
         }
         let diag = np
             .link_hello_sent()
             .into_iter()
             .chain(np.link_peer_candidates())
             .chain([np.link_started_ms(), np.link_hello_sent_learned()]);
-        for (a, v) in self.w.iter().skip(S_DIAG).zip(diag) {
-            a.store(v, Ordering::Relaxed);
-        }
+        self.put(S_DIAG, diag);
         let rc = np.recv_counts();
         let [ip, port] = pack_from(rc.last_foreign);
         let recv = [
@@ -1011,32 +1034,15 @@ impl NetStatus {
             c(rc.learned),
             c(rc.learn_refused),
         ];
-        for (a, v) in self.w.iter().skip(S_RECV).zip(recv) {
-            a.store(v, Ordering::Relaxed);
-        }
-        let log = np.step_log();
-        self.w[S_STEP_COUNT].store(log.count, Ordering::Relaxed);
-        for (i, r) in log.iter().enumerate() {
-            let st = r.step;
-            let kind = u32::from(st.kind.to_u8());
-            let w0 = u32::from(st.step) << 16 | u32::from(st.screen) << 8 | u32::from(st.value);
-            let w1 = kind | u32::from(r.own) << 4;
-            if let Some(a) = self.w.get(S_STEPS + 2 * i) {
-                a.store(w0, Ordering::Relaxed);
-            }
-            if let Some(a) = self.w.get(S_STEPS + 2 * i + 1) {
-                a.store(w1, Ordering::Relaxed);
-            }
-        }
+        self.put(S_RECV, recv);
+        self.store_steps(np.step_log());
     }
 
-    /// 遅れの量の切替の数と予定の記録をコピーする（確保しない。`S_DSW`のdoc）。
-    /// rollbackは`rollback::Stats`から、delay方式は`lockstep::Stats`から取る（予定のフィールドは0）。
-    /// 接続する前は0。
+    /// `S_DSW`を書く。確保しない。
     fn publish_dsw(&self, np: &NetPlay, s: &crate::netplay::Stats) {
         let conn = np.connected();
         let r = conn.and_then(|c| c.rollback()).map(|r| r.stats());
-        // rollbackの実行でなければ（接続する前も含む）delay方式の数を見る。rollbackの実行ではlockstepの数を読まない。
+        // rollbackの実行では`lockstep`の数を使わない。
         let l = match (&r, conn) {
             (None, Some(c)) => Some(c.lockstep().stats()),
             _ => None,
@@ -1045,20 +1051,14 @@ impl NetStatus {
     }
 
     fn store_dsw(&self, v: [u32; DSW_WORDS]) {
-        for (a, x) in self.w.iter().skip(S_DSW).zip(v) {
-            a.store(x, Ordering::Relaxed);
-        }
+        self.put(S_DSW, v);
     }
 
-    /// 遅れの量の切替の行（ログ用。`timing_text`の後ろ）。予定の記録は1件1行（どちらが・いくつに・どのフレームで・埋めた / 捨てた数）。
+    /// ディレイの切替の文（ログ用）。1行目に数、2行目から予定を1件ずつ書く。
     pub fn dsw_text(&self) -> String {
-        let l = |i: usize| {
-            self.w
-                .get(S_DSW + i)
-                .map_or(0, |a| a.load(Ordering::Relaxed))
-        };
+        let l = |i: usize| self.at(S_DSW + i);
         let mut out = format!(
-            "遅れの量の切替（Ctrl+数字キー）: 初めの値をネットワークへ渡した {}（今の値と同じ {}）・数字キーで渡した押下 {}（今の値・旗と同じ {}）/ 要求した {}・届いた印を見ずに諦めた {} / 相手の要求を取った {}・重ね {} / seg の途中の予定 {}（埋めた入力ワード {}・捨てた取得 {}・遅れて替えた {}・届く前に取り消した {}・ゲートの前に持った押下 {}）/ seg の先頭の D を直に替えた {}・auto を使った {}（今の D と同じだった分も含む）・そのうち変わりにくくして据え置いた {}",
+            "遅れの量の切替（Ctrl+数字キー）: 初めの値をネットワークへ渡した {}（今の値と同じ {}）・数字キーで渡した押下 {}（今の値・旗と同じ {}）/ 要求した {}・届いた印を見ずに諦めた {} / 相手の要求を取った {}・重ね {} / seg の途中の予定 {}（埋めた入力ワード {}・捨てた取得 {}・遅れて替えた {}・使われる前に取り消した {}・ゲートの前に持った押下 {}）/ seg の先頭の D を直に替えた {}・auto を使った {}（今の D と同じだった分も含む）・そのうち変わりにくくして据え置いた {}",
             l(0),
             l(1),
             l(DSW_DIGITS),
@@ -1086,8 +1086,8 @@ impl NetStatus {
             } else {
                 ("捨てる取得", x.from - x.to)
             };
-            // 末尾の「ネットワークの F」はホストがINPUTのlatに載せたF。同じ予定なら両台で (seg, ネットワークのF, 前のD, 新しいD)が同じになる。
-            // 取得のフレームはゲストが遅れて受けたときネットワークのFより大きくなる。
+            // 「ネットワークの F」はホストが送ったフレームなので、同じ予定なら2台のログで同じになる。
+            // 「取得のフレーム」は、ゲストが遅れて受けるとそれより大きくなる。
             out.push_str(&format!(
                 "\n  seg {} の取得のフレーム {} から D {} → {}（{}。{what} {n}）ネットワークの F {}",
                 x.seg,
@@ -1105,8 +1105,8 @@ impl NetStatus {
         out
     }
 
-    /// 観戦者の数をコピーする（確保しない）。対戦の`publish`と同じフィールドのうち観戦者に意味のあるものだけ。残りは0のまま。
-    /// 観戦者だけの数は`spectate_watch::WATCH_STATUS`。
+    /// 観戦者の数を書く。確保しない。書くのは`publish`と同じワードのうち観戦者にも意味があるものだけで、残りは0のまま。
+    /// 観戦者だけの数は`spectate_watch::WATCH_STATUS`にある。
     pub fn publish_watch(&self, wp: &WatchPlay, vpn: bool) {
         let s = wp.stats();
         let c = |v: u64| v.min(u64::from(u32::MAX)) as u32;
@@ -1141,34 +1141,18 @@ impl NetStatus {
             (S_CONN + 2, NO_MARGIN),
         ];
         for (i, v) in vals {
-            if let Some(a) = self.w.get(i) {
-                a.store(v, Ordering::Relaxed);
-            }
+            self.put(i, [v]);
         }
         self.store_peer(wp.hud_facts().and_then(|f| f.stats));
-        let log = wp.step_log();
-        self.w[S_STEP_COUNT].store(log.count, Ordering::Relaxed);
-        for (i, r) in log.iter().enumerate() {
-            let st = r.step;
-            let kind = u32::from(st.kind.to_u8());
-            let w0 = u32::from(st.step) << 16 | u32::from(st.screen) << 8 | u32::from(st.value);
-            if let Some(a) = self.w.get(S_STEPS + 2 * i) {
-                a.store(w0, Ordering::Relaxed);
-            }
-            if let Some(a) = self.w.get(S_STEPS + 2 * i + 1) {
-                a.store(kind | u32::from(r.own) << 4, Ordering::Relaxed);
-            }
-        }
+        self.store_steps(wp.step_log());
     }
 
     fn store_peer(&self, p: Option<PeerStats>) {
-        for (i, v) in pack_peer(p).into_iter().enumerate() {
-            self.w[S_PEER + i].store(v, Ordering::Relaxed);
-        }
+        self.put(S_PEER, pack_peer(p));
     }
 
     pub fn menu_text(&self) -> String {
-        let l = |i: usize| self.w.get(i).map_or(0, |a| a.load(Ordering::Relaxed));
+        let l = |i: usize| self.at(i);
         let count = l(S_STEP_COUNT);
         let mut out = format!(
             "ネットの選択: 選択のフレーム {} / 入れた押下 {} / 持ち越したフレーム {} / カーソルを合わせられなかった {} / 押下なしで選択を出た {} / 立ち絵を追わせた {} / 追わせなかった {} / 相手の席を位置で書いた {} / カーソルの音を積んだ {} / 積めなかった {} / 接続前に落とした決定 {} 回",
@@ -1227,14 +1211,9 @@ impl NetStatus {
         out
     }
 
-    /// 対戦の形式の切替（キャラセレクトのTab）とHOST_STATEの行（ログ用。`S_FMT`のdoc）。
-    /// 切替の記録は1件1行（seg・前後の形式・D・auto・どちらの押下か）。
+    /// 同期方式の切替とHOST_STATEの文（ログ用）。切替は1件1行。
     pub fn fmt_text(&self) -> String {
-        let l = |i: usize| {
-            self.w
-                .get(S_FMT + i)
-                .map_or(0, |a| a.load(Ordering::Relaxed))
-        };
+        let l = |i: usize| self.at(S_FMT + i);
         let flags = l(F_FLAGS);
         let mut out = format!(
             "対戦の形式の切替（キャラセレクトの Tab）: rollback ができる組 {} / 今の形式 {} / Tab の押下 {}（効かなかった {}）・切替を求めた {} / 入れた切替の STEP {}（箱が入れ替えた {}・うち形式が替わった {}・断った {}+{}・value が読めない {}）\nホストの表示用の状態（HOST_STATE）: 送った {} / 受けた {} / 古い便として捨てた {}",
@@ -1273,17 +1252,9 @@ impl NetStatus {
     }
 
     pub fn timing_text(&self) -> String {
-        let l = |i: usize| {
-            self.w
-                .get(S_TIMING + i)
-                .map_or(0, |a| a.load(Ordering::Relaxed))
-        };
+        let l = |i: usize| self.at(S_TIMING + i);
         let b = WAIT_OVER_BOUNDS_US;
-        let p = |i: usize| {
-            self.w
-                .get(S_PICK + i)
-                .map_or(0, |a| a.load(Ordering::Relaxed))
-        };
+        let p = |i: usize| self.at(S_PICK + i);
         let pick = if p(0) & 1 == 0 {
             String::new()
         } else {
@@ -1303,12 +1274,8 @@ impl NetStatus {
                 self.dsw_text()
             )
         };
-        let h = |i: usize| {
-            self.w
-                .get(S_HEAD + i)
-                .map_or(0, |a| a.load(Ordering::Relaxed))
-        };
-        // フレームの始まりで相手の入力ワードを待つ（`NetPlay::head_wait`）。どちらで走ったかを読むための行。
+        let h = |i: usize| self.at(S_HEAD + i);
+        // 相手の入力をフレームの始まりで待つ設定で動いたかどうかが分かるように、待たない実行でも1行出す。
         let head = if h(0) == 0 {
             "先頭で待つ: 無効（ini の head_wait = 0 か、ネットワークの対戦でない実行）".to_string()
         } else {
@@ -1352,7 +1319,7 @@ impl NetStatus {
             path_kind: l(S_CONN) >> 8,
             path_learned: l(S_CONN) & 4 != 0,
             connect_wait_ms: l(S_CONN + 1),
-            // 何もコピーしていない数（ワードが0のまま）を「RTT 0 ms」と読まないように、接続したフラグがあるときだけ読む。
+            // まだ何も書いていないワードの0を「RTT 0 ms」と読まないように、接続した後だけ読む。
             rtt_ms: Some(l(S_CONN + 2)).filter(|r| *r != NO_MARGIN && l(S_CONN) & 1 != 0),
             rtt_pongs: l(S_CONN + 3),
             menu_applied: l(S_MENU_APPLIED),
@@ -1422,9 +1389,8 @@ impl NetStatus {
         }
     }
 
-    /// 全部のワードを0にする（ゲーム内のメニューの実行でネットワークのセッションを登録するtickに。確保しない）。
-    /// `publish`は大半のワードを毎tick上書きする。
-    /// ただしCHECKのズレのフィールドと入った押下のリングバッファの数より後ろの枠は上書きしないので、消さないと前の接続の値が次の行に残る。
+    /// 全部のワードを0にする。ゲーム内のメニューから接続し直すときに呼ぶ。確保しない。
+    /// `publish`は同期ズレのCHECKと、押下の数より後ろの枠を上書きしない。0にしないと前の接続の値がログに残る。
     pub fn reset(&self) {
         for a in &self.w {
             a.store(0, Ordering::Relaxed);
@@ -1433,14 +1399,10 @@ impl NetStatus {
 
     #[cfg(test)]
     pub(crate) fn fake_desync(&self, local: &Check, remote: &Check) {
-        for (a, v) in self
-            .w
-            .iter()
-            .skip(S_DESYNC)
-            .zip(pack_check(local).into_iter().chain(pack_check(remote)))
-        {
-            a.store(v, Ordering::Relaxed);
-        }
+        self.put(
+            S_DESYNC,
+            pack_check(local).into_iter().chain(pack_check(remote)),
+        );
     }
 }
 
@@ -1453,19 +1415,18 @@ impl Default for NetStatus {
 pub static NET_STATUS: NetStatus = NetStatus::new();
 
 impl NetSnapshot {
-    /// ネットワーク実行が終わったかどうか（今の接続が終わり、この起動ではもうネットワークを開かない）。計測の終わりの判定（`observe`の`RunLen::Net`）が読む。
-    /// ゲーム内のメニューの実行（`relink`）はマッチの外へ戻ればネットワークを開き直せるので終えたことにしない。
+    /// ネットワークが終わり、この起動ではもう開かないかどうか。計測を終えるかどうかの判定に使う（`observe`の`RunLen::Net`）。
+    /// ゲーム内のメニューの実行（`relink`）は開き直せるのでいつもfalse。
     pub fn ended(&self) -> bool {
         self.link_ended() && !self.relink
     }
 
-    /// 今の接続が終わったかどうか（BYE・ズレ・相手の沈黙・接続の失敗・成立しないまま閉じたのどれか）。
-    /// 試験のまとめが「繋がらずに終わった」「マッチが始まらないまま終わった」を言うのに読む。
+    /// 今の接続が終わったかどうか。接続に失敗したときと対戦が成立しないまま閉じたときもtrue。
     pub fn link_ended(&self) -> bool {
         self.phase == phase_code(Phase::Ended)
     }
 
-    /// 接続の手順を作り直した1回の行（本ログ。`n`は何回目か。中身は直前の1回`hs_restart_last`）。
+    /// 接続の手順を作り直したときの本ログの1行。`n`は何回目か。理由は最後の1回のもの。
     pub fn restart_line(&self, n: u32) -> String {
         let why = match self.hs_restart_last & 0xF {
             2 => "10 秒のあいだ相手から 1 通も届かなかった",
@@ -1477,7 +1438,7 @@ impl NetSnapshot {
             2 => "相手の値は引き継ぎ、自分の HELLO を送り直す",
             _ => "形は分からない",
         };
-        // 診断はセッションを作った後だけ付ける。セッションの無い間は数が全部0で「0件」と「測っていない」が見分けられない。
+        // セッションを作る前は数が全部0。「0件」と「測っていない」が区別できないので診断を付けない。
         let diag = if self.has_link_box() {
             format!("〔{}〕", self.diag_text())
         } else {
@@ -1493,9 +1454,9 @@ impl NetSnapshot {
         self.peer_cands.iter().sum::<u32>() > 0
     }
 
-    /// 接続できなかった理由を読むための診断の句（本ログの作り直しの行・「ネットワークの外」の行・試験のまとめ）。人を特定する値（アドレス・ポート）は書かない。
+    /// 接続できなかった理由を調べるための文。本ログと試験のまとめに出す。アドレスとポートは個人を特定できるので書かない。
     pub fn diag_text(&self) -> String {
-        // VPNの範囲で開いた実行では外側の候補はすべてVPNのネットワークの中のアドレス（範囲lanのガードが通すのはそれだけ）。
+        // VPNで開いた実行では、外側の候補はどれもVPNの中のアドレスになる。
         let outside = if self.vpn { "VPN" } else { "外側" };
         let kinds = |n: &[u32; link::KIND_SLOTS]| {
             format!(
@@ -1536,7 +1497,7 @@ impl NetSnapshot {
         from_text(self.last_foreign_ip, self.last_foreign_port)
     }
 
-    /// 受信で捨てたものの句（作り直しの行の後ろへ付ける）。0も出す（「1通も来ない」と「来たが捨てた」を見分けるため）。数はセッションを作ってからの合計。
+    /// 受信で捨てた数の文。「1通も来ない」と「来たが捨てた」を見分けるため0でも出す。
     fn dropped_recv_text(&self) -> String {
         let last = self
             .last_foreign_text()
@@ -1547,10 +1508,10 @@ impl NetSnapshot {
         )
     }
 
-    /// 接続のセッションのINPUTの受信の句（本ログのネットワークの行の後ろへ付ける）。0も出す。`BadLat` / `GuestLat`は捨てた数の内訳。
+    /// INPUTの受信の数の文。0でも出す。
     pub fn input_text(&self) -> String {
         format!(
-            "INPUT の受信ソケット: 受理 {} / 前の seg {}（控えを返した {}） / 別の seg で捨てた {} / ほかの理由で捨てた {}（うち lat の取り決め違い BadLat {} ・ホストが切替つきを受けた GuestLat {}）",
+            "INPUT の受信ソケット: 受理 {} / 前の seg {}（保存した入力を再送した {}） / 別の seg で捨てた {} / ほかの理由で捨てた {}（うち lat の取り決め違い BadLat {} ・ホストが切替つきを受けた GuestLat {}）",
             self.input_accepted,
             self.input_prev_seg,
             self.input_prev_replies,
@@ -1600,7 +1561,7 @@ impl NetSnapshot {
                 .to_string()
         };
         format!(
-            "段階 {phase} / 終わり {end}（{}） / tick {} / 使ったフレーム {} / 0 を feed {} / stall {}（最長の連続 {}） / 止める地点で待った {} / ローカル入力を読んだ {} / 始まった試合 {} / チャージ型を書けなかった {} / CHECK の一致 {} / delay {} / 接続の手順を作り直した {} 回 / ネットワークの選択なしで場面 2 へ移った {} / {}{}",
+            "段階 {phase} / 終わり {end}（{}） / tick {} / 使ったフレーム {} / 0 を feed {} / stall {}（最長の連続 {}） / 止める地点で待った {} / ローカル入力を読んだ {} / 始まったマッチ {} / チャージ型を書けなかった {} / CHECK の一致 {} / delay {} / 接続の手順を作り直した {} 回 / ネットワークの選択なしで場面 2 へ移った {} / {}{}",
             self.end_detail,
             self.ticks,
             self.played,
@@ -1655,8 +1616,7 @@ impl NetSnapshot {
         ))
     }
 
-    /// 同期ズレでマッチを止めたか（止めていなければNone）。
-    /// 自分が見つけたか相手の知らせか・方式・止めるまでに使ったフレーム・止めた間の描画だけのフレーム・Escで戻ったかを出す。
+    /// 同期ズレでマッチを止めたときの文。止めていなければ`None`。
     pub fn stop_line(&self) -> Option<String> {
         if self.stop & STOP_HELD == 0 {
             return None;
@@ -1686,17 +1646,15 @@ impl NetSnapshot {
         ))
     }
 
-    /// ズレの時点の両者のCHECKの全部のフィールド（ずれていなければNone）。
+    /// 同期ズレが見つかったときの両者のCHECKの文。ズレていなければ`None`。
     pub fn desync_line(&self) -> Option<String> {
         self.desync
             .map(|(l, r)| format!("CHECK のズレ: {}", desync_text(&l, &r)))
     }
 }
 
-/// `_net_frames.csv`のヘッダ。先頭の5列はpeer_simの記録の列の並びと同じ（seg・frame・1P・2P・使った後のdelay）。
-/// 後ろの3列はdllだけの時間（µs。余裕が分からなければ空。`head_wait_us`はフレームの始まりで相手の入力ワードを待った時間）。
-/// 読むツールは7列の古いログ（`seg,frame,p1,p2,delay,margin_us,wait_us`）も読む。
-/// ヘッダの原本はcoreの`replay_compare::NET_FRAMES_HEADER`。
+/// `_net_frames.csv`のヘッダ。`delay`までの5列はpeer_simの記録と同じ並び。
+/// 後ろの3列はDLLだけが書く時間（µs）。`margin_us`は分からなければ空。意味は`FrameTiming`。
 pub use higanr_core::replay_compare::NET_FRAMES_HEADER;
 
 pub fn csv_row(f: &NetFrame) -> String {
@@ -1717,7 +1675,7 @@ pub fn csv_row(f: &NetFrame) -> String {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct FrameChecker {
     pub records: u64,
-    /// 前の件の続き（同じsegで frame + 1 か次のsegのframe 0）でなかった件。
+    /// 前の件から続いていなかった数。続きは、同じマッチの次のフレームか、次のマッチのフレーム0。
     pub breaks: u64,
     last: Option<(u16, u32)>,
 }
@@ -1862,7 +1820,7 @@ mod tests {
         st.publish(&np, false);
         let s = st.snapshot();
         assert_eq!(s.hs_restarts, 2, "{}", s.text());
-        // 作り直しの行の前半は今までの文のまま。後ろに診断（セッションを作った後だけ）が付く。
+        // 診断が付くのはセッションを作った後だけ。
         assert_eq!(
             s.restart_line(2),
             format!(
@@ -1916,7 +1874,7 @@ mod tests {
         let snap = st.snapshot();
         assert_eq!(
             snap.input_text(),
-            "INPUT の受信ソケット: 受理 100 / 前の seg 101（控えを返した 102） / 別の seg で捨てた 103 / ほかの理由で捨てた 104（うち lat の取り決め違い BadLat 106 ・ホストが切替つきを受けた GuestLat 105）"
+            "INPUT の受信ソケット: 受理 100 / 前の seg 101（保存した入力を再送した 102） / 別の seg で捨てた 103 / ほかの理由で捨てた 104（うち lat の取り決め違い BadLat 106 ・ホストが切替つきを受けた GuestLat 105）"
         );
         assert!(snap.text().contains(&snap.input_text()));
     }
@@ -1973,9 +1931,9 @@ mod tests {
             nat: higanr_core::nat::NatMark::UNKNOWN,
             rollback_delay: 0,
         });
-        // 候補に無い送信元は今のセッションの自分のHELLOへの返答（自分の公開鍵を返すHELLO_ACK）で学ぶ。
-        // 返答する側をHELLOの相手（77）と別にして、HELLOを止めずに学んだアドレスへ送り続けさせる。
-        // 相手のHELLOも候補に無いc1から渡す。相手がコードの候補にいると、学んだ送信元には経路を決めないため。
+        // 候補にない送信元は、自分のHELLOに正しく返答（自分の公開鍵が入ったHELLO_ACK）した時点で学んだ候補になる。
+        // 返答するnonce（78）をHELLOの相手（77）と変えるのは、接続を成立させずに学んだ候補へHELLOを送り続けさせるため。
+        // 相手のHELLOもコードにないc1から届ける。コードの候補から届くと学んだ候補が経路に選ばれない。
         let ack = Message::HelloAck {
             echo_nonce: 9,
             role_nonce: 78,
@@ -2075,9 +2033,8 @@ mod tests {
         };
         let mut np = NetPlay::new(lc, Config::default(), &mut na);
         let mut g = FakeGame::new(1, 10, 1, 1);
-        // 鍵もセッションも合ったPING（送信元だけが候補に無い）。
-        // HELLO・HELLO_ACK・AGREEだと接続する前はタグまで通れば「学んだ候補」になって捨てられない。
-        // そのため手順の外の型にした。封じる鍵は検査の決め事の値でよい。
+        // 鍵もセッションも合っていて、送信元だけが候補にないPING。
+        // HELLO・HELLO_ACK・AGREEでは送信元が学んだ候補になって捨てられないのでPINGにする。暗号化の鍵は何でもよい。
         let hello = Message::Ping { send_time: 5 };
         let mut buf = [0u8; wire::MAX_DATAGRAM];
         let dir = higanr_core::seal::DirKeys::from_raw([0x4B; 32], [0x4B; 32]);
@@ -2093,7 +2050,7 @@ mod tests {
         na.inject_from(c1, &good);
         na.inject_from(c1, &good);
         na.inject_from(c2, &good);
-        // 候補の送り元からのタグの誤り1通。HMACのタグを持つHELLO_ACKを1ビット変える（鍵の交換の前に届いた封じたパケットは「鍵の前」に数える）。
+        // 候補からのタグの誤り。HELLO_ACKを1ビット変えて作る。暗号化したパケットは鍵交換の前に届くとタグの誤りではなく「鍵の前」に数えられる。
         let ack = Message::HelloAck {
             echo_nonce: 9,
             role_nonce: 4,
@@ -2127,7 +2084,6 @@ mod tests {
             "{line}"
         );
         assert_eq!(s.last_foreign_text().as_deref(), Some("198.51.100.9:40000"));
-        // 診断のHELLOの数は送信側（`FakeNet::sent`）が数えた数と同じ。
         assert!(na.sent > 100, "HELLO をほとんど送っていない: {}", na.sent);
         assert_eq!(s.hello_sent, [na.sent, 0, 0, 0], "{}", s.diag_text());
         assert_eq!(s.peer_cands, [1, 0, 0, 0]);
@@ -2142,7 +2098,6 @@ mod tests {
             )),
             "{line}"
         );
-        // セッションの無い間は診断を付けない（0件と測っていないを混ぜない）。
         assert!(
             !NetSnapshot::default().restart_line(1).contains("診断"),
             "{}",
@@ -2330,7 +2285,7 @@ mod tests {
         assert_eq!(from_text(ip, port).as_deref(), Some("IPv6"));
         let [ip, port] = pack_from(None);
         assert_eq!(from_text(ip, port), None);
-        // ポート0でも「ある」フラグが残る。
+        // ポートが0でも「値がある」と分かる。
         let z = SocketAddr::from(([0, 0, 0, 0], 0));
         let [ip, port] = pack_from(Some(z));
         assert_eq!(from_text(ip, port).as_deref(), Some("0.0.0.0:0"));
@@ -2370,7 +2325,11 @@ mod tests {
         for c in [hi, zero, mix] {
             assert_eq!(unpack_check(pack_check(&c)), Some(c), "{c:?}");
         }
-        assert_eq!(unpack_check([0; 4]), None, "印の無い語を CHECK と読んだ");
+        assert_eq!(
+            unpack_check([0; 4]),
+            None,
+            "印の無いワードを CHECK と読んだ"
+        );
         assert_ne!(pack_check(&mix), pack_check(&zero));
         let s = NetStatus::new().snapshot();
         assert!(!s.connected && s.path_kind == 0 && s.rtt_ms.is_none() && s.desync.is_none());
@@ -2385,6 +2344,34 @@ mod tests {
             s.text().contains("CHECK のズレ: 自分の CHECK: seg 4660 frame 7 乱数の状態 0xABCD 抽選回数 99 1P ライフ 3 2P ライフ 200 / 相手の CHECK: seg 65535 frame 4294967295"),
             "{}",
             s.text()
+        );
+    }
+
+    #[test]
+    fn the_logged_steps_read_back_with_their_kind_and_who_pressed() {
+        use crate::netplay::StepRec;
+        use higanr_core::wire::{Step, StepKind};
+        let mut log = StepLog::new();
+        for (step, screen, value, kind, own) in [
+            (258, 7, 3, StepKind::Decide, true),
+            (259, 8, 200, StepKind::Cancel, false),
+        ] {
+            log.push(StepRec {
+                step: Step {
+                    step,
+                    screen,
+                    value,
+                    kind,
+                },
+                own,
+            });
+        }
+        let s = NetStatus::new();
+        s.store_steps(&log);
+        let t = s.menu_text();
+        assert!(
+            t.contains("（2 個のうち最後の 2 個。step 画面 種類 value 誰）:\n  258 7 決定 3 自分\n  259 8 取消 200 相手"),
+            "{t}"
         );
     }
 
@@ -2418,7 +2405,7 @@ mod tests {
             (9, 0)
         );
         assert_eq!(end_code(Some(End::Unmatched(NoMatch::PeerLeft))), (10, 4));
-        // 接続の手順をやめた理由の番号はバージョン違いを足す前と同じ数のまま。バージョン違いは別の種類11で中身は相手のバージョン。
+        // バージョン違いは別の種類（11）で、値は相手のバージョン。
         assert_eq!(
             end_code(Some(End::HandshakeFailed(FailReason::SameNonce))),
             (1, 0)
@@ -2646,7 +2633,7 @@ mod tests {
             assert_eq!(st.snapshot().peer, Some(p));
         }
         st.store_peer(None);
-        assert_eq!(st.snapshot().peer, None, "前の試合の値が残った");
+        assert_eq!(st.snapshot().peer, None, "前のマッチの値が残った");
         st.reset();
         assert!(!st.snapshot().watcher);
     }
@@ -2702,7 +2689,11 @@ mod tests {
         };
         let w1 = dsw_words(&s, Some(&r1), None);
         assert_eq!(w1[DSW_AUTO_HELD], 2, "記録が据え置いた数の欄を壊した");
-        assert_eq!(w1[DSW_COUNTS], pack_dsw(&r1.d_switch_log[0])[0], "記録の語");
+        assert_eq!(
+            w1[DSW_COUNTS],
+            pack_dsw(&r1.d_switch_log[0])[0],
+            "記録のワード"
+        );
         assert_eq!(
             (w1[DSW_DIGITS], w1[DSW_DIGIT_UNCHANGED]),
             (7, 2),

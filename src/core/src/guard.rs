@@ -1,31 +1,33 @@
-//! ネットワークのガード。宛先と待ち受けのアドレスをネットワークの範囲（dllのiniの`scope`・peer_simの`--scope`）が許すものに限る。
-//! peer_simとdllの通信層が共有する。
+//! 通信してよいアドレスかどうかを調べる。dllの通信層とpeer_simが待ち受けと宛先の両方に使う。
 //!
-//! 範囲は次の3つ。広い方は狭い方を含む。
-//! - `loopback`（既定。iniに`scope`を書き忘れても外へ出ない）
-//! - `lan`（loopback ＋ 私設のアドレス。100.64.0.0/10のCGNATは事業者の中のアドレスなので含めない）
-//! - `internet`（上に加えて外のアドレス）
+//! 通信してよい範囲（`Scope`。dllはiniの`scope`、peer_simは`--scope`で選ぶ）:
+//! - `loopback`（既定）: 同じPCの中だけ。iniに`scope`を書き忘れても外へ出ない
+//! - `lan`: 上に加えて私設のアドレス。100.64.0.0/10（CGNAT）は事業者の中のアドレスなので含めない
+//! - `LanVpn`: `lan`に加えてVPNのネットワーク1つ（私設でないRadmin VPNの26/8など。`vpn_net`）。VPNの接続で開くときだけ使う。iniでは選べない
+//! - `internet`: `lan`に加えて外のアドレス
 //!
-//! `lan`の仲間に`LanVpn`（VPNの接続で開くときだけ。iniでは選べない）がある。`lan`にそのアダプターのネットワーク1つ（私設でないRadmin VPNの26/8など。`vpn_net`）を足した範囲。
-//! どの範囲でも断るもの: 未指定アドレスと0.0.0.0/8、マルチキャスト（UPnPのSSDPの239.255.255.250だけはdllの`upnp`が直接使う）、240.0.0.0/4、IPv4を埋めたIPv6（IPv4の判定を迂回するため）、宛先のポート0。
-//! 待ち受けを未指定アドレスにしないのは次の理由による。接続コードに載せるアドレスにならない。範囲の外のアドレスでも待つ形になる。
-//! 名前は`check_*`と`allows`では受けない（DNSの問い合わせ自体が外への通信になる）。STUNの問い合わせ先だけは名前でも指定できる（`check_host_name`は文字の形だけを見る）。
-//! 送る直前のガード（dllの`Outlet::send`・peer_simの`Tx::raw`）はゲームのスレッドで走る。そのため確保しない`allows`を使う。
+//! どの範囲でも断るもの:
+//! - 未指定アドレスと0.0.0.0/8: 待ち受けに使うと範囲の外からも届く。接続コードに載せるアドレスにもならない
+//! - マルチキャスト: UPnPのSSDPの239.255.255.250だけはdllの`upnp`が直接使う
+//! - 240.0.0.0/4
+//! - IPv4を埋め込んだIPv6: IPv4の判定をすり抜けるため
+//! - 宛先のポート0
+//!
+//! 名前（DNS）は受け付けない。問い合わせ自体が外への通信になるため。STUNの問い合わせ先だけは名前でも書ける（`check_host_name`は文字の形だけを見る）。
+//! 送る直前には確保しない`allows`を使う（dllの`Outlet::send`・peer_simの`Tx::raw`）。dllではゲームのスレッドで走るため。
 
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 
 use crate::vpn_net::Net4;
 
-/// ネットワークの範囲。並びは狭い順（`Ord`で「この範囲に収まるか」を比べる）。
-/// `LanVpn`は`Lan`と`Internet`の間にある。
-/// そのため`reach`の戻り値（Loopback・Lan・Internetのどれか）と比べると`Lan`以下だけを通す。
-/// 足したネットワークは`admits`が別に見る。
+/// 通信してよい範囲。狭い順に並べて`Ord`で「この範囲に収まるか」を比べる。
+/// `reach`は`LanVpn`を返さないので大小の比較では`LanVpn`は`Lan`と同じアドレスだけを通す。足したネットワークは`admits`が別に見る。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Default, Hash)]
 pub enum Scope {
     #[default]
     Loopback,
     Lan,
-    /// `Lan` ＋ このネットワークの中の1台（ネットワークのアドレスとブロードキャストは除く）。
+    /// `Lan`にこのネットワークの中の1台を足した範囲（ネットワークのアドレスとブロードキャストは除く）。
     LanVpn(Net4),
     Internet,
 }
@@ -33,7 +35,7 @@ pub enum Scope {
 impl Scope {
     pub const NAMES: &'static str = "loopback / lan / internet";
 
-    /// 大文字や別の綴りは断る。黙って既定に落とすと`scope = LAN`と書いてもloopbackのまま開くため。
+    /// 大文字や別の綴りは断る。既定に置き換えると`scope = LAN`と書いた人が気づかないままloopbackで開くことになる。
     pub fn parse(s: &str) -> Option<Scope> {
         match s {
             "loopback" => Some(Scope::Loopback),
@@ -51,8 +53,7 @@ impl Scope {
         }
     }
 
-    /// LANの接続で開く範囲。自分のアドレス`local`が私設でなくVPNのネットワーク`vpn`の中にあるときだけ`LanVpn`。
-    /// それ以外（私設のLAN・VPNのネットワークの外・VPNの指定なし）は`Lan`のまま。VPNでない接続は変えない。
+    /// LANの接続で開く範囲。自分のアドレス`local`が私設でなくVPNのネットワーク`vpn`の中にあるときだけ`LanVpn`。ほかは`Lan`。
     pub fn lan_via(local: Ipv4Addr, vpn: Option<Net4>) -> Scope {
         match vpn {
             Some(n) if !is_lan_v4(local) && n.contains_host(local) => Scope::LanVpn(n),
@@ -61,8 +62,8 @@ impl Scope {
     }
 }
 
-/// loopbackのアドレスかどうか。IPv4は127.0.0.0/8。IPv6は`::1`だけ。
-/// `::ffff:127.0.0.1`と`0.0.0.0` / `::`は断る（未指定アドレスで待つとLANからも受けられてしまう）。
+/// loopbackのアドレスかどうか。IPv4は127.0.0.0/8、IPv6は`::1`だけ。
+/// `::ffff:127.0.0.1`と未指定アドレス（`0.0.0.0`・`::`）は含めない。未指定アドレスで待つとLANからも届いてしまう。
 pub fn is_loopback(ip: IpAddr) -> bool {
     match ip {
         IpAddr::V4(v4) => v4.is_loopback(),
@@ -70,7 +71,7 @@ pub fn is_loopback(ip: IpAddr) -> bool {
     }
 }
 
-/// アドレスが入るいちばん狭い範囲。`None`はどの範囲でも断るアドレス。
+/// アドレスを含むいちばん狭い範囲。どの範囲でも断るアドレスなら`None`。
 pub fn reach(ip: IpAddr) -> Option<Scope> {
     match ip {
         IpAddr::V4(v4) => reach_v4(v4),
@@ -92,18 +93,21 @@ fn reach_v4(ip: Ipv4Addr) -> Option<Scope> {
     }
 }
 
-/// 家の中（私設・リンクローカル。loopbackは含まない）のIPv4かどうか。UPnPを頼む待ち受けアドレスの判定。
+/// 家の中（私設・リンクローカル。loopbackは含まない）のIPv4かどうか。LANで使うアダプターを選ぶときとUPnPでポートを割り当てる待ち受けアドレスを選ぶときに使う。
 pub fn is_lan_v4(ip: Ipv4Addr) -> bool {
     reach_v4(ip) == Some(Scope::Lan)
 }
 
-/// 家の中かloopbackのIPv4かどうか。UPnPの機器のURLに許すアドレス（loopbackは検査の偽の機器が127.0.0.1で待つため）。
+/// 家の中かloopbackのIPv4かどうか。UPnPの機器のURLに許すアドレス。loopbackを含めるのは検査の偽の機器が127.0.0.1で待つため。
 pub fn is_home_v4(ip: Ipv4Addr) -> bool {
     reach_v4(ip).is_some_and(|r| r <= Scope::Lan)
 }
 
-/// 世界に通じるIPv4かどうか。
-/// `Internet`の範囲から次を除く: 事業者の中のアドレス（100.64.0.0/10）・IETFの予約（192.0.0.0/24）・機器の試験用（198.18.0.0/15）・文書用（192.0.2.0/24・198.51.100.0/24・203.0.113.0/24）。
+/// インターネット上で通じるIPv4かどうか。`Internet`の範囲から次を除く。
+/// - 100.64.0.0/10: 事業者の中のアドレス
+/// - 192.0.0.0/24: IETFの予約
+/// - 198.18.0.0/15: 機器の試験用
+/// - 192.0.2.0/24・198.51.100.0/24・203.0.113.0/24: 文書用
 pub fn is_global_v4(ip: Ipv4Addr) -> bool {
     let o = ip.octets();
     reach_v4(ip) == Some(Scope::Internet)
@@ -114,7 +118,7 @@ pub fn is_global_v4(ip: Ipv4Addr) -> bool {
 }
 
 fn reach_v6(ip: Ipv6Addr) -> Option<Scope> {
-    // `to_ipv4`は`::1`も`0.0.0.1`と読んでSomeを返すので`::1`を先に見る。
+    // `to_ipv4`は`::1`も`0.0.0.1`とみなしてSomeを返すので先に調べる。
     if ip.is_loopback() {
         return Some(Scope::Loopback);
     }
@@ -129,12 +133,12 @@ fn reach_v6(ip: Ipv6Addr) -> Option<Scope> {
     }
 }
 
-/// 範囲`scope`がアドレス`ip`（いちばん狭い範囲は`r`）を通すかどうか。`LanVpn`は足したネットワークの中の1台も通す。
+/// 範囲`scope`でアドレス`ip`と通信してよいかどうか。`r`は`reach(ip)`の値。`LanVpn`なら足したネットワークの中の1台も通す。
 fn admits(scope: Scope, r: Scope, ip: IpAddr) -> bool {
     r <= scope || matches!((scope, ip), (Scope::LanVpn(n), IpAddr::V4(v4)) if n.contains_host(v4))
 }
 
-/// 送ってよい宛先かどうか（確保しない。送る直前のガード）。
+/// 送ってよい宛先かどうか。確保しないので送る直前に使える。
 pub fn allows(scope: Scope, addr: SocketAddr) -> bool {
     addr.port() != 0 && reach(addr.ip()).is_some_and(|r| admits(scope, r, addr.ip()))
 }
@@ -153,12 +157,12 @@ fn check_reach(addr: SocketAddr, scope: Scope, what: &str) -> Result<(), String>
     }
 }
 
-/// 待ち受けのガード。ポート0はOSが選ぶので通す。
+/// 待ち受けのアドレスを調べる。ポート0はOSが番号を選ぶので通す。`what`はエラーの文に出す名前。
 pub fn check_bind(addr: SocketAddr, scope: Scope, what: &str) -> Result<(), String> {
     check_reach(addr, scope, what)
 }
 
-/// 宛先のガード（相手の候補・STUNの問い合わせ先）。ポート0も断る。
+/// 宛先（相手の候補・STUNの問い合わせ先）を調べる。ポート0も断る。
 pub fn check_peer(addr: SocketAddr, scope: Scope) -> Result<(), String> {
     check_reach(addr, scope, "宛先")?;
     if addr.port() == 0 {
@@ -167,21 +171,9 @@ pub fn check_peer(addr: SocketAddr, scope: Scope) -> Result<(), String> {
     Ok(())
 }
 
-/// 範囲を持たない検査用のツール（peer_simの偽のSTUNの応答役）が使うloopbackだけのガード。
-pub fn check_loopback(addr: SocketAddr, what: &str) -> Result<(), String> {
-    if is_loopback(addr.ip()) {
-        Ok(())
-    } else {
-        Err(format!(
-            "{what} {addr} は loopback（127.0.0.0/8 と ::1）ではないので断る"
-        ))
-    }
-}
-
-/// DNSの名前として読める文字かどうか（形だけ見て名前解決はしない）。
-/// ホスト名の規則（RFC 1123・1035）に従い最後のラベルが数字だけの名前（`1.2.3`）は断る。
-/// IPの書き損じを名前解決するとOSが別のアドレスと読むことがある。
-/// `_`・非ASCII・空のラベル・`:`も断る。
+/// DNSの名前として正しい形かどうかを調べる（RFC 1123・1035の規則）。名前解決はしない。
+/// 最後のラベルが数字だけの名前（`1.2.3`）は断る。IPアドレスの書き損じを名前解決するとOSが別のアドレスと読むことがある。
+/// `_`・ASCII以外の文字・空のラベル・`:`も断る。
 pub fn check_host_name(name: &str) -> Result<(), String> {
     if name.is_empty() {
         return Err("名前が空です".to_string());
@@ -467,20 +459,6 @@ mod tests {
         let big = net("10.1.2.3", 8);
         assert_eq!(Scope::lan_via(ip("10.1.2.3"), Some(big)), Lan);
         assert_eq!(Scope::lan_via(ip("127.0.0.1"), None), Lan);
-    }
-
-    #[test]
-    fn check_loopback_stays_loopback_only() {
-        assert_eq!(check_loopback(sa("127.0.0.1:7000"), "受信ソケット"), Ok(()));
-        assert_eq!(check_loopback(sa("[::1]:7000"), "受信ソケット"), Ok(()));
-        for a in [
-            "192.168.1.2:7000",
-            "0.0.0.0:7000",
-            "[::ffff:127.0.0.1]:7000",
-        ] {
-            let r = check_loopback(sa(a), "受信ソケット");
-            assert!(r.unwrap_err().contains("loopback"), "{a}");
-        }
     }
 
     #[test]

@@ -1,24 +1,25 @@
-//! 突き合わせ（`peer_sim --compare`）: dllの`_net_frames.csv`とpeer_simの記録を読む。
-//! 使ったフレームの列 (seg, frame, 1P, 2P)が同じかを見て、dllの余裕と待ちの分布（p50 / p95 / p99 / max）とdelayの変わり目を出す。
-//! 一致の決まり: dllの行は全部、peer_simの同じ番目の行と (seg, frame, 1P, 2P)が同じ（`same_key`）。
-//! delayは条件に入れず、違った行の数だけ別に出す（`Outcome::delay_only`。`compare2.rs`も同じ）。
-//! peer_simは末尾に1行まで多くてよい（dllが最後のワードを取ってから閉じた分）。
-//! どちらかが0行なら比べられていないので食い違いとする（0行を一致と言ってしまわないため。`--compare2`と同じ扱い）。
-//! 読むだけのツール（ファイルは`main.rs`が読む）。ここは文字列を受けて文字列を返す。
+//! DLLの記録（`_net_frames.csv`）とpeer_simの記録を突き合わせる（`peer_sim --compare`）。
+//! 両者が同じ入力ワードを同じ順で使ったかを調べる。DLLの余裕と待ちの時間の分布、ディレイの変わり目も出す。
+//!
+//! 一致の条件（全部を満たすとき）:
+//! - どちらも1行以上ある。0行は比べられていないので食い違いにする
+//! - DLLの全部の行がpeer_simの同じ番目の行と同じ。比べるのはseg・frame・1P・2P（`same_key`）
+//! - peer_simの余りは1行まで。DLLが最後の入力ワードを取ってから閉じた分
+//!
+//! ディレイの違いは条件に入れず行数だけを出す（`Outcome::delay_only`）。
+//! ファイルは`main.rs`が読む。ここは文字列を受けて文字列を返す。
 
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
 
-// dllの`_net_frames.csv`のヘッダ（新旧）は`higanr_core::replay_compare`の定数。
-// 古い7列のログも読み、そのときの`head_wait_us`は0として扱う。
-use higanr_core::replay_compare::{NET_FRAMES_HEADER, NET_FRAMES_HEADER_V1};
+// `_net_frames.csv`のヘッダ。`_V1`は`head_wait_us`の列がない古いログの7列。
+use higanr_core::replay_compare::{NET_FRAMES_HEADER, NET_FRAMES_HEADER_V1, net_frames_columns};
 
 use crate::record::{ms3, percentile};
 
-/// dllの`_net_frames.csv`のヘッダかどうか（新旧どちらか）。`parse_dll_csv`を呼ぶかの見分けに使う。
+/// DLLの`_net_frames.csv`のヘッダかどうか。新旧どちらの形でもtrue。
 pub fn is_dll_header(h: &str) -> bool {
-    let h = h.trim();
-    h == NET_FRAMES_HEADER || h == NET_FRAMES_HEADER_V1
+    net_frames_columns(h).is_some()
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -33,9 +34,11 @@ pub struct Row {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct DllRow {
     pub row: Row,
+    /// 余裕。相手の入力ワードが揃ってから使うまでの時間（µs）。マッチの始まりの穴埋めのフレームは`None`。
     pub margin_us: Option<u64>,
+    /// 自分の入力を取得した後に相手の入力ワードを待った時間（µs）。
     pub wait_us: u64,
-    /// フレームの始まりで相手の入力ワードを待った時間（µs。7列の古いログは0）。
+    /// フレームの始まりで、自分の入力を読む前に相手の入力ワードを待った時間（µs）。7列の古いログは0。
     pub head_wait_us: u64,
 }
 
@@ -50,19 +53,16 @@ fn hex16(s: &str, what: &str, line: usize) -> Result<u16, String> {
         .map_err(|_| format!("{line} 行目の {what} {s:?} が 16 進で読めない"))
 }
 
-/// dllの`_net_frames.csv`を読む。ヘッダが新旧どちらでもなければ断る（古い4列のCSVを黙って読み違えないように）。
-/// ヘッダが7列の古い形なら行も7列で、`head_wait_us`は0。
-/// 新しい形（8列）で行が7列のとき、または古い形で行が8列のときは、ヘッダと行の食い違いとして断る。
+/// DLLの`_net_frames.csv`を読む。別の形のCSVを読み違えないよう、ヘッダが新旧どちらの形でもなければ断る。
+/// 行の列の数がヘッダと違っても断る。7列の古い形なら`head_wait_us`は0。
 pub fn parse_dll_csv(text: &str) -> Result<Vec<DllRow>, String> {
     let mut lines = text.lines().enumerate();
     let cols = match lines.next() {
-        Some((_, h)) if h.trim() == NET_FRAMES_HEADER => 8,
-        Some((_, h)) if h.trim() == NET_FRAMES_HEADER_V1 => 7,
-        Some((_, h)) => {
-            return Err(format!(
+        Some((_, h)) => net_frames_columns(h).ok_or_else(|| {
+            format!(
                 "dll の CSV の見出し {h:?} が {NET_FRAMES_HEADER:?}（古い形は {NET_FRAMES_HEADER_V1:?}）でない"
-            ));
-        }
+            )
+        })?,
         None => return Err("dll の CSV が空".to_string()),
     };
     let mut out = Vec::new();
@@ -75,7 +75,7 @@ pub fn parse_dll_csv(text: &str) -> Result<Vec<DllRow>, String> {
         if f.len() != cols {
             return Err(format!("{n} 行目の列の数が {cols} でない: {l:?}"));
         }
-        // 列の数は上で見た（7か8）ので先頭の7つの後ろは0個（古い形）か1個（フレームの始まりの待ち）。
+        // 列の数は7か8と分かっているので`rest`は0個か1個。
         let [seg, frame, p1, p2, delay, margin, wait, rest @ ..] = f.as_slice() else {
             return Err(format!("{n} 行目の列が足りない: {l:?}"));
         };
@@ -103,7 +103,7 @@ pub fn parse_dll_csv(text: &str) -> Result<Vec<DllRow>, String> {
     Ok(out)
 }
 
-/// peer_simの記録を読む（`#`で始まらない空でない行が`seg frame 1P 2P delay`）。
+/// peer_simの記録を読む。1行は`seg frame 1P 2P delay`。空の行と`#`で始まる行は読み飛ばす。
 pub fn parse_peer_record(text: &str) -> Result<Vec<Row>, String> {
     let mut out = Vec::new();
     for (i, l) in text.lines().enumerate() {
@@ -132,33 +132,34 @@ pub struct Outcome {
     pub dll_rows: usize,
     pub peer_rows: usize,
     pub matched: usize,
-    /// 先頭から一致した行のうち、delayだけが違った行の数。一致の判定には入れない（出力の1行）。
+    /// 先頭から一致した行のうちディレイだけが違った行の数。一致の判定には入れない。
     pub delay_only: usize,
-    /// 最初に食い違った番目と、そこの両者の行（片方が尽きていればNone）。
+    /// 最初に食い違った行の番号（0から）と両者の行。行が尽きた側は`None`。
     pub first_diff: Option<(usize, Option<Row>, Option<Row>)>,
     pub ok: bool,
 }
 
-/// 一致の決まりに入れるフィールド（seg・frame・1P・2P）が同じかどうか。
-/// delayは入れない。使った後のdelayは書き出す時点の今のDなので、マッチの途中でDを替えた後はワードが同じでも違いうる。
-/// `compare2`もこの関数を使う。
-pub(crate) fn same_key(x: &Row, y: &Row) -> bool {
+/// 一致の条件に入れる値（seg・frame・1P・2P）が同じかどうか。
+/// ディレイは入れない。記録されるのは書き出す時点の値なので、マッチの途中で変えると同じ入力ワードでも違うことがある。
+fn same_key(x: &Row, y: &Row) -> bool {
     x.seg == y.seg && x.frame == y.frame && x.p1 == y.p1 && x.p2 == y.p2
 }
 
+/// 先頭から続けて一致した行の数と、そのうちディレイだけが違った行の数。
+pub(crate) fn matched_prefix<'a>(
+    a: impl Iterator<Item = &'a Row>,
+    b: impl Iterator<Item = &'a Row>,
+) -> (usize, usize) {
+    let (mut matched, mut delay_only) = (0, 0);
+    for (x, y) in a.zip(b).take_while(|(x, y)| same_key(x, y)) {
+        matched += 1;
+        delay_only += usize::from(x.delay != y.delay);
+    }
+    (matched, delay_only)
+}
+
 pub fn compare(dll: &[DllRow], peer: &[Row]) -> Outcome {
-    let matched = dll
-        .iter()
-        .zip(peer)
-        .take_while(|(d, p)| same_key(&d.row, p))
-        .count();
-    // 先頭から一致した行（フィールドは同じ）の中でdelayだけが違う行の数。一致の後ろは数えない（そこは一致と言っていない行）。
-    let delay_only = dll
-        .iter()
-        .zip(peer)
-        .take(matched)
-        .filter(|(d, p)| d.row.delay != p.delay)
-        .count();
+    let (matched, delay_only) = matched_prefix(dll.iter().map(|d| &d.row), peer.iter());
     let first_diff = (matched < dll.len().max(peer.len())).then(|| {
         (
             matched,
@@ -178,7 +179,7 @@ pub fn compare(dll: &[DllRow], peer: &[Row]) -> Outcome {
     }
 }
 
-/// p50 / p95 / p99 / maxの文（µsの列から。空なら「-」）。`compare2`も使う。
+/// p50・p95・p99・最大の文。`v`の単位はµs。空なら値は「-」。
 pub(crate) fn dist(v: &mut [u64]) -> String {
     v.sort_unstable();
     format!(
@@ -190,7 +191,7 @@ pub(crate) fn dist(v: &mut [u64]) -> String {
     )
 }
 
-/// 突き合わせの判定の語（`--compare`と`--compare2`で同じ言い方にする）。0行の側があれば食い違いの中でも「比べられていない」と分けて書く。
+/// 判定の文。どちらかが0行なら食い違いの中でも「比べられていない」と分けて書く。
 pub(crate) fn verdict(ok: bool, rows_a: usize, rows_b: usize) -> &'static str {
     if ok {
         "一致"
@@ -208,6 +209,81 @@ pub(crate) fn row_text(r: Option<Row>) -> String {
             r.seg, r.frame, r.p1, r.p2, r.delay
         )
     })
+}
+
+pub(crate) fn seg_line(s: &mut String, label: &str, rows: &[DllRow]) {
+    let segs: BTreeMap<u16, usize> = rows.iter().fold(BTreeMap::new(), |mut m, d| {
+        *m.entry(d.row.seg).or_insert(0) += 1;
+        m
+    });
+    let _ = writeln!(
+        s,
+        "seg ごとのフレーム（{label}）: {}",
+        segs.iter()
+            .map(|(k, v)| format!("{k}:{v}"))
+            .collect::<Vec<_>>()
+            .join(" ")
+    );
+}
+
+/// ディレイが前の行から変わった所の一覧。
+pub(crate) fn delay_changes(rows: &[DllRow]) -> Vec<String> {
+    rows.windows(2)
+        .filter_map(|w| match w {
+            [a, b] if a.row.delay != b.row.delay => Some(format!(
+                "seg {} frame {}: {} → {}",
+                b.row.seg, b.row.frame, a.row.delay, b.row.delay
+            )),
+            _ => None,
+        })
+        .collect()
+}
+
+/// 余裕の分布の行。全体とディレイごとに出す。
+pub(crate) fn margin_lines(s: &mut String, label: &str, rows: &[DllRow]) {
+    let mut margins: Vec<u64> = rows.iter().filter_map(|d| d.margin_us).collect();
+    let unknown = rows.len() - margins.len();
+    let _ = writeln!(
+        s,
+        "{label} の余裕（相手の語が揃ってから使うまで。{} フレームのうち {} 件。分からない {} 件は seg の始まりの穴埋め）: {}",
+        rows.len(),
+        margins.len(),
+        unknown,
+        dist(&mut margins)
+    );
+    let mut by_delay: BTreeMap<u8, Vec<u64>> = BTreeMap::new();
+    for d in rows {
+        if let Some(m) = d.margin_us {
+            by_delay.entry(d.row.delay).or_default().push(m);
+        }
+    }
+    for (k, v) in by_delay.iter_mut() {
+        let _ = writeln!(s, "  delay {k}（{} 件）: {}", v.len(), dist(v));
+    }
+}
+
+pub(crate) fn wait_line(s: &mut String, label: &str, rows: &[DllRow]) {
+    let mut waits: Vec<u64> = rows.iter().map(|d| d.wait_us).collect();
+    let waited = waits.iter().filter(|&&w| w >= 1_000).count();
+    let _ = writeln!(
+        s,
+        "{label} の待ち（使った tick で、取得の後に相手の入力ワードを待った時間。{} フレームのうち 1 ms 以上 {} 件）: {}",
+        rows.len(),
+        waited,
+        dist(&mut waits)
+    );
+}
+
+pub(crate) fn head_wait_line(s: &mut String, label: &str, rows: &[DllRow]) {
+    let mut heads: Vec<u64> = rows.iter().map(|d| d.head_wait_us).collect();
+    let waited = heads.iter().filter(|&&w| w >= 1_000).count();
+    let _ = writeln!(
+        s,
+        "{label} の先頭の待ち（使った tick の先頭で、入力を読む前に相手の入力ワードを待った時間。列の無い古いログは 0。{} フレームのうち 1 ms 以上 {} 件）: {}",
+        rows.len(),
+        waited,
+        dist(&mut heads)
+    );
 }
 
 pub fn report(dll: &[DllRow], peer: &[Row]) -> (String, bool) {
@@ -234,30 +310,8 @@ pub fn report(dll: &[DllRow], peer: &[Row]) -> (String, bool) {
             row_text(p)
         );
     }
-    let segs: BTreeMap<u16, usize> = dll.iter().fold(BTreeMap::new(), |mut m, d| {
-        *m.entry(d.row.seg).or_insert(0) += 1;
-        m
-    });
-    let _ = writeln!(
-        s,
-        "seg ごとのフレーム（dll）: {}",
-        segs.iter()
-            .map(|(k, v)| format!("{k}:{v}"))
-            .collect::<Vec<_>>()
-            .join(" ")
-    );
-    // delayの変わり目（使った後の値が前の行と違う行）。
-    let mut changes = Vec::new();
-    for w in dll.windows(2) {
-        if let [a, b] = w
-            && a.row.delay != b.row.delay
-        {
-            changes.push(format!(
-                "seg {} frame {}: {} → {}",
-                b.row.seg, b.row.frame, a.row.delay, b.row.delay
-            ));
-        }
-    }
+    seg_line(&mut s, "dll", dll);
+    let changes = delay_changes(dll);
     let _ = writeln!(
         s,
         "delay: 最初 {} / 変わり目 {} 個{}",
@@ -270,43 +324,9 @@ pub fn report(dll: &[DllRow], peer: &[Row]) -> (String, bool) {
             format!("（{}）", changes.join(" / "))
         }
     );
-    let mut margins: Vec<u64> = dll.iter().filter_map(|d| d.margin_us).collect();
-    let unknown = dll.len() - margins.len();
-    let _ = writeln!(
-        s,
-        "dll の余裕（相手の語が揃ってから使うまで。{} フレームのうち {} 件。分からない {} 件は seg の始まりの穴埋め）: {}",
-        dll.len(),
-        margins.len(),
-        unknown,
-        dist(&mut margins)
-    );
-    let mut by_delay: BTreeMap<u8, Vec<u64>> = BTreeMap::new();
-    for d in dll {
-        if let Some(m) = d.margin_us {
-            by_delay.entry(d.row.delay).or_default().push(m);
-        }
-    }
-    for (k, v) in by_delay.iter_mut() {
-        let _ = writeln!(s, "  delay {k}（{} 件）: {}", v.len(), dist(v));
-    }
-    let mut waits: Vec<u64> = dll.iter().map(|d| d.wait_us).collect();
-    let waited = waits.iter().filter(|&&w| w >= 1_000).count();
-    let _ = writeln!(
-        s,
-        "dll の待ち（使った tick で、取得の後に相手の入力ワードを待った時間。{} フレームのうち 1 ms 以上 {} 件）: {}",
-        dll.len(),
-        waited,
-        dist(&mut waits)
-    );
-    let mut heads: Vec<u64> = dll.iter().map(|d| d.head_wait_us).collect();
-    let head_waited = heads.iter().filter(|&&w| w >= 1_000).count();
-    let _ = writeln!(
-        s,
-        "dll の先頭の待ち（使った tick の先頭で、入力を読む前に相手の入力ワードを待った時間。列の無い古いログは 0。{} フレームのうち 1 ms 以上 {} 件）: {}",
-        dll.len(),
-        head_waited,
-        dist(&mut heads)
-    );
+    margin_lines(&mut s, "dll", dll);
+    wait_line(&mut s, "dll", dll);
+    head_wait_line(&mut s, "dll", dll);
     (s, o.ok)
 }
 

@@ -1,36 +1,38 @@
-//! 対戦の往復をINPUTごとに測る（pure。確保しない）。
-//! INPUTの時刻のフィールド（`wire::Stamp`）に自分の時計と、最後に受けた相手の時計・受けてから送るまでのmsを載せる（`EchoClock`）。
-//! 相手が持った時間を引いた往復をサンプルにする。
-//! サンプルは直近`RECENT_MS`の最小（少なくとも直近`RECENT_SAMPLES`個）と、サンプルのあった直近`BASE_BUCKETS`秒の最小に縮める（`DelayProbe`）。
-//! 相手 → 自分の向きの延びは、受けた時刻 − 相手の送った時刻を同じ縮め方で縮めたもの。これを往復の延びから引き、自分の上りで待った分の見積もりにする（観戦のパケットはホストの上りだけを通る）。
-//! この見積もりを観戦者への送信（`spectate_rate::Throttle`）が使う。
-//! ゲームスレッドで呼ぶ。受信スレッドへは`DelaySnapshot::pack`の64ビット1つで渡す。
+//! 対戦相手との往復の時間を測り、自分の上りの回線でパケットが順番待ちしている時間を見積もる。
+//! 観戦者への送信で上りが詰まると対戦の入力も遅れる。詰まったら送信を減らすために使う（`spectate_rate::Throttle`）。
+//!
+//! 見積もり方:
+//! 1. INPUTに送った時刻を載せる（`wire::Stamp`）。相手はその時刻を次のINPUTで送り返し、受けてから送るまでの時間も書く（`EchoClock`）
+//! 2. 送り返された時刻から往復を出し、相手が持っていた時間を引く
+//! 3. 往復の延びを出す。「直近`RECENT_MS`の最小」 − 「サンプルのあった直近`BASE_BUCKETS`秒の最小」（`DelayProbe`）
+//! 4. 相手 → 自分の向きの延びも同じ方法で出し、往復の延びから引く。残りが自分の上りの分。観戦のパケットが通るのはホストの上りだけなのでこちらだけを見る
+//!
+//! ゲームのスレッドで測るので確保しない。受信スレッドへは64ビットの値1つ（`DelaySnapshot::pack`）で渡す。
 
 use crate::wire::{STAMP_HELD_MAX, Stamp};
 
 /// 往復のサンプルの上限（ms）。これより長い値は時計の食い違い・古い返答として捨てる。
 pub const RTT_SAMPLE_MAX_MS: u32 = 10_000;
-/// 「今の往復」を見る長さ（ms）。この間に1通でも待たずに届いたサンプルがあれば延びと見なさない。
-/// 1通ごとの揺れ（Wi-Fiなど）は最小を取ると消える。上りの列は全部のサンプルを押し上げる。
-/// 1通ごとに0〜80 ms揺れる回線でも、揺れだけでは目安（`spectate_rate::TARGET_MS`）を越えない長さにしてある。
+/// 「今の往復」として最小を取る長さ（ms）。
+/// 1通ごとの揺れ（Wi-Fiなど）なら待たずに届くパケットも混ざるので最小は延びない。上りが詰まると全部のパケットが遅れるので最小も延びる。
+/// 1通ごとに0〜80 ms揺れる回線でも揺れだけでは目安（`spectate_rate::TARGET_MS`）を超えない長さにした。
 pub const RECENT_MS: u32 = 2_000;
-/// 「今の往復」のバケットの数と1つの長さ（バケット全体は`RECENT_MS`。見る長さは1.75〜2秒）。
+/// `RECENT_MS`を分けるバケットの数と1つの長さ（ms）。古いバケットから捨てるので実際に見る長さは1.75〜2秒になる。
 const RECENT_BUCKETS: usize = 8;
 const RECENT_BUCKET_MS: u32 = RECENT_MS / RECENT_BUCKETS as u32;
-/// 「今の往復」に少なくとも含めるサンプルの数。サンプルがPONGだけ（1秒に1つ）の間も直近の4つを見る。
+/// 「今の往復」に少なくとも含めるサンプルの数。PONGだけ（1秒に1つ）の間は`RECENT_MS`に入るサンプルが少ないため。
 pub const RECENT_SAMPLES: usize = 4;
-/// 「詰まっていないときの往復」を見る秒の数（1秒ごとの最小を持つバケット）。
+/// 「詰まっていないときの往復」を見るバケットの数。1つのバケットは1秒の最小を持つ。
 pub const BASE_BUCKETS: usize = 10;
 pub const BASE_BUCKET_MS: u32 = 1_000;
-/// 相手 → 自分の向きの要約がこれより古ければ往復の延びをそのまま使う（ms）。
-/// PONGの往復には向きの内訳が無い。
-/// INPUTを送っていない間（メニュー）は相手の上りもINPUTで埋まっていない（推定）。
+/// 相手 → 自分の向きのサンプルがこれより古ければその向きの延びを引かずに往復の延びをそのまま使う（ms）。
+/// PONGの往復からは向きごとの延びが分からない。INPUTを送っていない間（メニュー）は相手の上りもINPUTで埋まっていない（推定）。
 pub const ONE_WAY_STALE_MS: u32 = 1_500;
-/// 相手 → 自分の向きの値（時計のずれを含むu16の差）の基準からの離れがこれを越えたら基準を取り直す（ms）。
-/// 時計のずれの変化と16ビットの折り返しを延びと読み違えないための処理。
+/// 相手 → 自分の向きの値が基準からこれより離れたら基準を取り直す（ms）。
+/// 時計のずれが変わったときや16ビットの時計が1周したときの差を延びと読み違えないため。
 const ONE_WAY_REANCHOR_MS: i32 = 16_000;
 
-/// `then`から`now`までの経過（単位は呼び出し元の時計。折り返しを越えて前なら0）。観戦者への送信を絞る部品とdllの観戦者が共有する。
+/// `then`から`now`までの経過時間（単位は呼び出し元の時計）。時計が1周していても正しく出る。`then`の方が後なら0。
 pub fn elapsed(now: u32, then: u32) -> u32 {
     let d = now.wrapping_sub(then);
     if d > u32::MAX / 2 { 0 } else { d }
@@ -39,16 +41,16 @@ pub fn elapsed(now: u32, then: u32) -> u32 {
 /// 受けたINPUT 1通から取れた値。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Echo {
-    /// 相手が持った時間を引いた往復（ms）。返答が無い・食い違いならNone。
+    /// 往復の時間（ms）。相手が持っていた時間は引いてある。送り返された時刻がないか値がおかしければ`None`。
     pub rtt: Option<u32>,
-    /// 受けた時刻 − 相手の送った時刻（msの下位16ビットの差。時計のずれを含むので差の動きだけに意味がある）。
+    /// 受けた時刻 − 相手の送った時刻（msの下位16ビットの差）。2台の時計のずれを含むので値の変化だけに意味がある。
     pub one_way: u16,
 }
 
-/// INPUTの時刻の返答（受けた相手の時刻を相手へ返す）。送るときに`stamp`、受けたときに`on_receive`を呼ぶ。
+/// INPUTに載せる時刻を作り、届いた時刻から往復を出す。送るときに`stamp`、受けたときに`on_receive`を呼ぶ。
 #[derive(Debug, Clone, Copy, Default)]
 pub struct EchoClock {
-    /// 最後に受けた相手の`sent`と、それを受けた時刻（受信スレッドが受けた時刻）。
+    /// 相手へ送り返す時刻。(最後に受けた相手の`sent`, 受信スレッドがそれを受けた時刻)。
     last: Option<(u16, u32)>,
 }
 
@@ -57,7 +59,7 @@ impl EchoClock {
         Self { last: None }
     }
 
-    /// 時刻`now`に送るINPUTの時刻のフィールド。持った時間が`STAMP_HELD_MAX`を越えた返答は載せない。
+    /// 時刻`now`に送るINPUTに載せる時刻を作る。受けてから`STAMP_HELD_MAX`を超えた相手の時刻は送り返さない。
     pub fn stamp(&self, now: u32) -> Stamp {
         let echo = self.last.and_then(|(sent, rx)| {
             let held = elapsed(now, rx);
@@ -69,11 +71,10 @@ impl EchoClock {
         }
     }
 
-    /// 時刻`rx`（受信スレッドが受けた時刻）に受けたINPUTの時刻のフィールド。
-    /// 順が入れ替わって届いた古いINPUTと、同じ`sent`の重複は返答に使わない。
-    /// 前に受けてから`STAMP_HELD_MAX`を越えて空いたら（試合の間など）前の`sent`はもう返せない。
-    /// そのため順を比べずに置き換える。
-    /// 16ビットの時計は32.8秒を越えて空くと前後を取り違える。
+    /// 受けたINPUTの時刻を読む。`rx`は受信スレッドが受けた時刻。
+    /// 相手へ送り返すのは最も新しい`sent`。順が入れ替わって届いた古いINPUTと同じ`sent`の重複は使わない。
+    /// 前に受けてから`STAMP_HELD_MAX`を超えたら（試合の間など）前の`sent`はもう送り返せないので比べずに置き換える。
+    /// 16ビットの時計は32.8秒を超えて空くと前後を取り違える。比べると新しいINPUTを古いとみなして捨ててしまう。
     pub fn on_receive(&mut self, st: &Stamp, rx: u32) -> Echo {
         let newer = self.last.is_none_or(|(s, at)| {
             let d = st.sent.wrapping_sub(s);
@@ -85,7 +86,7 @@ impl EchoClock {
         Echo {
             rtt: st.echo.and_then(|(echo, held)| {
                 let total = (rx as u16).wrapping_sub(echo);
-                // msに切り捨てた時刻どうしなので往復が0に近いと数ms負になる。それより大きく負なのは食い違い。
+                // 時刻はmsに切り捨ててあるので往復が0に近いと数ms負になる。それより大きく負なら時刻の食い違いとみなして捨てる。
                 match i32::from(total) - i32::from(held) {
                     r if r < -4 => None,
                     r => {
@@ -99,30 +100,28 @@ impl EchoClock {
     }
 }
 
-/// 往復のサンプルの要約。`at`は最後の往復のサンプルの時刻。
+/// 往復の測定の要約。`at`は最後の往復のサンプルの時刻。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct DelaySnapshot {
     pub at: u32,
-    /// 自分の上りで待った分の見積もり（ms。`QUEUE_MAX_MS`まで）。
-    /// 往復の延びから相手 → 自分の向きの延びを引いた値（0で下を切る）。
-    /// 延びは「今の往復」（`RECENT_MS`）の最小と、サンプルのあった直近`BASE_BUCKETS`秒の最小の差。
+    /// 自分の上りで待った時間の見積もり（ms。`QUEUE_MAX_MS`まで）。往復の延びから相手 → 自分の向きの延びを引いた値。負なら0。
     /// サンプルが`RECENT_MS`続くまでは0。
     pub queue_ms: u16,
-    /// 同じ見積もりを直近`RECENT_SAMPLES`個の最小で出したもの（ms。`QUEUE_MAX_MS`まで）。揺れでも動く。列のでき始めにはすぐ出る。
-    /// 空きの後に`RECENT_SAMPLES`個そろうまでは0（1つだけのサンプルの揺れで動かない）。
+    /// 同じ見積もりを直近`RECENT_SAMPLES`個の最小で出したもの（ms。`QUEUE_MAX_MS`まで）。詰まり始めにすぐ増えるが揺れでも動く。
+    /// 最初と空きの後は`RECENT_SAMPLES`個そろうまで0。1つのサンプルの揺れで動かさないため。
     pub fresh_ms: u16,
-    /// サンプルのあった直近`BASE_BUCKETS`秒の往復の最小（ms。`BASE_MAX_MS`まで）。
+    /// 詰まっていないときの往復（ms。`BASE_MAX_MS`まで）。サンプルのあった直近`BASE_BUCKETS`秒の最小。
     pub base_ms: u16,
 }
 
-/// `DelaySnapshot::pack`のフィールドの幅（ビット）: `at` 32・延び2つ・往復。
+/// `DelaySnapshot::pack`のビットの幅。上の桁から`at`（32）・`queue_ms`・`fresh_ms`・`base_ms`の順に並べる。
 const QUEUE_BITS: u32 = 10;
 const BASE_BITS: u32 = 12;
 const _: () = assert!(32 + 2 * QUEUE_BITS + BASE_BITS == 64);
-/// `DelaySnapshot`の延びと往復の上限（ms）。フィールドの全ビットが1にならない値（`NO_SNAPSHOT`と重ならない）。
+/// `DelaySnapshot`の延びと往復の上限（ms）。全部のビットが1にはならない値にして`NO_SNAPSHOT`と重ならないようにする。
 pub const QUEUE_MAX_MS: u16 = (1 << QUEUE_BITS) - 2;
 pub const BASE_MAX_MS: u16 = (1 << BASE_BITS) - 2;
-/// `DelaySnapshot::pack`の「サンプルなし」。延びと往復は上限で止めるので本物の値と重ならない。
+/// `DelaySnapshot::pack`でサンプルがないことを表す値。
 pub const NO_SNAPSHOT: u64 = u64::MAX;
 
 impl DelaySnapshot {
@@ -153,23 +152,25 @@ impl DelaySnapshot {
     }
 }
 
+/// サンプルのないバケットの値。最小を取るときに影響しない。
 const EMPTY: i32 = i32::MAX;
 
-/// 直近`RECENT_MS`（少なくとも直近の数個）の最小と、サンプルのあった直近の秒の最小を持つ。
-/// 秒ごとのバケットはサンプルが来たときだけ進める。
-/// そのためサンプルの無い間（メニュー・ポーズ）の後も、前の秒の最小を捨てない。
-/// 「今の往復」は時刻で進め、サンプルが`RECENT_MS`続いてから使う。
-/// 接続の直後と長い空きの後の数通だけの最小では、揺れを延びと読んでしまうため。
+/// サンプルから「今の値」（`recent_min`）と「詰まっていないときの値」（`base_min`）を出す。
+/// - 今の値: 直近`RECENT_MS`と直近の数個の最小。サンプルが`RECENT_MS`続くまでは出さない。接続の直後や長い空きの後の数通だけでは揺れを延びと読んでしまうため
+/// - 詰まっていないときの値: サンプルのあった直近`BASE_BUCKETS`秒の最小。バケットはサンプルが来たときだけ進めるので空き（メニュー・ポーズ）の後も前の秒の最小が残る
 #[derive(Debug, Clone, Copy)]
 struct MinFilter {
+    /// 直近のサンプルのリングバッファ。`recent_n`は入っている数、`recent_pos`は次に書く位置。
     recent: [i32; RECENT_SAMPLES],
     recent_n: usize,
     recent_pos: usize,
+    /// `RECENT_BUCKET_MS`ごとの最小のリングバッファ。`span_pos`は今のバケット、`span_at`はその始まりの時刻。
     span: [i32; RECENT_BUCKETS],
     span_pos: usize,
     span_at: u32,
     /// サンプルが`RECENT_MS`以上空かずに続いている区間の始まりの時刻。
     run_since: u32,
+    /// 1秒ごとの最小のリングバッファ。`base_pos`は今のバケット、`bucket_at`はその最初のサンプルの時刻。
     base: [i32; BASE_BUCKETS],
     base_pos: usize,
     bucket_at: u32,
@@ -214,7 +215,7 @@ impl MinFilter {
                 }
             }
             _ => {
-                // 空きの前の数個も「今の往復」に残さない。
+                // 最初のサンプルか空きの後のサンプル。空く前の値を「今の値」に残さない。
                 self.recent = [EMPTY; RECENT_SAMPLES];
                 if let Some(slot) = self.recent.first_mut() {
                     *slot = v;
@@ -262,12 +263,12 @@ impl MinFilter {
         self.base.iter().copied().min().filter(|&v| v != EMPTY)
     }
 
-    /// 直近の最小から秒の最小までの延び（0で下を切る）。
+    /// 延び（今の値 − 詰まっていないときの値）。負なら0。
     fn rise(&self) -> Option<i32> {
         Some((self.recent_min()? - self.base_min()?).max(0))
     }
 
-    /// 直近の数個の最小から秒の最小までの延び（`RECENT_SAMPLES`個そろうまでは0）。
+    /// 直近の数個の最小で出した延び。`RECENT_SAMPLES`個そろうまでは0。
     fn fresh_rise(&self) -> Option<i32> {
         if self.recent_n < RECENT_SAMPLES {
             return self.base_min().map(|_| 0);
@@ -276,11 +277,11 @@ impl MinFilter {
     }
 }
 
-/// 往復と、相手 → 自分の向きのサンプルを縮める。
+/// 往復と相手 → 自分の向きのサンプルを集めて要約を作る。
 #[derive(Debug, Clone, Copy)]
 pub struct DelayProbe {
     rtt: MinFilter,
-    /// 相手 → 自分の向き（基準`down_ref`からの離れ）。
+    /// 相手 → 自分の向き。値は基準（`down_ref`）からの差。
     down: MinFilter,
     down_ref: Option<u16>,
     input_samples: u64,
@@ -304,7 +305,7 @@ impl DelayProbe {
         }
     }
 
-    /// 時刻`at`に受けたINPUTの値（`EchoClock::on_receive`）。
+    /// 時刻`at`に受けたINPUTの値（`EchoClock::on_receive`の結果）を入れる。
     pub fn sample_input(&mut self, at: u32, e: Echo) {
         let r = *self.down_ref.get_or_insert(e.one_way);
         let mut d = i32::from(e.one_way.wrapping_sub(r) as i16);
@@ -320,14 +321,14 @@ impl DelayProbe {
         }
     }
 
-    /// 時刻`at`に測った往復（PONG。向きの内訳は無い）。
+    /// 時刻`at`にPONGで測った往復を入れる。向きごとの延びは分からない。
     pub fn sample_rtt(&mut self, at: u32, rtt_ms: u32) {
         self.rtt
             .push(at, rtt_ms.min(u32::from(u16::MAX) - 1) as i32);
         self.pong_samples = self.pong_samples.saturating_add(1);
     }
 
-    /// 往復のサンプルの数（INPUTの返答とPONG）。
+    /// 往復のサンプルの数。(INPUTで測った数, PONGで測った数)。
     pub fn samples(&self) -> (u64, u64) {
         (self.input_samples, self.pong_samples)
     }
@@ -338,7 +339,7 @@ impl DelayProbe {
         let base = self.rtt.base_min()?;
         let fresh = self.rtt.fresh_rise()?;
         let (down, down_fresh) = match self.down.last_at {
-            // 相手 → 自分の向きだけが空きの後で窓がそろっていない間（メニューの後のINPUTの頭）は直近の数個の延びを引く。
+            // INPUTが戻った直後（メニューの後など）は相手 → 自分の向きのサンプルがまだ`RECENT_MS`続いていない。その間は直近の数個の延びを引く。
             Some(t) if elapsed(at, t) <= ONE_WAY_STALE_MS => (
                 self.down
                     .rise()
@@ -377,7 +378,7 @@ mod tests {
         let to_a = b.stamp(50_042);
         assert_eq!(to_a.echo, Some((1_000u32 as u16, 12)));
         assert_eq!(a.on_receive(&to_a, 1_080).rtt, Some(68));
-        // 持った時間の上限を越えたら返しを載せない。
+        // 持っていた時間が上限を超えたら送り返さない。
         let held_max = u32::from(STAMP_HELD_MAX);
         assert_eq!(
             b.stamp(50_030 + held_max).echo.map(|e| e.1),
@@ -394,7 +395,7 @@ mod tests {
         b.on_receive(&st(0x0005, None), 20);
         b.on_receive(&st(0xFFF8, None), 25);
         assert_eq!(b.stamp(30).echo, Some((0x0005, 10)));
-        // 同じ`sent`の重複は、受けた時刻を後ろへずらさない（持った時間を短く見せない）。
+        // 同じ`sent`が重複して届いても受けた時刻は最初のまま。後ろへずらすと持っていた時間が短く見える。
         b.on_receive(&st(0x0005, None), 28);
         assert_eq!(b.stamp(30).echo, Some((0x0005, 10)));
         // 返答の往復も折り返しをまたいで数える: 0xFFF0に送り0x0010（= 0x1_0010）に受けた、持った2 ms。
@@ -407,7 +408,7 @@ mod tests {
 
     #[test]
     fn after_a_long_gap_between_matches_the_next_input_is_echoed_again() {
-        // 16ビットの差の上位が0x8000以上になる空き（40秒・50秒・60秒）でも空いた後のINPUTを返答に使う。
+        // 16ビットの差が0x8000以上になり新しいINPUTが古く見える空き（40秒・50秒・60秒）でも空いた後のINPUTを送り返す。
         for gap in [40_000u32, 50_000, 60_000, 33_000] {
             let mut b = EchoClock::new();
             let t0 = 7_000u32;
@@ -420,7 +421,7 @@ mod tests {
                 "{gap} ms 空けた後"
             );
         }
-        // 空きが短ければ古いINPUTは今までどおり返答に使わない。
+        // 空きが短ければ古いINPUTは送り返さない。
         let mut b = EchoClock::new();
         b.on_receive(&st(5_000, None), 100);
         b.on_receive(&st(4_990, None), 100 + u32::from(STAMP_HELD_MAX));
@@ -456,7 +457,7 @@ mod tests {
         assert_eq!(p.snapshot(), None);
         let mut t = 0;
         let mut inputs = 0;
-        // サンプルが`RECENT_MS`続くまでは窓の延びは0（直近の数個の延びは出る）。
+        // サンプルが`RECENT_MS`続くまで`queue_ms`は0。`fresh_ms`は出る。
         while t < RECENT_MS {
             p.sample_input(t, input(if t == 1_700 { 90 } else { 30 }, 500));
             inputs += 1;
@@ -471,7 +472,7 @@ mod tests {
         inputs += 1;
         let s = p.snapshot().unwrap();
         assert_eq!((s.queue_ms, s.base_ms), (0, 30));
-        // 延びたサンプルが続いても窓の中に待たずに届いたサンプルが残る間は延びと見なさない。窓を過ぎたら延びと見なす。
+        // 延びたサンプルが続いても待たずに届いたサンプルが直近`RECENT_MS`に残る間は延びと見なさない。
         let start = t;
         for v in [80, 50, 90, 70].into_iter().cycle() {
             t += 17;
@@ -486,14 +487,14 @@ mod tests {
                 break;
             }
         }
-        // 直近の数個の延びは窓を待たずに出る。
+        // `fresh_ms`は`RECENT_MS`を待たずに出る。
         assert_eq!(p.snapshot().unwrap().fresh_ms, 20);
         // 1通でも待たずに届けばすぐ延びではなくなる。
         p.sample_input(t, input(31, 500));
         inputs += 1;
         assert_eq!(p.snapshot().unwrap().queue_ms, 1);
-        // `RECENT_MS`を越える空きの後はまた`RECENT_MS`続くまで窓の延びは0。`RECENT_SAMPLES`個そろうまで直近の延びも0。
-        // 秒ごとのバケットはサンプルで進むので前の秒の最小は捨てない（PONGだけのサンプルでも続く）。
+        // `RECENT_MS`を超える空きの後はまた`RECENT_MS`続くまで`queue_ms`は0。`fresh_ms`も`RECENT_SAMPLES`個そろうまで0。
+        // 1秒ごとのバケットはサンプルで進むので空く前の最小は残る。PONGだけのサンプルでも同じ。
         t += 60_000;
         p.sample_rtt(t, 75);
         let s = p.snapshot().unwrap();
@@ -613,7 +614,7 @@ mod tests {
         }
         let up = |t: u32| 100 + jitter(t, 1, 40);
         let down = |t: u32| 100 + jitter(t, 2, 40);
-        // 30秒目から自分の上りに50 msの列ができる。窓の長さのうちに目安を越える。
+        // 30秒目から自分の上りで50 ms待つようになる。`RECENT_MS`のうちに目安を超える。
         let queued = |t: u32| up(t) + if t >= 30_000 { 50 } else { 0 };
         let mut first = None;
         exchange_with(queued, down, 30_000 + RECENT_MS + 1_000, |t, p| {
@@ -639,7 +640,7 @@ mod tests {
             p.sample_input(t, input(30, 100));
             t += 17;
         }
-        // 相手 → 自分の向きも同じだけ延びたINPUTが窓いっぱい続いた後にINPUTが止まってPONGだけになる。
+        // 相手 → 自分の向きも同じだけ延びたINPUTが`RECENT_MS`続いた後にINPUTが止まってPONGだけになる。
         let start = t;
         while t <= start + RECENT_MS + 17 {
             p.sample_input(t, input(80, 150));
@@ -666,12 +667,12 @@ mod tests {
             p.sample_input(t, input(30, 100));
             t += 17;
         }
-        // INPUTが止まり（メニュー）、PONGだけが1秒ごとに続く。その間に相手の上りに列ができて往復が50 ms延びる。
+        // INPUTが止まり（メニュー）、PONGだけが1秒ごとに続く。その間に相手の上りが詰まって往復が50 ms延びる。
         for _ in 0..3 {
             t += 1_000;
             p.sample_rtt(t, 80);
         }
-        // INPUTが戻る。相手 → 自分の向きも同じだけ延びているので自分の上りの延びは0前後になる（相手の向きの窓がそろう前でも差し引く）。
+        // INPUTが戻る。相手 → 自分の向きも同じだけ延びているのでその向きのサンプルが`RECENT_MS`続く前でも自分の上りの延びは0前後になる。
         for _ in 0..RECENT_SAMPLES {
             t += 17;
             p.sample_input(t, input(80, 150));
@@ -692,7 +693,7 @@ mod tests {
             base_ms: 0xF0E,
         };
         assert_eq!(DelaySnapshot::unpack(DelaySnapshot::pack(Some(s))), Some(s));
-        // 上限を越えた値は上限で止まり、隣のフィールドへ漏れない。
+        // 上限を超えた値は上限で止まり、隣のフィールドのビットを変えない。
         let over = DelaySnapshot {
             queue_ms: u16::MAX,
             fresh_ms: u16::MAX,

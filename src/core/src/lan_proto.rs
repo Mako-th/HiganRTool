@@ -1,21 +1,31 @@
-//! LAN対戦の申し込みのやりとり（pure）。
-//! クライアントがホストのアドレスへ参加を申し込む。ホストは始める側の接続コードをそのまま返し、クライアントは返すコードを返す。
-//! 観戦は申し込みに観戦の印を付ける。ホストは観戦コードを返す。
-//! ルームサーバーが運ぶ接続コードの代わりにLANのUDPが運ぶだけ。コードの中身もそのあとの接続（HELLO・鍵の交換）もインターネットの経路と同じ。
+//! LAN対戦で2人が接続コードを交換するまでのやりとり。
+//! インターネット対戦でルームサーバーがする受け渡しをLANのUDPでする。コードの中身と交換した後の接続（HELLO・鍵の交換）はインターネット対戦と同じ。
 //!
-//! - 1通 = マジック`HGLN`（4 B）・バージョン（1 B）・種類（1 B）・申し込みの番号（4 B。クライアントが生成する乱数で、返事にコピーする）・種類ごとの本文。
-//!   対戦用受信ソケットとは別のソケットで受ける（ゲームの受信ループには入れない）。そのためゲームの通信の`HGRT`とは混ざらない。
-//! - 本文のコードはASCIIの表示できる文字だけ・`code::MAX_CODE_CHARS`まで。長さは2 Bで持つ。1通の長さと合わなければ捨てる。
-//! - 守るのはLANの中の取り違えと再送だけ（秘密は載せない。コードの中の秘密の乱数はLANの中を平文で渡る）。ホストは先着1人（`Host`）。
+//! 対戦:
+//! 1. クライアント → ホスト: `Join`（参加の申し込み）
+//! 2. ホスト → クライアント: `Offer`（ホストの接続コード）
+//! 3. クライアント → ホスト: `Reply`（返答コード）
+//! 4. ホスト → クライアント: `ReplyAck`（返答コードを受け取った）
 //!
-//! ステートマシン`Host` / `Client` / `Watcher`は時刻を引数で受ける（ms）。送る・開く・待つ副作用は呼び手（dllの`lan_link`）の仕事。ここは「何を返すか・次に何をさせるか」だけを決める。
+//! 観戦: 観戦者が`Watch`を送り、ホストが`WatchCode`（観戦コード）を返す。
+//! ホストが断るときは`Refuse`を返す。返事が来ない間は申し込んだ側が`RETRY_MS`ごとに送り直す。
+//!
+//! 1通の形（整数はリトルエンディアン）:
+//! - マジック`HGLN`（4 B）・バージョン（1 B）・種類（1 B）・申し込みの番号（4 B）・種類ごとの本文
+//! - 申し込みの番号は申し込む側が作る乱数。ホストは返事に同じ番号を入れる
+//! - コードは長さ（2 B）とASCIIの表示できる文字。`code::MAX_CODE_CHARS`文字まで
+//!
+//! ゲームの通信（`HGRT`）とは別のソケットを使うので混ざらない。
+//! 番号で防ぐのは取り違えと再送の重なりだけ。コードの中の秘密の乱数はLANの中を暗号化せずに渡る。
+//!
+//! `Host`・`Client`・`Watcher`は次に何をするかを決めて返すだけ。ソケットの読み書きと時計（ms）は呼び手（DLLの`lan_link`）が持つ。
 
 use core::net::{Ipv4Addr, SocketAddrV4};
 
 use crate::code::MAX_CODE_CHARS;
 
 pub const MAGIC: [u8; 4] = *b"HGLN";
-/// 申し込みのやりとりのバージョン。通信の`PROTO_VER`とは別（このやりとりの形が変わるときだけ上げる）。
+/// このやりとりのバージョン。ゲームの通信の`PROTO_VER`とは別。このやりとりの形を変えたときだけ上げる。
 pub const LAN_VER: u8 = 1;
 const HEADER_LEN: usize = 10;
 
@@ -27,31 +37,31 @@ const K_WATCH: u8 = 5;
 const K_WATCH_CODE: u8 = 6;
 const K_REFUSE: u8 = 7;
 
-/// 申し込みを送り直す間隔（ms）。
+/// 返事が来ないときに送り直す間隔（ms）。
 pub const RETRY_MS: u64 = 500;
-/// クライアントがホストの最初の返事（始める側のコード）を待つ上限（ms）。
+/// クライアントが`Offer`を待つ上限（ms）。
 pub const CLIENT_WAIT_OFFER_MS: u64 = 10_000;
-/// クライアントが返すコードの受け取りの確認を待つ上限（ms）。
+/// クライアントが`ReplyAck`を待つ上限（ms）。
 pub const CLIENT_WAIT_ACK_MS: u64 = 10_000;
-/// 観戦の申し込みの返事を待つ上限（ms）。
+/// 観戦者が返事を待つ上限（ms）。
 pub const WATCH_WAIT_MS: u64 = 10_000;
-/// ホストが参加を受けてから始める側のコードを用意するまで待つ上限（ms。ネットワークを開く時間）。
+/// ホストが申し込みを受けてから自分の接続コードを用意するまでの上限（ms）。この間にゲームのネットワークを開く。
 pub const HOST_WAIT_OFFER_MS: u64 = 15_000;
-/// ホストがコードを返してから返すコードが届くまで待つ上限（ms）。過ぎたら待機へ戻る（打ち間違えた1通で待機を終えない）。
+/// ホストが`Offer`を送ってから`Reply`を待つ上限（ms）。過ぎたら次の人を待つ。途中でやめた人や間違えて申し込んだ人がいても待機を続けられるようにするため。
 pub const HOST_WAIT_REPLY_MS: u64 = 30_000;
 
 /// 断る理由。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Why {
-    /// もう別の人が参加している（先着1人）。
+    /// もう別の人が参加している。受けるのは先着1人。
     Busy,
-    /// 観戦の申し込みだがまだ対戦が始まっていない（観戦コードは対戦が接続してから出せる）。
+    /// 観戦を申し込まれたが対戦がまだ始まっていない。観戦コードは対戦の接続ができてから作れる。
     NotYet,
     /// 観戦を受けない設定（`[spectate] enable = 0`）か、観戦の用意ができていない。
     WatchOff,
-    /// バージョンが違う（`theirs`は断りを受ける側から見た相手＝断る側の通信のバージョン）。
+    /// 通信のバージョンが違う。`theirs`は断る側（ホスト）のバージョン。受け取った側から見て相手の値になる。
     OtherVersion { theirs: u8 },
-    /// ビルドが違う（`theirs`は断る側のビルド番号）。
+    /// ビルドが違う。`theirs`は断る側のビルド番号。
     OtherBuild { theirs: u32 },
 }
 
@@ -80,7 +90,7 @@ impl Why {
     }
 }
 
-/// 1通。`code`は借りた文字（`decode`は元のバイト列を借りる）。
+/// 1通の中身。`id`は申し込みの番号、`proto`と`build`は申し込む側の通信のバージョンとビルド番号。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Msg<'a> {
     Join { id: u32, proto: u8, build: u32 },
@@ -96,19 +106,13 @@ pub enum Msg<'a> {
 pub enum DecodeError {
     TooShort,
     BadMagic,
-    /// このやりとりのバージョンが違う（中は相手のバージョン）。
+    /// このやりとりのバージョンが違う。値は相手のバージョン。
     BadVersion(u8),
     BadKind(u8),
-    /// 本文の長さが種類と合わない。
     BadLength,
-    /// コードがASCIIの表示できる文字だけでない、または`MAX_CODE_CHARS`を越える。
+    /// コードにASCIIの表示できる文字以外があるか、`MAX_CODE_CHARS`より長い。
     BadText,
     BadReason,
-}
-
-/// 受けたバイト列がこのやりとりの1通らしいかどうか（マジックだけ見る。ほかの通信を読み捨てるときの振り分け）。
-pub fn looks_like_lan(bytes: &[u8]) -> bool {
-    bytes.starts_with(&MAGIC)
 }
 
 fn header(out: &mut Vec<u8>, kind: u8, id: u32) {
@@ -118,7 +122,7 @@ fn header(out: &mut Vec<u8>, kind: u8, id: u32) {
     out.extend_from_slice(&id.to_le_bytes());
 }
 
-/// 1通を作る。コードが長すぎる・ASCIIの表示できる文字だけでないときは`None`（呼び手が送らない）。
+/// 1通を作る。コードが長すぎるかASCIIの表示できる文字以外を含むときは`None`。
 pub fn encode(msg: &Msg<'_>) -> Option<Vec<u8>> {
     let mut out = Vec::with_capacity(HEADER_LEN + 2 + MAX_CODE_CHARS);
     let text = |out: &mut Vec<u8>, code: &str| -> Option<()> {
@@ -163,7 +167,7 @@ pub fn encode(msg: &Msg<'_>) -> Option<Vec<u8>> {
     Some(out)
 }
 
-/// 1通を読む。長さは本文と過不足なく合っていなければ捨てる（余りのバイトも断る）。
+/// 1通を読む。本文の長さが種類と過不足なく合わなければ誤りにする。
 pub fn decode(bytes: &[u8]) -> Result<Msg<'_>, DecodeError> {
     if bytes.len() < HEADER_LEN {
         return Err(DecodeError::TooShort);
@@ -236,7 +240,7 @@ pub fn decode(bytes: &[u8]) -> Result<Msg<'_>, DecodeError> {
     }
 }
 
-/// 自分の通信のバージョンとビルド番号（相手と照らす）。
+/// 自分の通信のバージョンとビルド番号。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Ver {
     pub proto: u8,
@@ -244,9 +248,8 @@ pub struct Ver {
 }
 
 impl Ver {
-    /// 相手（申し込んだ側）の値が違えば断る理由。通信のバージョンを先に見る。
-    /// 理由の`theirs`は断りを受ける側から見た相手。つまり断る側（自分）の値。
-    /// 受けた側の画面が「相手のバージョンが違います（自分 N・相手 M）」と出せるようにするため。
+    /// 申し込んだ側の値が自分と違えば断る理由を返す。両方違うときは通信のバージョンの方を返す。
+    /// 理由に入れるのは自分（断る側）の値。申し込んだ側の画面に「相手のバージョン」として出る。
     pub fn check(self, proto: u8, build: u32) -> Option<Why> {
         if proto != self.proto {
             Some(Why::OtherVersion { theirs: self.proto })
@@ -260,32 +263,29 @@ impl Ver {
 
 // ---- ホスト ----
 
-/// ホストのステートマシンが呼び手にさせること。
-/// `via`はその相手の申し込みを受けた呼び手の受付用受信ソケットの番号（`Host::on_datagram`に渡した値）。
-/// 返事はその受付用受信ソケットから出す。
-/// 相手に届く自分のアドレスは相手ごとに違いうる（有線と無線の両方があるPC）。
-/// また申し込む側のソケットは`connect`済みで、ほかのアドレスから来た返事を受け取らない。
+/// 呼び手（ソケットを持つ側）がすること。
+/// `via`は受付用受信ソケットの番号で、`Host::on_datagram`に渡されたもの。返事は申し込みを受けたのと同じソケットから送る。
+/// 有線と無線の両方があるPCでは相手に届く自分のアドレスが相手ごとに違う。申し込む側は`connect`済みで、ほかのアドレスから来た返事を受け取らない。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum HostAct {
-    /// 受付用受信ソケット`via`から`to`へ送る。
     Send {
         to: SocketAddrV4,
         via: usize,
         bytes: Vec<u8>,
     },
-    /// 最初の参加者を受けた。呼び手は受付用受信ソケット`via`のアドレスでゲームのネットワークを開く。そのあと始める側のコードを作って`Host::offer_ready`へ渡す。
+    /// 参加の申し込みを受けた。ソケット`via`のアドレスでゲームのネットワークを開き、接続コードを作って`Host::offer_ready`へ渡す。
     Accepted { src: SocketAddrV4, via: usize },
-    /// クライアントの返すコードが届いた（1回だけ）。呼び手はこれを読んで接続を始める。
+    /// 返答コードが届いた。読んで接続を始める。1人の参加者につき1回だけ返す。
     DeliverReply { code: String },
-    /// 観戦コードを頼まれた（対戦が接続している間）。呼び手は観戦コードを用意して`Host::watch_code_ready`へ渡す。
+    /// 観戦コードを頼まれた。用意できたら`Host::watch_code_ready`、できなければ`Host::watch_refused`を呼ぶ。
     WatchWanted {
         src: SocketAddrV4,
         id: u32,
         via: usize,
     },
-    /// 返すコードが届かないまま上限が過ぎたので待機へ戻った（次の参加者を受ける）。
+    /// 返答コードが上限までに届かなかった。待機へ戻ったので次の参加者を受けられる。
     Rewait,
-    /// 始める側のコードが用意できないまま上限が過ぎた（ネットワークを開けない）。
+    /// 接続コードが上限までに用意できなかった（ゲームのネットワークを開けないなど）。このホストは終わり。
     TimedOut,
 }
 
@@ -293,14 +293,14 @@ pub enum HostAct {
 enum HostState {
     /// 参加者を待っている。
     Waiting,
-    /// 参加者を受けた。始める側のコードを待っている。
+    /// 参加者を受けた。呼び手が接続コードを用意するのを待っている。
     Opening {
         src: SocketAddrV4,
         via: usize,
         id: u32,
         since: u64,
     },
-    /// コードを返した。返すコードを待っている。
+    /// `Offer`を送った。返答コードを待っている。
     Offered {
         src: SocketAddrV4,
         via: usize,
@@ -308,39 +308,36 @@ enum HostState {
         code: String,
         since: u64,
     },
-    /// 返すコードを呼び手へ渡した（確認をクライアントへ返した）。
+    /// 返答コードを呼び手へ渡し、`ReplyAck`を送った。
     Replied { src: SocketAddrV4, id: u32 },
-    /// 対戦が接続した。
+    /// 対戦の接続ができた。観戦の申し込みを受けられる。
     Linked,
-    /// 待つ上限が過ぎた。
+    /// 接続コードを用意できずに終わった。
     Dead,
 }
 
-/// 同じIPの観戦の申し込みに観戦コードを渡す最短の間隔（ms）。
-/// 観戦者は返事が来るまで`RETRY_MS`（500 ms）ごとに再送し、`WATCH_WAIT_MS`（10秒）で諦める。
-/// そのため返事が失われても待つ間に4回は渡せる。
-/// 間隔の中の申し込みには何も返さない。
-/// 送信元を偽った申し込みで別のPCへ観戦コードを送らせる量を抑えるため（観戦コードは申し込みより大きい）。
+/// 同じIPへ観戦コードを渡す間隔の下限（ms）。間隔の中の申し込みには何も返さない。
+/// 観戦コードは申し込みより大きい。送信元を偽った申し込みで別のPCへ大量に送らされるのを抑える。
+/// 観戦者は`WATCH_WAIT_MS`の間`RETRY_MS`ごとに送り直すので、返事が失われてもその間に4回は渡せる。
 pub const WATCH_PER_IP_MS: u64 = 2_000;
-/// ホスト全体で1秒あたりに観戦コードを渡す数の上限（LANの中の観戦者が同時に申し込む数ほど）。
+/// ホスト全体で1秒間に観戦コードを渡す数の上限。LANの中の観戦者が同時に申し込む数を見込んだ。
 pub const WATCH_PER_SEC: u32 = 4;
-/// 観戦コードを渡したIPを覚える数（あふれたら最も古いものを忘れる）。
+/// 観戦コードを渡したIPを覚える数。いっぱいになったら最も古いものを忘れる。
 const WATCH_SEEN_MAX: usize = 16;
 
-/// ホスト側で申し込みを受け付けるステートマシン（先着1人）。
+/// ホストの側。申し込みを受けるのは先着1人。
 #[derive(Debug, Clone)]
 pub struct Host {
     me: Ver,
     state: HostState,
     /// 観戦の申し込みを受ける設定かどうか。
     watch_ok: bool,
-    /// 返すコードを待つ上限（ms。既定`HOST_WAIT_REPLY_MS`）。
+    /// 返答コードを待つ上限（ms）。
     reply_wait: u64,
-    /// 観戦コードを渡したIPと時刻（`WATCH_PER_IP_MS`）。
+    /// 観戦コードを渡したIPと時刻。`WATCH_PER_IP_MS`の判定に使う。
     watch_seen: [Option<(Ipv4Addr, u64)>; WATCH_SEEN_MAX],
-    /// 今の1秒の始まりとその間に観戦コードを渡した数（`WATCH_PER_SEC`）。
+    /// 今の1秒の始まりの時刻とその間に観戦コードを渡した数。`WATCH_PER_SEC`の判定に使う。
     watch_window: (u64, u32),
-    /// 上限で観戦コードを渡さなかった申し込みの数。
     watch_dropped: u32,
 }
 
@@ -361,23 +358,23 @@ impl Host {
         }
     }
 
-    /// 返すコードを待つ上限を替える（運び手の検査が、実時間で待機へ戻るところを見るため）。
+    /// 返答コードを待つ上限を替える。検査で待機へ戻る所まで実時間で動かすため。
     pub fn with_reply_wait(mut self, ms: u64) -> Host {
         self.reply_wait = ms;
         self
     }
 
-    /// 参加者を受けた後かどうか（このあと来る別の参加の申し込みは断る）。
+    /// 参加者を受けた後かどうか。受けた後はほかの人の参加を断る。
     pub fn is_taken(&self) -> bool {
         !matches!(self.state, HostState::Waiting)
     }
 
-    /// 上限（`WATCH_PER_IP_MS`・`WATCH_PER_SEC`）で観戦コードを渡さなかった申し込みの数。
+    /// 渡す間隔と数の上限（`WATCH_PER_IP_MS`・`WATCH_PER_SEC`）を超えたので観戦コードを渡さなかった申し込みの数。
     pub fn watch_dropped(&self) -> u32 {
         self.watch_dropped
     }
 
-    /// 呼び手の受付用受信ソケット`via`で受けたバイト列1通。壊れたもの・ほかの通信は何もしない。
+    /// ソケット`via`で受けた1通を処理する。読めない通信は無視する。
     pub fn on_datagram(
         &mut self,
         src: SocketAddrV4,
@@ -405,7 +402,7 @@ impl Host {
                         };
                         acts.push(HostAct::Accepted { src, via });
                     }
-                    // 同じ参加者の再送: コードを用意できていれば返し直す（失われた返事の分）。用意中なら何もしない。
+                    // 同じ参加者の再送。コードを送った後なら`Offer`が失われたとみなしてもう一度送る。
                     HostState::Opening { src: s, id: i, .. } if *s == src && *i == id => {}
                     HostState::Offered {
                         src: s,
@@ -415,9 +412,8 @@ impl Host {
                     } if *s == src && *i == id => {
                         acts.extend(send(src, via, &Msg::Offer { id, code }));
                     }
-                    // 同じアドレスからの新しい番号: 取りやめてやり直した同じPC（開き直したソケットはポートも替わる）。
-                    // 返すコードを受け取る前なら前の申し込みを捨てて置き換える。
-                    // 用意したコードはまだ誰にも読まれていないのでそのまま返す。
+                    // 同じIPから別の番号で来たら、取りやめてやり直した同じPCとみなして前の申し込みと置き換える（ソケットを開き直すとポートも変わる）。
+                    // 置き換えるのは返答コードを受け取る前だけ。用意した接続コードはまだ使われていないのでそのまま渡す。
                     HostState::Opening { src: s, since, .. } if s.ip() == src.ip() => {
                         self.state = HostState::Opening {
                             src,
@@ -447,7 +443,7 @@ impl Host {
                     });
                     acts.extend(send(src, via, &Msg::ReplyAck { id }));
                 }
-                // 確認が失われてクライアントが送り直した: 確認だけ返し直す（コードは渡し直さない）。
+                // `ReplyAck`が失われてクライアントが送り直した。呼び手へはもう渡してあるので`ReplyAck`だけを返す。
                 HostState::Replied { src: s, id: i } if *s == src && *i == id => {
                     acts.extend(send(src, via, &Msg::ReplyAck { id }));
                 }
@@ -482,7 +478,7 @@ impl Host {
                     ));
                 }
             }
-            // ホストが受けない種類（クライアント向け）。
+            // クライアントと観戦者が受ける種類。ホストには来ない。
             Msg::Offer { .. }
             | Msg::ReplyAck { .. }
             | Msg::WatchCode { .. }
@@ -491,7 +487,7 @@ impl Host {
         acts
     }
 
-    /// `ip`へ観戦コードを今渡してよいかどうか。よければ渡したことを記録する。
+    /// `ip`へ観戦コードを今渡してよいかどうか。よければ渡したものとして記録する。
     fn watch_allowed(&mut self, ip: Ipv4Addr, now: u64) -> bool {
         let recent = |t: u64| now.saturating_sub(t) < WATCH_PER_IP_MS;
         if self
@@ -509,7 +505,7 @@ impl Host {
             return false;
         }
         self.watch_window.1 = self.watch_window.1.saturating_add(1);
-        // 同じIPの枠、空きの枠、最も古い枠の順に使う。
+        // 書く場所は同じIPの枠・空きの枠・最も古い枠の順に選ぶ。
         let slot = self
             .watch_seen
             .iter()
@@ -528,7 +524,7 @@ impl Host {
         true
     }
 
-    /// 始める側のコードを用意できた。参加者へ返す。
+    /// `Accepted`の後に接続コードを用意できたら呼ぶ。参加者へ`Offer`を送る。
     pub fn offer_ready(&mut self, code: &str, now: u64) -> Vec<HostAct> {
         let HostState::Opening { src, via, id, .. } = self.state else {
             return Vec::new();
@@ -546,14 +542,14 @@ impl Host {
         acts
     }
 
-    /// 対戦が接続した（以後、観戦の申し込みを受ける）。
+    /// 対戦の接続ができたら呼ぶ。これより後は観戦の申し込みを受ける。
     pub fn linked(&mut self) {
         if !matches!(self.state, HostState::Dead) {
             self.state = HostState::Linked;
         }
     }
 
-    /// 観戦コードを用意できた（`WatchWanted`の答え。`via`はその`WatchWanted`の値）。
+    /// `WatchWanted`の後に観戦コードを用意できたら呼ぶ。`src`・`id`・`via`には`WatchWanted`の値を渡す。
     pub fn watch_code_ready(
         &self,
         src: SocketAddrV4,
@@ -566,14 +562,15 @@ impl Host {
             .collect()
     }
 
-    /// 観戦コードを出せなかった（用意が無い・ホストの役でない、など）。
+    /// `WatchWanted`の後に観戦コードを出せないときに呼ぶ（観戦の用意がない・ホストの役ではないなど）。
     pub fn watch_refused(&self, src: SocketAddrV4, id: u32, via: usize, why: Why) -> Vec<HostAct> {
         send(src, via, &Msg::Refuse { id, why })
             .into_iter()
             .collect()
     }
 
-    /// 受けた参加者を断って待機へ戻す（呼び手がその相手を受けられないとき。例: ゲームのネットワークが別のアドレスで開いたまま）。
+    /// `Accepted`の相手を呼び手が受けられないときに呼ぶ。相手を断って待機へ戻る。
+    /// 例えばゲームのネットワークが別のアドレスで開いたままだとその相手には届かないことがある。
     pub fn refuse_taken(&mut self) -> Vec<HostAct> {
         let HostState::Opening { src, via, id, .. } = self.state else {
             return Vec::new();
@@ -584,7 +581,7 @@ impl Host {
             .collect()
     }
 
-    /// 時間が進んだ。待つ上限を過ぎたら一度だけ次を返す。コードを用意している間なら`TimedOut`（以後は何も受けない）。返すコードを待っている間なら`Rewait`（待機へ戻る）。
+    /// 待つ上限を過ぎていないかを見る。過ぎたときに1回だけ`TimedOut`（終わり）か`Rewait`（待機へ戻った）を返す。
     pub fn tick(&mut self, now: u64) -> Vec<HostAct> {
         match &self.state {
             HostState::Opening { since, .. } if now.saturating_sub(*since) > HOST_WAIT_OFFER_MS => {
@@ -606,21 +603,21 @@ impl Host {
 pub enum ClientAct {
     /// ホストへ送る。
     Send(Vec<u8>),
-    /// ホストの始める側のコードが届いた（1回だけ）。呼び手はこれを読んで返すコードを作り、`Client::reply_ready`へ渡す。
+    /// ホストの接続コードが届いた。読んで返答コードを作り、`Client::reply_ready`へ渡す。1回だけ返す。
     DeliverOffer { code: String },
-    /// 返すコードの受け取りを検証した。
+    /// ホストが返答コードを受け取った。
     Done,
     /// ホストが断った。
     Refused(Why),
-    /// 待つ上限が過ぎた。
+    /// 待つ上限を過ぎた。値はどこで待っていたか。
     TimedOut(ClientStage),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ClientStage {
-    /// ホストが返事をしない。
+    /// `Offer`が来ない。
     Offer,
-    /// 返すコードの受け取りの確認が来ない。
+    /// `ReplyAck`が来ない。
     Ack,
 }
 
@@ -630,7 +627,7 @@ enum ClientState {
         since: u64,
         last: u64,
     },
-    /// ホストの始める側のコードを呼び手へ渡した。返すコードを待っている。
+    /// ホストの接続コードを呼び手へ渡した。呼び手が返答コードを作るのを待っている。
     Offered,
     Replying {
         code: String,
@@ -641,7 +638,7 @@ enum ClientState {
     Dead,
 }
 
-/// クライアントの参加の手順。
+/// 参加する側（クライアント）。
 #[derive(Debug, Clone)]
 pub struct Client {
     me: Ver,
@@ -650,7 +647,7 @@ pub struct Client {
 }
 
 impl Client {
-    /// `id`は申し込みの番号（呼び手が乱数で生成する）。作った時刻から待ち始める。最初の1通は`start`で。
+    /// `id`は申し込みの番号。呼び手が乱数で作る。待つ時間は`now`から数える。最初の申し込みは`start`が返す。
     pub fn new(me: Ver, id: u32, now: u64) -> Client {
         Client {
             me,
@@ -670,7 +667,6 @@ impl Client {
         })
     }
 
-    /// 最初の申し込み。
     pub fn start(&self) -> Vec<ClientAct> {
         self.join_bytes().map(ClientAct::Send).into_iter().collect()
     }
@@ -711,7 +707,7 @@ impl Client {
         acts
     }
 
-    /// 返すコードを作れた。ホストへ送る（確認が来るまで送り直す）。
+    /// 返答コードを作れたら呼ぶ。`ReplyAck`が来るまで`tick`が送り直す。
     pub fn reply_ready(&mut self, code: &str, now: u64) -> Vec<ClientAct> {
         if !matches!(self.state, ClientState::Offered) {
             return Vec::new();
@@ -766,7 +762,7 @@ impl Client {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum WatcherAct {
     Send(Vec<u8>),
-    /// 観戦コードが届いた（1回だけ）。
+    /// 観戦コードが届いた。1回だけ返す。
     DeliverCode {
         code: String,
     },
@@ -774,7 +770,7 @@ pub enum WatcherAct {
     TimedOut,
 }
 
-/// 観戦の申し込みの手順（ホストへ頼んで観戦コードを受け取るまで）。
+/// 観戦する側。ホストへ申し込んで観戦コードを受け取るまで。
 #[derive(Debug, Clone)]
 pub struct Watcher {
     me: Ver,
@@ -903,7 +899,6 @@ mod tests {
         for m in msgs() {
             let b = encode(&m).unwrap();
             assert_eq!(decode(&b), Ok(m), "{m:?}");
-            assert!(looks_like_lan(&b));
         }
         // 長さの上限ちょうどのコード。
         let long = code('A', MAX_CODE_CHARS);
@@ -920,7 +915,7 @@ mod tests {
             for cut in 0..b.len() {
                 assert!(decode(&b[..cut]).is_err(), "{m:?} を {cut} B で切った");
             }
-            // 0は文字の検査でも落ちる。そのため表示できる文字（長さの検査だけが止める）でも足す。
+            // 0を足すと文字の検査でも断られる。長さの検査だけで断られることを見るため表示できる文字も足す。
             for pad in [0u8, b'A'] {
                 let mut more = b.clone();
                 more.push(pad);
@@ -944,7 +939,7 @@ mod tests {
         .unwrap();
         refuse[HEADER_LEN] = 77;
         assert_eq!(decode(&refuse), Err(DecodeError::BadReason));
-        // 通信のバージョンがu8に収まらない理由の値。
+        // 通信のバージョンは1バイトなので256以上の値は誤りにする。
         let mut refuse = encode(&Msg::Refuse {
             id: 1,
             why: Why::OtherVersion { theirs: 1 },
@@ -952,8 +947,8 @@ mod tests {
         .unwrap();
         refuse[HEADER_LEN + 1 + 1] = 1;
         assert_eq!(decode(&refuse), Err(DecodeError::BadReason));
-        // ゲームの通信は読まない。
-        assert!(!looks_like_lan(b"HGRT\x07\x01"));
+        // ゲームの通信（`HGRT`）は読まない。
+        assert!(decode(b"HGRT\x07\x01").is_err());
     }
 
     #[test]
@@ -971,7 +966,7 @@ mod tests {
                 "{bad:?}"
             );
         }
-        // 受ける側: 長さのフィールドと本文が合わない・上限を越える・表示できない文字。
+        // 長さのフィールドが本文と合わない・表示できない文字がある・上限より長い。
         let mut b = encode(&Msg::Offer { id: 1, code: "abc" }).unwrap();
         b[HEADER_LEN] = 4;
         assert_eq!(decode(&b), Err(DecodeError::BadLength));
@@ -1201,7 +1196,7 @@ mod tests {
                 via: 0
             }]
         );
-        // 別のIPなら頼める（人数の上限は観戦の側が見る）。
+        // 別のIPならすぐ頼める。観戦者の人数の上限はここでは見ない。
         assert_eq!(
             h.on_datagram(addr(21, 1), 0, &watch(4), 4),
             vec![HostAct::WatchWanted {
@@ -1256,7 +1251,7 @@ mod tests {
         let (old, again) = (addr(10, 50000), addr(10, 50007));
         let reply = |id| encode(&Msg::Reply { id, code: "R" }).unwrap();
         h.on_datagram(old, 0, &join(100), 0);
-        // 用意中に置き換わる: 返事は無く、コードは新しい申し込みへ返る。
+        // 接続コードの用意中に置き換わったときはまだ何も返さない。用意できたら新しい申し込みへ送る。
         assert!(h.on_datagram(again, 0, &join(200), 10).is_empty());
         assert_eq!(
             sent(&h.offer_ready("OFFER", 20)),
@@ -1268,7 +1263,7 @@ mod tests {
                 }
             )]
         );
-        // コードを返した後も置き換わる: 同じコードを新しい申し込みへ返す。上限の時計も新しい申し込みから数える。
+        // `Offer`を送った後に置き換わったら同じコードを新しい申し込みへ送る。待つ上限も新しい申し込みから数える。
         let third = addr(10, 50011);
         assert_eq!(
             sent(&h.on_datagram(third, 0, &join(300), 20_000)),
@@ -1281,7 +1276,7 @@ mod tests {
             )]
         );
         assert!(h.tick(20_000 + HOST_WAIT_REPLY_MS).is_empty());
-        // 置き換えられた申し込みの返すコードは読まない。
+        // 置き換えられた前の申し込みの返答コードは読まない。
         assert!(h.on_datagram(again, 0, &reply(200), 20_100).is_empty());
         // 別のアドレスは置き換えない。
         assert!(matches!(
@@ -1526,7 +1521,7 @@ mod tests {
         let mut h = linked_host();
         let a = addr(20, 50100);
         assert_eq!(wanted(&h.on_datagram(a, 0, &watch_msg(1), 0)), 1);
-        // 送り直し（`RETRY_MS`ごと）と、ポートと番号を替えた同じIP。どれにも何も返さない。
+        // `RETRY_MS`ごとの送り直しにもポートと番号を替えた同じIPにも何も返さない。
         let same_ip = addr(20, 50999);
         for (i, t) in [RETRY_MS, 2 * RETRY_MS, WATCH_PER_IP_MS - 1]
             .into_iter()
@@ -1560,11 +1555,11 @@ mod tests {
         }
         assert_eq!(given, WATCH_PER_SEC as usize);
         assert_eq!(h.watch_dropped(), WATCH_PER_SEC);
-        // 次の1秒には断ったIPも受ける（IPごとの間隔は渡したIPだけに掛かる）。
+        // 断ったIPも次の1秒には渡せる。IPごとの間隔は渡したIPにだけ掛かる。
         let late = addr(30 + WATCH_PER_SEC as u8, 1);
         assert_eq!(wanted(&h.on_datagram(late, 0, &watch_msg(99), 5_999)), 0);
         assert_eq!(wanted(&h.on_datagram(late, 0, &watch_msg(99), 6_000)), 1);
-        // 覚える数（16）を越えるIPが来ても全体の上限は効いたまま。
+        // 覚えられる数（16）より多いIPが来ても1秒あたりの上限は守る。
         let mut more = 0;
         for i in 0..40u8 {
             more +=

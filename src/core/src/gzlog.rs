@@ -1,14 +1,12 @@
-//! 大きいCSV（`_net_frames.csv`・`_pacing.csv`・`_watch_frames.csv`）をgzipで書く・読む（unsafe無し）。
-//! 配布バージョンのログが大きすぎた（1起動で`_net_frames.csv` 5〜12 MB・`_pacing.csv` 7〜15 MB）。そのためCSVだけgzipにする。
+//! 大きいCSVのログ（`_net_frames.csv`・`_pacing.csv`・`_watch_frames.csv`）をgzipで書く・読む。
 //! 圧縮は読み取りのスレッド（`_net_frames.csv`）と書き出しのスレッド（`_pacing.csv`）で走る。ゲームのスレッドはリングバッファへ書くだけ。
 //!
-//! ゲームを閉じるとプロセスごと消える（ライターの`Drop`は走らない）。そのため閉じる経路に頼らず次の3つで備える。
-//! - 書く側: `flush`のうち`SYNC_INTERVAL`ごとの1回だけをdeflateのsync flush（空のstoredブロックで境をbyteに揃える。辞書は捨てない）にする。毎回sync flushすると圧縮率が落ちる。
-//! - 書く側（`Seek`できる書き先）: sync flushのたびに終わりの印の仮（最終ブロック2 B ＋ CRC32と長さの8 B）を書いて位置を戻す。次の書き込みが仮の上に重なる。そのためファイルはいつ止まっても最後のsync flushまでを持つ完全なgzipになる。
-//! - 読む側: `decode_lenient`は終わりの印が無くても最後のsync flushまでの中身を返す（`LogText::cut`が立つ）。
+//! ゲームを閉じるとプロセスごと消えて`Drop`も走らない。いつ止まっても読めるファイルにするために次の3つをする。
+//! 1. `flush`は`SYNC_INTERVAL`ごとに1回だけsync flushにする。圧縮の途中のデータを書き出してバイトの境にそろえる処理。毎回すると圧縮率が落ちる
+//! 2. sync flushのたびに仮の終わりの印を書き、書く位置を印の前へ戻す。次の書き込みが印を上書きする。ファイルはいつも最後のsync flushまでの完全なgzipになる（`Seek`できる書き先だけ）
+//! 3. 読む側の`decode_lenient`は終わりの印がなくても読めた分を返す（`LogText::cut`がtrueになる）
 //!
-//! 失う行は最後のsync flushより後の約1秒分（60 fpsで約60行）。
-//! 2秒にすると圧縮後の大きさは約2%増に収まる（1秒は約5%増。`sync_flush_costs_little`）。ただし失う行が倍になるので1秒にした。
+//! 失うのは最後のsync flushより後の約1秒分（60 fpsで約60行）。間隔を延ばせばファイルは少し小さくなるが失う行が増える。
 
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::Path;
@@ -18,38 +16,37 @@ use flate2::read::GzDecoder;
 use flate2::write::DeflateEncoder;
 use flate2::{Compression, Crc};
 
-/// 書き出しの圧縮の強さ。gzip -6と同じ（実測で`_net_frames.csv`は元の23%・`_pacing.csv`は33%）。
+/// 圧縮の強さ。gzip -6と同じ。
 const LEVEL: u32 = 6;
 
-/// sync flushの間隔。1秒ごとの呼び出しに必ず当たるよう1秒より少し短くする。
-/// ちょうど1秒だと呼び出しが1 ms早く来た回を飛ばして最大2秒を失う。
+/// sync flushの間隔。`flush`は1秒ごとに呼ばれるので1秒より少し短くする。
+/// ちょうど1秒だと1 ms早く呼ばれた回を飛ばして最大2秒分を失う。
 pub const SYNC_INTERVAL: Duration = Duration::from_millis(900);
 
 /// gzipのヘッダー（RFC 1952。mtime 0・XFL 0・OS不明）。
 const HEADER: [u8; 10] = [0x1f, 0x8b, 8, 0, 0, 0, 0, 0, 0, 0xff];
-/// 空の最終ブロック（固定ハフマンの終端だけ）。直前がsync flushでbyteの境に揃っていればこれでdeflateが閉じる。
+/// 空の最終ブロック（固定ハフマンの終端だけ）。sync flushでバイトの境にそろった直後に書くとdeflateがここで終わる。
 const FINAL_BLOCK: [u8; 2] = [0x03, 0x00];
-/// 終わりの印の仮の長さ（最終ブロック ＋ CRC32 ＋ 元の長さ）。
-/// `finish`が書く最小の終わり（最終ブロック ＋ 8 B）と同じ長さ。
-/// そのため本物は必ず仮を覆う。
+/// 仮の終わりの印の長さ（最終ブロック2 B・CRC32 4 B・元の長さ4 B）。
+/// `finish`が書く本物の終わりは最短でもこの長さなので仮の印を必ず上書きする。
 const TAIL_LEN: usize = 10;
 
-/// 書き先の位置を`n` byte戻す（`Seek`できる書き先だけが持つ）。
+/// 書き先の位置を`n`バイト戻す（`Seek`できる書き先だけが持つ）。
 type Rewind<W> = fn(&mut W, usize) -> io::Result<()>;
 
 fn rewind_seek<W: Seek>(w: &mut W, n: usize) -> io::Result<()> {
     w.seek(SeekFrom::Current(-(n as i64))).map(|_| ())
 }
 
-/// gzipで書くライター。捨てると（`Drop`）終わりの印を書く。
+/// gzipで書くライター。`Drop`のときにも終わりの印を書く。
 pub struct GzLogWriter<W: Write> {
     /// 閉じた後は`None`。
     enc: Option<DeflateEncoder<W>>,
     crc: Crc,
     header_done: bool,
-    /// sync flushの後に書き込みがあったかどうか。無ければ`flush`は何も書かない（待ちの間にファイルを伸ばさない）。
+    /// 前のsync flushの後に書き込みがあったかどうか。なければ`flush`は何も書かない。待っている間にファイルが伸びないようにする。
     dirty: bool,
-    /// 最後にsync flushした時刻。`None`は一度もしていない（最初の`flush`は間隔を待たずにsync flushする。開いた直後の短い実行も読めるようにするため）。
+    /// 最後にsync flushした時刻。まだなら`None`。最初の`flush`は間隔を待たずにsync flushする。すぐ終わった実行のログも読めるようにするため。
     last_sync: Option<Instant>,
     sync_interval: Duration,
     rewind: Option<Rewind<W>>,
@@ -60,7 +57,7 @@ impl<W: Write> GzLogWriter<W> {
         Self::with_sync_interval(inner, SYNC_INTERVAL)
     }
 
-    /// 検査用に間隔を替えられる（`Duration::ZERO`なら`flush`のたびにsync flush）。
+    /// 検査用に間隔を変えられる。`Duration::ZERO`なら`flush`のたびにsync flushする。
     pub fn with_sync_interval(inner: W, sync_interval: Duration) -> Self {
         GzLogWriter {
             enc: Some(DeflateEncoder::new(inner, Compression::new(LEVEL))),
@@ -110,6 +107,7 @@ impl<W: Write> GzLogWriter<W> {
         Ok(w)
     }
 
+    /// sync flushする。`Seek`できる書き先なら仮の終わりの印を書いて位置を戻す。
     fn sync(&mut self) -> io::Result<()> {
         self.ensure_header()?;
         let mut tail = [0u8; TAIL_LEN];
@@ -128,7 +126,7 @@ impl<W: Write> GzLogWriter<W> {
 }
 
 impl<W: Write + Seek> GzLogWriter<W> {
-    /// `Seek`できる書き先（ファイル）用。`flush`のsync flushのたびに終わりの印の仮を書いて書き先の位置を戻す。
+    /// `Seek`できる書き先（ファイル）用。sync flushのたびに仮の終わりの印を書く。
     pub fn new_seekable(inner: W) -> Self {
         Self::seekable_with_sync_interval(inner, SYNC_INTERVAL)
     }
@@ -177,13 +175,13 @@ pub fn is_gz_name(name: &str) -> bool {
     name.ends_with(GZ_EXT)
 }
 
-/// gzipの先頭の2 B（RFC 1952）。1 B（`0x1f`）だけで切れたものもgzipとして扱う（`0x1f`はCSVの先頭にならない）。
+/// gzipかどうか。先頭の2 B（RFC 1952）で見分ける。`0x1f`の1 Bだけで切れたものもgzipとみなす（CSVは`0x1f`で始まらない）。
 pub fn is_gzip(bytes: &[u8]) -> bool {
     bytes.first() == Some(&0x1f) && bytes.get(1).is_none_or(|&b| b == 0x8b)
 }
 
-/// 終わりの印が無くても読めるところまで展開する。戻りの`bool`は印まで届かなかったかどうか。
-/// 壊れている場合も強制終了の切れ方と区別せず`(それまでの分, true)`を返す。
+/// 終わりの印がなくても読めるところまで展開する。戻り値の`bool`は終わりの印まで届かなかったかどうか。
+/// 中身が壊れているときも`MAX_DECODED`を越えたときも強制終了で切れたときと同じくそこまでの分とtrueを返す。
 pub fn decode_lenient(bytes: &[u8]) -> (Vec<u8>, bool) {
     let mut dec = GzDecoder::new(bytes);
     let mut out = Vec::new();
@@ -194,7 +192,7 @@ pub fn decode_lenient(bytes: &[u8]) -> (Vec<u8>, bool) {
             Ok(n) => out.extend_from_slice(&buf[..n]),
             Err(_) => return (out, true),
         }
-        // 小さな入力が巨大に伸びるgzipでメモリを食わない（実物のCSVは展開後22 MBほど）。
+        // 小さな入力が巨大に伸びるgzipでメモリを使い切らないようにする。
         if out.len() > MAX_DECODED {
             return (out, true);
         }
@@ -206,7 +204,7 @@ const MAX_DECODED: usize = 1 << 30;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LogText {
     pub text: String,
-    /// gzipが終わりの印まで届かなかったので最後の行の手前で切った。
+    /// gzipの終わりの印まで読めずに最後の改行より後を捨てたかどうか。
     pub cut: bool,
 }
 
@@ -220,7 +218,7 @@ impl LogText {
     }
 }
 
-/// 先頭の2 Bで見分ける（拡張子は見ない）。切れたgzipは最後の`\n`までで切る。UTF-8でなければ`InvalidData`。
+/// ログの中身を文字にする。gzipかどうかは拡張子でなく先頭のバイトで見分ける。切れたgzipは最後の改行までにする。UTF-8でなければ`InvalidData`。
 pub fn text_from_bytes(bytes: Vec<u8>) -> io::Result<LogText> {
     let (raw, cut) = if is_gzip(&bytes) {
         decode_lenient(&bytes)

@@ -1,20 +1,22 @@
-//! 進行中のランダム対戦の一覧（`src/server/src/watch_list.ts`）のクライアントの純粋な部品。
-//! - **載せる口**（[`HostClient`]）: ランダム対戦のホストが持ち続ける。
-//!   接続したら割り当てのルーム名（`q.…`）・1Pと2Pの名前・同期方式・観戦者の数と上限を`post`で送り、`listed`を待つ。
-//!   以後は観戦者の数が変わるたびに`count`を送る。切れたら一覧から消える。
-//! - **見る口**（[`ViewClient`]）: 観戦者が一覧を開いている間だけ持つ。接続すると一覧の全体が届き、変わるたびに全体が届く。
+//! ランダム対戦の観戦の一覧を読み書きするクライアント。サーバーの側は`src/server/src/watch_list.ts`。
+//! 一覧には進行中のランダム対戦が載り、観戦者はそこから1つ選んで観戦する。
 //!
-//! サーバーは観戦用のルーム名（`w.…`）を割り当ての名から自分で導き、一覧には`w.…`だけを載せる。
-//! 割り当ての名は画面にもログにも出さない（[`crate::room_queue::AssignedRoom`]の`Debug`は名を伏せる）。
-//! 待ち列・ルームの手順と同じくソケットも時計も持たない。
-//! 監視のスレッドで回す。ゲームのスレッドでは呼ばない（一覧をゲームのスレッドへ渡すバッファは[`WatchSnapshot`]・[`WatchRow::to_words`]）。
+//! 接続は2種類ある:
+//! - 載せる接続（[`HostClient`]）: ランダム対戦のホストが持ち続ける。接続したら`post`で対戦の情報を送り、`listed`が届けば載っている。観戦者の数が変わるたびに`count`を送る。切れたら一覧から消える
+//! - 見る接続（[`ViewClient`]）: 観戦者が一覧を開いている間だけ持つ。接続した直後と変わるたびに一覧の全体が届く
+//!
+//! `post`には割り当てのルーム名（`q.…`）を書く。サーバーはそこから観戦用のルーム名（`w.…`）を計算し、一覧には`w.…`だけを載せる。
+//! 割り当てのルーム名は画面にもログにも出さない（[`crate::room_queue::AssignedRoom`]の`Debug`でも隠す）。
+//!
+//! ソケットも時計も持たない。監視のスレッドで動かし、ゲームのスレッドでは呼ばない。
+//! ゲームのスレッドへは一覧を[`WatchSnapshot`]と[`WatchRow::to_words`]で渡す。
 #![forbid(unsafe_code)]
 
 use crate::lobby::{LobbyPosting, parse_lobby_host_message, write_lobby_post};
 use crate::room::{
-    CloseCode, Failure, Fields, JsonAt, JsonValue, MESSAGE_MAX_BYTES, MsgError, Now,
+    Action, CloseCode, Failure, Fields, JsonAt, JsonValue, MESSAGE_MAX_BYTES, MsgError, Now,
     PING_INTERVAL_MS, PING_TEXT, PONG_TIMEOUT_MS, ROOM_GREETING_TIMEOUT_MS, RoomName, SeatTicket,
-    Why, classify_http, hex_lower, parse_flat, parse_flat_with_items,
+    Why, classify_http, parse_flat, parse_flat_with_items, push_hex_lower,
 };
 use crate::room_queue::AssignedRoom;
 use crate::spectate::MAX_SPECTATORS;
@@ -30,38 +32,39 @@ pub const WATCH_VIEW_SEGMENT: &str = "view";
 pub const WATCH_ROWS_MAX: usize = 100;
 /// 観戦者の上限として受ける値（サーバーの`WATCH_CAP_MAX`。観戦のホストの上限と同じ）。
 pub const WATCH_CAP_MAX: usize = MAX_SPECTATORS;
-/// 受ける遅延フレーム数の最大（サーバーの`WATCH_DELAY_MAX`）。
+/// 受けるディレイの最大（サーバーの`WATCH_DELAY_MAX`）。
 pub const WATCH_DELAY_MAX: u8 = 15;
 /// プレイヤー名の文字数の上限（サーバーの`WATCH_NAME_MAX`。HELLOのnameの上限と同じ）。
 pub const WATCH_NAME_MAX: usize = crate::wire::NAME_MAX;
-/// 一覧の1通の上限（バイト。サーバーの`WATCH_LIST_MAX_BYTES`）。ふつうの1通は2 KBに収まらないのでルームの上限とは別に持つ。
+/// 一覧の1通の上限（バイト。サーバーの`WATCH_LIST_MAX_BYTES`）。ルームの1通の上限（2 KB）には収まらないので別に持つ。
 pub const WATCH_LIST_MAX_BYTES: usize = 32 * 1024;
-/// 観戦用のルーム名の先頭と、続く16進の文字数（[`RoomName::spectate_of`]と同じ）。
+/// 観戦用のルーム名の先頭と、続くハッシュのバイト数（名前では16進の16文字。[`RoomName::spectate_of`]と同じ）。
 const SPECTATE_PREFIX: &str = crate::room::SPECTATE_ROOM_PREFIX;
 const HASH_BYTES: usize = 8;
 
 const _: () = assert!(WATCH_CAP_MAX == 10);
 
-/// このマッチを観戦させてよいかどうか。`own`は自分の`[spectate] enable = 1`、`peer`は相手がHELLOの +3のbit2で名乗った同じ設定。
-/// 片方でも許可していなければどの入口（ランダムマッチの一覧・観戦用のルーム・観戦コード・LANの観戦）でも観戦の受付を作らない。
-/// 2人が同じ2つの値から決めるのでどちらがホストになっても結論は同じ。
+/// このマッチを観戦させてよいかどうか。`own`は自分の`[spectate] enable = 1`、`peer`は相手の同じ設定（HELLOの +3のbit2で届く）。
+/// 片方でも許可していなければどの入り方（ランダムマッチの一覧・観戦用のルーム・観戦コード・LANの観戦）の受付も作らない。
+/// 2人が同じ2つの値から決めるのでどちらがホストになっても結果は同じ。
 pub fn may_list(own: bool, peer: bool) -> bool {
     own && peer
 }
 
-/// 載せる口のパス（`/v0/watch/<ビルド番号>/post`。ビルド番号は10進で先頭に0を付けない）。
+/// 載せる接続のパス（`/v0/watch/<ビルド番号>/post`）。
 pub fn watch_post_path(build: u32) -> String {
     format!("{WATCH_PATH_PREFIX}{build}/{WATCH_POST_SEGMENT}")
 }
 
-/// 見る口のパス（`/v0/watch/<ビルド番号>/view`）。
+/// 見る接続のパス（`/v0/watch/<ビルド番号>/view`）。
 pub fn watch_view_path(build: u32) -> String {
     format!("{WATCH_PATH_PREFIX}{build}/{WATCH_VIEW_SEGMENT}")
 }
 
 // ---------------- 名前 ----------------
 
-/// 一覧に載せるプレイヤー名。サーバーが受ける文字（`RoomName::accepts_char`。受けない文字の置き換えの`?`も含む）の1〜32文字で、前後に空白を持たない。
+/// 一覧に載せるプレイヤー名。1〜32文字で前後に空白を持たない。
+/// 使えるのはサーバーが受ける文字だけ（`RoomName::accepts_char`）。使えない文字の代わりに入れる`?`も含む。
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub struct WatchName {
     bytes: [u8; WATCH_NAME_MAX],
@@ -84,7 +87,7 @@ impl WatchName {
         len: 0,
     };
 
-    /// サーバーの決まりどおりの名前だけを受ける（読み手用。ずれた名は行ごと捨てる）。
+    /// サーバーから届いた名前を読む。決まりに合わなければ`None`（呼ぶ側はその行を捨てる）。
     pub fn parse(s: &str) -> Option<WatchName> {
         let b = s.as_bytes();
         if b.is_empty() || b.len() > WATCH_NAME_MAX || !b.iter().all(|&c| name_byte_ok(c)) {
@@ -101,8 +104,8 @@ impl WatchName {
         })
     }
 
-    /// 任意の名前（プレイヤー名の文字の決まりの外を含む）を載せられる形にする（書き手用）。
-    /// 前後の空白を除き、使えない文字は`?` 1つにして32文字で切る。空になれば`?`。
+    /// 決まりに合わない名前も載せられる形に直す。送る側が使う。
+    /// 前後の空白を除き、使えない文字を1文字ずつ`?`にして32文字で切る。空になれば`?`。
     pub fn lossy(s: &str) -> WatchName {
         let mut bytes = [0u8; WATCH_NAME_MAX];
         let mut n = 0usize;
@@ -117,7 +120,7 @@ impl WatchName {
                 n += 1;
             }
         }
-        // 32文字で切った端が空白なら落とす。サーバーが断る形（前後の空白）になるため。
+        // 32文字で切った端の空白を除く。前後に空白がある名前はサーバーが断る。
         while n > 0 && bytes.get(n - 1) == Some(&b' ') {
             n -= 1;
             if let Some(slot) = bytes.get_mut(n) {
@@ -150,19 +153,21 @@ impl WatchName {
 
 // ---------------- 一覧の1行 ----------------
 
-/// 一覧の1行（進行中のランダム対戦1つ）。観戦用のルーム名はハッシュの8 Bで持つ（`w.` ＋ 16進16文字）。
+/// 一覧の1行。進行中のランダム対戦1つ。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct WatchRow {
+    /// 観戦用のルーム名の`w.`より後ろ（16進16文字）をバイト列にしたもの。
     pub hash: [u8; HASH_BYTES],
     pub p1: WatchName,
     pub p2: WatchName,
     pub mode: Mode,
     pub delay: u8,
     pub watchers: u8,
+    /// 観戦者の数の上限。
     pub cap: u8,
 }
 
-/// `WatchRow::to_words`のワードの数（ハッシュ2・名前 8 + 8・名前の長さ ＋ 方式 ＋ 遅延1・観戦者の数と上限1）。
+/// `WatchRow::to_words`のワードの数。順にハッシュ2・1Pの名前8・2Pの名前8・名前の長さと同期方式とディレイで1・観戦者の数と上限で1。
 pub const WATCH_ROW_WORDS: usize = 2 + WATCH_NAME_MAX / 4 + WATCH_NAME_MAX / 4 + 1 + 1;
 const _: () = assert!(WATCH_NAME_MAX.is_multiple_of(4));
 
@@ -177,23 +182,20 @@ impl WatchRow {
         cap: 0,
     };
 
-    /// 満員（観戦者が上限に達した）。メニューは選べなくする。
+    /// 観戦者が上限に達しているかどうか。達していればメニューで選べない。
     pub fn is_full(&self) -> bool {
         self.watchers >= self.cap
     }
 
-    /// 観戦用のルーム名（`w.` ＋ ハッシュの16進）。観戦者はこの名で今の観戦の入り方（観戦用のルームのguest）へ入る。
+    /// 観戦用のルーム名（`w.` + ハッシュの16進）。観戦者はこのルームにguestとして入る。
     pub fn room_name(&self) -> Option<RoomName> {
         let mut s = String::with_capacity(SPECTATE_PREFIX.len() + 2 * HASH_BYTES);
         s.push_str(SPECTATE_PREFIX);
-        for b in self.hash {
-            s.push(char::from(hex_lower(b >> 4)));
-            s.push(char::from(hex_lower(b & 0x0F)));
-        }
+        push_hex_lower(&mut s, &self.hash);
         RoomName::parse_server_rules(&s).ok()
     }
 
-    /// 監視の処理（書き手）がゲームのスレッドへ渡すバッファ（アトミック変数のワード）に詰める。
+    /// ゲームのスレッドへ渡すワードに詰める。監視の処理がアトミック変数に書く。
     pub fn to_words(&self) -> [u32; WATCH_ROW_WORDS] {
         let mut w = [0u32; WATCH_ROW_WORDS];
         let le = |c: &[u8]| u32::from_le_bytes(c.try_into().unwrap_or([0; 4]));
@@ -210,16 +212,18 @@ impl WatchRow {
             i += 1;
         }
         let mode = u32::from(self.mode == Mode::Rollback);
-        // ワード18: 1Pの長さ（0〜7ビット）・2Pの長さ（8〜15）・方式（16）・遅延（24〜31）。
+        // ワード18: bit0〜7 = 1Pの名前の長さ、bit8〜15 = 2Pの名前の長さ、bit16 = rollbackかどうか、bit24〜31 = ディレイ。
         w[i] = u32::from(self.p1.len)
             | (u32::from(self.p2.len) << 8)
             | (mode << 16)
             | (u32::from(self.delay) << 24);
+        // ワード19: bit0〜7 = 観戦者の数、bit8〜15 = 上限。
         w[i + 1] = u32::from(self.watchers) | (u32::from(self.cap) << 8);
         w
     }
 
-    /// `to_words`の逆。長さ・文字・数が決まりの外なら`None`（読み出しの途中で別の書き手が書いたワードを取り違えない保険）。
+    /// `to_words`の逆。長さ・文字・数が決まりに合わなければ`None`。
+    /// 読んでいる途中で書き換えられて新旧の混ざったワードを正しい行として使わないための保険。
     pub fn from_words(w: &[u32; WATCH_ROW_WORDS]) -> Option<WatchRow> {
         let mut hash = [0u8; HASH_BYTES];
         for (c, v) in hash.chunks_mut(4).zip(&w[0..2]) {
@@ -328,7 +332,7 @@ pub enum ListStatus {
     Failed,
 }
 
-/// メニューが読む一覧（ゲームのスレッドで確保しない固定の配列）。書き手は監視の処理。
+/// メニューが読む一覧。監視の処理が書き、ゲームのスレッドが読む。ゲームのスレッドで確保しないよう固定長の配列で持つ。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct WatchSnapshot {
     pub status: ListStatus,
@@ -364,7 +368,7 @@ impl WatchSnapshot {
         }
     }
 
-    /// 検査と読み手が1行ずつ足すとき用。満杯なら足さずにfalse。
+    /// 1行足す。戻り値: 足せたかどうか。満杯なら足さない。
     pub fn push(&mut self, row: WatchRow) -> bool {
         match self.rows.get_mut(self.len) {
             Some(slot) => {
@@ -387,17 +391,17 @@ impl Default for WatchSnapshot {
     }
 }
 
-// ---------------- サーバーから届く文 ----------------
+// ---------------- サーバーから届くメッセージ ----------------
 
-/// 載せる口に届く文。
+/// 載せる接続に届くメッセージ。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HostMsg {
     /// `post`が通って一覧に載った。
     Listed,
     Pong,
-    /// ルーム名ごとの一覧の接続が開いた直後に届く一覧の全体。載せる側は使わないので読み捨てる（[`crate::lobby`]）。
+    /// 一覧の全体。ルーム名ごとの一覧（[`crate::lobby`]）では載せる接続にも最初に届くが、使わないので読み捨てる。
     Ignored,
-    /// 閉じる直前の1通。知らない名は`None`。
+    /// サーバーが接続を閉じる直前に届く。`code`は閉じる理由で知らない名前なら`None`。
     Error {
         code: Option<CloseCode>,
     },
@@ -419,11 +423,11 @@ pub fn parse_host_message(text: &str) -> Result<HostMsg, MsgError> {
     }
 }
 
-/// 見る口に届く文。
+/// 見る接続に届くメッセージ。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ViewMsg {
-    /// 一覧の全体。決まりの外の行は捨てて、その数を`skipped`に数える。
-    /// サーバーは決まりの外の行を出さないので、増えたらサーバーか途中が壊れている。
+    /// 一覧の全体。決まりに合わない行は捨て、その数を`skipped`に入れる。
+    /// サーバーはそのような行を送らないので0でなければサーバーか途中の経路が壊れている。
     List {
         rows: Vec<WatchRow>,
         skipped: usize,
@@ -443,7 +447,7 @@ pub fn parse_view_message(text: &str) -> Result<ViewMsg, MsgError> {
     let f = Fields(&head);
     match f.str("t")? {
         "list" => {
-            // `items`が配列でなければ（キーが無い・別の型）一覧の文ではない。
+            // `items`がないか配列でなければ一覧のメッセージではない。
             if !matches!(f.get("items"), Some(JsonValue::Other)) {
                 return Err(MsgError::Missing("items"));
             }
@@ -459,17 +463,18 @@ pub fn parse_view_message(text: &str) -> Result<ViewMsg, MsgError> {
     }
 }
 
-/// 載せる口の最初の1通の中身。
-/// 割り当てのルーム名はサーバーが`w.…`を導く元になる（画面にもログにも出さない）。
-/// `ticket`はその割り当てのルームで対戦が成立したときに受けたサイドのチケット（サーバーは導いた`w.…`について正しいチケットの投稿だけを載せる。チケットも画面・ログに出さない）。
+/// 載せる接続が最初に送る`post`の中身。割り当てのルーム名とチケットは画面にもログにも出さない（`Debug`でも隠す）。
 #[derive(Clone, Copy)]
 pub struct Posting {
+    /// 割り当てのルーム名。サーバーがここから観戦用のルーム名（`w.…`）を計算する。
     pub room: AssignedRoom,
     pub p1: WatchName,
     pub p2: WatchName,
     pub mode: Mode,
     pub delay: u8,
     pub cap: u8,
+    /// 割り当てのルームで対戦が成立したときに受けたサイドのチケット。
+    /// サーバーは計算した`w.…`について正しいチケットが付いた`post`だけを一覧に載せる。
     pub ticket: SeatTicket,
 }
 
@@ -479,7 +484,7 @@ impl core::fmt::Debug for Posting {
     }
 }
 
-/// JSONの文字列に入れる形にする。名前は0x20〜0x7Eだけだが制御文字もエスケープして文を壊さない。
+/// JSONの文字列に書ける形にエスケープする。名前には0x20〜0x7Eの文字しかないが、JSONが壊れないよう制御文字もエスケープする。
 pub(crate) fn json_escaped(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     for c in s.chars() {
@@ -493,9 +498,8 @@ pub(crate) fn json_escaped(s: &str) -> String {
     out
 }
 
-/// `{"t":"post",…}`の文を作る。
-/// 名前は`"` `\`を含みうるのでエスケープする。
-/// ルーム名・方式・チケットはエスケープの要らない文字だけ（作る前に検証してある）なのでそのまま書く。
+/// `post`のメッセージを作る。エスケープするのは`"`と`\`を含みうる名前だけ。
+/// ルーム名・同期方式・チケットはエスケープの要らない文字だけなのを作るときに検証してある。
 pub fn write_post(p: &Posting, watchers: u8) -> String {
     post_text(&PostFields {
         room: p.room.name().as_str(),
@@ -510,14 +514,14 @@ pub fn write_post(p: &Posting, watchers: u8) -> String {
     })
 }
 
-/// `post`の文の中身。ランダム対戦の一覧とルーム名ごとの一覧（`watch`が付く）が共有する。
+/// `post`のメッセージの中身。ランダム対戦の一覧とルーム名ごとの一覧の両方で使う。
 pub(crate) struct PostFields<'a> {
     pub room: &'a str,
     pub p1: WatchName,
     pub p2: WatchName,
     pub mode: Mode,
     pub delay: u8,
-    /// ルーム名ごとの一覧だけ。観戦を許可しているペアかどうか。
+    /// 観戦を許可しているペアかどうか。ルーム名ごとの一覧だけで使い、ランダム対戦の一覧では`None`。
     pub watch: Option<bool>,
     pub watchers: u8,
     pub cap: u8,
@@ -549,9 +553,12 @@ fn write_count(watchers: u8) -> String {
 
 // ---------------- 共通: pingとpongの監視 ----------------
 
+/// 接続がまだ生きているかをpingで調べる。[`PING_INTERVAL_MS`]ごとに送り、[`PONG_TIMEOUT_MS`]の間何も届かなければ切れたとみなす。
 #[derive(Debug, Clone, Copy, Default)]
 pub(crate) struct Pings {
+    /// 次にpingを送る時刻。`None`なら送らない。
     pub next_ping_ms: Option<u64>,
+    /// 返事の来ていない最初のpingを送った時刻。何か届いたら呼ぶ側が`None`に戻す。
     pub unanswered_ms: Option<u64>,
 }
 
@@ -569,12 +576,13 @@ impl Pings {
             .map(|p| p.saturating_add(PONG_TIMEOUT_MS))
     }
 
-    /// pongが来ないまま`PONG_TIMEOUT_MS`経ったかどうか。
+    /// 返事が来ないまま`PONG_TIMEOUT_MS`たったかどうか。
     pub fn silent(&self, now: Now) -> bool {
         self.silence_deadline().is_some_and(|d| now.ms >= d)
     }
 
-    /// pingの時刻なら次の時刻を決めてpingの文を返す。
+    /// 送る時刻になっていればpingのメッセージを返す。
+    /// 次に送る時刻は今から数える。長く呼ばれなかった後に何通も続けて送らないため。
     pub fn due(&mut self, now: Now) -> Option<String> {
         let p = self.next_ping_ms?;
         if now.ms < p {
@@ -608,22 +616,18 @@ pub(crate) fn error_failure(code: Option<CloseCode>) -> Failure {
     }
 }
 
-// ---------------- 載せる口のステートマシン ----------------
+// ---------------- 載せる接続のステートマシン ----------------
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HostEvent {
     /// 一覧に載った。
     Listed,
-    /// 手順が終わった（一覧から消えた）。`ListFull`は件数の上限（全体か1 IPあたり）。`RoomFull`は見る接続の上限。
+    /// 手順が終わった（一覧から消えた）。理由が`ListFull`なら件数の上限（全体か1 IPあたり）、`RoomFull`なら見る接続の数の上限。
     Failed(Failure),
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum HostAction {
-    /// この文字をそのままテキストの文で送る（post・count・ping）。
-    Send(String),
-    Notify(HostEvent),
-}
+/// 送るメッセージは`post`・`count`・ping。
+pub type HostAction = Action<HostEvent>;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HostState {
@@ -634,7 +638,7 @@ pub enum HostState {
     Failed(Failure),
 }
 
-/// 載せる接続の最初の1通。ランダム対戦の一覧（`q.…`）かルーム名ごとの一覧（`r.…`・`watch`付き。[`crate::lobby`]）。
+/// 載せる接続が最初に送る`post`。ランダム対戦の一覧（`q.…`）か、ルーム名ごとの一覧（`r.…`。`watch`が付く。[`crate::lobby`]）。
 #[derive(Debug, Clone, Copy)]
 enum PostBody {
     Random(Posting),
@@ -664,16 +668,21 @@ impl PostBody {
     }
 }
 
-/// 載せる口の手順。
-/// 呼ぶ順: 接続する前に`new`。101なら`on_upgraded`（この中で`post`を送る）。101でなければ`on_http_refused`。接続できなければ`on_transport_failed`。
-/// 以後は受けた文を`on_text`に渡し、閉じる番号を`on_close`に渡す。観戦者の数が変わったら`set_watchers`。
-/// `next_wake`の時刻かそれより前に`poll`を呼ぶ。終わりは失敗だけ（載せている間は閉じない）。
+/// 載せる接続の手順。呼ぶ順:
+/// 1. 接続する前に`new`
+/// 2. 101が返れば`on_upgraded`（この中で`post`を送る）。ほかの状態が返れば`on_http_refused`
+/// 3. 届いたメッセージを`on_text`へ渡す。観戦者の数が変わったら`set_watchers`を呼ぶ
+/// 4. サーバーが閉じたら番号を`on_close`へ渡す。接続できないときと途中で切れたときは`on_transport_failed`
+///
+/// `next_wake`の時刻までに`poll`を呼ぶこと。pingと時間切れをここで処理する。
+/// 載せている間は自分から閉じないので終わるのは失敗したときだけ。
 #[derive(Debug, Clone)]
 pub struct HostClient {
     state: HostState,
     posting: PostBody,
-    /// いまの観戦者の数（`set_watchers`が更新する）と、サーバーへ最後に送った（`post`か`count`の）数。
+    /// 今の観戦者の数。
     watchers: u8,
+    /// サーバーへ最後に送った観戦者の数（`post`か`count`）。
     sent: u8,
     deadline_ms: Option<u64>,
     pings: Pings,
@@ -684,7 +693,7 @@ impl HostClient {
         HostClient::with_body(PostBody::Random(posting), watchers)
     }
 
-    /// ルーム名ごとの一覧へ試合中の1件を載せる接続。使い方は[`HostClient::new`]と同じ（接続先のパスだけが違う: [`crate::lobby::lobby_path`]）。
+    /// ルーム名ごとの一覧へ試合中の1件を載せる接続を作る。使い方は[`HostClient::new`]と同じで接続先のパス（[`crate::lobby::lobby_path`]）だけが違う。
     pub fn new_lobby(posting: LobbyPosting, watchers: u8) -> HostClient {
         HostClient::with_body(PostBody::Lobby(posting), watchers)
     }
@@ -705,7 +714,7 @@ impl HostClient {
         self.state
     }
 
-    /// 受ける1通の上限（バイト）。ルーム名ごとの一覧は載せる接続にも最初に一覧の全体が届く。
+    /// 受ける1通の上限（バイト）。ルーム名ごとの一覧では載せる接続にも最初に一覧の全体が届くので大きくする。
     pub fn message_max(&self) -> usize {
         match self.posting {
             PostBody::Random(_) => MESSAGE_MAX_BYTES,
@@ -765,7 +774,7 @@ impl HostClient {
         self.fail(close_failure(code))
     }
 
-    /// 観戦者の数が変わった。載っていれば`count`を送る（載る前なら載った直後に送る）。
+    /// 観戦者の数を更新する。一覧に載っていて数が変わっていれば`count`を送る。載る前なら載った直後に送る。
     pub fn set_watchers(&mut self, n: u8) -> Vec<HostAction> {
         self.watchers = n.min(self.posting.cap());
         self.flush_count()
@@ -828,7 +837,7 @@ impl HostClient {
     }
 }
 
-// ---------------- 見る口のステートマシン ----------------
+// ---------------- 見る接続のステートマシン ----------------
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ViewEvent {
@@ -840,11 +849,7 @@ pub enum ViewEvent {
     Failed(Failure),
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum ViewAction {
-    Send(String),
-    Notify(ViewEvent),
-}
+pub type ViewAction = Action<ViewEvent>;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ViewState {
@@ -855,7 +860,8 @@ pub enum ViewState {
     Failed(Failure),
 }
 
-/// 見る口の手順。使い方は[`HostClient`]と同じ（`post`も`count`も送らない。終わるのは閉じる・失敗のときだけ）。
+/// 見る接続の手順。使い方は[`HostClient`]と同じ。`post`も`count`も送らない。
+/// 終わるのは閉じられたときと失敗したときだけ。
 #[derive(Debug, Clone)]
 pub struct ViewClient {
     state: ViewState,

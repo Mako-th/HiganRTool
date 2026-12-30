@@ -1,13 +1,13 @@
 //! 観戦用の接続コードの候補のアドレスを書き換える（`peer_sim --rewrite-spectate-code`）。
-//! 本物の観戦者のdll（`code_side = spectate`）を、ホストの直の受信ソケットでなく`--shape`の中継越しに接続するためのツール。
-//! ホストのdllが書くコードの候補はホストの待ち受けアドレスそのもの。観戦者は候補へ直にJOINするので、中継を通すには候補を中継のポートに書き換えたコードを観戦者へ渡すしかない。
-//! 読み書きはcoreの`code::read_spectate` / `code::write_spectate`。
-//! 検算はコピー間違い用で署名ではない（秘密の乱数は本文の中）。そのため書き換えて付け直せば観戦者から見て正しいコードになる。
-//! session・秘密の乱数・名前・期限・種別は元のまま。
-//! 候補は置き換える（足さない）。
-//! 観戦者は候補の全部へJOINを送りどれかからSTREAMが来れば固定する。元の受信ソケットを残すと中継を通らない経路ができて揺らぎが掛からない。
-//! 候補にするのは中継の観戦者向けのポート。`--a <ホストの受信ソケット> --b <観戦者の受信ソケット> --via-a X --via-b Y`なら観戦者（B）の宛先は`Y`（`X`だと送り元違いとして捨てられる。`shape::route`）。
-//! 書き換え先は`guard::check_peer`を通ったものだけ。期限切れ・対戦用・壊れたコードは断る（期限は延ばさない）。
+//! 本物の花映塚の観戦者を中継（`--shape`）越しに接続する検査に使う。
+//! コードの候補はホストの受信ソケットで、観戦者はそこへ直接JOINを送る。中継を通すには候補を中継のポートに書き換えて渡すしかない。
+//!
+//! - 候補は足さずに置き換える。観戦者は候補の全部へJOINを送るので元の候補が残ると中継を通らない経路で接続してしまう
+//! - 書き換え先は中継の観戦者向けのポート。`--a <ホスト> --b <観戦者> --via-a X --via-b Y`なら`Y`。`X`に送ると中継が送信元違いとして捨てる（`shape::route`）
+//! - session・秘密の乱数・名前・期限・種別・公開鍵は変えない。期限も延ばさない
+//! - 期限切れ・対戦用・壊れたコードと、`guard::check_peer`を通らない書き換え先は断る
+//!
+//! コードの検算はコピー間違いを見つけるためのもので署名ではない。付け直せば観戦者には正しいコードに見える。
 #![forbid(unsafe_code)]
 
 use std::io::Write;
@@ -21,14 +21,14 @@ use higanr_core::guard::{self, Scope};
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Rewritten {
     pub text: String,
-    /// 元の候補。
+    /// 元のコードにあった候補。
     pub from: Vec<SocketAddr>,
     pub to: SocketAddr,
     pub session_id: u32,
     pub expires: u64,
 }
 
-/// 元のコードを読めなかった理由をツールの文にする。対戦用のコードは種別で断る（渡すものの取り違え防止）。
+/// コードを読めなかった理由を画面に出す文にする。対戦用のコードを渡した間違いは専用の文にする。
 fn read_error(e: CodeError) -> String {
     match e {
         CodeError::WrongSide(1 | 2) => {
@@ -38,7 +38,7 @@ fn read_error(e: CodeError) -> String {
         CodeError::Expired { expires, now } => {
             format!("元のコードは期限切れ（期限 {expires}・今 {now}。UNIX 秒）。新しい観戦用のコードで書き換える")
         }
-        // コードのバージョンはパケットのバージョンと同じ数（`wire::PROTO_VER`）。
+        // コードのバージョンは`wire::PROTO_VER`と同じ番号。
         CodeError::BadVersion(theirs) => {
             higanr_core::net_menu::other_version_text(higanr_core::wire::PROTO_VER, theirs)
         }
@@ -67,9 +67,9 @@ pub fn rewrite(
         candidates: Candidates::from_addrs(&[candidate]).map_err(cand_error)?,
         ..c
     };
-    // 書き手が種別を検証するので対戦用に化けることは無い。
+    // `write_spectate`も種別を調べるので対戦用のコードになることはない。
     debug_assert_eq!(new.side, Side::Spectate);
-    // 公開鍵も読んだ値のまま。
+    // 公開鍵は読んだ値のまま渡す。
     let out = code::write_spectate(&new, &s.host_public)
         .map_err(|e| format!("観戦用のコードを書けない: {e:?}"))?;
     Ok(Rewritten {
@@ -81,8 +81,8 @@ pub fn rewrite(
     })
 }
 
-/// ファイルから読んで書き換え、`output`へ書く。出力先がゲームのフォルダの中なら断る。既にあれば`overwrite`が無いと断る。
-/// 末尾はdllの`spectate_code.txt`と同じCRLF。
+/// `input`のコードを書き換えて`output`へ書く。行末はDLLの`spectate_code.txt`と同じCRLF。
+/// 出力先がゲームのフォルダの中なら断る。既にファイルがあるときは`overwrite`がtrueでなければ断る。
 pub fn rewrite_files(
     input: &Path,
     output: &Path,
@@ -200,7 +200,7 @@ mod tests {
         );
     }
 
-    /// 検算を付け直さずに本文だけ替えた偽物（末尾4 Bを元のコードのものに戻した形）が`BadCheck`で断られる。
+    /// 書き換えたコードの検算（末尾4 B）だけを元のコードのものに戻すと`BadCheck`で断られること。
     #[test]
     fn the_check_bytes_depend_on_the_candidate() {
         let src = original(Side::Spectate, &["127.0.0.1:47001"], NOW + 500);
@@ -311,7 +311,7 @@ mod tests {
         let none = d.join("none.txt");
         assert!(rewrite_files(&none, &out3, to, Scope::Loopback, false, NOW).is_err());
         assert!(!out3.exists(), "断ったのに出力を作った");
-        // 合成の空のth09.exeでゲームのフォルダに見立てる。
+        // 空の`th09.exe`を置いてゲームのフォルダに見立てる。
         let g = d.join("game");
         std::fs::create_dir_all(&g).unwrap();
         std::fs::write(g.join("th09.exe"), b"").unwrap();

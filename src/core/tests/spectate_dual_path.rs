@@ -1,10 +1,8 @@
-//! 観戦者がIPv4とIPv6の両方の候補へJOINを送ったときのホストと観戦者の振る舞い。
+//! 同じ観戦者がIPv4とIPv6の両方からJOINしたときの検査。
+//! - ホスト: 送信元ごとに枠を作るので同じ観戦者が2枠になる。先にACKが来た枠を残し、もう片方を外す
+//! - 観戦者: 最初にSTREAMが届いた送信元をホストのアドレスに決め、その後はそこだけへ送る
 //!
-//! ホストは送り元ごとに別の枠を作る（同じ観戦者が2枠になる）。
-//! 観戦者が選んだ経路（最初のSTREAMが届いた送り元）からACKが来たらもう片方の枠は外す。
-//! 観戦者の側は最初のSTREAMの送り元を経路に決め、以後そこだけへ送る。
-//! ネットワークは持たず`Outlet`の記録を手で渡す。
-//! アドレスは文書用の範囲（RFC 5737 / RFC 3849）。
+//! ネットワークは使わず、送ったパケット（`Sink`の記録）を手で渡す。アドレスは文書用の範囲（RFC 5737 / RFC 3849）。
 
 use higanr_core::auth::{AuthKey, Secret};
 use higanr_core::candidate::Candidates;
@@ -105,7 +103,7 @@ fn host_with_records() -> SpectateHost {
     host
 }
 
-/// 同じ観戦者（nonceが同じ）のJOINをIPv4とIPv6の送り元からホストへ渡す。
+/// 同じ観戦者（nonceが同じ）のJOINをIPv4とIPv6の送信元からホストへ渡す。
 fn join_both(host: &mut SpectateHost, nonce: u64, now: u32) {
     let mut sink = Sink::default();
     for from in [VIEW4, VIEW6] {
@@ -116,11 +114,10 @@ fn join_both(host: &mut SpectateHost, nonce: u64, now: u32) {
     }
 }
 
-/// 観戦者のACK（`Watcher`がSTREAMを受けて返すもの）をその送り元の枠へ渡す。ホストのSTREAMは`streams`から`to`宛のものを使う。
+/// `streams`にある`to`宛のSTREAMを観戦者に渡し、返ってきたACKを`to`から来たものとしてホストへ渡す。
 fn ack_from(host: &mut SpectateHost, streams: &Sink, to: &str, now: u32) -> HostEvent {
     let mut w = Watcher::new(watcher_cfg(&[sa(HOST4), sa(HOST6)], 0xB0B0));
     let mut acks = Sink::default();
-    // 観戦者はACKを返す側（STREAMを受けた送り元 = `to` の枠に向けたホストの便）。
     let stream = streams
         .to(sa(to))
         .into_iter()
@@ -157,7 +154,7 @@ fn the_path_that_acks_stays_and_the_silent_twin_is_dropped() {
         host.poll(t, &mut later);
     }
     assert!(later.to(sa(VIEW4)).is_empty(), "外した経路へまだ送っている");
-    // 逆の経路が選ばれたときも対称に動く（片方の族を決め打ちにしていない）。
+    // 逆の経路からACKが来ても同じように動く。IPv6だけを優先してはいない。
     let mut host = host_with_records();
     join_both(&mut host, 0xB0B0, 0);
     let mut streams = Sink::default();
@@ -167,7 +164,7 @@ fn the_path_that_acks_stays_and_the_silent_twin_is_dropped() {
     assert_eq!(left, vec![sa(VIEW4)]);
 }
 
-/// 別の観戦者（nonceも公開鍵も違う）の枠は同じ族でも別の族でも外さない。
+/// 別の観戦者（nonceも公開鍵も違う）の枠は外さない。
 #[test]
 fn another_watcher_on_the_other_family_is_not_a_twin() {
     let mut host = host_with_records();
@@ -182,7 +179,8 @@ fn another_watcher_on_the_other_family_is_not_a_twin() {
     assert_eq!(host.counts().twins_dropped, 0);
 }
 
-/// 経路の決定後にもう片方の経路のJOINが遅れて届いても枠を作らない。観戦者のNATが付け替わって黙った後の入り直しはホストが受ける。
+/// 経路が決まった後にもう片方からJOINが遅れて届いても枠を作らない。
+/// ACKが途切れて`REJOIN_MS`経っていれば観戦者のNATのアドレスが変わったとみなして新しい送信元を入れる。
 #[test]
 fn a_late_join_on_the_other_path_is_ignored_but_a_rebind_after_silence_is_taken() {
     let mut host = host_with_records();
@@ -197,7 +195,7 @@ fn a_late_join_on_the_other_path_is_ignored_but_a_rebind_after_silence_is_taken(
     );
     assert_eq!(host.spectator_count(), 1, "遅れた JOIN が枠を作った");
     assert_eq!(host.counts().twins_dropped, 1);
-    // 古い経路が最後に聞こえた20 msから`REJOIN_MS`に満たないうちはまだ生きている。ちょうど`REJOIN_MS`になると新しい送り元は入れる。
+    // 前の経路のACKは20 msが最後。そこから`REJOIN_MS`経つまでは前の経路が生きているとみなし、ちょうど`REJOIN_MS`で新しい送信元を入れる。
     assert_eq!(
         host.on_datagram(
             sa(VIEW6),
@@ -223,7 +221,7 @@ fn a_late_join_on_the_other_path_is_ignored_but_a_rebind_after_silence_is_taken(
     );
 }
 
-/// 人数の上限は別人の数で数える。同じ観戦者の2つ目の経路の枠は上限いっぱいでも入れる。別人の11人目は断る。
+/// 人数の上限は枠の数ではなく観戦者の数で数える。上限の人数がいても同じ観戦者の2つ目の経路は入れ、別の11人目は断る。
 #[test]
 fn the_limit_counts_people_and_a_second_path_takes_a_spare_slot() {
     let mut host = host_with_records();
@@ -236,7 +234,7 @@ fn the_limit_counts_people_and_a_second_path_takes_a_spare_slot() {
         );
     }
     assert_eq!(host.spectator_count(), MAX_SPECTATORS);
-    // 10人目(nonce 0x10A)がIPv6からもJOINする: 枠は11、人数は10のまま。
+    // 10人目（nonce 0x10A）がIPv6からもJOINする。枠は11になり、人数は10のまま。
     assert_eq!(
         host.on_datagram(
             sa(VIEW6),
@@ -264,7 +262,7 @@ fn the_limit_counts_people_and_a_second_path_takes_a_spare_slot() {
     assert_eq!(host.spectator_count(), MAX_SPECTATORS);
 }
 
-/// 観戦者は最初にSTREAMが届いた経路だけを使う。以後のACK・JOINの送り直しもそこだけへ出す。
+/// 観戦者は最初にSTREAMが届いた経路だけを使う。その後のACKもJOINの送り直しもそこだけへ送る。
 #[test]
 fn the_watcher_sticks_to_the_first_family_that_answers() {
     let mut host = host_with_records();
@@ -281,7 +279,7 @@ fn the_watcher_sticks_to_the_first_family_that_answers() {
     let mut out = Sink::default();
     w.on_datagram(sa(HOST6), streams.to(sa(VIEW6))[0], 10, &mut out);
     assert_eq!(w.host_addr(), Some(sa(HOST6)));
-    // もう片方の族から遅れて届いたSTREAMは別の送り元として捨て、ACKも返さない。
+    // もう片方の経路から遅れて届いたSTREAMは捨て、ACKも返さない。
     let acks_before = out.0.len();
     w.on_datagram(sa(HOST4), streams.to(sa(VIEW4))[0], 11, &mut out);
     assert_eq!(out.0.len(), acks_before, "選ばなかった経路へ ACK を返した");
@@ -295,7 +293,7 @@ fn the_watcher_sticks_to_the_first_family_that_answers() {
     );
 }
 
-/// ホストの穴あけの印（HGRTでない便）を受けた数をIPv6の分だけ別に数える。
+/// ホストの穴あけのパケット（HGRTのパケットではない）を受けた数。IPv6で受けた分は別にも数える。
 #[test]
 fn punch_packets_are_counted_per_family() {
     let mut w = Watcher::new(watcher_cfg(&[sa(HOST4), sa(HOST6)], 0xB0B0));

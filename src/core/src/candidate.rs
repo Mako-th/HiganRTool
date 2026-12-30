@@ -1,25 +1,26 @@
-//! 候補アドレスと経路の選び方。候補はhost（LAN）/ 外側IPv4 / IPv6に分け、優先はIPv6 → LAN → 外側IPv4。
-//! 全部の候補へHELLOを送り、最初に返答が来た経路を採る。接続コードには候補の列を載せる。
+//! 相手の候補アドレスと、そのうちどれで通信するか（経路）の選び方。
+//! 1. 接続コードに自分のアドレスの候補を載せて相手に渡す。候補はLAN（host）・外側IPv4・IPv6
+//! 2. 相手の全部の候補へHELLOを送る。並びは優先の高い順でIPv6 → LAN → 外側IPv4
+//! 3. 最初に返答が来た候補を経路にする
 //!
-//! pureな決まりだけを持つ（候補の種別と優先・列の上限と重なりのガード・最初に返答が来た経路）。
-//! ソケットと送信部分はdll（`net_udp.rs`）とpeer_simの仕事。
-//! 「返答」の判定と`Paths::heard_back`を呼ぶタイミングは接続のセッション（`link.rs`）の仕事。
-//! ゲームスレッドで呼ばれるのでヒープを使わない（列は固定の配列 ＋ 個数）。
+//! ソケットと送信はDLL（`net_udp.rs`）とpeer_simが持つ。何を返答とみなすかと`Paths`を呼ぶタイミングは接続のセッション（`link.rs`）が決める。
+//! ゲームスレッドで呼ばれるのでヒープを使わない。列は固定の配列と個数で持つ。
 
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 
-/// 1つの接続コードに載せる候補の上限。
-/// 普通のPCで出てくる候補はLANのアドレス1〜3 ＋ 外側IPv4 1 ＋ IPv6 1〜2で5〜6個なので8あれば足りる。
+/// 1つの接続コードに載せる候補の上限。普通のPCではLANが1〜3個、外側IPv4が1個、IPv6が1〜2個なので足りる。
 /// HELLOを全部の候補へ20 msごとに送っても1秒400通。コードはbase64で約300文字（`code.rs`）。
-/// 読む側のガードにもなる（上限を越える数を書いたコードは中を読む前に断る）。
+/// 読む側はこれを越える個数が書かれたコードを中を読む前に断る。
 pub const MAX_CANDIDATES: usize = 8;
 
 /// 候補の種別（接続コードのバイトの値）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum CandKind {
-    /// 同じPCの中（127.0.0.0/8と`::1`）。検査用（既定の`scope = loopback`ではこれだけで接続する）。
+    /// 同じPCの中（127.0.0.0/8と`::1`）。検査用。既定の`scope = loopback`ではこれだけで接続する。
     Loopback = 1,
+    /// LANのIPv4アドレス。
     Host = 2,
+    /// ルーターの外側のIPv4アドレス。
     External = 3,
     Ipv6 = 4,
 }
@@ -39,7 +40,7 @@ impl CandKind {
         self as u8
     }
 
-    /// 優先（小さい方が先）。IPv6 → LAN → 外側IPv4。loopbackは検査用で本物の候補と並ぶことは無いので先頭にする。
+    /// 優先（小さい方が先）。IPv6 → LAN → 外側IPv4。loopbackは検査用で本物の候補と並ぶことはないので先頭にする。
     pub fn priority(self) -> u8 {
         match self {
             CandKind::Loopback => 0,
@@ -50,16 +51,19 @@ impl CandKind {
     }
 }
 
-/// IPv4の私用・リンクローカル・CGNATのアドレスか（LANの候補と見る）。RFC 1918・RFC 3927（169.254/16）・RFC 6598（100.64/10）。
+/// IPv4の私用・リンクローカル・CGNATのアドレスかどうか。LANの候補とみなす。RFC 1918・RFC 3927（169.254/16）・RFC 6598（100.64/10）。
 fn is_lan_v4(ip: Ipv4Addr) -> bool {
     let o = ip.octets();
     ip.is_private() || ip.is_link_local() || (o[0] == 100 && (o[1] & 0xC0) == 64)
 }
 
-/// インターネット上の相手に通じるIPv6のアドレスかどうか（自分の接続コードの候補に載せてよいか）。
+/// インターネット上の相手に通じるIPv6のアドレスかどうか。自分の接続コードの候補に載せてよいかの判断に使う。
+/// 相手のコードの候補には使わない。相手の候補は`Candidate::new`と`guard`が見る。
 ///
-/// 2000::/3（グローバルユニキャスト）だけを通し、通じない範囲を外す: 2001::/23（IETFの特別用途。通常の割り当ては2001:200::/23から）、2001:db8::/32と3fff::/20（文書用）、2002::/16（6to4。経路が相手の中継に依る）。
-/// 外すのは自分が載せる側だけ。相手のコードの候補を読むガード（`Candidate::new`・`guard`）は変えない。
+/// 2000::/3（グローバルユニキャスト）だけを通し、その中の通じない範囲を外す:
+/// - 2001::/23: IETFの特別用途（通常の割り当ては2001:200::/23から）
+/// - 2001:db8::/32と3fff::/20: 文書用
+/// - 2002::/16: 6to4。経路が相手の中継に依る
 pub fn is_global_unicast_v6(ip: Ipv6Addr) -> bool {
     let [s0, s1, ..] = ip.segments();
     if s0 & 0xE000 != 0x2000 {
@@ -72,7 +76,7 @@ pub fn is_global_unicast_v6(ip: Ipv6Addr) -> bool {
     !(special_2001 || doc_2001 || six_to_four || doc_3fff)
 }
 
-/// 自分のIPv6のアドレスのうち`is_global_unicast_v6`を通りポートが0でないものだけを候補にする。一時アドレスか固定かは区別しない。
+/// 自分のIPv6のアドレスを候補にする。`is_global_unicast_v6`を通らないものとポートが0のものは`None`。一時アドレスか固定かは区別しない。
 pub fn own_ipv6_candidate(addr: SocketAddr) -> Option<Candidate> {
     let SocketAddr::V6(v6) = addr else {
         return None;
@@ -83,20 +87,20 @@ pub fn own_ipv6_candidate(addr: SocketAddr) -> Option<Candidate> {
     Candidate::new(CandKind::Ipv6, canonical_endpoint(addr)).ok()
 }
 
-/// アドレスとポートだけを持つ形にする（flowinfoとscope_idを0にする）。
-/// OSが`recv_from`で返すIPv6の送信元はscope_idなどを持つことがある。`SocketAddr`の`==`はそれも比べる。
-/// コードの候補と食い違わないように、受けた送信元はこの形で持つ。
+/// アドレスとポートだけを残し、IPv6のflowinfoとscope_idを0にする。
+/// OSが`recv_from`で返す送信元にはscope_idなどが付くことがあり、`SocketAddr`の`==`はそれも比べる。そのままだとコードの候補と一致しない。
+/// 受けた送信元はこの形で持つ。
 pub fn canonical_endpoint(a: SocketAddr) -> SocketAddr {
     SocketAddr::new(a.ip(), a.port())
 }
 
-/// 2つの送信元・宛先が同じエンドポイントかどうか。アドレスとポートだけを比べる。候補の列・学んだ候補のガードは`==`でなくこれを使う。
+/// 2つのアドレスが同じエンドポイントかどうか。アドレスとポートだけを比べる。候補かどうかを調べるときは`==`でなくこれを使う。
 /// IPv4を埋め込んだIPv6（`::ffff:a.b.c.d`）はIPv4とは別のエンドポイントとして扱う。
 pub fn same_endpoint(a: SocketAddr, b: SocketAddr) -> bool {
     a.port() == b.port() && a.ip() == b.ip()
 }
 
-/// アドレスから種別を推す。
+/// アドレスから種別を決める。
 pub fn kind_of(addr: SocketAddr) -> CandKind {
     match addr.ip() {
         ip if ip.is_loopback() => CandKind::Loopback,
@@ -179,6 +183,7 @@ impl Candidates {
         Ok(c)
     }
 
+    /// 優先の高い順に並ぶ位置へ入れる。
     pub fn push(&mut self, c: Candidate) -> Result<(), CandError> {
         if self.contains(c.addr) {
             return Err(CandError::Duplicate);
@@ -233,16 +238,16 @@ pub const LIST_WIRE_MAX: usize = 1 + MAX_CANDIDATES * CAND_WIRE_MAX;
 /// 候補の並びを読めなかった理由。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ListError {
-    /// バイトが足りない（`need`は読もうとした所の終わり。並びの先頭から数える）。
+    /// バイトが足りない。`need`は読もうとした所の終わり（並びの先頭からのバイト数）。
     Short { need: usize },
-    /// 個数が`MAX_CANDIDATES`を越える（中は個数）。
+    /// 個数（中の値）が`MAX_CANDIDATES`を越える。
     TooMany(u8),
-    /// 候補`index`の中身がおかしい（知らない種別・familyは`err`がNone）。
+    /// 候補`index`の中身がおかしい。種別かfamilyが知らない値なら`err`は`None`。
     Bad { index: u8, err: Option<CandError> },
 }
 
-/// 候補の並びを接続コードと観戦者へのパケットに共通の形で`out`へ書き、書いたバイト数を返す。
-/// 形: 個数u8 ‖ 候補ごとに 種別u8・family u8（4か6）・アドレス4か16 B・ポートu16 LE。確保しない。
+/// 候補の並びを`out`に書き、書いたバイト数を返す。接続コードと観戦者へのパケットが同じ形を使う。
+/// 形: 個数u8 ‖ 候補ごとに 種別u8・family u8（4 = IPv4、6 = IPv6）・アドレス4か16 B・ポートu16 LE。
 pub fn write_list(c: &Candidates, out: &mut [u8; LIST_WIRE_MAX]) -> usize {
     // 個数は`MAX_CANDIDATES`以下（`Candidates`が保つ）なので`LIST_WIRE_MAX`の中に収まる。
     out[0] = c.len() as u8;
@@ -268,8 +273,8 @@ pub fn write_list(c: &Candidates, out: &mut [u8; LIST_WIRE_MAX]) -> usize {
     at
 }
 
-/// [`write_list`]の形の並びを`b`の先頭から読み、並びと読んだバイト数を返す（後ろの余りは呼び出し側が見る）。個数0は通す。
-/// 重なり・種別とアドレスの食い違いは`Candidates::push`・`Candidate::new`と同じに断る。確保しない。
+/// [`write_list`]の形を`b`の先頭から読み、候補の並びと読んだバイト数を返す。個数0も通す。後ろの余りは呼び出し側が見る。
+/// 重なりと、種別とアドレスの食い違いは断る。
 pub fn read_list(b: &[u8]) -> Result<(Candidates, usize), ListError> {
     let take = |at: usize, n: usize| b.get(at..at + n).ok_or(ListError::Short { need: at + n });
     let count = take(0, 1)?[0];
@@ -305,10 +310,9 @@ pub fn read_list(b: &[u8]) -> Result<(Candidates, usize), ListError> {
     Ok((list, at))
 }
 
-/// 学んでよい送信元の数の上限。
-/// 学ぶのは相手のルーターがポートを付け替えたときの「コードに無いアドレス」。普通は1つ。続いても2〜3つ。
-/// 4あれば足りて固定長のまま小さく保てる。学んだアドレスへもHELLOを20 msごとに送るので送る量の天井にもなる。
-/// 越えたら学ばずに数える（`link::RecvCounts::learn_refused`）。
+/// 学んだ候補の上限。学ぶとは接続コードにないアドレスから届いた相手のパケットの送信元を候補に足すこと（`Paths`）。
+/// 相手のルーターがポートを付け替えたときに起きる。普通は1つで、続いても2〜3つなので足りる。
+/// 学んだアドレスへもHELLOを20 msごとに送るので送る量の上限にもなる。越えたら学ばずに数える（`link::RecvCounts::learn_refused`）。
 pub const MAX_LEARNED: usize = 4;
 
 const PLACEHOLDER_ADDR: SocketAddr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0);
@@ -320,7 +324,7 @@ pub enum LearnError {
     Unusable,
 }
 
-/// 学んだ送信元の列（追加した順）。コードの候補とは別に持つ。混ぜると手順を作り直したときに学んだものだけを消せない。
+/// 学んだ送信元の列（追加した順）。コードの候補とは別に持つ。混ぜると接続の手順を作り直すときに学んだものだけを消せない。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Learned {
     addrs: [SocketAddr; MAX_LEARNED],
@@ -355,7 +359,7 @@ impl Learned {
         self.as_slice().iter().any(|a| same_endpoint(*a, addr))
     }
 
-    /// 追加する。候補として使えないアドレスと上限を越えるものは追加しない。すでにあるものはOk。
+    /// 追加する。すでにあるものは`Ok`。
     fn push(&mut self, addr: SocketAddr) -> Result<(), LearnError> {
         if Candidate::guess(addr).is_err() {
             return Err(LearnError::Unusable);
@@ -373,16 +377,16 @@ impl Learned {
     }
 }
 
-/// 経路の選び方: 相手の候補の列と最初に返答が来た経路。
+/// 相手と通信する経路。相手の候補の列と、そのうち選んだ1つを持つ。
 ///
-/// - 受けるのは候補のどれかから来たものだけ（`accepts`）。
-///   例外は接続前の手順の1通のうち、自分の今のセッションのHELLOへのHELLO_ACKと封じたAGREE。
-///   どちらも送信元を学んだ候補として足す（`learn`。ICEのpeer reflexiveと同じ考え）。
-///   相手のルーターがポートを付け替えると相手のパケットはコードのアドレスと別のポートから届く。
-///   HELLOは盗み見たものを誰でも再送できるので学ばず、その送信元へ1回だけ返す（`link.rs`）。学んだアドレスへもHELLOを送る。
-/// - 経路の決定前は全部の候補（学んだものを含む）へ送る。決定後はその経路へだけ送る（決めるのは`heard_back`の最初の1回）。
-///   相手がコードの候補にいると分かれば学んだ送信元より候補を採る（`heard_back`の`peer_at_code`と`prefer_code`）。
-/// - 決定後も候補のどれかから来たものは受ける。相手から見た経路と自分から見た経路は同じとは限らない。決定済みの経路以外を捨てると片方だけ届かなくなることがある。
+/// - 送る先: 決まるまでは全部の候補（学んだものを含む）。決まった後はその経路だけ
+/// - 決め方: 相手が自分のパケットを受け取った証拠が最初に届いた候補にする（`heard_back`）
+/// - 受ける送信元: 全部の候補（`accepts`）。経路が決まった後も変えない。相手の選んだ経路が自分と同じとは限らず、ほかを捨てると片方だけ届かなくなることがある
+///
+/// 相手のルーターがポートを付け替えると相手のパケットは接続コードにないアドレスから届く。接続前の手順の間だけその送信元を候補として学ぶ（`learn`。ICEのpeer reflexiveと同じ考え）:
+/// - 学ぶのは自分の今のセッションのHELLOへのHELLO_ACKか暗号化したAGREEが届いたときだけ
+/// - HELLOでは学ばない。盗み見た人が別のアドレスから再送できるため。その送信元へは1回だけ返す（`link.rs`）
+/// - 相手が接続コードの候補にいると分かれば学んだ候補よりそちらを選ぶ（`heard_back`の`peer_at_code`と`prefer_code`）
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Paths {
     cands: Candidates,
@@ -399,7 +403,7 @@ impl Paths {
         }
     }
 
-    /// 接続コードの候補だけ（学んだものは含まない）。手順を最初から作り直すときの元になる。
+    /// 接続コードの候補だけ（学んだものは含まない）。接続の手順を最初から作り直すときの元になる。
     pub fn candidates(&self) -> &Candidates {
         &self.cands
     }
@@ -412,7 +416,7 @@ impl Paths {
         self.cands.contains(from) || self.learned.contains(from)
     }
 
-    /// 候補に無い送信元`from`を学んだ候補として足す。接続前の手順の1通がタグまで通った後だけ呼ぶ（ガードは`link.rs`）。
+    /// 候補にない送信元`from`を学ぶ。接続前の手順のパケットがタグの検証まで通った後にだけ呼ぶ（条件は`link.rs`が見る）。
     pub fn learn(&mut self, from: SocketAddr) -> Result<(), LearnError> {
         if self.accepts(from) {
             return Ok(());
@@ -424,9 +428,9 @@ impl Paths {
         self.chosen.is_some_and(|c| self.learned.contains(c))
     }
 
-    /// 採った経路が学んだ候補なら経路の選択だけ戻す（学んだ列は残す）。
-    /// 手順を引き継いで作り直す（`Restart::Resume`）ときに接続のセッション（`link.rs`）が呼ぶ。
-    /// 学んだアドレスはルーターが付け替えるアドレスで、時間切れになったならもう死んでいることがある。戻さないと死んだアドレスへだけ送り続ける。
+    /// 経路が学んだ候補に決まっていたら未決定に戻す。学んだ候補は残す。戻り値: 戻したかどうか。`link.rs`が次のときに呼ぶ。
+    /// - 接続の手順を引き継いで作り直すとき（`Restart::Resume`）。ルーターが付け替えたアドレスは時間切れの後では使えなくなっていることがある。戻さないと届かないアドレスへだけ送り続ける
+    /// - 接続する前に相手のHELLOが接続コードの候補から届いたとき。学んだ方は再送された証拠で決まったのかもしれない
     pub fn unchoose_learned(&mut self) -> bool {
         if self.chosen_is_learned() {
             self.chosen = None;
@@ -435,9 +439,10 @@ impl Paths {
         false
     }
 
-    /// 相手が自分を聞いた証拠（HELLOへの返答・AGREE）が`from`から届いた。経路がまだ決定していなければその経路に決めてtrueを返す。
-    /// `peer_at_code`は相手のパケットが接続コードの候補から届いていること。そのときは学んだ送信元には決めない。
-    /// 証拠はタグか封で相手のものと分かるが、送信元は分からない（盗み見た証拠を別のアドレスから再送できる）。
+    /// 相手が自分のパケットを受け取った証拠（HELLOへの返答かAGREE）が`from`から届いた。経路が未決定なら`from`に決める。
+    /// `peer_at_code`: 相手のパケットが接続コードの候補から届いているかどうか。trueなら学んだ候補には決めない
+    /// 相手の作った証拠だとはタグか暗号の鍵で分かるが、どこから送られたかは分からない。盗み見た証拠を別のアドレスから再送できる。
+    /// 戻り値: 経路を決めたかどうか
     pub fn heard_back(&mut self, from: SocketAddr, peer_at_code: bool) -> bool {
         if self.chosen.is_some() || !self.accepts(from) {
             return false;
@@ -449,8 +454,8 @@ impl Paths {
         true
     }
 
-    /// 経路が学んだ送信元に決定済みのときに接続コードの候補`from`から相手が自分を聞いた証拠が届いたら、候補へ決め直してtrueを返す（学んだ方は盗み見た証拠を再送されたものかもしれない）。
-    /// 接続する前だけ呼ぶ（接続の経路は接続したときに決まる）。
+    /// 経路が学んだ候補に決まった後で同じ証拠が接続コードの候補`from`から届いたら`from`に決め直す。学んだ方は再送された証拠で決まったのかもしれないため。
+    /// 接続する前にだけ呼ぶ。戻り値: 決め直したかどうか
     pub fn prefer_code(&mut self, from: SocketAddr) -> bool {
         if self.chosen_is_learned() && self.cands.contains(from) {
             self.chosen = Some(from);
@@ -525,7 +530,7 @@ mod tests {
         s.parse().unwrap()
     }
 
-    /// 期待値はRFCの区切りから書いた（判定の式から作らない）。表は「通す」「断る」を同じ長さで並べ、全部断る・全部通す実装を落とす。
+    /// 期待値はRFCの範囲の境目から書いた（判定の式からは作らない）。
     #[test]
     fn only_global_unicast_v6_outside_the_special_blocks_is_ours_to_publish() {
         for ok in [

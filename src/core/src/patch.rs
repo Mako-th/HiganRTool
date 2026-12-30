@@ -1,19 +1,25 @@
-//! 署名の照合とdetourの組み立て（pure）。
+//! フックを書く前の照合と書くバイト列の組み立て。
+//! フック地点の命令を`jmp`（5バイト）に置き換える。元の命令はトランポリンにコピーし、そこで実行してから続きへ戻る。
 //!
-//! フック地点は「アドレス・期待バイト列・命令の境目」を持つ。
-//! 逆アセンブラを持たずに次を検証する: 「長さの和が期待バイト列と同じ」「5バイト以上」「どの命令も相対の分岐・呼び出しでない」「禁止の範囲と重ならない」。
-//! 実物の地点の表はここに書かない（アドレスの定数は`src/dll/th09_addr.rs`）。
-//! ゲームのメモリへ書く処理は`src/dll/`のunsafeな層が行う。ここは書くべきバイト列を組み立てるだけ。
+//! 逆アセンブラは持たない。フック地点の表（`Site`）に命令の区切りも書いておき、`check_site`が次を調べる:
+//! - 命令の長さの合計が期待するバイト列の長さと同じ
+//! - `jmp`が入る5バイト以上ある
+//! - 相対の分岐と呼び出しがない。トランポリンへコピーすると飛び先が変わるため
+//! - 書いてはいけない範囲と重ならない
+//!
+//! 実際のアドレスと期待するバイト列はDLLの`th09_addr.rs`が持つ。ゲームのメモリへ書くのもDLL。
 
-/// 地点1つぶんの記述。`expected`の長さと`instr_lens`の和は一致しなければならない（`check_site`が検証する）。
+/// フック地点1つ。`instr_lens`の合計は`expected`の長さと同じにする（`check_site`が調べる）。
 pub struct Site {
     pub name: &'static str,
     pub addr: u32,
+    /// 書く前にそこにあるはずのバイト列。この長さだけ書き換える。
     pub expected: &'static [u8],
-    /// `expected`を先頭から命令ごとに割った長さの列（バイト単位）。
+    /// `expected`の中の命令ごとの長さ（バイト）。
     pub instr_lens: &'static [u8],
 }
 
+/// アドレスの範囲。`end`は含まない。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct AddrRange {
     pub start: u32,
@@ -21,7 +27,7 @@ pub struct AddrRange {
 }
 
 impl AddrRange {
-    /// 1バイトでも重なるかどうか（半開区間なので隣接は重ならない）。
+    /// 1バイトでも重なるかどうか。隣り合うだけなら重ならない。
     pub fn overlaps(&self, other: &AddrRange) -> bool {
         self.start < other.end && other.start < self.end
     }
@@ -58,19 +64,20 @@ pub enum VerifyError {
     },
 }
 
-/// x86のlegacy接頭辞。命令の相対／非相対はオペコードで決まるので判定の前に飛ばす。
+/// 命令の前に付く接頭辞。相対かどうかはその後のオペコードで決まるので読み飛ばす。
 const PREFIXES: [u8; 11] = [
     0x66, 0x67, 0xF2, 0xF3, 0x2E, 0x36, 0x3E, 0x26, 0x64, 0x65, 0xF0,
 ];
 
-/// 相対分岐・相対callかどうか。対象: `E8` / `E9` / `EB` / `70..=7F`（jcc rel8）/ `E0..=E3`（loop・jcxz rel8）/ `0F 80..=8F`（jcc rel32）。
+/// 飛び先を自分の位置からの距離で持つ命令かどうか。
+/// `E8` = call、`E9`・`EB` = jmp、`70`〜`7F`・`0F 80`〜`0F 8F` = 条件分岐、`E0`〜`E3` = loop・jcxz
 fn is_relative_instr(instr: &[u8]) -> bool {
     let mut i = 0usize;
     while i < instr.len() && PREFIXES.contains(&instr[i]) {
         i += 1;
     }
     let Some(&opcode) = instr.get(i) else {
-        return false; // 接頭辞だけで中身が無い（壊れた命令長。相対とは判定しない）
+        return false; // 接頭辞だけで中身がない（壊れた命令長。相対とは判定しない）
     };
     match opcode {
         0xE8 | 0xE9 | 0xEB => true,
@@ -81,7 +88,7 @@ fn is_relative_instr(instr: &[u8]) -> bool {
     }
 }
 
-/// 地点1つの照合。`forbidden`は重なってはいけない範囲（vpatchのパッチ地点・他のフック地点など）。
+/// フック地点1つを調べる。`forbidden`は書いてはいけない範囲（ほかのツールのパッチ地点・ほかのフック地点など）。
 pub fn check_site(site: &Site, forbidden: &[AddrRange]) -> Result<(), SiteError> {
     let sum: usize = site.instr_lens.iter().map(|&l| l as usize).sum();
     if sum != site.expected.len() {
@@ -119,7 +126,7 @@ pub fn check_site(site: &Site, forbidden: &[AddrRange]) -> Result<(), SiteError>
     Ok(())
 }
 
-/// 地点どうしが重ならないかどうか（`O(n^2)`だが地点は数十）。
+/// フック地点どうしが重なっていないかを調べる。
 pub fn check_disjoint(sites: &[&Site]) -> Result<(), DisjointError> {
     for i in 0..sites.len() {
         let a_range = AddrRange {
@@ -142,7 +149,7 @@ pub fn check_disjoint(sites: &[&Site]) -> Result<(), DisjointError> {
     Ok(())
 }
 
-/// 実測のバイト列と期待バイト列を比べる。長さ違いも`Err`。
+/// ゲームから読んだバイト列`actual`が期待どおりかを調べる。
 pub fn verify(actual: &[u8], expected: &[u8]) -> Result<(), VerifyError> {
     if actual.len() != expected.len() {
         return Err(VerifyError::LengthMismatch {
@@ -162,7 +169,7 @@ pub fn verify(actual: &[u8], expected: &[u8]) -> Result<(), VerifyError> {
     Ok(())
 }
 
-/// `at`に書く`E9 rel32`（jmp）。rel32は`to - (at + 5)`（wrapping）。
+/// `at`に書く`jmp`（`E9 rel32`）。rel32は次の命令（`at + 5`）から`to`までの距離。
 pub fn jmp_rel32(at: u32, to: u32) -> [u8; 5] {
     encode_rel32(0xE9, at, to)
 }
@@ -188,7 +195,7 @@ pub fn call_target(at: u32, bytes: &[u8; 5]) -> Option<u32> {
     Some(at.wrapping_add(5).wrapping_add(rel as u32))
 }
 
-/// `at`にある`E9 rel32`の飛び先（`call_target`のJMPバージョン）。先頭が`E9`でなければ`None`。
+/// `at`にある`E9 rel32`の飛び先。先頭が`E9`でなければ`None`。
 pub fn jmp_target(at: u32, bytes: &[u8; 5]) -> Option<u32> {
     if bytes[0] != 0xE9 {
         return None;
@@ -197,9 +204,9 @@ pub fn jmp_target(at: u32, bytes: &[u8; 5]) -> Option<u32> {
     Some(at.wrapping_add(5).wrapping_add(rel as u32))
 }
 
-/// 5バイトJMPを書くときの最大の書き込み長。
+/// 1つのフック地点で書き換える長さの上限。
 pub const MAX_PATCH_LEN: usize = 16;
-/// トランポリン（盗んだバイト ＋ 戻りのJMP）の最大長。
+/// トランポリンの長さの上限（コピーした命令 ＋ 戻りの`jmp`）。
 pub const MAX_TRAMPOLINE_LEN: usize = 32;
 
 /// 固定長のバッファと有効長。ヒープを使わない。
@@ -215,7 +222,7 @@ pub struct TrampolineBuf {
     pub len: usize,
 }
 
-/// `site.addr`に書くバイト列: `E9 rel32`（`hook`へ）＋残りを`0x90`で埋める。長さが`5..=MAX_PATCH_LEN`でなければ`None`。
+/// `site.addr`に書くバイト列。`hook`への`jmp`を置き、残りを`nop`（`0x90`）で埋める。長さが5〜`MAX_PATCH_LEN`でなければ`None`。
 pub fn patch_bytes(site: &Site, hook: u32) -> Option<PatchBuf> {
     let total = site.expected.len();
     if !(5..=MAX_PATCH_LEN).contains(&total) {
@@ -227,7 +234,7 @@ pub fn patch_bytes(site: &Site, hook: u32) -> Option<PatchBuf> {
     Some(PatchBuf { bytes, len: total })
 }
 
-/// `tramp_at`に書くトランポリン: 盗んだバイト（`site.expected`）＋戻りの`E9 rel32`（`site.addr + 盗んだ長さ`へ）。
+/// トランポリン（アドレス`tramp_at`）に書くバイト列。元の命令の後にフック地点の続きへ戻る`jmp`を置く。
 /// 合計が`MAX_TRAMPOLINE_LEN`を超えるなら`None`。
 pub fn trampoline_bytes(site: &Site, tramp_at: u32) -> Option<TrampolineBuf> {
     let stolen_len = site.expected.len();

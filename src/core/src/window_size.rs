@@ -1,17 +1,19 @@
-//! ウィンドウモードの起動時のウィンドウの大きさ・位置・タイトルバー・最前面（iniの`[window]`）を決める（unsafe無し）。
+//! iniの`[window]`を読み、ウィンドウモードで起動するときのウィンドウの大きさ・位置・タイトルバー・最前面を決める。
+//! 変えるのはウィンドウだけ。D3D8の裏の画面は640×480のままで、Presentの引き伸ばしに任せる。
+//! ここでは`CreateWindowExA`に渡す値の計算までをする。Win32を呼ぶのは`src/dll/src/window_win.rs`。
 //!
-//! 「ウィンドウだけ大きくする」作り: D3D8の裏の画面は640×480のままPresentの引き伸ばしに任せる。
-//! ここはiniの読みと`CreateWindowExA`に渡す値の計算だけを行う。Win32は呼ばない（呼ぶ側は`src/dll/src/window_win.rs`）。
-//! キーの名前はadonis rev4 / rev5とvpatchの`[Window]`に合わせ、大文字・小文字は区別しない:
-//! - `[window]`が無ければ何もしない（`from_ini`が`None`）。今のゲームのウィンドウのまま。
-//! - `width` / `height`: client領域（枠を除いた中身）の画素数。既定640 / 480。整数倍でなくてよい。
-//! - `x` / `y`: ウィンドウの左上（枠を含む外側の位置）。両方書いたときだけ使う。書かなければ`CW_USEDEFAULT`。
-//! - `titlebar`: 1（既定）= 今の枠のまま、0 = 枠なし。`alwaysontop`: 1 = 最前面、0（既定）= 通常。
+//! キー（大文字と小文字は区別しない）:
+//! - `width` / `height`: 枠を除いた中身（client領域）の画素数。既定は640 / 480。整数倍でなくてよい
+//! - `x` / `y`: 枠を含むウィンドウの左上。両方書いたときだけ使う。両方とも書かなければ`CW_USEDEFAULT`
+//! - `titlebar`: 1 = 今の枠のまま（既定）、0 = 枠なし
+//! - `alwaysontop`: 1 = 最前面、0 = 通常（既定）
 //!
-//! 知らないキー・読み取れない値・範囲外の値があればそのカテゴリを丸ごと使わない（`Err`。`[netplay]` / `[pacing]`と同じ）。
+//! `[window]`がなければゲームのウィンドウのまま何も変えない（`from_ini`が`None`）。
+//! 知らないキー・読めない値・範囲外の値があれば`[window]`を全部使わない（`Err`）。`[netplay]`と`[pacing]`も同じ扱い。
 #![forbid(unsafe_code)]
 
 use crate::ini::Ini;
+use crate::num_text::int_in;
 use crate::patch;
 
 pub const SECTION: &str = "window";
@@ -20,7 +22,8 @@ pub const KEYS: [&str; 6] = ["width", "height", "x", "y", "titlebar", "alwaysont
 /// 既定のclientの大きさ。ゲームのウィンドウの大きさ（`0x42D584`の`lea 0x280(...)`と`0x42D59E`の`lea 0x1e0(...)`）と同じ。
 pub const DEFAULT_WIDTH: i32 = 640;
 pub const DEFAULT_HEIGHT: i32 = 480;
-/// width / heightの範囲（本実装での決定）: 下は既定の4分の1（これより小さいと枠の最小幅に負ける）。上は8K。
+/// widthとheightの範囲。このツールで決めた値でゲームの制限ではない。
+/// 下は既定の4分の1（これより小さいと枠の最小幅の方が大きくなる）。上は8K。
 pub const MIN_WIDTH: i32 = 160;
 pub const MIN_HEIGHT: i32 = 120;
 pub const MAX_WIDTH: i32 = 7680;
@@ -31,7 +34,7 @@ pub const MAX_POS: i32 = 32767;
 
 /// `CreateWindowExA`のx / yに渡すと「システムが決める」になる値（`0x80000000`）。ゲームも`0x42D5A7` / `0x42D5AC`で渡す。
 pub const CW_USEDEFAULT: i32 = i32::MIN;
-/// ウィンドウスタイルの`WS_POPUP`（枠もtitleも無い）と`WS_VISIBLE`。
+/// ウィンドウのスタイル。`WS_POPUP` = 枠もタイトルバーもない、`WS_VISIBLE` = 作ったときから見える。
 pub const WS_POPUP: u32 = 0x8000_0000;
 pub const WS_VISIBLE: u32 = 0x1000_0000;
 
@@ -46,7 +49,7 @@ pub struct WindowConfig {
 }
 
 impl WindowConfig {
-    /// `[window]`のカテゴリだけがあって何も書かなかったときの形（今のゲームの640×480のclient・枠あり・位置は今のまま）。
+    /// `[window]`の行だけを書いたときの設定。大きさ（640×480）・枠・位置は今のゲームと同じ。
     pub const DEFAULT: WindowConfig = WindowConfig {
         client_w: DEFAULT_WIDTH,
         client_h: DEFAULT_HEIGHT,
@@ -76,17 +79,9 @@ impl WindowConfig {
 
 /// 整数（`-`は先頭に1つだけ。`+`や小数点や単位は断る）を読み、`[min, max]`を検証する。
 fn parse_int(key: &str, v: &str, min: i32, max: i32) -> Result<i32, String> {
-    let t = v.trim();
-    let digits = t.strip_prefix('-').unwrap_or(t);
-    let n = (!digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit()))
-        .then(|| t.parse::<i32>().ok())
-        .flatten();
-    match n {
-        Some(n) if (min..=max).contains(&n) => Ok(n),
-        _ => Err(format!(
-            "[{SECTION}] の {key} の値 {v:?} は {min}〜{max} の整数にしてください"
-        )),
-    }
+    int_in(v.trim(), min..=max).ok_or_else(|| {
+        format!("[{SECTION}] の {key} の値 {v:?} は {min}〜{max} の整数にしてください")
+    })
 }
 
 fn parse_flag(key: &str, v: &str) -> Result<bool, String> {
@@ -99,7 +94,7 @@ fn parse_flag(key: &str, v: &str) -> Result<bool, String> {
     }
 }
 
-/// iniの`[window]`を読む。カテゴリが無ければ`Ok(None)`（今のウィンドウのまま）。
+/// iniの`[window]`を読む。カテゴリがなければ`Ok(None)`（今のウィンドウのまま）。
 pub fn from_ini(ini: &Ini) -> Result<Option<WindowConfig>, String> {
     if !ini.has_section(SECTION) {
         return Ok(None);
@@ -127,7 +122,7 @@ pub fn from_ini(ini: &Ini) -> Result<Option<WindowConfig>, String> {
             parse_int("x", x, MIN_POS, MAX_POS)?,
             parse_int("y", y, MIN_POS, MAX_POS)?,
         )),
-        // 片方だけでは書かなかった側を「今のまま」にできない（xが既定値だとyは無視される）。
+        // xだけを既定値にするとyは無視されるので片方だけを今のままにすることはできない。
         _ => {
             return Err(format!(
                 "[{SECTION}] の x と y は両方書いたときだけ使います（片方だけでは位置を決めません）"
@@ -151,6 +146,7 @@ pub fn from_ini(ini: &Ini) -> Result<Option<WindowConfig>, String> {
     }))
 }
 
+/// `GetSystemMetrics`で読む枠の大きさ。括弧の中は引数の番号。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct FrameMetrics {
     /// `SM_CXFIXEDFRAME`（7）。
@@ -161,7 +157,9 @@ pub struct FrameMetrics {
     pub caption_y: i32,
 }
 
-/// ゲームがウィンドウの外寸を作る式（`0x42D584`: `0x280 + 2 × GetSystemMetrics(7)`、`0x42D59E`: `0x1E0 + GetSystemMetrics(4) + 2 × GetSystemMetrics(8)`）にclientの大きさを代入したもの。
+/// clientの大きさからウィンドウの外寸を計算する。ゲームと同じ式で`0x280`と`0x1E0`の代わりにclientの大きさを使う。
+/// - 幅（`0x42D584`）: `0x280 + 2 × GetSystemMetrics(7)`
+/// - 高さ（`0x42D59E`）: `0x1E0 + GetSystemMetrics(4) + 2 × GetSystemMetrics(8)`
 pub fn game_outer_size(client_w: i32, client_h: i32, m: &FrameMetrics) -> (i32, i32) {
     (
         client_w.saturating_add(m.fixed_frame_x.saturating_mul(2)),
@@ -171,7 +169,7 @@ pub fn game_outer_size(client_w: i32, client_h: i32, m: &FrameMetrics) -> (i32, 
     )
 }
 
-/// `CreateWindowExA`の引数のうちこちらが替える5つ。
+/// `CreateWindowExA`の引数のうち置き換える5つ。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct CreateArgs {
     pub style: u32,
@@ -181,9 +179,9 @@ pub struct CreateArgs {
     pub height: i32,
 }
 
-/// `orig_style`はゲームが渡したstyle（ウィンドウモードでは`0x100A0000`）。
-/// タイトルバーありはそのstyleのままにして外寸だけclientから作り直す。なしは`WS_POPUP`にして外寸 = client。
-/// `WS_VISIBLE`はゲームのstyleのものを引き継ぐ。
+/// 設定から`CreateWindowExA`の引数を決める。`orig_style`はゲームが渡したスタイル（ウィンドウモードでは`0x100A0000`）。
+/// - タイトルバーあり: スタイルはそのままで外寸だけを計算し直す
+/// - タイトルバーなし: `WS_POPUP`にして外寸をclientと同じにする。`WS_VISIBLE`はゲームのスタイルから引き継ぐ
 pub fn plan(cfg: &WindowConfig, orig_style: u32, m: &FrameMetrics) -> CreateArgs {
     let (x, y) = cfg.pos.unwrap_or((CW_USEDEFAULT, CW_USEDEFAULT));
     if cfg.title_bar {
@@ -206,10 +204,9 @@ pub fn plan(cfg: &WindowConfig, orig_style: u32, m: &FrameMetrics) -> CreateArgs
     }
 }
 
-/// 作ったウィンドウのclientが指定と違ったときの、直した外寸。
-/// `game_outer_size`の枠の分がOSの実際の枠と食い違うため要る（検査用のウィンドウで式は +6 × +29、実際は +16 × +39（実測: Windows 11の1台））。
-/// 作った後の測定から直してclientを守る。
-/// `outer`は作ったウィンドウの外寸。`client`は測ったclient。合っていれば`None`。
+/// 作ったウィンドウのclientが指定と違えば、直した外寸を返す。合っていれば`None`。
+/// `game_outer_size`の枠の分はOSの実際の枠と違うことがあるので作った後に測ってから直す。
+/// `outer`は作ったウィンドウの外寸、`client`は測ったclientの大きさ。
 pub fn corrected_outer(
     want: (i32, i32),
     client: (i32, i32),
@@ -223,8 +220,8 @@ pub fn corrected_outer(
     })
 }
 
-/// `CreateWindowExA`を呼ぶ`FF 15 abs32`（6バイト）の置き換え: `E8 rel32` ＋ `90`。
-/// 元の命令が6バイトで`call`の戻りアドレスが5バイト目の次になるので、nopを通って続く。
+/// `CreateWindowExA`を呼ぶ6バイトの命令`FF 15 abs32`を置き換えるバイト列。`E8 rel32`の後ろに`90`（nop）を足して長さをそろえる。
+/// `call`はnopの位置に戻り、そのまま次の命令へ続く。
 pub fn call_patch(site: u32, target: u32) -> [u8; 6] {
     let c = patch::call_rel32(site, target);
     [c[0], c[1], c[2], c[3], c[4], 0x90]
@@ -371,7 +368,7 @@ mod tests {
     #[test]
     fn correction_moves_the_outer_size_by_the_client_error() {
         assert_eq!(corrected_outer((640, 480), (640, 480), (646, 509)), None);
-        // 枠が無いウィンドウに枠の分を足して作った（client 646×509）→ 640×480に縮める。
+        // 枠がないウィンドウに枠の分を足して作った（client 646×509）→ 640×480に縮める。
         assert_eq!(
             corrected_outer((640, 480), (646, 509), (646, 509)),
             Some((640, 480))
@@ -405,7 +402,7 @@ mod tests {
     fn the_dist_ini_example_is_readable_and_off_by_default() {
         let dist = include_str!("../../../scripts/dist/HiganRTool.ini").replace("\r\n", "\n");
         assert_eq!(read(&dist), Ok(None), "配る ini のままでは [window] が無効");
-        // `;[window]`から次のカテゴリ（または末尾）までにある、先頭が`; `の行を外す。
+        // `; [window]`から後ろの行の先頭の`; `を外し、`[window]`とそのキーの行だけを残す。
         let start = dist
             .find("\n; [window]\n")
             .expect("配る ini に注の [window] が無い")

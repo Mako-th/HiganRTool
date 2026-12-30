@@ -1,4 +1,4 @@
-// 接続の回数の制限（src/connect_limiter.ts）の検査。純粋な部分は境目の両側を並べて見る。組み上がったものは本物のDurable Object（miniflare）で見る。
+// 接続の回数の制限（src/connect_limiter.ts）の検査。計算だけの部分は境目の両側の値で見る。全体は本物のDurable Object（miniflare）で見る。
 import { env } from "cloudflare:workers";
 import { evictDurableObject, runDurableObjectAlarm, runInDurableObject } from "cloudflare:test";
 import { afterEach, describe, expect, it, vi } from "vitest";
@@ -12,8 +12,8 @@ import {
   slideConnectWindow,
 } from "../src/rules";
 import { connect, freshIp, freshRoom, rawConnect, sameSlash64 } from "./helpers";
-// 前段の上限をwrangler.jsoncの値と読み比べるために設定ファイルを文字のまま読む（viteの ?raw）。
-// @ts-expect-error型の宣言は無い（検査はesbuildで型を剥がして走らせる）
+// 前段の上限をwrangler.jsoncの値と比べるため、設定ファイルを文字列のまま読む（viteの ?raw）。
+// @ts-expect-error: 型の宣言はない（検査はesbuildで型を剥がして走らせる）
 import wranglerText from "../wrangler.jsonc?raw";
 
 describe("滑る窓（slideConnectWindow）", () => {
@@ -102,7 +102,7 @@ function limiterFor(ip: string): DurableObjectStub {
   return env.CONNECT_LIMITER.get(env.CONNECT_LIMITER.idFromName(connectLimitKey(ip)));
 }
 
-/** ルームを毎回分けて（409を避ける）n回接続して状態コードを返す。 */
+/** 毎回別のルームにn回接続して状態コードを返す。同じルームだと409になる。 */
 async function connectTimes(n: number, ip: string): Promise<number[]> {
   const codes: number[] = [];
   for (let i = 0; i < n; i++) {
@@ -272,7 +272,7 @@ describe("粗い前段（Rate Limiting の束縛）→ 通ったものだけ数�
     expect(res.headers.get("Retry-After")).toBe(String(RETRY_AFTER_SECS));
     expect(await res.json()).toEqual({ error: "rate_limited", retry_after: RETRY_AFTER_SECS });
     expect(calls.n).toBe(0);
-    // 前段の鍵は数え役と同じ（/64でまとめた鍵）。IPのまま渡すとIPv6の逃げ道になる。
+    // 前段に渡す鍵はConnectLimiterと同じ（IPv6は /64でまとめる）。IPのまま渡すとIPv6のアドレスを変えるだけで制限を逃れられる。
     expect(limit).toHaveBeenCalledWith({ key: connectLimitKey(ip) });
   });
 

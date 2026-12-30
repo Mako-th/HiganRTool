@@ -1,4 +1,4 @@
-//! 画面の文言（日本語・英語）。用語はslow / charge（ゲームの表記）、「リプレイ」「フォルダ」。
+//! 画面に出す文（日本語と英語）。チャージ型はゲームの表記に合わせて日本語の文でもslow / chargeと書く。
 
 use std::path::{Path, PathBuf};
 
@@ -100,7 +100,7 @@ impl Text {
         tx("リプレイ(*.rpy)", "Replays (*.rpy)").get(self.0)
     }
 
-    /// 「側」の行。`mine`が自分の側ならそちらを「自分」にする。
+    /// 表の「側」の行に出す語。`mine`はリプレイを保存した人のサイドかどうか。
     pub fn side_word(self, mine: bool) -> &'static str {
         if mine {
             tx("自分", "You").get(self.0)
@@ -182,7 +182,7 @@ impl Text {
         }
     }
 
-    /// 直した後の結果（単体・フォルダ全体・`--batch`で共通）。複数行。
+    /// 直した結果の文（複数行）。1本だけ直したときも、フォルダ全体も、`--batch`もこれを使う。
     pub fn result_report(self, r: &Report) -> String {
         let ja = self.0 == Lang::Ja;
         let (total, made) = (r.total(), r.made.len());
@@ -286,14 +286,14 @@ impl Text {
 
     pub fn usage(self) -> &'static str {
         tx(
-            "使い方:\n  リプレイかフォルダをこのexeに重ねて落とすと、それを選んだ状態で始まります。\n  replay_fix [--lang ja|en] [リプレイかフォルダ]...\n  replay_fix --batch <1Pの型>-<2Pの型> [--logファイル] [--lang ja|en] <リプレイかフォルダ>...\n    型はslowかcharge（例slow-charge）。終了コード: 0 = 完了 / 1 = 作れなかったものがある / 2 = 使い方 / 3 = リプレイが無い",
+            "使い方:\n  リプレイかフォルダをこのexeに重ねて落とすと、それを選んだ状態で始まります。\n  replay_fix [--lang ja|en] [リプレイかフォルダ]...\n  replay_fix --batch <1Pの型>-<2Pの型> [--log ファイル] [--lang ja|en] <リプレイかフォルダ>...\n    型はslowかcharge（例slow-charge）。終了コード: 0 = 完了 / 1 = 作れなかったものがある / 2 = 使い方 / 3 = リプレイが無い",
             "Usage:\n  Drop replays or a folder on this exe to start with them chosen.\n  replay_fix [--lang ja|en] [replay or folder]...\n  replay_fix --batch <1P type>-<2P type> [--log file] [--lang ja|en] <replay or folder>...\n    Types are slow or charge (e.g. slow-charge). Exit code: 0 = done / 1 = some could not be made / 2 = usage / 3 = no replays",
         )
         .get(self.0)
     }
 }
 
-/// 言語のコンボボックスに出す名前。どちらの言語で表示していても選ぶ人が読める自分の言語の名前のまま。
+/// 言語のコンボボックスに出す名前。今の表示がどの言語でも選ぶ人が読めるようにその言語自身で書く。
 pub fn lang_name(lang: Lang) -> &'static str {
     match lang {
         Lang::Ja => "日本語",
@@ -301,7 +301,8 @@ pub fn lang_name(lang: Lang) -> &'static str {
     }
 }
 
-/// スキップしたもの（対象の並びでの位置の昇順, パス）を並びで続く同じフォルダのものどうしで「最初の名前, 最後の名前」にまとめる。
+/// スキップしたリプレイの名前を範囲(最初の名前, 最後の名前)にまとめる。まとめるのは対象の並びで続いていて同じフォルダにあるものだけ。
+/// `items`は(対象の並びの中の位置, パス)。位置の昇順に並んでいること。
 pub fn skip_ranges(items: &[(usize, PathBuf)]) -> Vec<(String, String)> {
     let name = |p: &Path| {
         p.file_name().map_or_else(
@@ -322,7 +323,7 @@ pub fn skip_ranges(items: &[(usize, PathBuf)]) -> Vec<(String, String)> {
     out
 }
 
-/// 出力先の「フォルダ名\ファイル名」。画面は長いパスを全部は出さない。
+/// 画面に出す短いパス。長いパスは入りきらないので「フォルダ名\ファイル名」だけにする。
 pub fn short(p: &Path) -> String {
     let name = p.file_name().map(|n| n.to_string_lossy().into_owned());
     let dir = p

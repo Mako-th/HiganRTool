@@ -1,10 +1,11 @@
-//! 観戦の組み上がりの検査。同じプロセスにpeer_simのホスト（観戦のポートつき）・ゲスト・観戦者を3本のスレッドで立て、loopbackの実UDPで回す。
-//! `tests/loopback.rs`の子モジュール（実時間の検査を`build.bat`の`--ignored`の実行に載せるため）。部品の検査は`higanr_core::spectate`の中にある。
-//! 合格の不変量は、観戦者のマッチのワードの列が対戦する2人の列と全行一致すること（ロス無し・決め打ちのロス・固定seedの乱れ。観戦者からホストへの送信にも掛ける）。
-//! SELECT（両サイド）・選択の押下・segの始まり・終わりが、対戦する2人の側の値と順に一致する。
-//! 遅れて入った観戦者には、いまのsegの始まり（`Seg(k)`）から流れる。その後ろにそのsegの選択の押下・SELECTが続く。最初のsegはリングバッファの先頭 = `Seg(0)`。
-//! 観戦者が黙っても対戦する2人の列はロス無しの走行と同じ。stallも増えず、走行の終わりを引き延ばされない。ゲストの役の走行は観戦者へ記録を送らない。
-//! 実時間で走る（1本7〜30秒）。
+//! 観戦の検査。peer_simのホスト（観戦者へ配信する）・ゲスト・観戦者を3本のスレッドで動かし、loopbackの本物のUDPで接続する。
+//!
+//! 見ること:
+//! - 観戦者が受けたマッチの入力の列が対戦する2人の列と全部一致する。ホストと観戦者の間の送信を両方向とも壊しても同じ
+//! - 両サイドのSELECT・選択の押下・マッチの始まり・終わりが、対戦する2人の値と順番に一致する
+//! - 途中から入った観戦者は、最後に選択をしたマッチの始まり（`Seg`）から受ける。その後にそのマッチの選択の押下とSELECTが続く。最初のマッチなら記録の先頭（`Seg(0)`）から受ける
+//! - 観戦者が応答しなくなっても対戦する2人の列は変わらず、stallも増えず、終わりも遅れない
+//! - ゲストは観戦者へ記録を送らない
 
 use std::net::{SocketAddr, UdpSocket};
 use std::thread;
@@ -20,7 +21,7 @@ use peer_sim::watch::{self, WEvent, WFrame, WatchConfig, WatchEnd, WatchReport};
 
 use super::{FRAMES, SEED_A, SEED_B, SEGS, assert_pair_ok, baseline, configs, random_fault};
 
-/// 観戦用のコードのsession・秘密の乱数（対戦の`0x5EED_0001`・`cli::DEFAULT_SECRET`とは別の値）。
+/// 観戦用のコードのsessionと秘密の乱数。対戦の値（`0x5EED_0001`と`cli::DEFAULT_SECRET`）とは変える。
 const SPEC_SESSION: u32 = 0x5EC7_0002;
 const SPEC_SECRET: Secret = Secret(*b"spectate-loop-01");
 
@@ -35,7 +36,7 @@ fn watch_cfg(host: SocketAddr) -> WatchConfig {
         host: vec![host],
         session_id: SPEC_SESSION,
         secret: SPEC_SECRET,
-        // 配信する側（peer_simの`--spectate-host`）の公開鍵（観戦用のコードを使わない経路の式）。
+        // 観戦用のコードを使わないので配信する側の公開鍵は秘密の乱数とsessionから計算する。
         host_public: peer_sim::keys::spectate_host_public(&SPEC_SECRET, SPEC_SESSION),
         name: "watcher".to_string(),
         nonce: 0x57A7_C4E2,
@@ -46,9 +47,9 @@ fn watch_cfg(host: SocketAddr) -> WatchConfig {
     }
 }
 
-/// ホストA（観戦のポートつき）・ゲストB・観戦者Wを回す。
-/// `spec_fault`はホストから観戦者への送信に掛かり、`wcfg`の`fault`は観戦者からホストへの送信に掛かる。
-/// `spectate_on_guest`なら観戦のポートはゲストBに付ける（ホストでない走行が何も送らないことの検査）。
+/// ホストA・ゲストB・観戦者を走らせる。
+/// `spec_fault`はホストから観戦者への送信、`edit`で変える`WatchConfig::fault`は観戦者からホストへの送信に使う。
+/// `spectate_on_guest`: 観戦者へ配信する設定をホストAでなくゲストBに付けるかどうか。ゲストが何も送らないことの検査に使う
 fn run_trio(
     fa: FaultConfig,
     fb: FaultConfig,
@@ -75,7 +76,7 @@ fn run_trio_with(
         sock: spec_sock,
         session_id: SPEC_SESSION,
         secret: SPEC_SECRET,
-        // 観戦者（`watch_cfg`）がコードを使わず式で公開鍵を作る検査なので固定の種を使う（1回きりの実行だけ）。
+        // 観戦者（`watch_cfg`）が公開鍵を計算で求めるので固定の種を使う。
         key_seed: peer_sim::keys::spectate_host_seed(&SPEC_SECRET, SPEC_SESSION),
         fault: spec_fault,
     };
@@ -122,7 +123,7 @@ fn rows(recs: &[Rec]) -> Vec<WFrame> {
         .collect()
 }
 
-/// 観戦者の列が対戦する2人の列と全行同じかどうか。食い違えば長さと最初の食い違いの行だけを出す（列の全部を出さない）。
+/// 観戦者の列が対戦する2人の列と全部同じことを調べる。違えば長さと最初に違う行だけを出す。
 fn assert_same_frames(got: &[WFrame], want: &[WFrame], tag: &str) {
     if got == want {
         return;
@@ -137,7 +138,7 @@ fn assert_same_frames(got: &[WFrame], want: &[WFrame], tag: &str) {
     );
 }
 
-/// マッチのワード以外の記録の並び（MENUは数が変わるので種類の並びから除く）。
+/// マッチの入力以外の記録の種類の並び。MENUは数が実行ごとに変わるので除く。
 fn kinds(w: &WatchReport) -> Vec<String> {
     w.events
         .iter()
@@ -161,7 +162,7 @@ fn kinds(w: &WatchReport) -> Vec<String> {
         .collect()
 }
 
-/// 全部のsegを先頭から観戦した走行の共通の合格条件（ロス無し・乱れの下で同じ）。
+/// 全部のマッチを先頭から観戦した実行を調べる。送信を壊した実行でも同じ条件にする。
 fn assert_full_watch(t: &Trio, tag: &str) {
     let (a, b, w) = (&t.a, &t.b, &t.w);
     assert_pair_ok(a, b, tag);
@@ -186,8 +187,8 @@ fn assert_full_watch(t: &Trio, tag: &str) {
             "{tag} {who}: {o:?}"
         );
     }
-    // 記録の順と中身はdllと同じ並び。`Seg(k)`の後ろにそのsegの押下・SELECTが続き、再戦のseg1は`Seg`の直後がマッチのワード。
-    // 最後のsegを出るときも次の`Seg`（seg2）を積み、その後ろに終わりが続く。
+    // `Seg`の後に名前・押下・SELECTが続く。再戦のseg 1には押下とSELECTがない（DLLは直前の選択の分を送り直す）。
+    // 最後のマッチを出るときも次の`Seg`（seg 2）を積むのでその後に終わりが続く。
     assert_eq!(
         kinds(w),
         [
@@ -217,6 +218,15 @@ fn assert_full_watch(t: &Trio, tag: &str) {
         .collect();
     assert_eq!(steps, a.presses, "{tag}: 押下が違う");
     assert_eq!(steps.len(), 1);
+    let at = w
+        .events
+        .iter()
+        .position(|(_, e)| matches!(e, WEvent::Step(_)))
+        .unwrap();
+    assert!(
+        matches!(w.events[at + 1].1, WEvent::Menu { .. }),
+        "{tag}: 押下の次が同じフレームの MENU でない"
+    );
     assert_eq!(steps[0].kind, StepKind::Decide);
     let sels: Vec<_> = w
         .events
@@ -276,9 +286,9 @@ fn spectator_sees_both_players_words_lossless() {
         false,
     );
     assert_full_watch(&t, "ロス無し");
-    // ロスが無いのでホストの再送はほぼ要らない（ウィンドウとACKが噛み合っている）。ホストがBYEを受けて観戦者を外した。
-    // 上限40は、別の建て直しが走る負荷の下でスレッドが4 ms遅れて1〜12回出ても検査が失敗しない値。
-    // ACKが噛み合わない場合（ウィンドウが埋まるまでの1秒で約8 msごと、黙った観戦者で7秒に約160回）より十分下。
+    // ロスがないのでホストの再送はほとんど起きない。PCの負荷でスレッドが遅れて数回出ることがあるので40まで許す。
+    // ホストが観戦者のACKを正しく読めていないと、ウィンドウが埋まる1秒の間だけで100回を超える。
+    // 観戦者のBYEを受けてホストが枠を外したことも見る。
     let sp = t.a.spectate.as_ref().unwrap();
     assert!(sp.counts.resends <= 40, "{sp:?}");
     assert_eq!(sp.counts.left, 1, "{sp:?}");
@@ -352,7 +362,7 @@ fn late_join_in_a_rematch_starts_at_the_last_select_seg() {
         |c| c.start_after_ms = 4_000,
         false,
     );
-    // 再戦のseg 1の途中で入っても選択のあるseg 0（`Seg` 0・押下・SELECT）から全部受ける（頭から観戦したのと同じ列）。
+    // 再戦（seg 1）の途中で入っても最後に選択をしたseg 0の先頭から全部受ける。
     assert_full_watch(&t, "再戦の途中の JOIN");
     let sp = t.a.spectate.as_ref().unwrap();
     assert_eq!(sp.counts.joined, 1);
@@ -360,13 +370,13 @@ fn late_join_in_a_rematch_starts_at_the_last_select_seg() {
 }
 
 /// 両者の読み込みの長さを揃える。
-/// `configs`のA 30 ms・B 250 msでは先に読み込みを終えた側のstallが走るたびに0〜14フレームぶれる（実測）。そのため観戦者がstallを増やさないかを見る検査では揃える。
+/// `configs`の長さ（A 30 ms・B 250 ms）では先に終えた側のstallの数が実行ごとに変わる。観戦者がstallを増やさないかを見る検査では比べられない。
 fn equal_load(a: &mut SimConfig, b: &mut SimConfig) {
     a.load_ms = 100;
     b.load_ms = 100;
 }
 
-/// 両者の読み込みを揃え、マッチの長さを`frames`（1 segあたり）にする。
+/// 両者の読み込みを揃え、1マッチの長さを`frames`にする。
 fn equal_load_with(frames: u32) -> impl Fn(&mut SimConfig, &mut SimConfig) {
     move |a, b| {
         equal_load(a, b);
@@ -386,15 +396,14 @@ fn run_pair_with(edit: impl Fn(&mut SimConfig, &mut SimConfig)) -> (Report, Repo
     )
 }
 
-/// 観戦者なしの走行とのstallの差の許容（フレーム）。
-/// 読み込みを揃えても、マッチに入る時刻の位相のぶれで観戦者なしの走行どうしでも合計が0〜13フレームぶれる（実測）。
-/// 観戦の処理が対戦の周回を遅らせる変異は、ぶれの数倍（A 28 → 105）になった。そのため許容はぶれの倍の30にした。
-/// 位相のぶれが見えなくなる細かい遅れは、この検査では見つからない。
+/// 観戦者がいない実行と比べてstallが増えてもよい数（フレーム）。
+/// 読み込みを揃えてもマッチに入る時刻のずれでstallの数は実行ごとに変わる（観戦者なしどうしで0〜13）。その約2倍にした。
+/// 観戦の処理が対戦を遅らせる不具合を入れると差は数倍になるので見つかる。実行ごとの差に隠れる小さな遅れは見つからない。
 const STALL_SLACK: u32 = 30;
 
-/// 黙った観戦者の検査のマッチの長さ（1 segあたり）。
-/// マッチのワードだけでホストの送信ウィンドウ（512記録）を越え、黙った観戦者がウィンドウで止まるのが見える長さ。
-/// ウィンドウの定数をコピーせず数で書く（定数を壊す変異で恒真にしない）。
+/// 応答しなくなる観戦者の検査の1マッチの長さ。
+/// マッチの入力だけでホストの送信ウィンドウ（512記録）を越える長さにし、送信がウィンドウで止まることを見る。
+/// 512は`SEND_WINDOW`を使わずに書く。定数が間違っていても検査が通ってしまうのを防ぐ。
 const SILENT_FRAMES: u32 = 360;
 const SILENT_WINDOW: usize = 512;
 
@@ -448,19 +457,19 @@ fn silent_spectator_does_not_change_the_players() {
         t.w.frames.len(),
         sp.counts
     );
-    // マッチは約12秒。黙ってから10秒（`SILENT_MS`）で外れる。ホストは黙った観戦者へ外れるまで送り続け、外れた後は送らない。
+    // マッチは約12秒。応答しなくなってから10秒（`SILENT_MS`）でホストが枠を外す。それまでは再送を続け、外した後は送らない。
     assert_eq!(sp.counts.silenced, 1, "{sp:?}");
     assert!(sp.spectators.is_empty(), "{sp:?}");
     assert!(sp.counts.resends > 0, "{sp:?}");
-    // 4 msごとのまま再送すると10秒で2,500通。
-    // coreは記録ごとの時計で再送し、黙った観戦者へは先頭の1通ぶんの穴だけを倍々（上限250 ms）の間隔で送る。
+    // 4 msごとに再送し続けると10秒で2,500通になる。
+    // 応答しない観戦者へは、先頭の1通分だけを間隔を倍に延ばしながら（上限250 ms）再送する。
     assert!(
         sp.counts.resends < 400,
         "送り直しの間隔が伸びていない: {sp:?}"
     );
-    // ホストが観戦者への送信の完了を待つ上限（`DRAIN_MS` = 1秒）に余裕を足した値を、定数をコピーせず数で書く（定数を壊す変異で恒真にしない）。
+    // 待つ上限（`DRAIN_MS` = 1秒）に余裕を足した値。`SILENT_WINDOW`と同じ理由で定数を使わない。
     assert!(sp.drain_ms <= 1_300, "{sp:?}");
-    // ホストはウィンドウを越えて送らない。観戦者が受けたのはウィンドウの中の記録だけ。
+    // ホストはウィンドウを越えて送らないので観戦者が受けるのはウィンドウの中の記録だけ。
     let fresh = sp.counts.records_sent - sp.counts.records_resent;
     assert!(fresh <= SILENT_WINDOW as u64 + 32, "{sp:?}");
     assert!(
@@ -553,13 +562,13 @@ fn a_guest_run_streams_nothing() {
     assert_eq!(t.w.end, WatchEnd::HostSilent, "{}", watch::summary(&t.w));
 }
 
-// ================= 観戦者を中継越しに接続する（`--rewrite-spectate-code` ＋ `--shape`） =================
+// ================= 観戦者を中継越しに接続する（`--rewrite-spectate-code`と`--shape`） =================
 //
-// 本物の花映塚の観戦者（dll）は、観戦用のコードの候補（＝ホストの受信ソケット）へ直にJOINする。
-// 中継越しにするには、コードの候補を中継のポートへ書き換えて観戦者へ渡す。
-// ここはpeer_simのホスト・ゲスト・観戦者で同じ形を回す。ホストの観戦のポートが中継のA（`--a`）、観戦者の受信ソケットが中継のB（`--b`）で、観戦者の宛先は中継のB向けのポート（`--via-b`）。
+// 本物の花映塚の観戦者は、観戦用のコードの候補（ホストの受信ソケット）へ直接JOINを送る。
+// 中継を通すには、候補を中継のポートに書き換えたコードを渡す。
+// 中継のA（`--a`）がホストの配信のソケット、B（`--b`）が観戦者のソケット。観戦者の宛先は中継のB向けのポート（`--via-b`）になる。
 
-/// 観戦者と観戦のポートの間の中継（向きごと）。A→Bはホスト→観戦者の記録の流れ（STREAM）。B→Aは観戦者のJOIN・ACK。
+/// ホストと観戦者の間の中継の1方向の壊し方。A→BはSTREAM（記録）、B→AはJOINとACK。
 fn spectator_relay_faults(seed: u64, drop_pct: u8, jitter_ms: u32) -> FaultConfig {
     FaultConfig {
         seed,
@@ -572,14 +581,14 @@ fn spectator_relay_faults(seed: u64, drop_pct: u8, jitter_ms: u32) -> FaultConfi
 
 #[derive(Clone, Copy)]
 enum Aim {
-    /// B向けのポート（`--via-b`）。観戦者（B）の送り元が「そのポートの相手」なので運ばれる。正しい向き。
+    /// B向けのポート（`--via-b`）。観戦者（B）からのパケットが運ばれる。正しい宛先。
     ViaB,
-    /// A向けのポート（`--via-a`）。観戦者の送り元はA（ホスト）ではないので、中継が送り元違いとして捨てる。
+    /// A向けのポート（`--via-a`）。中継はA（ホスト）からのパケットだけを受けるので観戦者のものは送信元違いとして捨てる。
     ViaA,
 }
 
-/// ホスト（観戦のポートつき）・ゲスト・観戦者を回し、観戦者だけを中継越しにする。
-/// 観戦者の宛先は、ホストの観戦用のコードを`spectate_code::rewrite`で書き換え（`aim` = 候補にする中継のポート）、観戦者側の読み取り（`code::read_spectate`）で読んだものから取る（dllと同じ経路）。
+/// ホスト・ゲスト・観戦者を走らせ、観戦者だけを中継越しにする。`aim`は書き換えたコードの候補にする中継のポート。
+/// 観戦者の宛先は、`spectate_code::rewrite`で書き換えたコードを`code::read_spectate`で読んで取る（DLLと同じ経路）。
 fn run_trio_via_relay(
     a2b: FaultConfig,
     b2a: FaultConfig,
@@ -608,7 +617,7 @@ fn run_trio_via_relay(
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| d.as_secs());
-    // コードを使う経路では配信する側の種は走るたびの新しい種で、コードの公開鍵がその種の公開鍵（観戦者はコードから読む）。
+    // 配信する側の種は実行ごとに新しく作る。観戦者は公開鍵をコードから読む。
     let host_seed = peer_sim::keys::fresh_seed();
     let cli_spec = peer_sim::cli::SpectateCli {
         bind: host_addr,
@@ -693,13 +702,13 @@ fn spectator_through_a_relay_with_a_rewritten_code_sees_the_same_words() {
         );
         assert_eq!((c.foreign, c.send_errors), (0, 0), "{dir}: {c:?}");
     }
-    // 落とされたSTREAMをホストが再送した（経路が走った）。観戦者は同じ記録を重ねて受けることがある。
+    // 中継が落としたSTREAMをホストが再送したこと。
     assert!(
         sp.counts.resends > 0,
         "中継が落としたのに送り直していない: {sp:?} {:?}",
         rr.a2b
     );
-    // 観戦者が受けたSTREAMに中継が中身を変えたものは無い（タグの誤り・読めない）。
+    // 中継はSTREAMの中身を変えない（タグの誤りも読めないものもない）。
     let wc = t.w.counts;
     assert_eq!(
         (wc.bad_tag, wc.undecodable, wc.foreign, wc.wrong_session),

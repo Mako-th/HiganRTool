@@ -1,12 +1,22 @@
-//! 入力の地点の判断（`netplay.rs`）が見るゲームのウィンドウの本物（pure。unsafe無し）。
-//! 場面・自分の入力ワード・feed・自分のSELECT・揃った値の書き込み・チャージ型・CHECKの値を、ゲームのメモリと関数（`NetIo`の向こう。本物は`script_win::RealTickIo`、検査では偽物）で扱う。
-//! ゲームのスレッドで走るので、確保・ファイル・ロック待ち・`unwrap`を使わない。
+//! ネット対戦の手順（`netplay.rs`）が使うゲームの操作をゲームのメモリと関数で実装する（`NetGame`）。
+//! メモリとゲームの関数を直に触るのは`NetIo`の先。本物は`script_win::RealTickIo`、検査では偽物。
 //!
-//! - **自分の入力ワード**: 台本があればlockstepのフレームごとに台本を1 tick進めて自分のサイドの入力ワードを使う（相手のサイドの入力ワードは捨てる）。台本が終わっていれば（か無ければ）ローカル入力（素のpoll `0x0042B850`のサイド0。照合が合わなかった実行は`0x0042BE40`）。
-//!   台本の無い実行（人の入力）は、選択の画面でもマッチでもこの経路（`script`が`None`）を通る。人の押下は選択の画面では`NetPlay::menu_tick`が押した瞬間からSTEP_REQ / STEPにする（台本の押下と同じ経路）。
-//! - **選択の画面**: MainMenuのフィールド（画面・substate・移る途中・カーソル・キャラのカーソルとサイドの旗）は例外を出さない読み方で読む。人間 対 人間のフラグ`0x4A7EA4`とマップの一覧`0x4AC8C4`は直に読む（`net_select::MenuView`）。押下を反映するtickには、カーソルをMainMenuへ例外を出さない書き方で書く。
-//! - **書く**のは相手のサイドのキャラ・色・初期ライフ、合意したマップ・難易度、シード（`set_state`）、開始のフックの中のコピーのチャージ型、選択の画面のカーソルだけ。書く前に範囲を見る（`check_agreed`）。1つでも外れていれば1つも書かない。
-//!   CPUレベルは書かない（読み込みスレッドが難易度から書き直す）。オプションブロック`0x004B3488`には書かない（終了時にth09.cfgへ書き出される）。
+//! 自分の入力ワード:
+//! - 台本が動いている間: フレームごとに台本を1 tick進めて自分のサイドの分を使う。相手のサイドの分は捨てる
+//! - それ以外: ゲームの入力の関数`0x0042B850`をサイド0で呼ぶ。先頭のバイト列が合わなかった実行では`0x0042BE40`を呼ぶ
+//!
+//! 選択画面の値（`MenuView`）: MainMenuの中は例外を出さない読み方で読む。人間 対 人間のフラグ`0x4A7EA4`とマップの一覧`0x4AC8C4`は直に読む。
+//!
+//! 書くもの:
+//! - 相手のサイドのキャラ・色・初期ライフ（観戦者は両サイド）と、合意したマップ・難易度・シード（`set_state`）。先に全部の範囲を見て、1つでも外れていれば1つも書かない（`check_agreed`）
+//! - オプションのコピーのチャージ型（開始のフックの中）
+//! - 選択画面のカーソルとMatchの種類（`0x4A7EA4`）
+//!
+//! 書かないもの:
+//! - CPUレベル: 読み込みのスレッドが難易度から書き直す
+//! - オプションのブロック`0x004B3488`: ゲームが終了時にth09.cfgへ書き出すので書くと利用者の設定が変わる
+//!
+//! ゲームのスレッドで走るので確保・ファイル・ロック待ち・`unwrap`を使わない。
 #![forbid(unsafe_code)]
 
 use higanr_core::end_pick;
@@ -35,52 +45,49 @@ use crate::th09_addr::{
     SUP_SCENE_REQ, SUPERVISOR,
 };
 
-/// ゲームのスレッドが外から得るもの（台本の`TickIo`に書き込みとシードを足したもの）。
-/// 本物は`script_win::RealTickIo`。どれも確保しない・パニックしない。
+/// ゲームのスレッドから使うメモリの読み書き・ゲームの関数・OSの機能。台本の`TickIo`に対戦で要る分を足したもの。
+/// どれも確保もパニックもしない。既定の実装は検査の偽物用。
 pub trait NetIo: TickIo {
-    /// 素のpoll（`0x0042B850`）をサイド0・1・2の順に1回ずつ呼んだ入力ワード（`poll_all`と同じ読み。InputManagerは汚さない —— 書き戻す）。
-    /// サイド2の入力ワードはキーボード全配置 ＋ 両方のパッドで、画面6（Match）が読む`[2]`の入力ワードそのもの。
-    /// pollの入口の照合が合わなかった実行と検査の偽物は`None`（呼び出し側は`local_input`の1入力ワードへ戻る）。
+    /// ゲームの入力の関数`0x0042B850`をサイド0・1・2の順に1回ずつ呼んだ入力ワード。`poll_all`と同じ読み方で、InputManagerは呼ぶ前の値に書き戻す。
+    /// サイド2はキーボードの全配置と両方のパッドを合わせたもので画面6（Match）が読む`[2]`の入力ワードと同じ。
+    /// 関数の先頭のバイト列が合わなかった実行は`None`。呼び手は`local_input`の1ワードで代える。
     fn poll_words(&mut self) -> Option<[u32; 3]> {
         None
     }
-    /// ルーム名の入力フィールド（ウィンドウから打たれた文字を貯める）を開け閉めする。本物は`text_input_win::set_gate`。開けられなければfalse。
-    /// 偽物は何もしない。
+    /// ウィンドウに打たれた文字をルーム名などの入力用に貯めるかどうかを切り替える（`text_input_win::set_gate`）。戻り値: 切り替えられたかどうか。
     fn text_gate(&mut self, _open: bool) -> bool {
         true
     }
-    /// 貯まった文字を古い順に`out`の長さまで取る。本物は`text_input_win::drain`。偽物は0。
+    /// 貯まった文字を古い順に`out`の長さまで取り出す（`text_input_win::drain`）。戻り値: 取り出した数。
     fn typed_units(&mut self, _out: &mut [u16]) -> usize {
         0
     }
-    /// ゲームの .dataの4バイトを直に書く（設置の前に読み取り可能と検証した`direct_ranges`のアドレスだけ）。
+    /// .dataの4バイトを直に書く。`addr`は設置の前に検証した`direct_ranges`のアドレスだけ。
     fn write_data_u32(&mut self, addr: u32, v: u32);
-    /// 例外を出さない書き方（自分のプロセスへの`WriteProcessMemory`）で1バイト書く。書き込めなければfalse。
+    /// 例外を出さない書き方（自分のプロセスへの`WriteProcessMemory`）で1バイト書く。戻り値: 書けたかどうか。
     fn safe_write_u8(&mut self, addr: u32, v: u8) -> bool;
-    /// 例外を出さない書き方で4バイト（リトルエンディアン）書く。書き込めなければfalse。
+    /// `safe_write_u8`の4バイト版（リトルエンディアン）。
     fn safe_write_u32(&mut self, addr: u32, v: u32) -> bool;
-    /// `set_state 0x00420160`（thiscall、ecx = `RNG_ADDR`、引数u16）を1回呼ぶ。
+    /// 乱数の状態を`seed`にする。ゲームの`set_state`（`0x00420160`。thiscall、ecx = `RNG_ADDR`、引数u16）を1回呼ぶ。
     fn set_rng_state(&mut self, seed: u16);
-    /// .dataの`out.len()`バイトを直に読む（`direct_ranges`の中だけ）。
+    /// .dataを`out.len()`バイト直に読む。`direct_ranges`の中だけ。
     fn read_data(&mut self, addr: u32, out: &mut [u8]);
-    /// 立ち絵の3本の関数（`net_portrait`）を呼べるかどうか。
-    /// 起動時に3本の入口のバイト列を全部照合して合ったときだけtrue。
-    /// 合わなければ立ち絵の追随だけを有効にしない。選択そのものは動く。
+    /// 立ち絵の関数（`net_portrait`）を呼べるかどうか。起動時に3つの関数の先頭のバイト列が全部合ったときだけtrue。
+    /// falseなら立ち絵がカーソルに付いてこないだけで選択は動く。
     fn portrait_armed(&mut self) -> bool {
         false
     }
-    /// 立ち絵の関数を1回呼ぶ（thiscall・ecx = MainMenu `m`・引数4つ・`ret 0x10`）。
-    /// `portrait_armed`がfalseなら何もしない。
+    /// 立ち絵の関数を1回呼ぶ（thiscall、ecx = MainMenu `m`、引数4つ、`ret 0x10`）。`portrait_armed`がfalseなら何もしない。
     fn call_portrait(&mut self, _m: u32, _call: PortraitCall) {}
-    /// SEを1つ積む（`0x43E2F0`。呼ぶ前に関数の頭のバイト列を照合する）。積めなければfalse。偽物は積まない。
+    /// SEを1つ積む（ゲームの関数`0x43E2F0`。呼ぶ前に先頭のバイト列を照合する）。戻り値: 積めたかどうか。
     fn push_se(&mut self, _id: u32, _pan: i32) -> bool {
         false
     }
-    /// マッチの終わりの選択の縁取りと色の指示を画面へ（本物は`end_outline_win::show`）。偽物は何もしない。
+    /// マッチ終了時のメニューの縁取りと色の指示を画面へ渡す（`end_outline_win::show`）。
     fn end_show(&mut self, _show: &end_pick::Show) {}
-    /// マッチの終わりの選択のイベントを本ログへ（本物は`end_outline_win::note`。確保しない）。
+    /// マッチ終了時のメニューで起きたことを本ログへ書く（`end_outline_win::note`。確保しない）。
     fn end_note(&mut self, _seg: u16, _note: end_pick::Note, _frame: u32) {}
-    /// `[debug] end_pick = shadow`かどうか（本物は`end_outline_win::shadow`）。
+    /// マッチ終了時のメニューの選択を記録だけにするかどうか（iniの`[debug] end_pick = shadow`）。trueなら入力・音・縁取りに反映しない。
     fn end_shadow(&mut self) -> bool {
         false
     }
@@ -92,7 +99,7 @@ struct PortraitGate<'a> {
 
 impl PortraitEnv for PortraitGate<'_> {
     fn unlocked(&mut self, chara: u8) -> bool {
-        // 4バイト読みの下位1バイトが解放のフラグ（フラグは16バイトの表`CHARA_UNLOCK`。表の後ろも同じ .dataで読み取り可能）。
+        // 1バイトのフラグを4バイトで読んで下位だけを見る。最後のキャラでは表（16バイト）の後ろも読むが同じ .dataなので読める。
         CHARA_UNLOCK
             .checked_add(u32::from(chara))
             .and_then(|a| self.io.safe_u32(a))
@@ -104,7 +111,7 @@ impl PortraitEnv for PortraitGate<'_> {
             return None;
         }
         let m = self.io.safe_u32(MAIN_MENU_PTR).filter(|&p| p != 0)?;
-        // 部品の配列が0ならANMが読まれていない（立ち絵の関数は何もしない。呼ぶ意味も無い）。
+        // 部品の配列が0ならANMがまだ読まれていない。立ち絵の関数は呼んでも何もしない。
         m.checked_add(MENU_PARTS_PTR)
             .and_then(|a| self.io.safe_u32(a))
             .filter(|&p| p != 0)?;
@@ -112,8 +119,8 @@ impl PortraitEnv for PortraitGate<'_> {
     }
 }
 
-/// 設置の前に「直に読み取り可能・書き込み可能」と検証する .dataの範囲（アドレス, 長さ）。花映塚ではどれもth09.exeの .data。
-/// 一時停止のバイトのワードはマッチ終了時のメニューのフラグ（`PAUSE + 2`）を含み、試合の毎tickに1回読む（`read_end_view`）。
+/// 直に読み書きする .dataの範囲（アドレス, 長さ）。フックを設置する前に全部を検証する。
+/// 先頭の`PAUSE`の4バイトはマッチ終了時のメニューのフラグ（`PAUSE + 2`）を含む。試合中に毎tick読む（`read_end_view`）。
 pub fn direct_ranges() -> [(u32, u32); 21] {
     [
         (PAUSE, 4),
@@ -146,13 +153,14 @@ pub fn direct_ranges() -> [(u32, u32); 21] {
     ]
 }
 
-// 一時停止のバイトの4バイト読みにマッチ終了時のメニューのフラグのバイトが入る（`read_end_view`の前提）。
+// `read_end_view`は`PAUSE`の4バイトを1回読んで両方のフラグを取り出す。
 const _: () = assert!(MATCH_END_MENU == PAUSE + 2);
 
-/// マッチの終わりの選択が読む終わりのメニュー。ワード`PAUSE`の下位1バイトが一時停止で、3バイト目が`MATCH_END_MENU`（どちらも`movb`の1バイトのフィールド）。
-/// メニューの状態とカウントは出ているときだけ読む（出ていないメニューのフィールドは前の値のまま）。
-/// 読み取れなければ「出ていない」とする（`[2]`は2人のワードのORのまま）。
-/// delay方式・観戦者（`NetGame::end_view`）・rollbackのモード（`rollback_play::GameWindow::tick`）が同じ関数を使う。
+/// マッチ終了時のメニューの状態と、一時停止中かどうかを読む。
+/// 2つのフラグはどちらも1バイト（`movb`で書かれる）。`PAUSE`の4バイトのうち1バイト目が一時停止、3バイト目が`MATCH_END_MENU`。
+/// メニューの状態とフレーム数は出ているときだけ読む。出ていない間は前の値が残っているため。
+/// 読めなければ「出ていない」を返す。そのとき合成の入力`[2]`は2人の入力ワードのORのままになる。
+/// delay方式・観戦者（`NetGame::end_view`）・rollback（`rollback_play::GameWindow::tick`）が使う。
 pub fn read_end_view(read: &mut dyn FnMut(u32) -> Option<u32>) -> end_pick::View {
     let Some(w) = read(PAUSE) else {
         return end_pick::View::default();
@@ -211,7 +219,8 @@ pub fn check_agreed(a: &Agreed) -> Result<(), BadValue> {
     Ok(())
 }
 
-/// 意味の分からないフィールドのダイジェスト（FNV-1a 32 bit。違えばログに残すだけ）。
+/// 意味の分からないオプションのフィールドのダイジェスト（FNV-1a 32 bit）。2人で違ってもログに残すだけ。
+/// `block_part`はブロックの`base`バイト目から後ろを読んだもの。
 pub fn option_digest(block_part: &[u8], base: u32) -> u32 {
     let mut h: u32 = 0x811C_9DC5;
     for (s, e) in OPTION_DIGEST_RANGES {
@@ -224,9 +233,9 @@ pub fn option_digest(block_part: &[u8], base: u32) -> u32 {
     h
 }
 
-/// 入力の地点の判断を入口のアセンブリへの戻り値にする。
-/// `stub.rs`の決まりは 0 = poll_all・1 = poll_all を呼ばずに戻る・2 = 描画だけのフレーム。
-/// `None`は「lockstepの外」を表し、台本の経路（台本が終わっていれば0）へ回す。
+/// このtickの動きを入口のアセンブリ（`stub.rs`）への戻り値にする。
+/// 0 = ゲームの`poll_all`を実行する、1 = `poll_all`を実行せずに戻る、2 = 更新せずに描画だけのフレームにする。
+/// `None`は対戦の外。呼び手は台本があれば台本を進め、なければ0を返す。
 pub fn entry_return(a: Action) -> Option<u32> {
     match a {
         Action::Local => None,
@@ -235,10 +244,10 @@ pub fn entry_return(a: Action) -> Option<u32> {
     }
 }
 
-/// 台本が終わったらネットワークを閉じるときのBYEの理由。走っている間は`None`。
-/// 最後の段階まで押した場合は終了。途中で止まった（条件を待ちきれなかった）場合は中止。
-/// iniの`after_script = keep`なら最後の段階まで押しても閉じない（人の入力で続く）。
-/// 途中で止まったときはkeepでも閉じる。
+/// 台本が終わったときに送るBYEの理由。`None`ならネットワークを閉じない。
+/// - 台本が動いている: `None`
+/// - 最後の段階まで押した: 終了。iniの`after_script = keep`なら`None`（人の入力で続ける）
+/// - 途中で止まった（条件を待ちきれなかった）: 取消。`keep`でも閉じる
 pub fn script_end_bye(s: Status, after: AfterScript) -> Option<ByeReason> {
     match (s, after) {
         (Status::Running { .. }, _) | (Status::Done, AfterScript::Keep) => None,
@@ -252,26 +261,28 @@ pub struct ScriptStep {
     pub shot: u8,
     pub step: u16,
     pub status: Status,
-    /// このtickで台本が終わった・止まった（以後はローカル入力）。
+    /// このtickで台本が終わったか止まったかどうか。trueなら以後は人の入力を使う。
     pub ended: bool,
 }
 
+/// 本物のゲームに対する`Game`の実装。tickごとに作り、そのtickだけ使う。
 pub struct NetGame<'a> {
     pub io: &'a mut dyn NetIo,
     pub script: Option<&'a mut Engine>,
     pub script_addrs: GameAddrs,
     pub script_step: Option<ScriptStep>,
-    /// 観戦者のEscの読み（`peek_local_input`）が台本を進めた結果。台本の入力ワードはfeedしていない。
-    /// `Action::Local`を返したtickはこれを`scripted::commit`に渡してfeedする（`script_win::watch_tick`。台本を二重に進めない）。
+    /// 観戦者のEscの読み（`peek_local_input`）がこのtickに台本を進めた結果。台本の入力ワードはまだゲームへ渡していない。
+    /// `Action::Local`のtickでは`script_win::watch_tick`がこの結果を渡す。もう一度進めると台本が1 tickに2回進むため。
     pub peeked: Option<Stepped>,
-    /// ゲーム内のメニューが読んで保存しておいた入力ワード（`Game::stash_local`）。次の`local_input`が返す。
+    /// ゲーム内のメニューが先に読んだ入力ワード（`Game::stash_local`）。次の`local_input`が返す。
     pub stashed: Option<u16>,
-    /// このtickに`digit_keys`が読んだ結果（`NetGame`はtickごとに作る）。
-    /// Ctrl+数字の読み（`NetPlay::digit_tick`）とCtrl+Cの読み（`NetUi::copy_tick`）が同じtickに呼んでもキーの問い合わせは1 tickに1回で済ませる。
+    /// このtickの`digit_keys`の結果。外側の`None`はまだ読んでいないことを表す。
+    /// Ctrl+数字（`NetPlay::digit_tick`）とCtrl+C（`NetUi::copy_tick`）が同じtickに呼んでもキーを読むのは1回で済む。`NetGame`はtickごとに作る。
     keys: Option<Option<u16>>,
-    /// このtickに台本から取り出した押下（数字・Tab・Ctrl+C）。`digit_script`と`copy_script`が同じtickに別々に呼ばれるので、台本からは1回だけ取る。
+    /// このtickに台本から取り出した押下（数字・Tab・Ctrl+C）。外側の`None`はまだ取り出していないことを表す。
+    /// 台本からは1回しか取り出せないので`digit_script`と`copy_script`で共有する。
     script_keys: Option<Option<higanr_core::script::KeyPress>>,
-    /// `script_keys`の数字・Tab / Ctrl+Cをもう渡した。
+    /// `script_keys`のうち数字とTabを渡したかどうか / Ctrl+Cを渡したかどうか。
     digits_given: bool,
     copy_given: bool,
 }
@@ -304,16 +315,20 @@ impl<'a> NetGame<'a> {
     }
 
     fn read_keys(&mut self) -> Option<u16> {
-        let active = self.io.safe_u32(APP_ACTIVE)? != 0;
-        if !crate::digit_keys::may_read(active, crate::digit_keys_win::foreground_is_game) {
+        if !self.game_is_front() {
             return None;
         }
         crate::digit_keys_win::held()
     }
 
-    /// 台本が動いていれば1 tick進めて結果を`script_step`に残す（`peek_local_input`用）。
-    /// 1つの期間で進めるのは1回だけで、2回目からは前の結果を返す。
-    /// 台本が無い・終わった・止まった後は`None`。
+    /// 花映塚のウィンドウが前面かどうか。ゲームのフラグとWindowsの両方で見る（`digit_keys::may_read`）。
+    fn game_is_front(&mut self) -> bool {
+        let active = self.io.safe_u32(APP_ACTIVE).is_some_and(|v| v != 0);
+        crate::digit_keys::may_read(active, crate::digit_keys_win::foreground_is_game)
+    }
+
+    /// 台本が動いていれば1 tick進めて結果を返す（`peek_local_input`用）。`script_step`にも残す。
+    /// 同じ`NetGame`での2回目からは進めずに前の結果を返す。台本がないか終わっていれば`None`。
     fn step_script_once(&mut self) -> Option<Stepped> {
         if self.peeked.is_some() {
             return self.peeked;
@@ -345,7 +360,7 @@ impl<'a> NetGame<'a> {
     }
 
     fn write_common(&mut self, a: &Agreed) {
-        // マップは符号つき（`0x004264BF movsbl`）。
+        // マップは符号つきで読まれる（`0x004264BF movsbl`）。−1と−2はランダム。
         self.io.write_data_u32(MAP, i32::from(a.map as i8) as u32);
         self.io.write_data_u32(DIFFICULTY, a.difficulty.into());
         self.io.set_rng_state(a.rng_seed);
@@ -372,12 +387,11 @@ impl Game for NetGame<'_> {
         self.io.typed_units(out)
     }
 
-    /// 数字キーの読み（遅れの量を替える。`digit_keys`）: ゲームのウィンドウが前面のときだけ読む。
-    /// 前面のフラグ`[0x004B30B8]`はゲーム自身がキーボードを読むかを決めるフラグと同じ（0ならゲームも読まない）。
-    /// フラグの意味は未照合なので、フラグに加えてWindowsの前面のウィンドウもこのゲームのものであることを条件にする（`digit_keys_win::foreground_is_game`）。
-    /// どちらかが満たされない・フラグが読めないときは`None`。文字の入力中かどうかは`digit_keys_win::held`が見る。
+    /// 今押されているキー（`digit_keys`のbitの並び）。花映塚のウィンドウが前面にないときと読めないときは`None`。
+    /// 前面のフラグ`[0x004B30B8]`はゲーム自身がキーボードを読むかどうかを決めるフラグと同じ（0なら読まない）。
+    /// 文字の入力中かどうかは`digit_keys_win::held`が見る。
     ///
-    /// 遅延の増分: フラグが立っているtickに前面のウィンドウの問い合わせ3回。同じ`NetGame`の2回目からは前の結果を返す。
+    /// 遅延の増分: フラグが0でないtickに前面のウィンドウの問い合わせ3回。
     fn digit_keys(&mut self) -> Option<u16> {
         if let Some(k) = self.keys {
             return k;
@@ -387,8 +401,8 @@ impl Game for NetGame<'_> {
         k
     }
 
-    /// 台本の段階（`digit=x` / `tab=1`）が効き始めた次のtickに1回だけ押した瞬間の集合（`digit_keys`のbitの並び）を返す。
-    /// OSには何も送らない。台本が動いていない・段階が無い・`copy=1`だけの段階のときは`None`。
+    /// 台本の`digit=x`か`tab=1`で押したことにするキー。段階が効き始めた次のtickに1回だけ返す。OSには何も送らない。
+    /// 台本が動いていないときと、段階にどちらもないとき（`copy=1`だけなど）は`None`。
     fn digit_script(&mut self) -> Option<u16> {
         if self.digits_given {
             return None;
@@ -401,7 +415,7 @@ impl Game for NetGame<'_> {
         Some(k.digit.map_or(0, |d| 1u16 << d) | if k.tab { crate::digit_keys::TAB_BIT } else { 0 })
     }
 
-    /// 台本の段階（`copy=1`）が効き始めた次のtickに1回だけ`true`（Ctrl+Cを押したことにする）。
+    /// 台本の`copy=1`でCtrl+Cを押したことにするかどうか。段階が効き始めた次のtickに1回だけtrue。
     fn copy_script(&mut self) -> bool {
         if self.copy_given {
             return false;
@@ -410,20 +424,18 @@ impl Game for NetGame<'_> {
         self.copy_given
     }
 
-    /// 台本のコンテナ（`script`）があれば台本の付いている実行。
-    /// コンテナは`script_win`が武装している間ずっと残る（終わっても外さない）ので、台本が終わった後のtickも`true`。
-    /// `digit_tick`はこの実行で本物のキーを読まない。
+    /// 台本の付いた実行かどうか。台本（`script`）は終わっても外さないので終わった後もtrue。
+    /// この実行では`digit_tick`が本物のキーを読まない。
     fn scripted_run(&self) -> bool {
         self.script.is_some()
     }
 
-    /// 台本の実行は偽の押下だけを使うので常に開ける。それ以外は数字キーと同じ門（ゲームの前面のフラグとOSの前面のウィンドウ）。
+    /// 台本の実行は偽の押下だけを使うのでいつもtrue。それ以外は花映塚のウィンドウが前面のときだけtrue。
     fn keys_gate(&mut self) -> bool {
         if self.script.is_some() {
             return true;
         }
-        let active = self.io.safe_u32(APP_ACTIVE).is_some_and(|v| v != 0);
-        crate::digit_keys::may_read(active, crate::digit_keys_win::foreground_is_game)
+        self.game_is_front()
     }
 
     fn replaying(&mut self) -> bool {
@@ -431,12 +443,12 @@ impl Game for NetGame<'_> {
     }
 
     fn local_input(&mut self, seat: Seat) -> u16 {
-        // ゲーム内のメニューが同じtickに読んだ入力ワード（台本・デバイスをもう読まない）。1回だけ返す。
+        // ゲーム内のメニューが同じtickに読み終えている。台本もデバイスも読み直さない。
         if let Some(w) = self.stashed.take() {
             return w;
         }
         if let Some(s) = self.peeked {
-            // 同じtickにEscの読み（`peek_local_input`）が台本をもう進めた。二重に進めない。その結果の入力ワードを使う。
+            // 観戦者のEscの読みが同じtickに台本を進めている。もう進めずにその結果の入力ワードを使う。
             if let Some((p1, p2)) = s.out.feed {
                 let w = match seat {
                     Seat::P1 => p1,
@@ -469,8 +481,8 @@ impl Game for NetGame<'_> {
     }
 
     fn menu_words(&mut self, seat: Seat) -> [u16; 3] {
-        // 台本が動いている・同じtickにもう読んだ（保存済み・Escの読み）ときは台本の入力ワード（`local_input`）をそのまま1Pのサイドへ渡す。
-        // 台本の入力ワードをpollの入力ワードに差し替えると台本の検査（`scripts/runs/m1c3_*.run`）が人の機器に左右される。
+        // 台本が動いている間と、同じtickにもう読み終えているときは`local_input`の1ワードを使う。
+        // ここで本物の入力を読むと台本の検査（`scripts/runs/m1c3_*.run`）の結果が人の操作や機器で変わる。
         let scripted = self.stashed.is_some()
             || self.peeked.is_some()
             || self
@@ -485,10 +497,9 @@ impl Game for NetGame<'_> {
     }
 
     fn peek_local_input(&mut self) -> u16 {
-        // 台本が動いていればここで1 tick進める（この期間で1回だけ）。結果は`peeked`に残り`Local`を返したtickのfeedが使う。
-        // 返すのは本物のデバイスの入力ワードに台本の入力ワードのESCビットだけを足したもの。
-        // 観戦中のtickは台本の入力ワードをゲームへ渡さず記録の列だけを渡すので、台本のEsc以外のビットは読みに要らない。
-        // 台本のEscを読みに加えるのは、実機で台本から観戦者のEscの経路を検証できるようにするため。
+        // 台本が動いていれば1 tick進める。結果は`peeked`に残す。`Local`を返すtickではそれをゲームへ渡す。
+        // 台本の入力ワードから足すのはEscだけ。台本で観戦者のEscの処理を実機で試せるようにするため。
+        // 観戦中のゲームには記録の入力だけを渡すので台本のほかのビットは要らない。
         let device = self.io.local_input() as u16;
         let script = self.step_script_once().and_then(|s| s.word()).unwrap_or(0);
         device | (script & keys::ESC)
@@ -519,10 +530,10 @@ impl Game for NetGame<'_> {
             color: self.byte(co),
             life: self.byte(li),
             charge: self.byte(OPTIONS_BLOCK + OPT_CHARGE),
-            // −1 / −2は下位1バイト（0xFF / 0xFE）で送り、書くときにi8として戻す。
+            // ランダムの−1と−2は下位1バイト（0xFF / 0xFE）で送り、書くときにi8として戻す。
             map: self.byte(MAP),
             difficulty: self.byte(DIFFICULTY),
-            // CPUレベルは読み込みスレッドが難易度から書き直すので送らない。背景は読み込みスレッドが書く。
+            // CPUレベルと背景は送らない。どちらも読み込みのスレッドが書く（CPUレベルは難易度から決まる）。
             cpu_1p: 0,
             cpu_2p: 0,
             background: 0,
@@ -543,8 +554,8 @@ impl Game for NetGame<'_> {
     }
 
     fn apply_watched(&mut self, p1: &Select, p2: &Select) -> Result<(), BadValue> {
-        // 先に2サイドとも範囲を見る（1つでも外れていれば1つも書かない）。
-        // 共通のフィールド（マップ・難易度・シード）は両サイドで同じ（対戦のホストの値が両方に入って積まれる）ので1つ目のサイドの値を1回だけ書く。
+        // 先に両サイドの範囲を見る。1つでも外れていれば1つも書かない。
+        // マップ・難易度・シードは両サイドに同じ値（対戦のホストの値）が入っているので1P側の値を1回だけ書く。
         let (a1, a2) = (watched_agreed(p1), watched_agreed(p2));
         check_agreed(&a1)?;
         check_agreed(&a2)?;
@@ -640,10 +651,14 @@ impl Game for NetGame<'_> {
         }
     }
 
+    fn reset_select_kind(&mut self) {
+        self.io.write_data_u32(SELECT_KIND, 0);
+    }
+
     fn play_view(&mut self) -> Option<PlayView> {
-        // 読むのは戻り道の間と観戦者のEscのtick・ゲームのポーズの間だけ（ふだんの試合のtickには呼ばれない）なので、どれも例外を出さない読み方でよい。
+        // ふだんの試合のtickには呼ばれないので例外を出さない読み方でよい。呼ばれるのは対戦が終わった後の戻り道・観戦者のEsc・ゲームのポーズの間だけ。
         let loading = self.io.safe_u32(LOADING)? != 0;
-        // どちらも1バイトのフィールド（`movb`）。隣の3バイトは見ない。
+        // どちらも1バイトのフラグ（`movb`で書かれる）。隣の3バイトは見ない。
         let paused = self.io.safe_u32(PAUSE)? & 0xFF != 0;
         let end_menu = self.io.safe_u32(MATCH_END_MENU)? & 0xFF != 0;
         let mut menu = |base: u32| {
@@ -665,7 +680,7 @@ impl Game for NetGame<'_> {
     }
 
     fn end_view(&mut self) -> end_pick::View {
-        // 試合の毎tickに読むので設置の前に読み取り可能と検証したフィールド（`direct_ranges`）を直に読む。
+        // 試合の毎tickに読むので設置の前に検証した範囲（`direct_ranges`）を直に読む。
         read_end_view(&mut |a| Some(self.io.data_u32(a)))
     }
 
@@ -687,8 +702,8 @@ impl Game for NetGame<'_> {
     }
 }
 
-/// CHECKの値を読む手段（`read_check_values`が使う）。
-/// `data`はth09.exeの .dataを直に読む（例外を出さない）。`safe`はヒープ（Player）を例外を出さない読み方で読む。
+/// CHECKの値を読む手段。
+/// `data`: th09.exeの .dataを直に読む / `safe`: ヒープにあるPlayerを例外を出さない読み方で読む
 pub trait CheckRead {
     fn data(&mut self, addr: u32) -> u32;
     fn safe(&mut self, addr: u32) -> Option<u32>;
@@ -705,9 +720,9 @@ impl CheckRead for IoRead<'_> {
     }
 }
 
-/// CHECKに載せるゲームの値（乱数の状態の下16 bit・抽選回数・1Pのライフ・2Pのライフ）の読み方。
-/// delay方式（`NetGame::check_values`）とrollbackのモード（`rollback_play::GameWindow::check_values`）が同じ関数を使う。
-/// どれも描画だけのフィールドには当たらない。ライフはPlayerへのポインタが0なら0。読み取れなければ0。
+/// CHECKに載せるゲームの値を読む。戻り値は順に乱数の状態の下16 bit・抽選回数・1Pのライフ・2Pのライフ。
+/// delay方式（`NetGame::check_values`）とrollback（`rollback_play::GameWindow::check_values`）が使う。
+/// 描画だけに使うフィールドは含まない。ライフはPlayerがないとき（ポインタが0）と読めないときは0。
 pub fn read_check_values(r: &mut dyn CheckRead) -> (u16, u32, u8, u8) {
     let rng = r.data(RNG_ADDR) as u16;
     let count = r.data(RNG_COUNT);
@@ -731,8 +746,8 @@ mod tests {
     use higanr_core::selection::Mismatch;
     use std::collections::HashMap;
 
-    /// 偽のゲームは .dataのワード（4バイトずつ。アドレスをキーにする）と例外を出さない読み書きの先を持つ。InputManagerは持たない。
-    /// 呼ばれた書き込みとシードを順に残す。
+    /// 偽のゲーム。`data`は .dataのワード（キーはアドレス）、`safe`は例外を出さない読み方で読む値。InputManagerはない。
+    /// 書き込みとシードは呼ばれた順に残す。
     #[derive(Default)]
     struct Fake {
         data: HashMap<u32, u32>,
@@ -831,7 +846,7 @@ mod tests {
         f.data.insert(P2_LIFE_INIT, 10);
         f.data.insert(MAP, 0xFFFF_FFFE); // −2
         f.data.insert(DIFFICULTY, 2);
-        f.data.insert(RNG_ADDR, 0x0005_BEEF); // 上の2バイトは抽選回数の隣のフィールドではない（状態はu16）
+        f.data.insert(RNG_ADDR, 0x0005_BEEF); // 状態はu16。上の2バイトは使わない
         f.data.insert(RNG_COUNT, 1234);
         f.data.insert(OPTIONS_BLOCK + OPT_CHARGE, 0x0000_0100); // +0xB4 = 0（1Pの枠）、+0xB5 = 1
         f
@@ -886,7 +901,7 @@ mod tests {
             let mut g = NetGame::new(&mut f, None, GameAddrs::th09());
             assert_eq!(g.digit_keys(), Some(K5), "前面なのに読まない");
         }
-        // フラグは立っているが前面のウィンドウがほかのアプリ: 読まない。戻すと読む（隣の肯定）。
+        // フラグは1だが前面のウィンドウがほかのアプリ。
         crate::digit_keys_win::test_set_foreground(false);
         {
             let mut g = NetGame::new(&mut f, None, GameAddrs::th09());
@@ -913,7 +928,7 @@ mod tests {
             assert_eq!(g.digit_keys(), None);
         }
         crate::digit_keys_win::test_set_foreground(true);
-        // 同じtickの2回目の呼び出し（Ctrl+数字の読みとCtrl+Cの読み）は問い合わせ直さない。次のtick（新しい`NetGame`）は読み直す。
+        // 同じtickの2回目は読み直さない。次のtick（新しい`NetGame`）では読み直す。
         use crate::digit_keys::{C_BIT, CTRL_BIT};
         f.safe.insert(APP_ACTIVE, 1);
         crate::digit_keys_win::test_set_held(Some(C_BIT | CTRL_BIT));

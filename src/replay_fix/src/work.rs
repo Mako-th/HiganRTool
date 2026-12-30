@@ -3,18 +3,16 @@
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
+use higanr_core::replay::MAX_REPLAY_FILE;
 use higanr_core::replay_rewrite::{FixError, PlanError, fixed_copy, plan};
 
-use crate::model::{Analysis, Kind, Pair, output_path};
-
-/// これより大きいファイルは読まない（壊れた指定でメモリを食わない）。
-const MAX_FILE: u64 = 64 << 20;
+use crate::model::{Analysis, Pair, output_path};
 
 fn read(path: &Path) -> Result<Vec<u8>, String> {
     let len = std::fs::metadata(path)
         .map_err(|e| format!("開けない: {e}"))?
         .len();
-    if len > MAX_FILE {
+    if len > MAX_REPLAY_FILE {
         return Err(format!("大きすぎる（{len} バイト）"));
     }
     std::fs::read(path).map_err(|e| format!("読めない: {e}"))
@@ -27,21 +25,21 @@ pub fn analyze(path: &Path) -> Analysis {
     }
 }
 
-/// 1本の結果。
+/// 1本を直した結果。
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum MakeResult {
-    /// 書いた先。
+    /// 作った。中身は出力先のパス。
     Made(PathBuf),
     /// 直す値が元の値と同じ。
     Unchanged,
-    /// 印に`charge`がある。
+    /// 直す必要がない（`Analysis::Recorded`と同じ条件）。
     Recorded,
     NoMark,
     /// ゲームのメニューから保存したリプレイ。
     MenuMark,
-    /// ヘッダの値が0 / 1のどちらでもない。
+    /// ヘッダの1Pか2Pの値が0でも1でもない。
     OddValue(u8, u8),
-    /// 書く先に同じ名前のファイルが既にある（上書きしない）。
+    /// 出力先に同じ名前のファイルがある。上書きしない。
     Exists(PathBuf),
     Failed(String),
 }
@@ -51,8 +49,17 @@ enum WriteError {
     Other(String),
 }
 
-/// 既にあれば書かない。`create_new`なので存在をチェックしてから書く間に作られても上書きしない。
+/// 新しいファイルとして書く。同じ名前のファイルがあれば書かない。`create_new`で開くので直前にほかのプログラムが作ったファイルも上書きしない。
+/// 途中で失敗したら書きかけのファイルを消す。残すと、やり直したときに同じ名前のファイルがあると断ってしまう。
 fn write_new(dst: &Path, bytes: &[u8]) -> Result<(), WriteError> {
+    write_new_with(dst, |f| f.write_all(bytes))
+}
+
+/// `write_new`の本体。`fill`が中身を書く。検査で途中の失敗を作れるように分けた。
+fn write_new_with(
+    dst: &Path,
+    fill: impl FnOnce(&mut std::fs::File) -> std::io::Result<()>,
+) -> Result<(), WriteError> {
     if let Some(d) = dst.parent() {
         std::fs::create_dir_all(d)
             .map_err(|e| WriteError::Other(format!("{} を作れない: {e}", d.display())))?;
@@ -65,33 +72,38 @@ fn write_new(dst: &Path, bytes: &[u8]) -> Result<(), WriteError> {
             std::io::ErrorKind::AlreadyExists => WriteError::Exists,
             _ => WriteError::Other(format!("{} を開けない: {e}", dst.display())),
         })?;
-    f.write_all(bytes)
-        .map_err(|e| WriteError::Other(format!("{} に書けない: {e}", dst.display())))
+    let Err(e) = fill(&mut f) else {
+        return Ok(());
+    };
+    // 開いたままだとWindowsでは消せない。
+    drop(f);
+    let left = match std::fs::remove_file(dst) {
+        Ok(()) => String::new(),
+        Err(r) => format!("。書きかけのファイルも消せない: {r}"),
+    };
+    Err(WriteError::Other(format!(
+        "{} に書けない: {e}{left}",
+        dst.display()
+    )))
 }
 
-/// `src`のコピーを`output_path`に書く。ヘッダと印のチャージ型は`pair`にする。
+/// `src`のヘッダと印のチャージ型を`pair`にしたコピーを`output_path`に書く。
 pub fn make(src: &Path, pair: Pair) -> MakeResult {
     let bytes = match read(src) {
         Ok(b) => b,
         Err(e) => return MakeResult::Failed(e),
     };
-    match plan(&bytes) {
-        Ok(p) if Kind::from_u8(p.current.0).is_none() || Kind::from_u8(p.current.1).is_none() => {
-            return MakeResult::OddValue(p.current.0, p.current.1);
-        }
-        Ok(_) => {}
-        Err(PlanError::NoMark) => return MakeResult::NoMark,
-        Err(PlanError::MenuMark) => return MakeResult::MenuMark,
-        Err(PlanError::Recorded(_) | PlanError::Newer(_)) => return MakeResult::Recorded,
-        Err(PlanError::Decode(e)) => return MakeResult::Failed(format!("{e:?}")),
-    }
     let fixed = match fixed_copy(&bytes, pair.0.value(), pair.1.value()) {
         Ok(f) => f,
-        Err(FixError::Unchanged) => return MakeResult::Unchanged,
+        Err(FixError::Plan(PlanError::NoMark)) => return MakeResult::NoMark,
+        Err(FixError::Plan(PlanError::MenuMark)) => return MakeResult::MenuMark,
         Err(FixError::Plan(PlanError::Recorded(_) | PlanError::Newer(_))) => {
             return MakeResult::Recorded;
         }
-        Err(e) => return MakeResult::Failed(format!("{e:?}")),
+        Err(FixError::Plan(PlanError::Decode(e))) => return MakeResult::Failed(format!("{e:?}")),
+        Err(FixError::OddValue(p1, p2)) => return MakeResult::OddValue(p1, p2),
+        Err(FixError::Unchanged) => return MakeResult::Unchanged,
+        Err(e @ FixError::Mark(_)) => return MakeResult::Failed(format!("{e:?}")),
     };
     let Some(dst) = output_path(src, pair) else {
         return MakeResult::Failed("ファイル名が無い".to_string());
@@ -103,23 +115,23 @@ pub fn make(src: &Path, pair: Pair) -> MakeResult {
     }
 }
 
-/// 一括の結果。
+/// 直した結果の集計。
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct Report {
     pub made: Vec<PathBuf>,
     pub unchanged: usize,
-    /// 直し済みかv1.0.0より新しいため直さなかったもの。(対象の並びでの位置, パス)。
+    /// 直す必要がなかったもの（`MakeResult::Recorded`）。(対象の並びの中の位置, パス)。位置は続いた名前を画面で範囲にまとめるのに使う。
     pub recorded: Vec<(usize, PathBuf)>,
     pub exists: usize,
     pub no_mark: usize,
-    /// ゲームのメニューから保存したもの（直す対象ではないので問題には数えない）。
+    /// ゲームのメニューから保存したもの。直す対象ではないので`has_problem`には数えない。
     pub menu_mark: usize,
     pub odd_value: usize,
     pub failed: Vec<(PathBuf, String)>,
 }
 
 impl Report {
-    /// 対象の`index`番目`src`の結果`result`を数える。
+    /// `src`の結果を集計に足す。`index`は対象の並びの中の位置。
     pub fn add(&mut self, index: usize, src: &Path, result: MakeResult) {
         match result {
             MakeResult::Made(dst) => self.made.push(dst),
@@ -138,7 +150,7 @@ impl Report {
         self.made.len() + self.skipped()
     }
 
-    /// 作ったコピーのフォルダ（`<型>-<型>`）。作った順で重複は除く。
+    /// 作ったコピーが入っているフォルダ（`<型>-<型>`）。作った順に並べ、重複は除く。
     pub fn output_dirs(&self) -> Vec<PathBuf> {
         let mut v: Vec<PathBuf> = Vec::new();
         for d in self.made.iter().filter_map(|p| p.parent()) {
@@ -160,13 +172,12 @@ impl Report {
             + self.failed.len()
     }
 
-    /// 直したいのに作れなかったものがあるかどうか（「変えるものが無い」「直し済み」は含まない）。
+    /// 直したいのに作れなかったものがあるかどうか。変えるものがない・直し済み・メニューから保存したものは数えない。
     pub fn has_problem(&self) -> bool {
         self.exists + self.no_mark + self.odd_value + self.failed.len() > 0
     }
 }
 
-/// `paths`のそれぞれに同じ`pair`で`make`する。
 pub fn make_all(paths: &[PathBuf], pair: Pair) -> Report {
     let mut r = Report::default();
     for (i, p) in paths.iter().enumerate() {
@@ -178,6 +189,7 @@ pub fn make_all(paths: &[PathBuf], pair: Pair) -> Report {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+    use crate::model::Kind;
     use higanr_core::replay::{
         Mark, MarkRead, MarkRole, MatchResult, MenuMark, Side, Timestamp, chunk_to_append,
         chunk_to_append_menu, read_mark,
@@ -231,6 +243,28 @@ pub(crate) mod tests {
             f.extend_from_slice(&chunk);
         }
         f
+    }
+
+    #[test]
+    fn a_failed_write_leaves_no_file_but_never_removes_an_existing_one() {
+        let d = temp_dir("half");
+        let dst = d.join("a.rpy");
+        let fail = |f: &mut std::fs::File| {
+            f.write_all(b"half")?;
+            Err(std::io::Error::other("空きがない"))
+        };
+        let Err(WriteError::Other(why)) = write_new_with(&dst, fail) else {
+            panic!("失敗を返さない");
+        };
+        assert!(why.contains("空きがない"), "{why}");
+        assert!(!dst.exists(), "書きかけのファイルが残った");
+        assert!(write_new(&dst, b"whole").is_ok(), "やり直せない");
+        assert!(matches!(
+            write_new_with(&dst, fail),
+            Err(WriteError::Exists)
+        ));
+        assert_eq!(std::fs::read(&dst).unwrap(), b"whole");
+        let _ = std::fs::remove_dir_all(&d);
     }
 
     fn header_of(path: &Path) -> (u8, u8) {

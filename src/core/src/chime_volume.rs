@@ -1,7 +1,6 @@
-//! 接続時と切断時の知らせの音の音量（iniの`[ui] chime_volume`）。pure。
-//!
-//! 体感に合わせて振幅に(値/100)の2乗を掛ける（50で約−12 dB、10で−40 dB）。100なら合成したままの大きさで0なら無音。
-//! カテゴリかキーが無ければ100。読めない値は断る。断った行を捨てて既定で動かすのは`ini_lenient`。
+//! 接続時と切断時の知らせの音の音量（iniの`[ui] chime_volume`。0 = 無音、100 = 合成したままの大きさ）。
+//! 体感に合わせて振幅に(値/100)の2乗を掛ける（50で約−12 dB、10で−40 dB）。
+//! 読めない値はここで断る。断った行を捨てて既定で動かすのは`ini_lenient`。
 #![forbid(unsafe_code)]
 
 use crate::ini::Ini;
@@ -11,7 +10,7 @@ pub const KEY: &str = "chime_volume";
 pub const DEFAULT: u8 = 100;
 pub const MAX: u8 = 100;
 
-/// `[ui] chime_volume`を読む。カテゴリかキーが無ければ100。0〜100の整数以外は断る。
+/// `[ui] chime_volume`を読む。カテゴリかキーがなければ100。0〜100の整数以外は断る。
 pub fn from_ini(ini: &Ini) -> Result<u8, String> {
     match ini.get(SECTION, KEY) {
         None => Ok(DEFAULT),

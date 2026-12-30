@@ -1,6 +1,7 @@
-// 観戦用のルーム（名の先頭`w.`）でhost・guestになる条件の検査。hostになれるのはそのルーム名について正しく期限内のチケットを出した接続だけ。
-// チケットは対戦のルームで2人が揃ったときに渡る。guestには誰でもなれる。観戦者が答えずに抜けても居座ってもhostは閉じない。
-// 入口（index.ts）→ ルーム（room.ts）をローカルのworkerdの上で本物のWebSocketで叩く。
+// 観戦用のルーム（名前が`w.`で始まる）に入る条件の検査。入口（index.ts）からルーム（room.ts）までを、ローカルのworkerdの上で本物のWebSocketを使って通す。
+// - hostになれるのは、そのルーム名の正しくて期限内のチケットを出した接続だけ。チケットは対戦のルームで2人が揃ったときに渡る
+// - guestには誰でもなれる
+// - 観戦者が返答せずに抜けても居座ってもhostは閉じない
 import { runDurableObjectAlarm, runInDurableObject } from "cloudflare:test";
 import { describe, expect, it } from "vitest";
 import { ANSWER_TTL_MS, Close, WATCH_ANSWER_TTL_MS, newRandomRoomName, spectateRoomName } from "../src/rules";
@@ -18,7 +19,7 @@ import {
   ticketFor,
 } from "./helpers";
 
-/** 観戦用のルームの名とその名のチケット（いま発行）。 */
+/** 観戦用のルーム名とそのチケット（いま発行）。 */
 async function seat(): Promise<{ w: string; ticket: string }> {
   const w = await spectateRoomName(newRandomRoomName());
   return { w, ticket: await ticketFor(w) };

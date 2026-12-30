@@ -1,11 +1,12 @@
-// 更新のエンドポイント。配布バージョンのローダー（HiganRTool.exe）は花映塚を起動する前にここへ来て署名つきの目録とファイルを取得する。
-// このサーバーは中身を持たない。ファイルはいまの配布場所（GitHubのReleasesの最新）へ302でリダイレクトする。
-// 配布場所はwrangler.jsoncのvars.UPDATE_BASE_URLの1値で、変えても配布したexeを作り直さずに済む。
-// 目録だけはWorkerが配布場所から取得して本文を返す。理由は、ローダーが目録の応答を待つ時間が約2秒で、302を辿るとホストごとに名前解決とTLSが要るため。
-// 取得した目録はMANIFEST_CACHE_MSだけisolateの中にキャッシュする。配布場所への取得が起動の回数でなく時間あたりになる。
-// 取得に失敗したらこれまでどおり302でリダイレクトする。
-// 目録は署名つきで、ファイルは目録のSHA-256と照らされる。そのためリダイレクト先やキャッシュが荒らされても署名のない物は使われない。
-// パス・ファイル名の規則の原本はsrc/core/src/update.rs（MANIFEST_PATH・FILES_PATH・is_allowed_name）。
+// 更新のエンドポイント。配布バージョンのローダー（HiganRTool.exe）が花映塚を起動する前に署名つきの目録とファイルを取りに来る。
+// - 目録（MANIFEST_PATH）: 配布場所から取って本文を返す。取れなければ302でリダイレクトする
+// - ファイル（FILES_PREFIX + 名前）: いつも302でリダイレクトする
+//
+// 配布場所（GitHubのReleasesの最新）はwrangler.jsoncのvars.UPDATE_BASE_URLで決める。変えても配布したexeを作り直さなくてよい。
+// 目録だけ本文を返すのは、ローダーが応答を約2秒しか待たないため。302を辿るとホストごとに名前解決とTLSの時間がかかる。
+// 取った目録はMANIFEST_CACHE_MSの間だけisolateの中に残す。配布場所へ取りに行く回数は起動の回数でなく時間で決まる。
+// リダイレクト先やキャッシュを改ざんされても、ローダーは署名の合わない目録と、目録のSHA-256に合わないファイルを使わない。
+// パスとファイル名の規則はsrc/core/src/update.rs（MANIFEST_PATH・FILES_PATH・is_allowed_name）に合わせる。
 
 /** 目録のエンドポイント（RustのMANIFEST_PATH）。 */
 export const MANIFEST_PATH = "/update/manifest";
@@ -13,15 +14,15 @@ export const MANIFEST_PATH = "/update/manifest";
 export const FILES_PREFIX = "/update/files/";
 /** 配布場所に用意する目録のファイル名。 */
 export const MANIFEST_ASSET = "manifest.txt";
-/** 目録の大きさの上限（RustのMAX_MANIFEST_BYTES）。越える応答はキャッシュも返答もしない。 */
+/** 目録の大きさの上限（RustのMAX_MANIFEST_BYTES）。超えたものはキャッシュも返答もしない。 */
 export const MAX_MANIFEST_BYTES = 8 * 1024;
-/** 取得した目録をキャッシュする時間。新しいバージョンが利用者に見えるまでの遅れの上限でもある。 */
+/** 取った目録をキャッシュする時間。新しいバージョンが利用者に見えるまでの遅れの上限でもある。 */
 export const MANIFEST_CACHE_MS = 5 * 60 * 1000;
-/** 目録を取得するときのタイムアウト。ローダーの待ち（Rustの CHECK_DEADLINE_MS = 2000）の半分で打ち切って302に戻る余地を残す。 */
+/** 目録を取るときのタイムアウト。ローダーが待つ時間（RustのCHECK_DEADLINE_MS = 2000）の半分にして、302に切り替える時間を残す。 */
 export const MANIFEST_FETCH_TIMEOUT_MS = 1000;
 /** 名前の長さの上限（RustのMAX_NAME_LEN）。 */
 export const MAX_NAME_LEN = 64;
-/** 更新が置き換えない名前（RustのRESERVED_NAMES）。小文字にして大文字小文字を区別せずに比べる。 */
+/** 更新で置き換えない名前（RustのRESERVED_NAMES）。利用者のファイル・ツールが作るもの・ゲームのexeなど。大文字と小文字は区別しない。 */
 const RESERVED_NAMES: readonly string[] = [
   "HiganRTool.ini",
   "game_path.txt",
@@ -34,9 +35,14 @@ const RESERVED_NAMES: readonly string[] = [
 ].map((n) => n.toLowerCase());
 
 /**
- * リダイレクトしてよいファイル名かどうか（Rustのis_allowed_nameと同じ規則）。次が全部揃ったときだけ許す:
- * ASCIIの英数字と . _ - だけ・1〜64文字・. で始まらず終わらない・.. を含まない・.old / .newで終わらない・利用者のものでない・Windowsのデバイス名（CON・NUL・COM1など）でない。
- * 目録は署名で守られているので名前の表は持たない。この規則に合えばリダイレクトする。規則の外は404。
+ * リダイレクトしてよいファイル名かどうか（Rustのis_allowed_nameと同じ規則）。次を全部満たす名前だけを許す:
+ * - ASCIIの英数字と . _ - だけで1〜64文字
+ * - . で始まらず終わらず .. を含まない
+ * - RESERVED_NAMESにない
+ * - .oldでも .newでも終わらない
+ * - Windowsのデバイス名（CON・NUL・COM1など）でない
+ *
+ * 配布するファイル名の一覧は持たない。どれが本物かはローダーが目録の署名で見分ける。
  */
 export function isUpdatableFileName(name: string): boolean {
   if (name.length < 1 || name.length > MAX_NAME_LEN) return false;
@@ -55,8 +61,8 @@ export type UpdateTarget =
   | { kind: "error"; status: number; error: string };
 
 /**
- * パス`pathname`が更新のエンドポイントならリダイレクト先（配布場所`base` ＋ 名前）か断りを返す。更新のエンドポイントでなければnull（ルームのエンドポイントへ渡す）。
- * 名前の比較はパーセント符号化を解かずにそのまま行う（`%2e%2e`などは規則の外なので404）。
+ * 更新のエンドポイントならリダイレクト先（配布場所`base` + 名前）かエラーを返す。ほかのパスならnull（ルームのエンドポイントへ渡す）。
+ * 名前はパーセント符号化を解かずに調べる。`%2e%2e`などは規則に合わないので404になる。
  */
 export function updateTarget(pathname: string, base: string | undefined): UpdateTarget | null {
   if (pathname !== "/update" && !pathname.startsWith("/update/")) return null;
@@ -74,7 +80,7 @@ export function updateTarget(pathname: string, base: string | undefined): Update
   return { kind: "redirect", location: root + asset };
 }
 
-/** 配布場所のURLを「httpsで末尾が / 」に揃える。設定が無い・httpsでない・URLでないものはnull。 */
+/** 配布場所のURLの末尾を / にそろえる。設定がない・URLでない・httpsでない・? や # が付いているならnull。 */
 export function normalizeBase(base: string | undefined): string | null {
   if (!base) return null;
   let url: URL;
@@ -94,19 +100,19 @@ export interface UpdateDeps {
 }
 
 const realDeps: UpdateDeps = {
-  // globalThis.fetchは呼ぶ時に参照する（検査が差し替えられるように）。
+  // globalThis.fetchは呼ぶたびに見る。検査が差し替えられるようにするため。
   fetch: (input, init) => globalThis.fetch(input, init),
   now: () => Date.now(),
 };
 
-/** isolateごとの目録のキャッシュ。URLごとに1つ。失敗は追加しない。 */
+/** 目録のキャッシュ（URL → 本文と期限）。isolateごとに別。取れなかったことは記録しない。 */
 const manifestCache = new Map<string, { body: Uint8Array; expires: number }>();
 
 export function clearManifestCache(): void {
   manifestCache.clear();
 }
 
-/** 本文が上限を越えたらnull。 */
+/** 本文を読む。maxバイトを超えるか本文がなければnull。 */
 async function readCapped(res: Response, max: number): Promise<Uint8Array | null> {
   const declared = Number(res.headers.get("Content-Length"));
   if (Number.isFinite(declared) && declared > max) return null;
@@ -134,9 +140,9 @@ async function readCapped(res: Response, max: number): Promise<Uint8Array | null
 }
 
 /**
- * 配布場所の目録の本文。キャッシュが有効ならそれを返し、無ければ取得する。取得（redirectを辿った先の200）に失敗したらnull。
- * キャッシュはisolateの中だけ（MANIFEST_CACHE_MS）。Cloudflareのキャッシュ層には任せない。
- * 任せると新しいバージョンが利用者に見えるまでの遅れがMANIFEST_CACHE_MSに収まらなくなる。
+ * 配布場所の目録の本文。期限内のキャッシュがあればそれを返し、なければ取りに行く。
+ * リダイレクトを辿った先が200でない・本文が空か大きすぎる・時間切れのときはnull。
+ * Cloudflareのキャッシュ層には任せない。新しいバージョンが利用者に見えるまでの遅れがMANIFEST_CACHE_MSに収まらなくなるため。
  */
 async function manifestBody(url: string, deps: UpdateDeps): Promise<Uint8Array | null> {
   const hit = manifestCache.get(url);
@@ -153,7 +159,7 @@ async function manifestBody(url: string, deps: UpdateDeps): Promise<Uint8Array |
   }
 }
 
-/** 更新のエンドポイントのResponse。GETとHEADだけ。 */
+/** 更新のエンドポイントの応答。ほかのパスならnull。受けるのはGETとHEADだけ。 */
 export async function handleUpdate(
   req: Request,
   base: string | undefined,
@@ -166,11 +172,11 @@ export async function handleUpdate(
     return Response.json({ error: "method_not_allowed" }, { status: 405, headers: { Allow: "GET, HEAD" } });
   }
   if (t.kind === "error") return Response.json({ error: t.error }, { status: t.status });
-  // HEADは取得せずにリダイレクトする（本文が要らないので配布場所にリクエストしない）。
+  // HEADは本文が要らないので配布場所へ取りに行かずにリダイレクトする。
   if (pathname === MANIFEST_PATH && req.method === "GET") {
     const body = await manifestBody(t.location, deps);
     if (body !== null) {
-      // 古い目録を中継のキャッシュ層に残させない。キャッシュ（MANIFEST_CACHE_MS）はこのWorkerの中だけ。
+      // no-storeは途中のキャッシュ層に古い目録を残させないため。
       return new Response(body, {
         headers: { "Content-Type": "text/plain; charset=utf-8", "Cache-Control": "no-store" },
       });

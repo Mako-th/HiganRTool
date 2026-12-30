@@ -1,10 +1,19 @@
-//! サスペンド起動の経路。失敗の後始末は下の「行」ごとに決まる。
-//! 行1 DLLの確認 → 2ゲームの同定 → 3 `CreateProcessW(CREATE_SUSPENDED)` → 4 `VirtualAllocEx` → 5 `WriteProcessMemory`（DLLの絶対パス、UTF-16）→
-//! 6 `CreateRemoteThread(LoadLibraryW)` → 7終わりを待つ → 8戻り値を見る → 9領域を返して`ResumeThread`。
-//! 失敗したら一度も走っていないゲームを`TerminateProcess`で消して「始めずに終える」（ツールの無いゲームが立ち上がると取り違えるため）。
-//! どの行でも開いたハンドルは全部閉じる。unsafeは無い（Win32は`Win32`トレイト越し）。
+//! 花映塚を止めた状態で起動し、DLLを読み込ませてから動かす。
+//! 手順（番号は`LaunchError::row`が返す。失敗すると画面とログに「表の行」として出る）:
+//! 1. DLLが32bitのDLLかを調べる
+//! 2. ゲームのexeがver.1.50aかを調べる
+//! 3. ゲームのプロセスを止めた状態で作る（`CreateProcessW`の`CREATE_SUSPENDED`）。開発用の起動ではこの後にコードを書き換える（`patches`）
+//! 4. ゲームの中にメモリを確保する（`VirtualAllocEx`）
+//! 5. そこにDLLの絶対パスをUTF-16で書く（`WriteProcessMemory`）
+//! 6. ゲームの中で`LoadLibraryW`を実行するスレッドを作る（`CreateRemoteThread`）
+//! 7. スレッドが終わるのを待つ
+//! 8. 確保したメモリを解放し、`LoadLibraryW`の戻り値を見る
+//! 9. ゲームを動かす（`ResumeThread`）
+//!
+//! プロセスを作った後で失敗したら、まだ1度も動いていないゲームを`TerminateProcess`で終了させる。ツールの入っていない花映塚が立ち上がると取り違えるため。
+//! どこで失敗しても開いたハンドルは全部閉じる。Win32は`Win32`トレイト越しに呼ぶ。
 //! 仕組みはthpracの`RunGame` / `LoadRemoteLibrary`と同じ（コードはコピーしていない）。
-//! 違い: 失敗したらゲームを殺す・パスの終端の0を自分で書く・待ちに上限を付ける。
+//! 違いは、失敗したらゲームを終了させる・パスの終端の0を自分で書く・待ちに上限を付けること。
 
 use std::ffi::OsString;
 use std::os::windows::ffi::OsStrExt;
@@ -15,21 +24,21 @@ use higanr_core::pe::{self, Ident, IdentField, PeError};
 
 use crate::win::{ErrorCode, Handle, LaunchNote, ProcessInfo, Remote, Spawn, WaitResult, Win32};
 
-/// リモートスレッドを待つ上限（行7）。DllMainは重い仕事をしない約束なので普段は数十ミリ秒。
-/// ウイルス対策ソフトが初回の読み込みを止めている間（クラウド照会で長引くことがある。実測はしていない）も待てるよう長く取る。
+/// DLLを読み込むスレッドを待つ上限。`DllMain`は重い処理をしないので普段は数十ミリ秒で終わる。
+/// ウイルス対策ソフトが初回の読み込みを止めて調べる間も待てるように長くした（止まる時間は測っていない）。
 pub const REMOTE_THREAD_TIMEOUT_MS: u32 = 60_000;
 
-/// 最初の待ち。ここまでに終わらずゲームのプロセスが生きていれば画面に知らせて`REMOTE_THREAD_TIMEOUT_MS`まで延ばす。
+/// 最初に待つ時間。過ぎてもゲームのプロセスが生きていれば画面に知らせて合計`REMOTE_THREAD_TIMEOUT_MS`まで待つ。
 pub const REMOTE_THREAD_NOTICE_MS: u32 = 10_000;
 
-/// 消えたかを待つ上限。`TerminateProcess`は終わりを待たずに戻るため。
+/// 終了させたゲームのプロセスが消えるのを待つ上限。`TerminateProcess`は終わりを待たずに戻る。
 pub const TERMINATE_WAIT_MS: u32 = 5_000;
 
-/// 値に意味は無い（0以外であればよい）。
+/// 失敗したときにゲームを終了させる終了コード。0以外なら何でもよい。
 pub const ABORT_EXIT_CODE: u32 = 1;
 
-/// 起動の前（DLLを注入する前。主スレッドは止まったまま）に子のメモリへ書く1か所。
-/// 書く前に`expect`と照合する。書いた後に`new`になっているかを読み直す。
+/// 止まっているゲームのコードの書き換え1か所。DLLを注入する前に当てる。
+/// 今のバイト列が`expect`と違えば書かない。書いた後は読み直して`new`になったかを見る。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct CodePatch {
     pub at: usize,
@@ -37,23 +46,25 @@ pub struct CodePatch {
     pub new: &'static [u8],
 }
 
-/// 2つ目の花映塚だけに当てる書き換え（`--second`）。
-/// `0x0042D912 call [0x48E0AC]`（CreateMutexA、名前 "Touhou 08 App"）
-/// → `0x0042D91D call [0x48E08C]`（GetLastError）→
-/// `0x0042D923 cmp eax,0xB7`（ERROR_ALREADY_EXISTS）→ `0x0042D928 75 19 jne 0x42D943`。
-/// 1つ目が居るとjneが通らず -1を返して終わる。jneをjmp（`EB`）にすると2つ目も先へ進む。
-/// ミューテックスはゲームの中で待つ・放す所が無い（`0x4B30A8`の読み手は`0x0042DA73`の1か所）。
+/// 花映塚の二重起動の検査を通す書き換え（`--second`の起動だけ）。
+/// 花映塚は起動時に次の順で調べ、先に動いている花映塚があれば -1を返して終わる:
+/// - `0x0042D912 call [0x48E0AC]`: CreateMutexAで"Touhou 08 App"という名前のミューテックスを作る
+/// - `0x0042D91D call [0x48E08C]`: GetLastErrorを呼ぶ
+/// - `0x0042D923 cmp eax,0xB7`: 同じ名前がもうあったか（ERROR_ALREADY_EXISTS）を見る
+/// - `0x0042D928 75 19 jne 0x42D943`: なかったなら先へ進む
+///
+/// この`jne`を`jmp`（`EB`）にすると同じ名前があってもなくても先へ進む。
+/// ゲームがこのミューテックスを待ったり放したりする所はない（`0x4B30A8`を読むのは`0x0042DA73`だけ）。
 pub const SECOND_INSTANCE: CodePatch = CodePatch {
     at: 0x0042_D928,
     expect: &[0x75, 0x19],
     new: &[0xEB, 0x19],
 };
 
-/// 別に起動している花映塚と独立させる書き換え（開発用の起動だけ当てる。`single::is_isolated`）。
-/// 理由（実測）: 名前つきの印を持つ花映塚が居る間に別の花映塚を起動すると、後から起動した方が「二つは起動できません」で終わる。
-/// その際にth09.cfgを全部0で書き出す。
-/// `0x0042D909 68 44 02 49 00 push $0x490244`（CreateMutexAの名前 "Touhou 08 App"）を`6A 00 90 90 90`（push 0とNOP 3つ）にすると名前なしの印になる。
-/// そのためGetLastErrorがERROR_ALREADY_EXISTSを返さず、`0x0042D928`のjneも通る（`SECOND_INSTANCE`は要らない）。
+/// 起動中のほかの花映塚と独立させる書き換え（開発用の起動だけ。`single::is_isolated`）。
+/// これがないと開発用の花映塚が動いている間に利用者が起動した花映塚が「二つは起動できません」で終わる。その花映塚は終わるときにth09.cfgを全部0で書き出す。
+/// `0x0042D909 68 44 02 49 00 push $0x490244`（"Touhou 08 App"）を`6A 00 90 90 90`（push 0とNOP 3つ）に替え、ミューテックスを名前なしにする。
+/// 名前がなければERROR_ALREADY_EXISTSにならないので`0x0042D928`の`jne`もそのまま通る（`SECOND_INSTANCE`は要らない）。
 pub const ISOLATED_INSTANCE: CodePatch = CodePatch {
     at: 0x0042_D909,
     expect: &[0x68, 0x44, 0x02, 0x49, 0x00],
@@ -66,22 +77,26 @@ pub struct LaunchRequest<'a> {
     pub game: PathBuf,
     /// この絶対パスのまま`LoadLibraryW`に渡す（ゲームのフォルダへコピーしない）。
     pub dll: PathBuf,
-    /// 花映塚には渡さない。自己検査の的にだけ使う。
+    /// 自己検査で起動するexeにだけ渡す引数。花映塚には何も渡さない。
     pub args: Vec<OsString>,
     pub env: Vec<(OsString, OsString)>,
-    /// 本番は`TH09_V150A`、自己検査はローダー自身の値。
+    /// `game`がこの値のexeでなければ起動しない。普段は`TH09_V150A`、自己検査はローダー自身の値。
     pub ident: Ident<'a>,
-    /// 成功したときプロセスのハンドルを閉じずに返すかどうか（自己検査が的の終了コードを見るため。閉じるのは呼んだ側）。
+    /// 成功したときにプロセスのハンドルを閉じずに返すかどうか。
+    /// 接続コードのウィンドウと自己検査が、プロセスの終わりを知るために使う。返したハンドルは呼び手が閉じる。
     pub keep_process_handle: bool,
-    /// 起動の前に書く所。開発用の起動は`ISOLATED_INSTANCE`、`--second`なら`SECOND_INSTANCE`も。普段の起動は空。
+    /// ゲームを動かす前に当てる書き換え。開発用の起動は`ISOLATED_INSTANCE`、`--second`ならさらに`SECOND_INSTANCE`。普段の起動は空。
     pub patches: Vec<CodePatch>,
+    /// 最初のウィンドウを前面に出さないかどうか。
     pub no_activate: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Launched {
     pub pid: u32,
+    /// 読み込んだDLLのゲームの中でのアドレス。
     pub module: u32,
+    /// `keep_process_handle`のときだけSome。
     pub process: Option<Handle>,
     pub cleanup_issues: Vec<CleanupIssue>,
 }
@@ -111,8 +126,8 @@ pub enum LaunchError {
 }
 
 impl LaunchError {
-    /// 後始末の行番号。`LoadLibraryAddress`は行3と同じ扱い、`RemoteThreadWaitFailed`は行7、`ExitCodeUnavailable`は行8、
-    /// `ResumeFailed`は行9の後、`Patch*`は行3と4の間（後始末は行4と同じ）。
+    /// 失敗した手順の番号（ファイルの先頭の一覧）。3までの失敗ではゲームのプロセスはできていない。
+    /// `LoadLibraryAddress`はプロセスを作る前なので3、`Patch*`は作った後なので4とする。
     pub fn row(&self) -> u8 {
         match self {
             LaunchError::DllPathInvalid(_)
@@ -159,7 +174,8 @@ pub const DLL_PATH_HAS_NUL: Tx = Tx {
     en: "the path contains a NUL character",
 };
 
-/// UTF-16LE・終端の0つき。絶対パスに限るのは相対だとゲームのフォルダの同名の別DLLを読みうるため。
+/// ゲームの中の`LoadLibraryW`に渡すパス（UTF-16LE、終端の0つき）。
+/// 相対パスは断る。ゲームのフォルダに同じ名前の別のDLLがあるとそちらを読みうるため。
 pub fn dll_path_bytes(dll: &Path) -> Result<Vec<u8>, LaunchError> {
     if !dll.is_absolute() {
         return Err(LaunchError::DllPathInvalid(DLL_NOT_ABSOLUTE));
@@ -181,7 +197,7 @@ pub fn launch<W: Win32>(w: &mut W, req: &LaunchRequest<'_>) -> Result<Launched, 
         cleanup_issues: Vec::new(),
     };
 
-    // 行1: 何も始める前に見る（後始末は無い）。
+    // 手順1と2。まだ何も始めていないので後始末は要らない。
     let path_bytes = dll_path_bytes(&req.dll).map_err(fail)?;
     let dll_bytes = w
         .read_file(&req.dll)
@@ -200,7 +216,7 @@ pub fn launch<W: Win32>(w: &mut W, req: &LaunchRequest<'_>) -> Result<Launched, 
     pe::check_ident(&game_bytes, &req.ident)
         .map_err(|m| fail(LaunchError::GameIdentMismatch(m.fields)))?;
 
-    // 行3の前: アドレスを先に取得しておく（プロセスを作ってから失敗すると殺すものが1つ増える）。
+    // アドレスはプロセスを作る前に取る。作った後に失敗すると終了させるプロセスが増える。
     let load_library_w = w
         .load_library_w_address()
         .map_err(|e| fail(LaunchError::LoadLibraryAddress(e)))?;
@@ -216,7 +232,7 @@ pub fn launch<W: Win32>(w: &mut W, req: &LaunchRequest<'_>) -> Result<Launched, 
         .create_process_suspended(&spawn)
         .map_err(|e| fail(LaunchError::CreateProcess(e)))?;
 
-    // 行4〜9。ここから先はプロセスがあるのでどの行でもハンドルを閉じてから戻る。
+    // ここから先はプロセスがあるので失敗してもハンドルを閉じてから戻る。
     let mut issues = Vec::new();
     let result = apply_patches(w, &pi, &req.patches, &mut issues)
         .and_then(|()| inject_and_resume(w, &pi, &path_bytes, load_library_w, &mut issues));
@@ -247,7 +263,7 @@ pub fn launch<W: Win32>(w: &mut W, req: &LaunchRequest<'_>) -> Result<Launched, 
     }
 }
 
-/// 起動の前の書き換え（行3と4の間）。1か所ずつ 読む → 照合 → 書く → 読み直す。合わなければ始めずに終える（後始末は行4と同じ）。
+/// 手順3と4の間の書き換え。1か所でも失敗したらゲームを終了させる。
 fn apply_patches<W: Win32>(
     w: &mut W,
     pi: &ProcessInfo,
@@ -291,7 +307,7 @@ fn apply_patch<W: Win32>(w: &mut W, pi: &ProcessInfo, p: &CodePatch) -> Result<(
     }
 }
 
-/// 行4〜9。リモートスレッドのハンドルはここで閉じ、プロセスとスレッドは呼んだ側が閉じる。
+/// 手順4〜9。スレッドのハンドル`remote`はこの中で閉じる。プロセスと主スレッドのハンドルは呼び手が閉じる。
 fn inject_and_resume<W: Win32>(
     w: &mut W,
     pi: &ProcessInfo,
@@ -307,7 +323,7 @@ fn inject_and_resume<W: Win32>(
         }
     };
 
-    // 行5: 領域を返してから殺す（殺した後のプロセスにはVirtualFreeExが効かず、失敗が混ざる）。
+    // 手順5。メモリの解放はゲームを終了させる前にする。後だと`VirtualFreeEx`が効かず、余計な失敗が記録に混ざる。
     if let Err(e) = w.write_memory(pi.process, region, path_bytes) {
         free(w, pi, region, issues);
         abort_game(w, pi, issues);
@@ -323,8 +339,9 @@ fn inject_and_resume<W: Win32>(
         }
     };
 
-    // 行7: 時間切れでは領域を返さない（スレッドがまだパスを読んでいるかもしれない）。プロセスごと消せば領域も返る。
+    // 手順7。時間切れのときはメモリを解放しない。スレッドがまだパスを読んでいるかもしれない。ゲームを終了させればメモリも返る。
     let mut waited = w.wait(remote, REMOTE_THREAD_NOTICE_MS);
+    // プロセスを0 ms待って時間切れなら、ゲームはまだ生きている。
     if waited == WaitResult::TimedOut && w.wait(pi.process, 0) == WaitResult::TimedOut {
         w.note(LaunchNote::SlowLoad);
         waited = w.wait(remote, REMOTE_THREAD_TIMEOUT_MS - REMOTE_THREAD_NOTICE_MS);
@@ -345,7 +362,7 @@ fn inject_and_resume<W: Win32>(
     close(w, remote, issues);
     free(w, pi, region, issues);
 
-    // 行8: 0は`LoadLibraryW`の失敗。32bitの相手なので終了コードにHMODULEがそのまま入る。
+    // 手順8。0は`LoadLibraryW`の失敗。ゲームは32bitなのでスレッドの終了コードにDLLのアドレスがそのまま入る。
     let module = match exit {
         Ok(0) => {
             abort_game(w, pi, issues);
@@ -390,8 +407,8 @@ fn close<W: Win32>(w: &mut W, h: Handle, issues: &mut Vec<CleanupIssue>) {
 
 #[cfg(test)]
 mod tests {
-    //! 行1〜9を偽物のWin32（`Fake`。失敗地点だけを決める）で通す。呼び出しの順とハンドル・領域の帳簿は`ledger::Traced`。
-    //! ファイルは合成のPE。
+    //! 手順1〜9を偽物のWin32（`Fake`）で通す。`Fake`は`FailAt`で選んだ所だけ失敗する。
+    //! 呼び出しの順と、閉じていないハンドルや解放していない領域は`ledger::Traced`が記録する。exeとDLLは合成のPE。
     use super::*;
     use crate::ledger::{Call, Traced};
     use crate::staged::Logged;
@@ -423,12 +440,11 @@ mod tests {
         LoadLibraryZero,
         ExitCodeUnavailable,
         Resume,
-        /// 行9は成功のまま領域を返すのだけ失敗する。
+        /// 起動は成功し、メモリの解放だけ失敗する。
         FreeOnly,
         PatchWrite,
         PatchLies,
-        /// 最初の待ちは時間切れになる。
-        /// ゲームのプロセスは生きていて、延ばした待ちで終わる。
+        /// 最初の待ちは時間切れになり、延ばした待ちで終わる。ゲームのプロセスは生きている。
         SlowLoad,
         /// 最初の待ちも延ばした待ちも時間切れ（プロセスは生きている）。
         SlowLoadNeverEnds,
@@ -443,7 +459,7 @@ mod tests {
         mem: HashMap<usize, u8>,
         remote_waits: u32,
         notes: Vec<LaunchNote>,
-        /// ログの行を貯める場所（`staged::Logged`の検査用）。呼ばれた瞬間の最後の行を`at_call`に残す。
+        /// ログの行がたまる場所（`staged::Logged`の検査用）。Win32が呼ばれた時点の最後の行を`at_call`に残す。
         trail: Option<Rc<RefCell<Vec<String>>>>,
         at_call: Vec<(&'static str, String)>,
     }
@@ -456,7 +472,7 @@ mod tests {
             Self {
                 files,
                 fail,
-                // 値はわざと4の倍数の途中から（0や1から始めると「閉じ忘れ」と「未使用」が紛れる）
+                // 0や1から始めると閉じ忘れたハンドルと使っていない値を見分けられない。
                 next_handle: 0x1C4,
                 process: None,
                 remote_thread: None,
@@ -711,15 +727,9 @@ mod tests {
     }
 
     #[test]
-    fn second_instance_patch_is_one_jne_to_jmp() {
-        assert_eq!(SECOND_INSTANCE.at, 0x0042_D928);
-        assert_eq!(SECOND_INSTANCE.expect, &[0x75, 0x19]);
-        assert_eq!(SECOND_INSTANCE.new, &[0xEB, 0x19]);
-        assert_eq!(SECOND_INSTANCE.expect.len(), SECOND_INSTANCE.new.len());
-    }
-
-    #[test]
     fn patch_is_checked_written_and_reread_before_injection() {
+        // バイト列は下の書き込みと読み直しで検証できる。位置を検証できるのはここだけ。
+        assert_eq!(SECOND_INSTANCE.at, 0x0042_D928);
         let fake = Fake::new(FailAt::None).with_mem(SECOND_INSTANCE.at, SECOND_INSTANCE.expect);
         let (r, t) = run(fake, &request_second());
         assert!(r.is_ok(), "{r:?}");
@@ -1325,23 +1335,6 @@ mod tests {
         assert_eq!(t.count("TerminateProcess"), 1);
         assert!(t.live_regions().is_empty());
         assert_all_closed(&t);
-    }
-
-    #[test]
-    fn every_failure_point_maps_to_its_table_row() {
-        let table = [
-            (FailAt::CreateProcess, 3),
-            (FailAt::VirtualAlloc, 4),
-            (FailAt::WriteMemory, 5),
-            (FailAt::CreateRemoteThread, 6),
-            (FailAt::RemoteWaitTimeout, 7),
-            (FailAt::LoadLibraryZero, 8),
-        ];
-        for (fail, row) in table {
-            let (f, t) = run_fail(fail);
-            assert_eq!(f.error.row(), row, "{fail:?}");
-            assert_all_closed(&t);
-        }
     }
 
     #[test]

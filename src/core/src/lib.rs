@@ -1,7 +1,5 @@
-//! HiganRToolの中核。
-//! Win32にもゲームのメモリにも触らない純粋な処理（プロトコル・lockstep・入力ワード・リプレイの解析）だけを入れる。
-//! `cargo test`でそのまま検査する。
-//! unsafeは使えない（下の`forbid`）。
+//! HiganRToolの中核。通信の形式・同期・入力ワード・リプレイの解析など、Win32にもゲームのメモリにも触らない処理を入れる。
+//! ゲームがなくても`cargo test`で検査できる。ネットワークから届くバイト列もここで読むのでunsafeを禁止している。
 
 #![forbid(unsafe_code)]
 
@@ -26,6 +24,7 @@ pub mod end_pick;
 pub mod exception_names;
 pub mod fps_meter;
 pub mod frame;
+pub mod game_bugs;
 pub mod game_running;
 pub mod guard;
 pub mod gzlog;
@@ -54,16 +53,15 @@ pub mod menu_model;
 pub mod mode_pick;
 pub mod nat;
 pub mod net_menu;
+pub mod num_text;
 pub mod overlay;
 pub mod pacing;
 pub mod pacing_hybrid;
-pub mod pacing_vpatch;
 pub mod pad_dirs;
 pub mod patch;
 pub mod pe;
 pub mod player_name;
 pub mod pong;
-pub mod pred_eval;
 pub mod render_reset;
 pub mod replay;
 pub mod replay_build;
@@ -85,13 +83,13 @@ pub mod room_input;
 pub mod room_queue;
 pub mod room_rejoin;
 pub mod rtt_probe;
-pub mod runfile;
 pub mod save_skip;
 pub mod script;
 pub mod seal;
 pub mod seat_pick;
 pub mod selection;
 pub mod shot;
+pub mod sister_faces;
 pub mod spectate;
 pub mod spectate_pace;
 pub mod spectate_rate;
@@ -99,6 +97,7 @@ pub mod spectate_room;
 pub mod split_kb;
 pub mod status_side;
 pub mod stun;
+pub mod text_field;
 pub mod ui_entry;
 pub mod ui_layout;
 pub mod update;

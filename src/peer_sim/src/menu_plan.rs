@@ -1,8 +1,12 @@
-//! 選択の台本（`--menu <ファイル>`）: ネットの選択でpeer_simがMENUのワードと画面を移る押下を台本どおりに出す形。
-//! ゲームが無いので画面はcoreのモデル`higanr_core::menu_model::Model`で追う（dllと共用）。この台本が決めるのは「どの画面で・何フレーム待って・何を出すか」だけ。押下がいつ入るか（ホストが順番を決める）はcoreの`selection.rs`が決める。
-//! 1行1項目（`#`から行末まではコメント）。形は`screen=S [wait=N] 動作`。動作は`word=キー[+キー…] [hold=N]` / `press=decide|cancel [value=V | cursor=C shift=0|1]` / `enter`のどれか1つ。
-//! `word`は送るときに`--mask`を掛け、画面を移るビット（`menu_model::TRANSITION_BITS`。Z・X・Esc）を落とす（画面を移るのはSTEPでだけ）。
-//! 知らない名前・範囲の外・同じ名前の2回目・動作の無い行・動作が2つある行は、行の番号を添えて断り、台本全体を使わない（`higanr_core::script::parse`と同じ`ParseError`）。
+//! 選択の台本（`--menu <ファイル>`）。peer_simが選択のどの画面で何フレーム待って何を押すかを決める。
+//! ゲームがないので画面は`higanr_core::menu_model::Model`で追う。押下がいつ入るか（ホストが順番を決める）は`higanr_core`の`selection.rs`が決める。
+//!
+//! 1行に1項目で`screen=S [wait=N] 動作`と書く。`#`から行末まではコメント。動作は次のどれか1つ:
+//! - `word=キー[+キー…] [hold=N]`: 入力ワードを`hold`フレームの間送る。送るときに`--mask`を掛け、画面を移るビット（Z・X・Esc）を除く
+//! - `press=decide|cancel [value=V | cursor=C shift=0|1]`: 決定かキャンセルを押す。画面を移るのはこの動作だけ
+//! - `enter`: 選択の外（`screen=6`）から次の選択に入る
+//!
+//! 誤りが1つでもあれば行の番号を添えて断り、台本全体を使わない。
 
 use std::collections::HashMap;
 
@@ -17,17 +21,17 @@ use higanr_core::script::{ParseError, key_by_name};
 use higanr_core::selection::Press;
 use higanr_core::wire::{CURSOR_NONE, Step, StepKind};
 
-/// ゲストの要求が捨てられてから押し直すまで（フレーム）。すぐ押し直すと同じ理由でまた捨てられやすい。
+/// ゲストの要求が捨てられてから押し直すまでのフレーム数。すぐ押し直すと同じ理由でまた捨てられやすい。
 pub const RETRY_FRAMES: u32 = 30;
 
-/// peer_simがホストの役のときに出す合わせのvalue。peer_simは画面のカーソルを持たないので固定にした。
-/// 実機が相手のときに受けたゲスト（dll）は、カーソルを難易度なら2へ、マップなら値14（一覧の最後から2番目）へ書く。
+/// peer_simがホストのときに送るカーソルの合わせ（`StepKind::Align`）の値。peer_simは画面のカーソルを持たないので固定にした。
+/// 受けたゲストのDLLはカーソルを難易度なら2へ、マップなら値14の項目（一覧の最後から2番目）へ動かす。
 pub const SIM_ALIGN_DIFFICULTY: u8 = 2;
 pub const SIM_ALIGN_MAP_ITEM: u8 = 14;
-/// peer_simのサイドのキャラのカーソルの最初の値（1P・2P）。MENUの末尾で相手へ知らせる（相手のdllは相手のサイドをこの位置へ書く）。
+/// peer_simのサイドのキャラのカーソルの最初の位置（1P, 2P）。MENUの末尾で送り、相手のDLLがpeer_simのサイドのカーソルをこの位置にする。
 pub const SIM_CHARA_CURSORS: [u8; 2] = [4, 6];
 
-/// モデルの画面`screen`に対する、peer_simがホストの役のときの合わせの押下。合わせを使う画面（難易度・マップ）でなければNone。
+/// peer_simがホストのときに画面`screen`で送るカーソルの合わせ。合わせを使わない画面なら`None`。
 pub fn sim_align_press(screen: u8) -> Option<Press> {
     let value = match screen {
         SCREEN_DIFFICULTY => SIM_ALIGN_DIFFICULTY,
@@ -41,19 +45,19 @@ pub fn sim_align_press(screen: u8) -> Option<Press> {
     })
 }
 
-/// `wait`と`hold`の上限（10分。`higanr_core::script`のtickの上限と同じ）。
+/// `wait`と`hold`の上限（フレーム数。60 fpsで10分）。
 const MAX_FRAMES: u32 = 36_000;
-/// 項目の数の上限（台本の誤りで巨大なファイルを読まないように）。
+/// 項目の数の上限。誤って巨大なファイルを渡されたときに読み続けないようにする。
 const MAX_ITEMS: usize = 1_000;
 
-/// 押下の中身（valueは画面によって作り方が違う）。
+/// 押下の種類と`value`の作り方。作り方は画面によって違う。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PressSpec {
-    /// 難易度・マップの画面: valueをそのまま。
+    /// 難易度・マップの画面。`value`をそのまま送る。
     Value { kind: StepKind, value: u8 },
-    /// キャラの画面の決定: 自分のサイド・Shift・カーソルから`chara_value`を作る。
+    /// キャラの画面の決定。自分のサイド・Shift・カーソルから`chara_value`で作る。
     CharaDecide { cursor: u8, shift: bool },
-    /// キャラの画面のキャンセル: 自分のサイドとカーソル0で作る。
+    /// キャラの画面のキャンセル。自分のサイドとカーソル0から作る。
     CharaCancel,
 }
 
@@ -77,7 +81,7 @@ impl PressSpec {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Action {
-    /// MENUの自分のワード（`--mask`と画面を移るビットはまだ落としていない）を`hold`フレームの間出す。
+    /// 入力ワードを`hold`フレームの間送る。`keys`は`--mask`と画面を移るビットを除く前の値。
     Word {
         keys: u16,
         hold: u32,
@@ -91,6 +95,7 @@ pub enum Action {
 pub struct Item {
     pub line: u32,
     pub screen: u8,
+    /// この画面になってから動作までに待つフレーム数。
     pub wait: u32,
     pub action: Action,
 }
@@ -136,7 +141,7 @@ fn ranged(
     Ok(v)
 }
 
-/// `word=`の値: キー名を`+`で区切ったものか`0x`の16進。`SEND_MASK`の外は誤り。
+/// `word=`の値を読む。キー名を`+`でつないだものか`0x`の16進。`SEND_MASK`の外のビットがあれば断る。
 fn parse_keys(line: u32, v: &str) -> Result<u16, ParseError> {
     let keys = if let Some(h) = v.strip_prefix("0x").or_else(|| v.strip_prefix("0X")) {
         u16::from_str_radix(h, 16)
@@ -273,7 +278,7 @@ fn parse_line(line: u32, tokens: &[&str]) -> Result<Item, ParseError> {
                     }
                     PressSpec::CharaCancel
                 }
-                // 上のmatchは決定とキャンセルしか返さない（合わせはホストの役が自分で出す。形式の切替は台本に無い）。
+                // ここには来ない。`kind`は上のmatchで決定かキャンセルになっている。
                 StepKind::Align | StepKind::Format => {
                     return Err(err(line, "press は decide か cancel"));
                 }
@@ -322,17 +327,17 @@ pub fn parse(text: &str) -> Result<MenuPlan, ParseError> {
     Ok(MenuPlan { items })
 }
 
-/// 台本のファイルを読む（`--menu`）。読めない・誤りがあればパスと行番号を添えた文で返す。
+/// 台本のファイルを読む。エラーの文にはパスと行の番号を添える。
 pub fn load(path: &std::path::Path) -> Result<MenuPlan, String> {
     let text = std::fs::read_to_string(path)
         .map_err(|e| format!("選択の台本 {} が読めない: {e}", path.display()))?;
     parse(&text).map_err(|e| format!("選択の台本 {} の {e}", path.display()))
 }
 
-/// peer_simのサイドのキャラのカーソル（MENUの末尾で相手へ知らせる位置）。
-/// ゲームが無いので自分のワードの方向を押した瞬間に ±1する（ゲームの`0x0042474A`と同じく左 → 右 → 上 → 下の順に1つ。Shiftを押している間は初期ライフの操作なので動かさない）。
-/// 自分のサイドのキャラの決定が入ったらその値にする。
-/// 未解放のキャラを飛ばす処理とランダムは無い。
+/// peer_simのサイドのキャラのカーソルの位置。MENUの末尾で相手へ送る。
+/// ゲームがないので自分の入力ワードで動かす。方向を押した瞬間に、ゲームの`0x0042474A`と同じ左 → 右 → 上 → 下の順に見て1つだけ動かす。
+/// Shiftを押している間は初期ライフの操作なので動かさない。自分のサイドの決定が入ったらその位置にする。
+/// ゲームと違い、未解放のキャラを飛ばす処理と「ランダム」はない。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SimCursor {
     cursor: u8,
@@ -347,7 +352,7 @@ impl SimCursor {
         }
     }
 
-    /// このフレームの自分のワード（送るワード）で動かす。キャラの画面のときだけ。
+    /// このフレームに送る自分の入力ワードで動かす。動くのはキャラの画面だけ。
     pub fn on_word(&mut self, screen: u8, word: u16) {
         let pressed = word & !self.prev;
         self.prev = word;
@@ -368,7 +373,7 @@ impl SimCursor {
         self.cursor = (self.cursor + step) % 16;
     }
 
-    /// 入った押下が自分のサイドのキャラの決定ならそのカーソルにする。
+    /// 入った押下が自分のサイドのキャラの決定ならカーソルをその位置にする。
     pub fn on_applied(&mut self, st: &Step, seat: usize) {
         if st.screen == SCREEN_CHARA && st.kind == StepKind::Decide {
             let (s, _, c) = chara_value_parts(st.value);
@@ -378,7 +383,7 @@ impl SimCursor {
         }
     }
 
-    /// MENUに載せる（画面, カーソル）。キャラの画面の外は`CURSOR_NONE`。
+    /// MENUに載せる（画面, カーソル）。キャラの画面の外ではカーソルを`CURSOR_NONE`にする。
     pub fn report(&self, screen: u8) -> (u8, u8) {
         if screen == SCREEN_CHARA {
             (screen, self.cursor)
@@ -394,37 +399,37 @@ pub struct FrameIn {
     pub seat: usize,
     pub role: Role,
     pub peer_present: bool,
-    /// 今の画面の合わせを反映し終えたか（`Selection::is_aligned`）。ゲストは届くまで要求しない。
-    /// 要求してもホストが先に出す合わせに負けて捨てられるので押し直しを待つことになる。ホストには効かない。
+    /// 今の画面のカーソルの合わせが済んだかどうか（`Selection::is_aligned`）。見るのはゲストだけ。
+    /// 済む前に要求してもホストが先に出す合わせに負けて捨てられ、押し直しを待つことになる。
     pub aligned: bool,
-    /// ゲストの持っている要求（`Selection::pending_press`）。
+    /// ゲストが出してまだ結果の出ていない要求（`Selection::pending_press`）。
     pub pending: Option<Press>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct Want {
-    /// 自分のワード（まだ`--mask`と画面を移るビットを落としていない。項目の外は0）。
+    /// 自分の入力ワード。`--mask`と画面を移るビットを除く前の値。`word`の項目でなければ0。
     pub word: u16,
     pub press: Option<Press>,
-    /// 自分で次の選択に入る（選択の外にいるときだけ意味を持つ）。
+    /// 次の選択に入るかどうか。選択の外にいるときだけ意味を持つ。
     pub enter: bool,
 }
 
-/// 台本を1フレームずつ進める。ソケットにも時計にも触らない（呼び出し側が1フレームごとに`frame` → `selection_frame` → `after_frame`の順に呼ぶ）。
-/// `wait`と`RETRY_FRAMES`はフレームで数えるので実時間はペースに付いてくる。
+/// 台本を1フレームずつ進める。呼び手は1フレームごとに`frame` → `selection_frame` → `after_frame`の順に呼ぶ。
+/// 待つ長さはフレームで数えるので実時間は`--fps`で変わる。
 #[derive(Debug, Clone)]
 pub struct Runner {
     items: Vec<Item>,
     idx: usize,
-    /// 今の項目で画面が合ってから数えたフレーム。
+    /// 今の項目の画面になってから待ったフレーム数。
     since: u32,
-    /// ワードの項目で出したフレーム。
+    /// 今の項目の入力ワードを出したフレーム数。
     held: u32,
-    /// 押した押下（入るまで持つ。入ったかを`after_frame`で比べる）。
+    /// 押したがまだ入っていない押下。`after_frame`が入った押下と比べる。
     pressed: Option<Press>,
-    /// ゲスト: 押し直すまでの残り。
+    /// ゲストが押し直すまでの残りのフレーム数。
     retry_left: u32,
-    /// ゲストが要求を捨てられて押し直しを待った回数。
+    /// ゲストの要求が捨てられて押し直しを待った回数。
     pub retries: u32,
 }
 
@@ -445,10 +450,6 @@ impl Runner {
         self.idx
     }
 
-    pub fn total_items(&self) -> usize {
-        self.items.len()
-    }
-
     fn next_item(&mut self) {
         self.idx += 1;
         self.since = 0;
@@ -457,12 +458,13 @@ impl Runner {
         self.retry_left = 0;
     }
 
+    /// このフレームに出すものを決める。
     pub fn frame(&mut self, fi: FrameIn) -> Want {
         let Some(item) = self.items.get(self.idx).copied() else {
             return Want::default();
         };
         if item.screen != fi.screen {
-            // 画面が合っていない（相手の押下で画面が動いた）。戻ってきたら待ち直す。
+            // 相手の押下で画面が変わった。この画面に戻ってきたら最初から待ち直す。
             self.since = 0;
             self.held = 0;
             self.pressed = None;
@@ -470,7 +472,7 @@ impl Runner {
             return Want::default();
         }
         if fi.role == Role::Guest && !fi.aligned && item.action != Action::Enter {
-            // ゲストはこの画面の合わせが届くまで動かず要求もしない（dllと同じ）。待つフレームはwaitにも押し直しの待ちにも数えない。
+            // ゲストはカーソルの合わせが届くまで動かない（DLLと同じ）。この間は`wait`にも押し直しの待ちにも数えない。
             return Want::default();
         }
         if self.since < item.wait {
@@ -502,11 +504,11 @@ impl Runner {
                     screen: fi.screen,
                 };
                 let go = match fi.role {
-                    // ホストの押下は相手が来ていて前のSTEPが届いていれば入る（届いていなければcoreが捨てて数える）。入るまで毎フレーム押す。
+                    // 入るまで毎フレーム押す。前のSTEPが相手に届くまでの押下は`higanr_core`が捨てて数える。
                     Role::Host => fi.peer_present,
                     Role::Guest => {
                         if fi.pending.is_some() {
-                            // 要求を持っている間の押下はcoreが捨てる。ホストのSTEPを待つ。
+                            // 要求を出している間の押下は`higanr_core`が捨てる。ホストのSTEPを待つ。
                             false
                         } else if self.retry_left > 0 {
                             self.retry_left -= 1;
@@ -528,7 +530,7 @@ impl Runner {
         }
     }
 
-    /// `selection_frame`の後。`applied`はこのフレームに入った押下。`pending_after`はその後のゲストの要求。
+    /// `selection_frame`の後に呼ぶ。`applied`はこのフレームに入った押下、`pending_after`はその後に残ったゲストの要求。
     pub fn after_frame(&mut self, applied: Option<Step>, pending_after: Option<Press>, role: Role) {
         let Some(p) = self.pressed else {
             return;
@@ -542,14 +544,14 @@ impl Runner {
             return;
         }
         if role == Role::Guest && pending_after.is_none() {
-            // 要求が捨てられた（相手が来ていない / ホストが別の押下を先に反映した）。
+            // 要求が捨てられた。相手がまだ来ていないか、ホストの別の押下が先に入った。
             self.pressed = None;
             self.retry_left = RETRY_FRAMES;
             self.retries += 1;
         }
     }
 
-    /// 相手が先に次の選択に入った（`Recv::PeerSelecting`）。今の項目が`enter`なら行わずに終える。
+    /// 相手が先に次の選択に入ったとき（`Recv::PeerSelecting`）に呼ぶ。今の項目が`enter`なら済んだことにして次へ進む。
     pub fn peer_entered(&mut self) {
         if let Some(Item {
             action: Action::Enter,
@@ -569,14 +571,6 @@ mod tests {
 
     const D: StepKind = StepKind::Decide;
     const C: StepKind = StepKind::Cancel;
-
-    #[cfg(dev_assets)]
-    #[test]
-    fn the_m2_3_plan_in_the_repository_reads() {
-        let p = parse(include_str!("../../../scripts/m2_02_peer_menu.plan"))
-            .unwrap_or_else(|e| panic!("scripts/m2_02_peer_menu.plan: {e}"));
-        assert_eq!(p.items.len(), 5);
-    }
 
     #[test]
     fn accepted_forms() {
@@ -836,24 +830,6 @@ mod tests {
         }
         assert!(r.frame(fi(6, Role::Host, false, None)).enter);
         assert_eq!(r.done_items(), 1);
-    }
-
-    #[cfg(dev_assets)]
-    #[test]
-    fn every_plan_in_scripts_parses() {
-        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../scripts");
-        let mut n = 0;
-        for e in std::fs::read_dir(&dir).expect("scripts/ が読める") {
-            let p = e.expect("scripts/ の項目").path();
-            if p.extension().is_some_and(|x| x == "plan") {
-                let text = std::fs::read_to_string(&p).expect("台本が読める");
-                if let Err(e) = parse(&text) {
-                    panic!("{}: {e:?}", p.display());
-                }
-                n += 1;
-            }
-        }
-        assert!(n >= 2, "scripts/*.plan が {n} 本");
     }
 
     /// 押し続け・Shift付き・キャラの画面の外・相手のサイドの決定では動かない。

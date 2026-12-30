@@ -1,4 +1,4 @@
-// 純粋な決まり（src/rules.ts）の検査。通るものと通らないものをガードの境目の両側で並べる。
+// ルーム名などの決まり（src/rules.ts）の検査。境目の両側で、通る値と通らない値を並べる。
 import { describe, expect, it } from "vitest";
 import {
   CLOSE_NAME,
@@ -58,7 +58,7 @@ describe("部屋名", () => {
     for (const bad of ["", " ", "　", "﻿", "a\u0000b", "a\u007Fb", "a\u0085b", "a/b", ".", "..", "a\uD800b"]) {
       expect(normalizeRoomName(bad), JSON.stringify(bad)).toBeNull();
     }
-    // 隣: 同じ文字でも名の一部なら通る（`.` `..`は名そのものだけを断る。`／`は揃えると`/`になるがパスを割らないので通す）。
+    // 同じ文字でも名前の一部なら通る。断るのは名前全体が`.`か`..`のときだけ。`／`は正規化すると`/`になるが、パスを区切らないので通す。
     for (const good of ["...", ".a", "a.", "a..b", "Ａ／Ｂ"]) {
       expect(normalizeRoomName(good), JSON.stringify(good)).not.toBeNull();
     }
@@ -175,8 +175,8 @@ describe("観戦の断り（refuse）の決まり", () => {
 });
 
 /**
- * 元のルーム名 → 観戦用のルーム名。クライアントの`RoomName::spectate_of`（前後の空白を除き、ASCIIの大文字だけ小文字にしたバイトの
-  * SHA-256の先頭8 B）と同じ値。Pythonのhashlibで同じ手順を書いて作った（クライアントの検査にも同じペアを入れる）。
+ * 元のルーム名 → 観戦用のルーム名。値はPythonのhashlibで作った。クライアントの検査にも同じペアを入れる。
+ * 計算はクライアントの`RoomName::spectate_of`と同じ。前後の空白を除き、ASCIIの大文字だけ小文字にし、SHA-256の先頭8 Bを取る。
  */
 const SPECTATE_VECTORS: readonly (readonly [string, string])[] = [
   ["room-1", "w.2cb5ddf410150fdf"],

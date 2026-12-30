@@ -36,3 +36,7 @@ x25519-dalek = { version = "3", default-features = false, features = ["static_se
 chacha20poly1305 = { version = "0.11", default-features = false }
 # 向きごとの鍵を共有の値から引く（src/seal.rs。MIT OR Apache-2.0。HKDF-SHA256。RFC 5869）。hmac 0.13・sha2 0.11 と同じ世代。
 hkdf = "0.13"
+
+[dev-dependencies]
+# 実機の検証の定義`scripts/runs/*.run`の読み方（結合テストだけが使う）。
+higanr_runfile = { path = "../runfile" }

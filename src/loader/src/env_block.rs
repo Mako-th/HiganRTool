@@ -1,9 +1,9 @@
-//! 子のプロセスへ渡す環境ブロック（`CreateProcessW`のlpEnvironment。pure）。
+//! 花映塚のプロセスへ渡す環境変数のブロック（`CreateProcessW`の`lpEnvironment`）を組む。
+//! iniと台本の場所をDLLへ伝える環境変数は花映塚だけに渡す。ローダー自身の環境変数は変えない。
 //!
-//! ゲームごとのiniと台本の場所をDLLへ伝える環境変数を親の環境を変えずに子のためだけに組む。
-//! 形は`名前=値\0`を並べて最後にもう1つ`\0`（UTF-16なので`CREATE_UNICODE_ENVIRONMENT`）。
-//! 並びは大文字小文字を区別しない順（ASCIIの英字だけ折る。ずれても子は起動する）。
-//! `=C:=C:\…`のような隠れた行もそのまま残す。
+//! - 形: `名前=値\0`を並べ、最後に`\0`をもう1つ置く。UTF-16なので`CREATE_UNICODE_ENVIRONMENT`を付けて渡す
+//! - 順: 大文字と小文字を区別しない名前の順。区別をなくすのはASCIIの英字だけ。順がずれてもプロセスは起動する
+//! - `=C:=C:\…`のような隠れた行もそのまま残す
 
 use std::cmp::Ordering;
 use std::ffi::{OsStr, OsString};
@@ -21,12 +21,13 @@ fn cmp_name(a: &[u16], b: &[u16]) -> Ordering {
     a.iter().map(|&u| fold(u)).cmp(b.iter().map(|&u| fold(u)))
 }
 
-/// 上書きする名前として使えるかどうか。空・`=`を含む・0を含む名前は断る（`=`を含めると子が別の名前と読む）。
+/// 上書きする名前として使えるかどうか。空の名前と`=`か0を含む名前は使えない。`=`を含めると受け取ったプロセスが別の名前と読むため。
 fn valid_override_name(name: &[u16]) -> bool {
     !name.is_empty() && !name.contains(&u16::from(b'=')) && !name.contains(&0)
 }
 
-/// 同名（大文字小文字を区別しない）は置き換え、無ければ足す。名前か値が使えなければ`None`。親の行に0があればその行だけ落とす。
+/// 親の環境変数`parent`に`overrides`を合わせたブロックを作る。同じ名前（大文字と小文字を区別しない）は置き換え、なければ足す。
+/// `overrides`に使えない名前か値があるときと同じ名前が2つあるときは`None`。親の変数は名前が空のものと0を含むものだけを除く。
 pub fn build<I>(parent: I, overrides: &[(OsString, OsString)]) -> Option<Vec<u16>>
 where
     I: IntoIterator<Item = (OsString, OsString)>,
@@ -50,7 +51,7 @@ where
         .filter(|(k, _)| !over.iter().any(|(o, _)| cmp_name(o, k) == Ordering::Equal))
         .collect();
     rows.extend(over);
-    // 安定した並べ替え（同名が親に2度あっても順を保つ）。
+    // 安定な並べ替え。親に同じ名前が2つあっても元の順のまま。
     rows.sort_by(|a, b| cmp_name(&a.0, &b.0));
     let mut block = Vec::new();
     for (k, v) in rows {
@@ -59,7 +60,7 @@ where
         block.extend_from_slice(&v);
         block.push(0);
     }
-    // 空のブロックでも終端は2つの0（1つだと子が次のアドレスを読みに行く）。
+    // 変数が1つもなくても0を2つ置く。1つだとプロセスが次のアドレスまで読みに行く。
     if block.is_empty() {
         block.push(0);
     }

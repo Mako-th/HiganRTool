@@ -1,106 +1,93 @@
-//! ルームサーバー（`src/server/`）のクライアントの純粋な部品。
+//! ルームサーバー（`src/server/`）に接続するクライアントの手順。
+//! ルーム名と接続コードの検証、サーバーとやり取りする文の読み書き、手順のステートマシン（[`RoomClient`]）が入っている。
+//! 通信はしない。送る文とイベントを返すだけで、WebSocketの送受信はDLLがする。時刻も呼び出し側が[`Now`]で渡す。
 //!
-//! ルーム名の検証とパスの組み立て・文の読み書き（平らなJSONの小さな読み手）・閉じる番号・入口のHTTPの誤りの本文・クライアントのステートマシンを持つ。
-//! ソケットも時計も持たない。
-//! WebSocketの通信（WinHTTP）と受信のスレッドはdllの仕事。
-//! サーバーの値は`src/server/src/rules.ts`と同じ（`tests/fixtures/room/rules.json`で突き合わせる）。
-//! 順番は`room.ts`。
-//! サーバーのJSONの`"host"` / `"guest"`は読んだ境目で[`Role::Offer`] / [`Role::Answer`]へコピーする。
-//! マッチのホスト（1P）と紛れないようRustの名前にはhost / guestを使わない。
-//! dllは`Offer → CodeSide::Offer`・`Answer → CodeSide::Answer`とコピーする。
-//! 順番: 始める側（`host`）は`room` → こちらが`offer` → `matched` → `peer`（返す側のコード）。
-//! 返す側（`guest`）は`room` → `peer`（始める側のコード）→ こちらが`answer`（`matched`は来ない）。
-//! 対戦のルームでは始める側の`matched`と返す側の`peer`に席のチケット（[`SeatTicket`]。観戦用のルームのhostの席の資格）が載る。
-//! 順番違いは失敗にする。
-//! 誤りで閉じるときは`{"t":"error","code":<名>}`を1通送ってから閉じる。
-//! errorの文と閉じる番号は先に来た方で終える。
-//! 対戦のルームは成立（始める側は`peer`を受けた・返す側は`answer`を送った）の後も接続を保ち、pingだけを送る（[`State::Holding`]）。
-//! サーバーはその間ルーム名を使用中にし、3人目を409 `room_in_use`で断る。
-//! 保っている間にサーバーが閉じても失敗にしない。
-//! 観戦用のルームは成立でサーバーが1000で閉じる。
-//! 観戦を断る配信側は観戦用のルームで`room`の後に`offer`の代わりに`refuse`を送り、ルームの期限（4408）まで残る。
-//! 入ってきた観戦者は`room`の後に4403で閉じられる（[`Failure::Refused`]）。
-//! 時刻は呼び出し側が[`Now`]で渡す（`ms`は単調な時計、`unix_secs`は壁時計）。
-//! サーバーの`expires_at`はUNIX秒でPCの時計とずれうる。
-//! そのためこちらの期限は「サーバーが4408を送ってくるはずの時刻の後ろの予備」として持つ（[`DEADLINE_GRACE_MS`]）。
-//! 時計のずれで残りが0以下か上限より長く見えたら上限（ルームの期限10分・answerの期限60秒）で代える。
-//! dllの監視のスレッドで回す。ゲームのスレッドでは呼ばない（文字列の確保がある）。
-//! ほかの`src/core/`と同じくunsafe禁止。パニックしうる添字とunwrapを使わない。
+//! 対戦のルームの流れ（先に入った人が始める側、後から入った人が返す側）:
+//! 1. 両方: `room`を受ける。自分がどちら側かが入っている
+//! 2. 始める側: 自分の接続コードを`offer`で送る
+//! 3. 返す側が揃うと始める側に`matched`、返す側に`peer`（始める側のコード）が届く。どちらにも観戦用のチケット（[`SeatTicket`]）が載る
+//! 4. 返す側: 自分のコードを`answer`で送る。始める側には`peer`で届く。`matched`は返す側には来ない
+//! 5. 成立。接続を閉じずにpingだけを送る（[`State::Holding`]）。サーバーはその間ルーム名を使用中にして3人目を断る（409 `room_in_use`）。この間にサーバーが閉じても失敗にしない
+//!
+//! 観戦用のルーム（名前が`w.`で始まる）の違い:
+//! - 始める側は観戦者へ配信する側、返す側は観戦者。始める側として入るにはチケットが要る
+//! - 成立するとサーバーが1000で閉じる
+//! - 配信側は`offer`の代わりに`refuse`を送って観戦を断れる。配信側はルームの期限（4408）まで残り、来た観戦者は4403で閉じられる（[`Failure::Refused`]）
+//!
+//! 守ること:
+//! - 順番の違う文は失敗にする。サーバーは誤りで閉じる前に`error`の文を1通送る。その文と閉じる番号のうち先に来た方で終える
+//! - サーバーの`"host"` / `"guest"`は[`Role::Offer`] / [`Role::Answer`]と呼ぶ。マッチのホスト（1P）と紛れないため
+//! - こちらの期限はサーバーの期限より少し後ろにする（[`DEADLINE_GRACE_MS`]）。サーバーの4408で終わるのが普通で、こちらの期限は予備
+//! - 監視のスレッドで動かす。文字列を確保するのでゲームのスレッドでは呼ばない。パニックしうる添字とunwrapも使わない
+//! - サーバーの決まりの値は`src/server/src/rules.ts`と同じにする。検査が`tests/fixtures/room/rules.json`と比べる
 
 use std::borrow::Cow;
 
 use sha2::{Digest, Sha256};
 
+use crate::watch_list::{Pings, wake_min};
+
 // ---------------- サーバーの決まり ----------------
 
 /// URLのパスの先頭（バージョンを含む）。
 pub const PATH_PREFIX: &str = "/v0/rooms/";
-/// ルーム名の長さの上限（文字 = コードポイントの数）。
-/// サーバーはこれを**揃えた後**（NFKC → 前後の空白を除く → 小文字）の文字で数える。
-/// こちらはNFKCを持たないので揃えても文字の数が変わらないと分かるASCIIだけの名にしかこの数を当てない（[`RoomName::parse`]）。
+/// ルーム名の長さの上限（文字数）。サーバーは名前を揃えた後（NFKC → 前後の空白を除く → 小文字）に数える。
+/// こちらはNFKCを持たない。この上限で断るのは、揃えても文字数が変わらないASCIIだけの名前のときだけ（[`RoomName::parse_server_rules`]）。
 pub const ROOM_NAME_MAX: usize = 32;
-/// ルーム名の大きさの上限（揃える前のUTF-8のバイト）。揃えずに数えられるのでサーバーと同じ数で検証する。
+/// ルーム名の大きさの上限（UTF-8のバイト数）。揃える前に数えるのでサーバーと同じ数になる。
 pub const ROOM_NAME_MAX_BYTES: usize = 128;
-/// 名そのものがこれなら断る（パスに載せるとURLの読み方で区切りが消え、サーバーに届かず404になる）。
+/// ルーム名に使えない名前。URLのパスに載せると区切りとして消え、サーバーに届かず404になる。
 pub const ROOM_NAME_BAD_NAMES: [&str; 2] = [".", ".."];
-/// 接続コードの文字の上限。
-/// coreの読み手の上限（`code::MAX_CODE_CHARS` = 512）とは別。
-/// サーバーはコードの中身を読まず文字と長さだけを見る。
+/// 接続コードの文字数の上限。サーバーはコードの中身を読まず文字の種類と長さだけを見る。
+/// コードを読む側の上限（`code::MAX_CODE_CHARS`）とは別の値。
 pub const CODE_MAX_CHARS: usize = 1024;
-/// 1通の文の上限（UTF-8のバイト）。
-/// サーバーの送る文（いちばん長いのは1024文字のコードを載せた`peer`）もこれに収まる。
-/// そのためサーバーから届く文にも同じ上限を当てる（越えたら中を読まない）。
+/// 1通の文の上限（UTF-8のバイト数）。サーバーから届く文にも使う。超えた文は中を読まない。
+/// サーバーが送る最も長い文は1024文字のコードを載せた`peer`でこの中に収まる。
 pub const MESSAGE_MAX_BYTES: usize = 2048;
 /// ルームの期限（始める側が接続してから）。
 pub const ROOM_TTL_MS: u64 = 10 * 60 * 1000;
 /// answerの期限（始める側のコードを返す側へ渡してから）。
 pub const ANSWER_TTL_MS: u64 = 60 * 1000;
-/// 対戦のルームの成立の後にサーバーが生存確認（pingの自動応答の時刻）の古さを許す上限。越えた接続と相手をサーバーが閉じる。
+/// 対戦のルームの成立の後にサーバーが接続を生きているとみなす時間。最後のpingがこれより古い接続とその相手を閉じる。
 pub const HELD_STALE_MS: u64 = 90 * 1000;
-/// 成立の後の部屋でサーバーが生存確認の古さをチェックするために起きる間隔。
+/// 成立の後のルームでサーバーがpingの古さを調べる間隔。
 pub const HELD_SWEEP_MS: u64 = 5 * 60 * 1000;
-/// 生存チェックの文。
-/// サーバーは文字の完全一致でしか自動応答しない（`setWebSocketAutoResponse`）。
-/// そのため空白もキーの順も変えず、この12文字をそのまま送る。
+/// 生存確認の文。サーバーはこの12文字と完全に一致したときだけ自動で返答する（`setWebSocketAutoResponse`）。空白もキーの順も変えない。
 pub const PING_TEXT: &str = r#"{"t":"ping"}"#;
-/// 自動応答の文（読むときはJSONとして読むので、文字の形はこれに限らない）。
+/// pingへの自動の返答。受けた文はJSONとして読むので空白などが違っても読める。
 pub const PONG_TEXT: &str = r#"{"t":"pong"}"#;
-/// 観戦用のルームの配信側が観戦を断るときに`offer`の代わりに送る文（`rules.ts`の`parseClientMessage`の`refuse`）。
+/// 観戦用のルームの配信側が観戦を断るときに`offer`の代わりに送る文。
 pub const REFUSE_TEXT: &str = r#"{"t":"refuse"}"#;
 /// サーバーが429の本文に入れる待ち時間（秒）。
-/// 読み手は本文の`retry_after`を使い、この値で埋めない（本文に無いなら「サーバーのJSONでない」と見る）。
+/// 実際に待つ時間には本文の`retry_after`を使う。本文にないときはこの値で補わずサーバーの本文ではないとみなす。
 pub const RETRY_AFTER_SECS: u32 = 60;
 
-/// 入室の要求のクエリ`?cid=<16 進小文字>`の名。同じ値の古い接続はサーバーが入り直しとして置き換える（`rules.ts`の`CLIENT_ID_PARAM`）。
+/// 入室のURLに付けるクエリの名前（`?cid=<16進小文字>`）。値は起動ごとの乱数。同じ値の接続がまた来るとサーバーは同じ人の入り直しとみなして前の接続を閉じる。
 pub const CLIENT_ID_PARAM: &str = "cid";
-/// 起動ごとの乱数の長さ（バイト）。
+/// `cid`の乱数の長さ（バイト）。
 pub const CLIENT_ID_BYTES: usize = 16;
-/// 観戦用のルームのhostの席を取る接続が付けるクエリ`ticket=<席の札>`の名（`rules.ts`の`TICKET_PARAM`）。
+/// チケット（[`SeatTicket`]）を付けるクエリの名前（`ticket=<チケット>`）。観戦用のルームにhostとして入る接続が付ける。
 pub const TICKET_PARAM: &str = "ticket";
-/// 席のチケットの期限（発行から。`rules.ts`の`TICKET_TTL_SECS`）。期限はサーバーが見る。こちらはチケットの中身を読まずに受け渡す。
+/// チケットの期限（発行してからの秒数）。調べるのはサーバーだけで、こちらはチケットの中身を読まない。
 pub const TICKET_TTL_SECS: u64 = 24 * 60 * 60;
-/// 観戦用のルームで観戦者が配信側のコードを受けてからanswerを送るまでの期限（`rules.ts`の`WATCH_ANSWER_TTL_MS`）。
-/// 過ぎた観戦者だけをサーバーが閉じ、配信側は残る。
+/// 観戦用のルームで観戦者が配信側のコードを受けてから`answer`を送るまでの期限。過ぎるとサーバーは観戦者だけを閉じ、配信側は残す。
 pub const WATCH_ANSWER_TTL_MS: u64 = 10 * 1000;
 
 // ---------------- こちらが決めた値（サーバーは使わない） ----------------
 
 /// pingを送る間隔。途中の機器が無言のWebSocketを切らないため。
 pub const PING_INTERVAL_MS: u64 = 30_000;
-/// pingを送ってから`pong`も他の文も来ないまま待つ長さ。pingの3周（90秒）。
-/// これを過ぎたら「サーバーが応答しません」（[`Why::NoPong`]）。
-/// 片側だけ切れたTCPは送っても誤りにならず受信も止まったままになる。
-/// そのためこれが無いとルームの期限（10分）まで気づけない。
-/// 1周でなく3周なのは、ping 1通の行き違いで手順を失敗にしないため。
+/// pingを送ってから何も届かないまま待つ時間。過ぎたら接続が切れたとみなす（[`Why::NoPong`]）。
+/// 片側だけ切れたTCPでは送信が失敗せず受信も止まったままになる。この上限がないとルームの期限（10分）まで気づけない。
+/// pingの3回分待つのはping 1通の行き違いで失敗にしないため。
 pub const PONG_TIMEOUT_MS: u64 = 3 * PING_INTERVAL_MS;
-// 成立の後に保つ接続では、サーバーが生存確認の古さで閉じる前に次のpingが届く。
-// こちらがpongを待つ上限もサーバーの上限を越えない。
+// 成立の後の接続ではサーバーが古いとみなす前に次のpingが届くようにする。
+// こちらがpongを待つ時間もサーバーの上限を超えないようにする。
 const _: () = assert!(PING_INTERVAL_MS < HELD_STALE_MS && PONG_TIMEOUT_MS <= HELD_STALE_MS);
-/// 101（Upgrade）の後に`room`が来るのを待つ時間。サーバーは101を返す前に`room`を送るので普通はすぐ来る。
-/// 来なければ「サーバーが応答しません」の扱い。
+/// 接続（101）の後に`room`を待つ時間。過ぎたら[`Why::NoRoom`]。サーバーは101を返す前に`room`を送るので普通はすぐ届く。
 pub const ROOM_GREETING_TIMEOUT_MS: u64 = 10_000;
-/// こちらの期限の予備。サーバーの期限（4408）が先に届くようその後ろの時刻にする。
-/// 秒の切り捨てで最大2秒ほど前へずれうるのでそれより十分長く。
+/// こちらの期限をサーバーの期限より後ろにずらす時間。サーバーの4408が先に届くようにする。
+/// 秒の切り捨てで期限が最大2秒ほど早く見えることがあるのでそれより十分長くする。
 pub const DEADLINE_GRACE_MS: u64 = 5_000;
 
 /// 接続コードに使える文字（ASCIIの英数字・`-`・`_`）。
@@ -108,63 +95,60 @@ fn is_allowed_byte(b: u8) -> bool {
     b.is_ascii_alphanumeric() || b == b'-' || b == b'_'
 }
 
-/// プレイヤー名・ルーム名に使える文字（印字できる半角0x20〜0x7Eのうち`` ` `` `;` `/` 以外）。`;` は ini のコメント、`/` はルーム名が
-/// パスの区切りに割れるため。`` ` `` は獣王園の名前の入力に合わせた。パスには英数字と `-` `.` `_` `~` 以外を `%XX` にして載せる。
+/// プレイヤー名とルーム名に使える文字かどうか。印字できる半角（0x20〜0x7E）のうち`` ` `` `;` `/` 以外。
+/// `;`はiniのコメントになり、`/`はパスの区切りになるため。`` ` ``は獣王園の名前の入力に合わせて除いた。
 fn is_room_name_byte(b: u8) -> bool {
     matches!(b, 0x20..=0x7E) && !matches!(b, b'`' | b';' | b'/')
 }
 
 // ---------------- ルーム名とパス ----------------
 //
-// こちらは揃えない（NFKCを持たない。サーバーが揃える）。
-// 送る前に見るのは揃えずに決まるガードだけ: 空・大きさ（揃える前のUTF-8のバイト）・制御文字・`/`・名そのものが`.` `..`・空白だけ・ASCIIだけの名の長さ。
-// `RoomName::parse`（dllの本番）はこれに加えて、使えない文字（`accepts_char`の外）を断る。前後の空白を除いた名が`w.` `q.` `r.`で始まるものも断る（`NotAscii`・`ReservedPrefix`）。
-// `parse_server_rules`が断る名はサーバーも必ず断る（逆は無い）。
-// サーバーだけが断るのは、揃えて初めて長さの分かるASCII以外の名（33文字以上の日本語・揃えると伸びる文字）。
-// これはサーバーの400 `bad_room_name`（[`Failure::BadRoomName`]）で知る。
-// dllの`parse`はASCIIだけを通すのでここは出ない。
+// 検証は2つある。
+// - `RoomName::parse_server_rules`: サーバーも必ず断る名前だけを断る
+// - `RoomName::parse`: 上に加えて使えない文字と`w.` `q.` `r.`で始まる名前を断る。DLLは利用者の入力をこちらで検証する
+//
+// 名前を揃えるのはサーバーだけ。ASCII以外の名前は揃えると文字数が変わることがあるのでこちらでは長さを調べられない。
+// そのような名前が長すぎるときはサーバーが400 `bad_room_name`で断る（[`Failure::BadRoomName`]）。`parse`はASCIIだけを通すのでDLLでは起きない。
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RoomNameError {
-    /// 空。
+    /// 1文字もない。
     Empty,
-    /// 揃える前のUTF-8が[`ROOM_NAME_MAX_BYTES`]を越える（`bytes`はその数）。
+    /// 揃える前のUTF-8が[`ROOM_NAME_MAX_BYTES`]を超える。
     TooManyBytes { bytes: usize },
-    /// 使えない文字（制御文字か`/`。`pos`は0からの文字の位置）。
+    /// 制御文字か`/`がある。`pos`は0から数えた文字の位置（バイトの位置ではない）。
     BadChar { pos: usize },
     /// 名そのものが`.`か`..`（[`ROOM_NAME_BAD_NAMES`]）。
     DotName,
     /// 空白だけ（サーバーが前後の空白を除くと空になる）。
     Blank,
-    /// ASCIIだけの名で、前後の空白を除いて[`ROOM_NAME_MAX`]を越える（`len`はその文字の数）。
-    /// ASCII以外を含む名はNFKCで文字の数が変わるので数えない。
+    /// ASCIIだけの名前で前後の空白を除いた文字数`len`が[`ROOM_NAME_MAX`]を超える。
+    /// ASCII以外を含む名前は揃えると文字数が変わるので調べない。
     TooLong { len: usize },
-    /// [`RoomName::accepts_char`]の外の文字がある（`pos`は0からの文字の位置）。
-    /// サーバーは通すがdllの側だけ断る（画面の文字の表に無い漢字は「?」で描かれ、相手と同じ名かを見分けられないため）。
-    /// [`RoomName::parse`]だけが返す。
+    /// [`RoomName::accepts_char`]が通さない文字がある。`pos`は0から数えた文字の位置。[`RoomName::parse`]だけが返す。
+    /// サーバーはこの名前を通すが、画面の文字の表にない漢字は「?」で描かれ、相手と同じ名前かを見分けられないので断る。
     NotAscii { pos: usize },
-    /// 前後の空白を除いて小文字にした名が`w.` `q.` `r.`で始まる（観戦用のルームとランダムマッチ・ルーム名ごとの一覧の割り当ての名と重なる）。[`RoomName::parse`]だけが返す。
+    /// `w.` `q.` `r.`で始まる（大文字小文字と前後の空白は無視する）。観戦用のルーム・ランダムマッチ・ルーム名ごとの一覧が使う名前と重なるため。[`RoomName::parse`]だけが返す。
     ReservedPrefix,
 }
 
-/// 送る前の検証を通ったルーム名（打った文字のまま。揃えていない）。確保しない。
+/// 検証を通ったルーム名。揃えていない文字のまま持つ。
 ///
-/// `==`は「同じ文字」で「同じルーム」ではない（`ＡＢＣ`と`abc`は別の値だがサーバーで同じルームになる）。
+/// `==`で分かるのは文字が同じかどうかだけ。`ＡＢＣ`と`abc`は別の値になるがサーバーでは同じルームになる。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RoomName {
     buf: [u8; ROOM_NAME_MAX_BYTES],
     len: usize,
 }
 
-/// サーバーが前後から除く空白（JSの`trim`が除く文字のうち制御文字でないもの）。
-/// 制御文字は先に断るのでUnicodeのWhite_Space（`char::is_whitespace`）とU+FEFFの和集合で足りる。
-/// NFKCの後に除くサーバーと揃える前に見るこちらは同じ答えになる。
+/// サーバーが前後から除く空白かどうか。JSの`trim`が除く文字のうち先に断る制御文字以外。
+/// UnicodeのWhite_Space（`char::is_whitespace`）とU+FEFFで全部になる。サーバーはNFKCの後に除くが揃える前に見ても答えは同じ。
 fn is_trimmed_space(c: char) -> bool {
     c.is_whitespace() || c == '\u{FEFF}'
 }
 
-/// 前後の空白を除いた名が観戦用のルーム（[`SPECTATE_ROOM_PREFIX`]）・ランダムマッチの割り当て（`room_queue::RANDOM_ROOM_PREFIX`）・ルーム名ごとの一覧の割り当て（`lobby::LOBBY_ROOM_PREFIX`）の先頭かどうか。
-/// 大文字小文字は見ない（サーバーが小文字にして検索する）。
+/// 観戦用のルーム・ランダムマッチの割り当て・ルーム名ごとの一覧の割り当てが使う文字列で始まるかどうか。
+/// サーバーが小文字に揃えるので大文字小文字は区別しない。
 fn has_reserved_prefix(trimmed: &str) -> bool {
     [
         SPECTATE_ROOM_PREFIX,
@@ -179,7 +163,7 @@ fn has_reserved_prefix(trimmed: &str) -> bool {
     })
 }
 
-/// パスに符号化せずに載せる文字（RFC 3986のunreserved）。ほかは全部`%XX`（UTF-8のバイトごと）。
+/// パスにそのまま載せる文字かどうか（RFC 3986のunreserved）。ほかはUTF-8のバイトごとに`%XX`にする。
 fn is_unreserved(b: u8) -> bool {
     b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_' | b'~')
 }
@@ -188,11 +172,32 @@ fn hex_upper(n: u8) -> char {
     char::from_digit(u32::from(n & 0x0F), 16).map_or('0', |c| c.to_ascii_uppercase())
 }
 
-pub(crate) fn hex_lower(n: u8) -> u8 {
+fn hex_lower(n: u8) -> u8 {
     char::from_digit(u32::from(n & 0x0F), 16).map_or(b'0', |c| c as u8)
 }
 
-/// 観戦用のルームの名の先頭（[`RoomName::spectate_of`]）。利用者がこの先頭の名を打てない（`parse`が断る）ので対戦のルームと重ならない。
+/// バイト列を小文字の16進で足す。
+pub(crate) fn push_hex_lower(out: &mut String, bytes: &[u8]) {
+    for b in bytes {
+        out.push(char::from(hex_lower(b >> 4)));
+        out.push(char::from(hex_lower(b & 0x0F)));
+    }
+}
+
+/// サーバーが割り当てた名（`prefix` ＋ 小文字の16進`hex_len`文字）を検証する。形が違えば`None`。
+pub(crate) fn parse_assigned(raw: &str, prefix: &str, hex_len: usize) -> Option<RoomName> {
+    let hex = raw.strip_prefix(prefix)?;
+    let shape_ok = hex.len() == hex_len
+        && hex
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b));
+    if !shape_ok {
+        return None;
+    }
+    RoomName::parse_server_rules(raw).ok()
+}
+
+/// 観戦用のルームの名前の先頭（[`RoomName::spectate_of`]）。`parse`が断るので利用者が打ったルーム名とは重ならない。
 pub const SPECTATE_ROOM_PREFIX: &str = "w.";
 /// 観戦用のルームの名に使うSHA-256の先頭のバイト数（16進で16文字）。
 const SPECTATE_HASH_BYTES: usize = 8;
@@ -200,17 +205,19 @@ const SPECTATE_HASH_BYTES: usize = 8;
 pub const SPECTATE_ROOM_NAME_LEN: usize = SPECTATE_ROOM_PREFIX.len() + 2 * SPECTATE_HASH_BYTES;
 
 impl RoomName {
-    /// ルーム名を検証する。サーバーの決まり（[`RoomName::parse_server_rules`]）に加えて、[`RoomName::accepts_char`]の文字だけを通す
-    /// （画面の文字の表に無い漢字は「?」で描かれ、相手と同じ名かを見分けられないため）。日本語・全角・`` ` `` `;` は
-    /// [`RoomNameError::NotAscii`]。前後の空白は除いた名を返す（間の空白は残す）。除いた名が`w.` `q.` `r.`で始まれば
-    /// [`RoomNameError::ReservedPrefix`]。大文字と小文字は別の文字のまま通す（同じルームにするのはサーバー）。
+    /// 利用者が打ったルーム名を検証し、前後の空白を除いた名前を返す。
+    /// サーバーの決まり（[`RoomName::parse_server_rules`]）に加えて次の名前も断る:
+    /// - [`RoomName::accepts_char`]が通さない文字がある（日本語・全角・`` ` `` `;` など）: [`RoomNameError::NotAscii`]
+    /// - `w.` `q.` `r.`で始まる: [`RoomNameError::ReservedPrefix`]
+    ///
+    /// 大文字と小文字は区別したまま返す。同じルームにするのはサーバー。
     pub fn parse(raw: &str) -> Result<RoomName, RoomNameError> {
         RoomName::parse_server_rules(raw)?;
-        // 長さ・大きさ・制御文字などの断りは上（サーバーと同じガード）が先に返す。ここは文字の種類だけを見る。
+        // 長さや制御文字の誤りは上で返している。ここは文字の種類だけを見る。
         if let Some(pos) = raw.chars().position(|c| !RoomName::accepts_char(c)) {
             return Err(RoomNameError::NotAscii { pos });
         }
-        // ここまで通れば全部ASCIIなので、除く空白は半角の空白だけ。
+        // ここまで通れば全部ASCIIなので除く空白は半角の空白だけ。
         let trimmed = raw.trim_matches(' ');
         if has_reserved_prefix(trimmed) {
             return Err(RoomNameError::ReservedPrefix);
@@ -218,15 +225,14 @@ impl RoomName {
         RoomName::parse_server_rules(trimmed)
     }
 
-    /// プレイヤー名・ルーム名に使える文字かどうか。[`RoomName::parse`]・ゲーム内の入力（`room_input`・`player_name`）・一覧の名前（`watch_list`）が同じ式を使う。
+    /// プレイヤー名とルーム名に使える文字かどうか。ゲーム内の入力（`room_input`・`player_name`）と一覧の名前（`watch_list`）もこれで調べる。
     pub fn accepts_char(c: char) -> bool {
         c.is_ascii() && is_room_name_byte(c as u8)
     }
 
-    /// サーバーの決まりだけで検証する（揃えない。前後の空白もそのまま送り、サーバーが除く）。
-    /// ガードの順はサーバーと同じ: 大きさ → 制御文字と`/` → `.` `..` → 揃えた後の空と長さ。
-    /// 「サーバーは日本語の名も通す」ことをloopbackの検査と見本の突き合わせで見るための入口。
-    /// 画面の側の検証には使わない。
+    /// サーバーも必ず断る名前だけを断る。前後の空白は残して返す（サーバーが除く）。
+    /// 調べる順はサーバーと同じ: 大きさ → 制御文字と`/` → `.`と`..` → 空白だけの名前 → 長さ
+    /// 日本語の名前も通すので利用者の入力の検証には使わない（[`RoomName::parse`]を使う）。
     pub fn parse_server_rules(raw: &str) -> Result<RoomName, RoomNameError> {
         if raw.is_empty() {
             return Err(RoomNameError::Empty);
@@ -244,7 +250,7 @@ impl RoomName {
         if trimmed.is_empty() {
             return Err(RoomNameError::Blank);
         }
-        // ASCIIはNFKCで変わらず、小文字にしても文字の数は同じ。前後の空白を除いた数がサーバーの数と一致する。
+        // ASCIIだけの名前は揃えても文字数が変わらないのでサーバーが数える数と同じになる。
         if trimmed.is_ascii() && trimmed.len() > ROOM_NAME_MAX {
             return Err(RoomNameError::TooLong { len: trimmed.len() });
         }
@@ -260,20 +266,21 @@ impl RoomName {
 
     /// 打った文字のまま（揃えていない）。
     pub fn as_str(&self) -> &str {
-        // 作るときに &strの中身を丸ごとコピーしているのでfrom_utf8は失敗しない。失敗したら空を返す。
+        // 作るときに &strを丸ごとコピーしているので失敗しない。
         self.buf
             .get(..self.len)
             .and_then(|b| std::str::from_utf8(b).ok())
             .unwrap_or("")
     }
 
-    /// このルームの観戦用のルームの名（インターネット越しの観戦）: `w.` ＋ SHA-256(小文字にしたルーム名のASCII)の先頭8 Bの16進（小文字16文字）。計18文字（サーバーの32文字の上限の内）。
-    /// ルームの手順は今のまま（2人・hostとguest）で、対戦する2人のdllと観戦者のdllがこの名のルームで会う。
-    /// - 利用者は`w.`で始まる名を打てない（[`RoomName::parse`]が`ReservedPrefix`で断る）ので対戦のルームの名と重ならない。作るのに`parse`は通さない（[`RoomName::parse_server_rules`]は通る）。
-    /// - 呼ぶのは`parse`を通った名。その名の`to_ascii_lowercase`はサーバーの「NFKC → 前後の空白を除く → 小文字」と同じ結果になるので大文字小文字だけが違う名（サーバーでは同じルーム）は同じ観戦用のルームになる。`parse_server_rules`だけを通った名（日本語・全角など）は揃え方が食い違いうる（dllの本番は`parse`だけを使うので出ない）。
-    /// - 確保しない（バイトごとに小文字にしてハッシュへ渡す）。
+    /// このルームの対戦を観戦するためのルームの名前を作る。対戦する2人と観戦者のDLLが同じ計算をしてこの名前のルームで会う。
+    /// 形は`w.` ＋ SHA-256(小文字にしたルーム名)の先頭8バイトの16進（小文字16文字）。計18文字。
+    ///
+    /// [`RoomName::parse`]を通った名前で呼ぶ。大文字小文字だけが違う名前（サーバーでは同じルーム）からは同じ名前ができる。
+    /// `parse_server_rules`だけを通った名前（日本語・全角など）はサーバーの揃え方と食い違うことがある。
     pub fn spectate_of(&self) -> RoomName {
         let mut h = Sha256::new();
+        // ヒープを確保しないよう1バイトずつ小文字にして渡す。
         for b in self.as_str().trim_matches(is_trimmed_space).bytes() {
             h.update([b.to_ascii_lowercase()]);
         }
@@ -293,9 +300,8 @@ impl RoomName {
         }
     }
 
-    /// 接続するパス（`/v0/rooms/<ルーム名>`）。
-    /// ルーム名はUTF-8をパーセント符号化して載せる（unreservedのほかは全部`%XX`、16進は大文字）。
-    /// WinHTTPはホスト名とパスを別に渡すのでパスだけを返す。
+    /// 接続するURLのパス（`/v0/rooms/<ルーム名>`）。ルーム名のunreserved以外の文字はUTF-8のバイトごとに`%XX`（大文字の16進）にする。
+    /// WinHTTPにはホスト名を別に渡すのでパスだけを返す。
     pub fn path(&self) -> String {
         let name = self.as_str();
         let mut out = String::with_capacity(PATH_PREFIX.len() + name.len() * 3);
@@ -304,7 +310,6 @@ impl RoomName {
         out
     }
 
-    /// 名をUTF-8のバイトごとにパーセント符号化して足す。
     fn push_encoded(&self, out: &mut String) {
         push_percent_encoded(out, self.as_str());
     }
@@ -314,9 +319,7 @@ impl RoomName {
         self.path_with_query(Some(id), None)
     }
 
-    /// 観戦用のルーム（`w.…`）のhostの席を取りに入るパス。
-    /// `ticket=<席の札>`を付ける（サーバーはこのルームの名について正しく期限内のチケットを持つ接続にだけhostの席を渡す）。
-    /// `id`があれば`cid`を先に付ける。
+    /// 観戦用のルームにhostとして入るためのパス。サーバーはこのルームの期限内のチケットを付けた接続だけをhostにする。
     pub fn path_with_ticket(
         &self,
         id: Option<&[u8; CLIENT_ID_BYTES]>,
@@ -333,14 +336,8 @@ impl RoomName {
         let mut out = self.path();
         let mut sep = '?';
         if let Some(id) = id {
-            out.push(sep);
+            push_client_id(&mut out, sep, id);
             sep = '&';
-            out.push_str(CLIENT_ID_PARAM);
-            out.push('=');
-            for b in id {
-                out.push(char::from(hex_lower(b >> 4)));
-                out.push(char::from(hex_lower(b & 0x0F)));
-            }
         }
         if let Some(ticket) = ticket {
             out.push(sep);
@@ -350,16 +347,17 @@ impl RoomName {
         }
         out
     }
-
-    /// 接続するURL。`base`はスキームとホスト（例`wss://example.workers.dev`）。
-    /// 末尾の`/`は除く（`//v0/...`はサーバーで404になるため）。
-    /// `base`の形は見ない。
-    pub fn url(&self, base: &str) -> String {
-        format!("{}{}", base.trim_end_matches('/'), self.path())
-    }
 }
 
-/// 文字列をUTF-8のバイトごとにパーセント符号化して足す（パスの末尾にも問いの値にも同じ式を使う。`+`も`%2B`にする）。
+/// クエリの`cid=…`を区切り`sep`の後に足す。
+pub(crate) fn push_client_id(out: &mut String, sep: char, id: &[u8; CLIENT_ID_BYTES]) {
+    out.push(sep);
+    out.push_str(CLIENT_ID_PARAM);
+    out.push('=');
+    push_hex_lower(out, id);
+}
+
+/// 文字列をUTF-8のバイトごとに`%XX`にして足す。パスの末尾にもクエリの値にも使うので`+`も`%2B`にする。
 pub(crate) fn push_percent_encoded(out: &mut String, s: &str) {
     for b in s.bytes() {
         if is_unreserved(b) {
@@ -372,21 +370,20 @@ pub(crate) fn push_percent_encoded(out: &mut String, s: &str) {
     }
 }
 
-// ---------------- 席の札 ----------------
+// ---------------- 観戦用のルームのチケット ----------------
 
-/// チケットの発行・期限の10進の桁の上限（`rules.ts`の`TICKET_NUM_MAX_DIGITS`）。
+/// チケットの発行と期限の時刻を書く10進の桁数の上限。
 pub const TICKET_NUM_MAX_DIGITS: usize = 12;
-/// チケットのMAC（HMAC-SHA256の32 B）のbase64url（パディングなし）の文字数（`rules.ts`の`TICKET_MAC_CHARS`）。
+/// チケットのMAC（HMAC-SHA256の32バイト）をbase64url（パディングなし）で書いた文字数。
 pub const TICKET_MAC_CHARS: usize = 43;
-/// サーバーがチケットの署名に含める用途を示す文字列（`rules.ts`の`TICKET_PURPOSE`）。クライアントはチケットの中身を読まないので使わない（dllの偽サーバーが使う）。
+/// サーバーがチケットの署名に含める用途の文字列。クライアントはチケットの中身を読まないので使うのはDLLの検査の偽サーバーだけ。
 pub const TICKET_PURPOSE: &str = "higanr-seat-v1";
 /// チケットの文字数の上限: `<発行>.<期限>.<MAC>`。
 pub const TICKET_MAX_CHARS: usize = 2 * TICKET_NUM_MAX_DIGITS + 2 + TICKET_MAC_CHARS;
 
-/// 席のチケット（対戦の成立でサーバーが2人へ渡す、観戦用のルームのhostの席と一覧への投稿の資格）。
-/// 中身は読まずに受け渡す。
-/// 形はサーバーと同じ厳しさで検証し、外れたものはチケットなしと同じに扱う。
-/// ルーム名と同じく本ログ・画面に出さない（`Debug`は中身を書かない）。
+/// 対戦の成立でサーバーが2人へ渡すチケット。観戦用のルームにhostとして入るときと一覧に試合を載せるときに要る。
+/// 中身は読まずに渡す。形がサーバーの決まりと違うものはチケットがないのと同じに扱う。
+/// ルーム名と同じく本ログにも画面にも出さない。`Debug`も中身を書かない。
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub struct SeatTicket {
     buf: [u8; TICKET_MAX_CHARS],
@@ -399,7 +396,7 @@ impl core::fmt::Debug for SeatTicket {
     }
 }
 
-/// チケットの数のフィールド: `0`か先頭が0でない12桁までの10進。
+/// チケットの時刻の書き方に合うかどうか。`0`か先頭が0でない12桁までの10進。
 fn is_ticket_number(s: &str) -> bool {
     s == "0"
         || (!s.is_empty()
@@ -421,7 +418,7 @@ fn base64url_value(b: u8) -> Option<u8> {
 }
 
 impl SeatTicket {
-    /// サーバーの形（`<発行>.<期限>.<MAC>`。MACは32 Bのbase64urlを1通りの書き方で）だけを通す。
+    /// `<発行>.<期限>.<MAC>`の形だけを通す。MACは32バイトのbase64url。
     pub fn parse(s: &str) -> Option<SeatTicket> {
         let mut parts = s.split('.');
         let (Some(issued), Some(expires), Some(mac), None) =
@@ -434,7 +431,7 @@ impl SeatTicket {
         }
         let values: Option<Vec<u8>> = mac.bytes().map(base64url_value).collect();
         let values = values?;
-        // 43文字は258 bit。最後の文字の下2 bitは使わない。0でないとサーバーは別の書き方として断る。
+        // 43文字は258 bitでMACより2 bit多い。余る下2 bitが0でない書き方はサーバーが断る。
         if values.len() != TICKET_MAC_CHARS || values.last().is_none_or(|v| v & 0b11 != 0) {
             return None;
         }
@@ -474,9 +471,9 @@ impl CodeTextError {
     }
 }
 
-/// コードの文字と長さを見る（サーバーと同じ順: 長さ → 文字）。前後の空白は除かず断る（dllが整えてから送る）。
+/// 接続コードの長さと文字を調べる（この順もサーバーと同じ）。前後の空白は除かずに断る。DLLが整えてから渡す。
 pub fn check_code(code: &str) -> Result<(), CodeTextError> {
-    // サーバーはJSの`code.length`（UTF-16の数）で比べる。ASCII以外の文字は結局4422だが、番号までサーバーに揃える。
+    // サーバーはJSの`length`（UTF-16の数）で比べる。ASCII以外の文字があればどちらにしても断られるが閉じる番号までサーバーとそろえる。
     let chars: usize = code.chars().map(char::len_utf16).sum();
     if chars > CODE_MAX_CHARS {
         return Err(CodeTextError::TooLong { chars });
@@ -492,13 +489,13 @@ pub fn check_code(code: &str) -> Result<(), CodeTextError> {
     Ok(())
 }
 
-/// 始める側の文`{"t":"offer","code":"..."}`。コードはbase64urlの文字だけなのでJSONのエスケープは要らない（検証してから書く）。
+/// 始める側が送る文。検証したコードはbase64urlの文字だけなのでJSONのエスケープは要らない。
 pub fn write_offer(code: &str) -> Result<String, CodeTextError> {
     check_code(code)?;
     Ok(format!(r#"{{"t":"offer","code":"{code}"}}"#))
 }
 
-/// 返す側の文`{"t":"answer","code":"..."}`。
+/// 返す側が送る文。
 pub fn write_answer(code: &str) -> Result<String, CodeTextError> {
     check_code(code)?;
     Ok(format!(r#"{{"t":"answer","code":"{code}"}}"#))
@@ -506,7 +503,7 @@ pub fn write_answer(code: &str) -> Result<String, CodeTextError> {
 
 // ---------------- 閉じる番号 ----------------
 
-/// WebSocketを閉じる番号。
+/// サーバーがWebSocketを閉じる番号。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CloseCode {
     /// 手順を終えた（両者）。
@@ -528,7 +525,6 @@ pub enum CloseCode {
 }
 
 impl CloseCode {
-    /// 全部（見本との突き合わせと番号 ↔ 名の往復の検査のため）。
     pub const ALL: [CloseCode; 8] = [
         CloseCode::Done,
         CloseCode::BadMessage,
@@ -553,7 +549,7 @@ impl CloseCode {
         }
     }
 
-    /// 名（errorの文の`code`とcloseのreason）。
+    /// `error`の文の`code`と閉じるときのreasonに入る名前。
     pub fn name(self) -> &'static str {
         match self {
             CloseCode::Done => "done",
@@ -578,19 +574,19 @@ impl CloseCode {
 
 // ---------------- 平らなJSONの小さな読み手 ----------------
 
-/// 値。読み手が中身まで要るのは文字列・整数・真偽だけ。ほか（小数・null・入れ子）は知らないキーの値として読み飛ばす。
+/// JSONの値。中身を使うのは文字列・整数・真偽だけ。ほか（小数・null・入れ子）は形だけ調べて捨てる。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum JsonValue<'a> {
     Str(Cow<'a, str>),
-    /// i64に収まる整数（小数点・指数の無いもの）。
+    /// i64に収まる整数（小数点・指数のないもの）。
     Int(i64),
     /// `true`か`false`（一覧の行の`watch`）。
     Bool(bool),
-    /// 上以外の値（形は検証したが中身は捨てた）。
+    /// 上のどれでもない値。
     Other,
 }
 
-/// 知らないキーの値を読み飛ばすときの入れ子の深さの上限（細工した深い入れ子で手間をかけさせないため）。
+/// 読み飛ばす値の入れ子の深さの上限。細工した深い入れ子で再帰が深くなりすぎないようにする。
 const SKIP_DEPTH_MAX: usize = 16;
 
 struct Reader<'a> {
@@ -652,11 +648,11 @@ impl<'a> Reader<'a> {
         Ok(v)
     }
 
-    /// 文字列（`"`から）。エスケープの無いものは借りたまま返す。
+    /// 文字列を読む（`"`から）。エスケープがなければコピーせず元の文字列を借りて返す。
     fn string(&mut self) -> Result<Cow<'a, str>, JsonAt> {
         self.eat(b'"')?;
         let start = self.i;
-        // 速い経路: `"`か`\`まで。止まるのはASCIIの文字なので切る位置は必ず文字の境目。
+        // まずエスケープがないものとして`"`か`\`まで進む。どちらもASCIIなので文字の途中で切れることはない。
         loop {
             match self.peek() {
                 None => return self.err(),
@@ -694,7 +690,7 @@ impl<'a> Reader<'a> {
                         Some(b'u') => {
                             let hi = self.hex4()?;
                             let cp = if (0xD800..0xDC00).contains(&hi) {
-                                // 上位サロゲート。続けて下位サロゲートが要る（片方だけのサロゲートはRustの文字列に入らない）。
+                                // 上位サロゲート。続けて下位サロゲートが要る。片方だけではRustの文字にならない。
                                 self.eat(b'\\')?;
                                 self.eat(b'u')?;
                                 let lo = self.hex4()?;
@@ -718,7 +714,7 @@ impl<'a> Reader<'a> {
                 }
                 Some(c) if c < 0x20 => return self.err(),
                 Some(_) => {
-                    // 1文字を丸ごとコピーする（多バイトの文字の途中で切らない）。
+                    // 多バイトの文字の途中で切らないよう1文字ずつ足す。
                     match self.s.get(self.i..).and_then(|r| r.chars().next()) {
                         Some(ch) => {
                             out.push(ch);
@@ -739,7 +735,7 @@ impl<'a> Reader<'a> {
         self.i - start
     }
 
-    /// 数（RFC 8259 §6の形）。小数点・指数が無くi64に収まれば`Int`、ほかは`Other`。
+    /// 数を読む（RFC 8259 §6の形）。小数点か指数があるものと、i64に収まらないものは`Other`。
     fn number(&mut self) -> Result<JsonValue<'a>, JsonAt> {
         let start = self.i;
         if self.peek() == Some(b'-') {
@@ -788,7 +784,7 @@ impl<'a> Reader<'a> {
         Ok(())
     }
 
-    /// どんな値でも形だけ検証して読み飛ばす（知らないキーの値）。
+    /// 知らないキーの値を形だけ調べて読み飛ばす。
     fn skip_value(&mut self, depth: usize) -> Result<(), JsonAt> {
         if depth > SKIP_DEPTH_MAX {
             return self.err();
@@ -850,10 +846,8 @@ impl<'a> Reader<'a> {
     }
 }
 
-/// 平らなJSONのオブジェクト1つをキーと値の列に読む。
-/// 同じキーが2回あれば誤り。
-/// JSON.parseは後を採るが、サーバーは同じキーを出さない。
-/// そのため2通りの読み方がある文は受けない。
+/// JSONのオブジェクト1つをキーと値の列にする。入れ子の値は`Other`になる。
+/// 同じキーが2回あれば誤りにする。どちらの値を使うかが読み手によって変わるため。サーバーは同じキーを出さない。
 pub(crate) fn parse_flat(text: &str) -> Result<Vec<(Cow<'_, str>, JsonValue<'_>)>, JsonAt> {
     let mut r = Reader::new(text);
     let out = flat_object(&mut r, None)?;
@@ -866,10 +860,9 @@ pub(crate) fn parse_flat(text: &str) -> Result<Vec<(Cow<'_, str>, JsonValue<'_>)
 
 pub(crate) type Pairs<'a> = Vec<(Cow<'a, str>, JsonValue<'a>)>;
 
-/// [`parse_flat`]の平らなオブジェクトの中に「平らなオブジェクトの配列」が1つある形（`{"t":"list","items":[{…},{…}]}`）。
-/// `list_key`の値が配列なら、その要素のオブジェクトを`items`へ読む（配列の中のオブジェクトは平らなものだけ）。
-/// 配列が`max_items`を越えれば誤り。
-/// 戻りは配列を除いた本体と要素の列。
+/// [`parse_flat`]と同じ。加えて`list_key`の配列は要素のオブジェクトも読む（`{"t":"list","items":[{…},{…}]}`）。
+/// 要素が`max_items`を超えたら誤りにする。
+/// 戻り値: (外側のオブジェクト, 要素の列)。外側のオブジェクトでは`list_key`の値は`Other`になる。
 pub(crate) fn parse_flat_with_items<'a>(
     text: &'a str,
     list_key: &str,
@@ -885,7 +878,7 @@ pub(crate) fn parse_flat_with_items<'a>(
     Ok((head, items))
 }
 
-/// 平らなオブジェクト1つを読む（後ろの空白と終わりは見ない）。`list`があればそのキーの配列の要素を読む。
+/// オブジェクト1つを読む。`}`より後ろは見ない。`list`は要素も読む配列の(キー, 要素の数の上限, 要素を入れる先)。
 fn flat_object<'a>(
     r: &mut Reader<'a>,
     mut list: Option<(&str, usize, &mut Vec<Pairs<'a>>)>,
@@ -944,7 +937,7 @@ fn flat_object<'a>(
     }
 }
 
-/// `[`から`]`まで: 平らなオブジェクトの配列。
+/// オブジェクトの配列を`[`から`]`まで読む。
 fn read_items<'a>(
     r: &mut Reader<'a>,
     max: usize,
@@ -979,15 +972,15 @@ fn read_items<'a>(
 pub enum MsgError {
     /// [`MESSAGE_MAX_BYTES`]を越える（中を読まない）。
     TooLarge { bytes: usize },
-    /// JSONのオブジェクトでない（`at`は読めなくなったバイトの位置。同じキーが2回もここ）。
+    /// JSONのオブジェクトとして読めない。`at`は読めなくなったバイトの位置。同じキーが2回あるときもこれ。
     NotJson { at: usize },
-    /// 要るキーが無い。
+    /// 要るキーがない。
     Missing(&'static str),
     /// キーの値の型が違う（文字列のところに数など）。
     WrongType(&'static str),
     /// 型は合うが値が決まりの外（知らない役割・負の時刻・文字の悪いコードなど）。
     BadValue(&'static str),
-    /// 知らない`t`（pingも含む。サーバーはpingを送らない）。
+    /// 知らない`t`。サーバーはpingを送らないのでpingもこれになる。
     UnknownType,
 }
 
@@ -1000,7 +993,7 @@ pub enum MsgKind {
     Error,
 }
 
-/// 役割（サーバーの`"host"` / `"guest"`を境目でコピーしたもの）。
+/// ルームの中の役割。サーバーの`"host"` / `"guest"`にあたる。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Role {
     /// 始める側（サーバーの`"host"`）。自分のコードを先に出し、相手の返す側のコードを待つ。
@@ -1024,19 +1017,19 @@ impl Role {
 pub enum ServerMsg {
     /// 接続した直後に1回。`expires_at`はルームの期限（UNIX秒）。
     Room { role: Role, expires_at: u64 },
-    /// 相手のコード（返す側には始める側のコード、始める側には返す側のコード）。`ticket`は対戦のルームの返す側へだけ届く席のチケット。
+    /// 相手のコード。`ticket`は対戦のルームの返す側にだけ付く。
     Peer {
         code: String,
         ticket: Option<SeatTicket>,
     },
-    /// 始める側にだけ。`expires_at`はanswerの期限（UNIX秒）。`ticket`は対戦のルームの始める側へだけ届く席のチケット。
+    /// 返す側が揃い、自分のコードが渡った。始める側にだけ来る。`expires_at`は`answer`の期限（UNIX秒）。`ticket`は対戦のルームでだけ付く。
     Matched {
         expires_at: u64,
         ticket: Option<SeatTicket>,
     },
     /// pingへの自動応答。
     Pong,
-    /// 閉じる直前の1通。知らない名は`None`（閉じる番号の側で読める）。
+    /// 閉じる直前の1通。知らない名前なら`code`は`None`（閉じる番号の側で分かる）。
     Error { code: Option<CloseCode> },
 }
 
@@ -1079,7 +1072,7 @@ impl<'a> Fields<'a, '_> {
         u64::try_from(self.int(key)?).map_err(|_| MsgError::BadValue(key))
     }
 
-    /// 席のチケットのフィールド。無い・文字列でない・形が外れたものはどれもチケットなし（対戦の手順は止めない）。
+    /// チケットを読む。ないとき・文字列でないとき・形が違うときはどれも`None`にし、対戦の手順は止めない。
     fn ticket(&self) -> Option<SeatTicket> {
         match self.get("ticket") {
             Some(JsonValue::Str(s)) => SeatTicket::parse(s),
@@ -1088,7 +1081,7 @@ impl<'a> Fields<'a, '_> {
     }
 }
 
-/// サーバーから届いた1通を読む。知らないキーは読み飛ばし、知らない`t`は誤り。順番と役割は見ない（[`RoomClient`]が見る）。
+/// サーバーから届いた1通を読む。知らないキーは読み飛ばし、知らない`t`は誤りにする。順番と役割が合うかは[`RoomClient`]が見る。
 pub fn parse_server_message(text: &str) -> Result<ServerMsg, MsgError> {
     if text.len() > MESSAGE_MAX_BYTES {
         return Err(MsgError::TooLarge { bytes: text.len() });
@@ -1105,7 +1098,7 @@ pub fn parse_server_message(text: &str) -> Result<ServerMsg, MsgError> {
         }
         "peer" => {
             let code = f.str("code")?;
-            // サーバーは文字を検証したコードしか渡さない。崩れていればサーバーか途中が壊れている。
+            // サーバーは検証したコードしか渡さない。外れていればサーバーか途中の経路が壊れている。
             check_code(code).map_err(|_| MsgError::BadValue("code"))?;
             Ok(ServerMsg::Peer {
                 code: code.to_owned(),
@@ -1126,7 +1119,7 @@ pub fn parse_server_message(text: &str) -> Result<ServerMsg, MsgError> {
 
 // ---------------- 入口のHTTPの誤り ----------------
 
-/// 入口が断るときの本文の`error`。
+/// 入口が接続を断ったときのHTTPの本文の`error`。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HttpErrorName {
     /// 404。パスが`/v0/rooms/<名>`でない（バージョン違いを含む）。
@@ -1139,11 +1132,11 @@ pub enum HttpErrorName {
     UpgradeRequired,
     /// 429。回数制限（`retry_after`を伴う）。
     RateLimited,
-    /// 409。観戦用のルームに既に2人いるか、チケットの無い・期限の切れた接続が空の観戦用のルームに来た（古いサーバーは対戦のルームの3人目にも返す）。
+    /// 409。観戦用のルームに既に2人いるか、誰もいない観戦用のルームに有効なチケットのない接続が来た。古いサーバーは対戦のルームの3人目にも返す。
     RoomFull,
-    /// 409。対戦のルームに2人いる（成立の前も後も。成立の後も2人が残ってルーム名を使用中にする）。
+    /// 409。対戦のルームに2人いる。成立の後も2人が残るのでルーム名は使用中のまま。
     RoomInUse,
-    /// 400。観戦用のルームのhostの席を取る接続のチケットの形・署名が合わない（別のルームの名のチケットも）。
+    /// 400。観戦用のルームにhostとして入る接続のチケットの形か署名が合わない。別のルームのチケットもこれ。
     BadTicket,
 }
 
@@ -1163,7 +1156,7 @@ impl HttpErrorName {
     }
 }
 
-/// 入口の誤りの本文`{"error":..., "retry_after":...}`。
+/// 入口が接続を断ったときのHTTPの本文（`{"error":..., "retry_after":...}`）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct HttpErrorBody {
     pub error: HttpErrorName,
@@ -1171,7 +1164,7 @@ pub struct HttpErrorBody {
     pub retry_after_secs: Option<u32>,
 }
 
-/// 入口の誤りの本文を読む。知らない`error`の名は`BadValue`（Cloudflare自身の誤りの頁などと同じ扱い）。
+/// 入口が接続を断ったときの本文を読む。知らない`error`は`BadValue`にする（Cloudflare自身の誤りのページなどと同じ扱いになる）。
 pub fn read_http_error(body: &str) -> Result<HttpErrorBody, MsgError> {
     if body.len() > MESSAGE_MAX_BYTES {
         return Err(MsgError::TooLarge { bytes: body.len() });
@@ -1193,14 +1186,14 @@ pub fn read_http_error(body: &str) -> Result<HttpErrorBody, MsgError> {
 
 // ---------------- 上に知らせる失敗 ----------------
 
-/// 「サーバーが応答しません」の中で何が起きたか（記録と調査用。画面の文言は[`FailureKind`]で分ける）。
+/// 「サーバーが応答しません」になった詳しい理由。ログと調査に使う。画面の文言は[`FailureKind`]で決まる。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Why {
-    /// 接続する要求に応答が無い（名前解決できない・時間切れ・接続できない）。dllの通信の処理が知らせる。
+    /// 接続の要求に応答がない（名前解決できない・時間切れ・接続できない）。
     NoAnswer,
     /// 101以外のHTTPの番号（404バージョン違い・405・426・5xx・その他）。
     HttpStatus(u16),
-    /// 400 / 409 / 429なのに本文がサーバーのJSONでない（Cloudflare自身の誤りの頁など）。
+    /// 400 / 409 / 429なのに本文がサーバーのJSONでない（Cloudflare自身の誤りのページなど）。
     NotOurBody(u16),
     /// 101の後に`room`が来ない（[`ROOM_GREETING_TIMEOUT_MS`]）。
     NoRoom,
@@ -1210,7 +1203,7 @@ pub enum Why {
     OutOfOrder(MsgKind),
     /// サーバーが閉じた番号（早すぎる1000・4400 / 4413 / 4422・知らない番号）。4400系はこちらの送った文が悪かったことを示す。
     Closed(u16),
-    /// 期限・相手以外のerrorの文（`None`は知らない名）。
+    /// `error`の文で終わった。期限切れ・相手の退出・観戦の拒否は別の失敗になる。`None`は知らない名前。
     ErrorMessage(Option<CloseCode>),
     /// answerを送った後に1000で閉じられないままanswerの期限を過ぎた。
     NoClose,
@@ -1226,23 +1219,22 @@ pub enum Failure {
     Unresponsive(Why),
     /// 429。`retry_after_secs`秒後に接続し直せる（コピペへは誘導しない）。
     RateLimited { retry_after_secs: u32 },
-    /// 409 `room_full`。観戦用のルームの席が無い（古いサーバーは対戦のルームの3人目にも返す）。ルーム名を変える。
-    /// 一覧の接続では見る接続の数の上限（一時的な断り）。
+    /// 409 `room_full`。観戦用のルームに空きがない。古いサーバーは対戦のルームの3人目にも返す。ルーム名を変える。
+    /// 一覧の接続では見る接続の数の上限に達した（一時的な断り）。
     RoomFull,
-    /// 一覧の件数の上限（closeの`list_full`・4429。全体か1 IPあたり）。
+    /// 一覧に載せられる件数の上限に達した（4429 `list_full`。全体か1 IPあたり）。
     ListFull,
     /// 409 `room_in_use`。対戦のルームを2人が使っている。ルーム名を変える。
     RoomInUse,
     /// 400。ルーム名が決まりの外（こちらでも検証するので普通は来ない）。ルーム名を変える。
     BadRoomName,
-    /// ルームの期限・answerの期限が切れた（4408またはこちらの予備の期限）。
-    /// dllが自動で入り直すのは始める側で相手がまだ来ていないときだけ（`room_rejoin::should_rejoin`）。
+    /// ルームか`answer`の期限が切れた（サーバーの4408かこちらの予備の期限）。自動で入り直すかどうかは`room_rejoin`が決める。
     Expired,
     /// 相手が手順の途中で抜けた（4410）。
     PeerLeft,
     /// 観戦用のルームの配信側が観戦を断っている（4403。観戦者だけに来る）。入り直しても変わらない。
     Refused,
-    /// 400 `bad_ticket`。観戦用のルームのhostの席を取る接続のチケットをサーバーが受けない（チケットを付けた接続だけに来る）。入り直しても変わらない。
+    /// 400 `bad_ticket`。サーバーがチケットを受け付けない。チケットを付けた接続にだけ来る。入り直しても変わらない。
     BadTicket,
 }
 
@@ -1260,7 +1252,7 @@ pub enum FailureKind {
 impl Failure {
     pub fn kind(self) -> FailureKind {
         match self {
-            // チケットは配信側だけが付けるので画面へ出す経路には来ない。
+            // チケットを付けるのは観戦の配信側だけ。その失敗は画面に出さない。
             Failure::Unresponsive(_) | Failure::BadTicket => FailureKind::Unresponsive,
             Failure::RateLimited { .. } => FailureKind::WaitThenRetry,
             Failure::RoomFull | Failure::ListFull | Failure::RoomInUse | Failure::BadRoomName => {
@@ -1273,9 +1265,9 @@ impl Failure {
     }
 }
 
-/// 101でない入口の応答をdllへ知らせる失敗にコピーする。
-/// 本文が番号に合うサーバーのJSONのときだけ400 / 409 / 429をルーム名・待ちの扱いにする。
-/// ほかは全部「サーバーが応答しません」（無料枠を越えたときのCloudflareの頁を含む）。
+/// 接続を断られたHTTPの応答を[`Failure`]に変換する。
+/// 400 / 409 / 429は本文がその番号に合うサーバーのJSONのときだけルーム名や待ち時間の失敗にする。
+/// ほかは全部「サーバーが応答しません」にする。無料枠を超えるとCloudflareが自分のページを返すため。
 pub fn classify_http(status: u16, body: &str) -> Failure {
     let parsed = read_http_error(body).ok();
     let name = parsed.map(|b| b.error);
@@ -1308,28 +1300,30 @@ pub struct Now {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Event {
-    /// ルームに入った。`role`に合うコードを作って[`RoomClient::submit_code`]へ（返す側は[`Event::PeerCode`]の後）。
-    /// `expires_at`はルームの期限（UNIX秒。表示の目安）。
+    /// ルームに入った。`expires_at`はルームの期限（UNIX秒。表示の目安）。
+    /// 始める側はここで、返す側は[`Event::PeerCode`]の後に自分のコードを作って[`RoomClient::submit_code`]へ渡す。
     Joined { role: Role, expires_at: u64 },
     /// 始める側だけ: 自分のコードが相手へ渡った。`expires_at`はanswerの期限（UNIX秒）。
     Matched { expires_at: u64 },
-    /// 相手のコード。返す側はこれから自分のコードを作って返す。始める側はこの直後に[`Event::Held`]（観戦用のルームは[`Event::Done`]）。
+    /// 相手のコードが届いた。返す側はこれから自分のコードを作って返す。始める側ではこの直後に[`Event::Held`]（観戦用のルームは[`Event::Done`]）が続く。
     PeerCode(String),
-    /// 対戦のルームで成立した（始める側は相手のコードを受けた・返す側は自分のコードを送った）。以後は接続を保ってpingだけを送る。
-    /// dllは対戦を終えるまで解放しない（解放するとサーバーがルーム名の使用中を解除する）。
+    /// 対戦のルームで成立した。この後は接続を保ってpingだけを送る。
+    /// DLLは対戦が終わるまで接続を閉じない。閉じるとサーバーがルーム名の使用中を解除する。
     Held,
-    /// 接続が終わった。観戦用のルームは手順を終えた（サーバーが閉じる）。
-    /// 対戦のルームは保っていた接続をサーバーが閉じたか応答が途絶えた（失敗にしない。対戦には関わらない）。
+    /// 接続が終わった。
+    /// 観戦用のルーム: 手順が終わってサーバーが閉じた。
+    /// 対戦のルーム: 成立の後にサーバーが閉じたか応答が途絶えた。対戦には影響しないので失敗にしない。
     Done,
     /// 手順が終わらなかった。dllはWebSocketを閉じる。
     Failed(Failure),
 }
 
+/// ステートマシンが呼び出し側に頼む仕事。`E`はステートマシンごとのイベント。
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub enum Action {
+pub enum Action<E = Event> {
     /// サーバーへこの文字をそのままテキストの文で送る。
     Send(String),
-    Notify(Event),
+    Notify(E),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1344,9 +1338,9 @@ pub enum State {
     AwaitMatched,
     /// 相手のコード（`peer`）を待っている（始める側は`matched`の後、返す側は`room`の後）。
     AwaitPeerCode,
-    /// 返す側: `answer`を送った後にサーバーの1000を待っている。対戦のルームでは次の`poll`で[`State::Holding`]へ移る。
+    /// 返す側: `answer`を送った後。観戦用のルームではサーバーが1000で閉じるのを待つ。対戦のルームでは次の`poll`で[`State::Holding`]へ移る。
     AwaitClose,
-    /// 対戦のルームの成立の後に接続を保ってpingだけを送っている（ルーム名を使用中にする）。
+    /// 対戦のルームの成立の後。接続を保ってpingだけを送り、ルーム名を使用中にしておく。
     Holding,
     /// 始める側: `refuse`を送った後にルームの期限（4408）までルームに残っている。
     Refusing,
@@ -1354,7 +1348,7 @@ pub enum State {
     Failed(Failure),
 }
 
-/// [`RoomClient::submit_code`]が断った理由。断ったときは状態を変えない。
+/// [`RoomClient::submit_code`]と[`RoomClient::refuse`]が断った理由。断っても状態は変わらない。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SubmitError {
     /// いまはコードを受ける番でない（そのときの状態）。
@@ -1363,26 +1357,26 @@ pub enum SubmitError {
     Code(CodeTextError),
 }
 
-/// ルームサーバーのクライアントの手順（モジュールのdocの「順番」）。I/Oをせず、送る文とイベントの列を返す。
+/// ルームの手順を進めるステートマシン（流れはファイルの先頭）。送る文とイベントを[`Action`]の列で返す。
 ///
-/// 使い方: 接続する前に`new` → 101なら`on_upgraded`、101でなければ`on_http_refused`、接続できなければ`on_transport_failed`。
-/// 以後は受けたテキストの文を`on_text`、閉じる番号を`on_close`、受信の誤りを`on_transport_failed`へ渡す。
-/// [`RoomClient::next_wake`]の時刻か、それより前に`poll`を呼ぶ（pingと期限）。
+/// 1. 接続する前に作る（[`RoomClient::for_room`]か[`RoomClient::new`]）
+/// 2. 接続の結果を渡す。101なら`on_upgraded`、ほかのHTTPの番号なら`on_http_refused`、接続できなければ`on_transport_failed`
+/// 3. 受けた文を`on_text`、閉じる番号を`on_close`、受信の誤りを`on_transport_failed`へ渡す
+/// 4. [`RoomClient::next_wake`]の時刻までに`poll`を呼ぶ。pingを送る時刻と期限を処理する
 #[derive(Debug, Clone)]
 pub struct RoomClient {
     state: State,
     role: Option<Role>,
-    /// いまの状態の期限（こちらの予備。過ぎたら`poll`が失敗にする）。
+    /// 今の状態の期限。過ぎたら`poll`が失敗にする。
     deadline_ms: Option<u64>,
-    /// ルームの期限（返す側がanswerの期限と比べるため）。
+    /// ルームの期限。`answer`の期限がこれを超えないようにするために持つ。
     room_deadline_ms: u64,
-    next_ping_ms: Option<u64>,
-    /// 答えの来ていない最初のpingを送った時刻。文が1通でも届けばNoneに戻す。
-    /// 続けて送ったpingでは動かさない（最初のpingから[`PONG_TIMEOUT_MS`]で切る）。
-    unanswered_ping_ms: Option<u64>,
-    /// この入室で受けた席のチケット（始める側は`matched`、返す側は`peer`で届く）。手順を終えた後も残す。
+    /// 次にpingを送る時刻と、まだ何も返ってこない最初のpingを送った時刻。
+    /// 文が1通でも届けば後者を`None`に戻す。続けてpingを送っても動かさないので最初のpingから[`PONG_TIMEOUT_MS`]で切れる。
+    pings: Pings,
+    /// サーバーから受けたチケット。手順が終わった後も残す。
     ticket: Option<SeatTicket>,
-    /// 対戦のルーム: 成立の後も接続を保つ（[`State::Holding`]）。観戦用のルームは偽。
+    /// 成立の後も接続を保つかどうか。対戦のルームはtrue、観戦用のルームはfalse。
     hold: bool,
 }
 
@@ -1392,8 +1386,8 @@ impl Default for RoomClient {
     }
 }
 
-/// サーバーの期限（UNIX秒）を、こちらの単調な時計の予備の期限に変換する。
-/// 時計のずれで残りが0以下か`bound_ms`より長く見えたら`bound_ms`で代える（モジュールのdocの「時刻」）。
+/// サーバーの期限（UNIX秒）を単調な時計の時刻に変換し、[`DEADLINE_GRACE_MS`]だけ後ろにする。
+/// PCの時計がずれていると残りが0以下になったり長すぎたりする。残りが0以下か`bound_ms`より長ければ`bound_ms`を使う。
 pub(crate) fn backstop(now: Now, expires_at: u64, bound_ms: u64) -> u64 {
     let left_ms = expires_at
         .checked_sub(now.unix_secs)
@@ -1408,21 +1402,20 @@ pub(crate) fn backstop(now: Now, expires_at: u64, bound_ms: u64) -> u64 {
 }
 
 impl RoomClient {
-    /// 成立でサーバーが閉じる手順（観戦用のルーム）。
+    /// 成立するとサーバーが閉じる手順で作る（観戦用のルーム）。
     pub fn new() -> RoomClient {
         RoomClient {
             state: State::Connecting,
             role: None,
             deadline_ms: None,
             room_deadline_ms: u64::MAX,
-            next_ping_ms: None,
-            unanswered_ping_ms: None,
+            pings: Pings::default(),
             ticket: None,
             hold: false,
         }
     }
 
-    /// `room`に入る手順。対戦のルーム（観戦用の`w.`の名でない）なら成立の後も接続を保つ。
+    /// `room`に入る手順で作る。対戦のルーム（名前が`w.`で始まらない）なら成立の後も接続を保つ。
     pub fn for_room(room: &RoomName) -> RoomClient {
         RoomClient {
             hold: !room.as_str().starts_with(SPECTATE_ROOM_PREFIX),
@@ -1438,7 +1431,7 @@ impl RoomClient {
         self.role
     }
 
-    /// この入室で受けた席のチケット。古いサーバー・鍵の無いサーバーは載せないので無いことがある。
+    /// このルームで受けたチケット。古いサーバーと署名の鍵を持たないサーバーは渡さない。
     pub fn ticket(&self) -> Option<SeatTicket> {
         self.ticket
     }
@@ -1447,37 +1440,33 @@ impl RoomClient {
         matches!(self.state, State::Done | State::Failed(_))
     }
 
-    pub fn next_ping_at(&self) -> Option<u64> {
-        self.next_ping_ms
+    #[cfg(test)]
+    fn next_ping_at(&self) -> Option<u64> {
+        self.pings.next_ping_ms
     }
 
-    /// いまの状態の期限（ms。こちらの予備）。
+    /// 今の状態の期限（ms）。
     pub fn deadline_at(&self) -> Option<u64> {
         self.deadline_ms
     }
 
-    /// 答えの来ていないpingから数えた「応答しません」の時刻（ms）。答えを待っていなければNone。
+    /// 何も届かないまま接続が切れたとみなす時刻（ms）。返答を待っていなければ`None`。
     pub fn silence_deadline_at(&self) -> Option<u64> {
-        self.unanswered_ping_ms
-            .map(|p| p.saturating_add(PONG_TIMEOUT_MS))
+        self.pings.silence_deadline()
     }
 
     /// 次に`poll`を呼ぶべき時刻（ms）。何も待っていなければNone。
     pub fn next_wake(&self) -> Option<u64> {
-        [
-            self.next_ping_ms,
+        wake_min(&[
+            self.pings.next_ping_ms,
             self.deadline_ms,
             self.silence_deadline_at(),
-        ]
-        .into_iter()
-        .flatten()
-        .min()
+        ])
     }
 
     fn stop_clocks(&mut self) {
         self.deadline_ms = None;
-        self.next_ping_ms = None;
-        self.unanswered_ping_ms = None;
+        self.pings.stop();
     }
 
     fn fail(&mut self, f: Failure) -> Vec<Action> {
@@ -1499,14 +1488,14 @@ impl RoomClient {
         Action::Notify(Event::Held)
     }
 
-    /// 101を受けた。`room`を待ち始め、pingの時計を回す。
+    /// 接続できた（101）。`room`を待ち始める。
     pub fn on_upgraded(&mut self, now: Now) -> Vec<Action> {
         if self.state != State::Connecting {
             return Vec::new();
         }
         self.state = State::AwaitRoom;
         self.deadline_ms = Some(now.ms.saturating_add(ROOM_GREETING_TIMEOUT_MS));
-        self.next_ping_ms = Some(now.ms.saturating_add(PING_INTERVAL_MS));
+        self.pings.start(now);
         Vec::new()
     }
 
@@ -1517,7 +1506,7 @@ impl RoomClient {
         self.fail(classify_http(status, body))
     }
 
-    /// 接続できない（名前解決できない・時間切れ）・接続した後に閉じる番号なしに切れた。
+    /// 接続できなかったか、接続した後に閉じる番号なしに切れた。
     pub fn on_transport_failed(&mut self) -> Vec<Action> {
         match self.state {
             State::Done | State::Failed(_) => Vec::new(),
@@ -1547,8 +1536,8 @@ impl RoomClient {
         if self.is_finished() {
             return Vec::new();
         }
-        // 文が届いた = サーバーまでの経路は生きている（pongに限らない）。
-        self.unanswered_ping_ms = None;
+        // pongに限らず何か届けばサーバーまでの経路は生きている。
+        self.pings.unanswered_ms = None;
         let msg = match parse_server_message(text) {
             Ok(m) => m,
             Err(e) => return self.fail(Failure::Unresponsive(Why::BadMessage(e))),
@@ -1557,9 +1546,9 @@ impl RoomClient {
         match (self.state, self.role, msg) {
             (State::Connecting, _, _) => self.fail(Failure::Unresponsive(Why::OutOfOrder(kind))),
             (_, _, ServerMsg::Pong) => Vec::new(),
-            // 保っている間に来る文は閉じる前のerrorだけ（サーバーはpingの答えのほかに送らない）。どれでも失敗にせず終える。
+            // 成立の後に届くのはpongと閉じる直前のerrorだけ。どの文でも失敗にせずに終える。
             (State::Holding, _, _) => vec![self.finish()],
-            // errorの文は閉じる番号と同じに扱う。1000（done）のerrorはサーバーが送らない。
+            // errorの文は閉じる番号と同じに扱う。サーバーは1000（done）のerrorを送らない。
             (_, _, ServerMsg::Error { code }) => match code {
                 Some(CloseCode::Expired) => self.fail(Failure::Expired),
                 Some(CloseCode::PeerLeft) => self.fail(Failure::PeerLeft),
@@ -1593,7 +1582,7 @@ impl RoomClient {
             }
             (State::AwaitPeerCode, Some(Role::Answer), ServerMsg::Peer { code, ticket }) => {
                 self.ticket = ticket;
-                // 返す側にはmatchedが来ないのでanswerの期限はこちらで数える。
+                // 返す側には`matched`が来ず期限が知らされないのでここから数える。
                 let d = now
                     .ms
                     .saturating_add(ANSWER_TTL_MS)
@@ -1607,7 +1596,7 @@ impl RoomClient {
         }
     }
 
-    /// 自分のコードをサーバーへ送る（始める側は`Joined`の後、返す側は`PeerCode`の後）。送る文を返す。
+    /// 自分のコードをサーバーへ送る文を返す。始める側は[`Event::Joined`]、返す側は[`Event::PeerCode`]の後に呼ぶ。
     pub fn submit_code(&mut self, code: &str) -> Result<Vec<Action>, SubmitError> {
         let role = match (self.state, self.role) {
             (State::NeedOwnCode, Some(r)) => r,
@@ -1622,9 +1611,8 @@ impl RoomClient {
         Ok(vec![Action::Send(text)])
     }
 
-    /// 観戦を断る（観戦用のルームの始める側が`Joined`の後に`offer`の代わりに）。
-    /// 以後はルームの期限（4408）まで残る。来る観戦者はサーバーが4403で閉じる。
-    /// 断ったときは状態を変えない。
+    /// 観戦を断る文を返す。観戦用のルームの配信側が[`Event::Joined`]の後に`offer`を送る代わりに呼ぶ。
+    /// この後はルームの期限（4408）まで残る。その間に来る観戦者はサーバーが4403で閉じる。
     pub fn refuse(&mut self) -> Result<Vec<Action>, SubmitError> {
         match (self.state, self.role) {
             (State::NeedOwnCode, Some(Role::Offer)) => {
@@ -1635,14 +1623,14 @@ impl RoomClient {
         }
     }
 
-    /// 時計を進める。期限を過ぎていれば失敗、pingの時刻ならping。
+    /// 時刻を進める。期限を過ぎていれば失敗にし、pingの時刻ならpingを送る。
     pub fn poll(&mut self, now: Now) -> Vec<Action> {
         if self.is_finished() || self.state == State::Connecting {
             return Vec::new();
         }
         if self.hold && self.state == State::AwaitClose {
-            // 対戦のルームの返す側はanswerを渡し終えた時点で成立（サーバーは閉じずに残す）。
-            // 送れなかったときは通信の処理がこの前に`on_transport_failed`で失敗にしている。
+            // 対戦のルームの返す側は`answer`を送った時点で成立する。サーバーは閉じずに残すので成立の知らせは来ない。
+            // 送れなかったときはこの前に`on_transport_failed`が呼ばれて失敗になっている。
             return vec![self.hold_on()];
         }
         if let Some(d) = self.deadline_ms
@@ -1655,24 +1643,17 @@ impl RoomClient {
             };
             return self.fail(f);
         }
-        // pingより先に見る（3周目の後の4通目を送る前に切る）。
-        if let Some(s) = self.silence_deadline_at()
-            && now.ms >= s
-        {
+        // pingより先に調べる。後にすると切る時刻にもう1通pingを送ってしまう。
+        if self.pings.silent(now) {
             if self.state == State::Holding {
                 return vec![self.finish()];
             }
             return self.fail(Failure::Unresponsive(Why::NoPong));
         }
-        if let Some(p) = self.next_ping_ms
-            && now.ms >= p
-        {
-            // 長く呼ばれなかった後に続けて何通も出さないよう次はいまから数える。
-            self.next_ping_ms = Some(now.ms.saturating_add(PING_INTERVAL_MS));
-            self.unanswered_ping_ms.get_or_insert(now.ms);
-            return vec![Action::Send(PING_TEXT.to_owned())];
+        match self.pings.due(now) {
+            Some(p) => vec![Action::Send(p)],
+            None => Vec::new(),
         }
-        Vec::new()
     }
 }
 
@@ -1684,7 +1665,7 @@ mod tests {
     const RULES: &str = include_str!("../../../tests/fixtures/room/rules.json");
     const NAMES: &str = include_str!("../../../tests/fixtures/room/names.json");
 
-    /// 見本の`U+0000-U+001F,U+007F-U+009F`の形を範囲の列に変換する（形が違えば落ちる）。
+    /// 見本の`U+0000-U+001F,U+007F-U+009F`の形を範囲の列に変換する。
     fn parse_ranges(s: &str) -> Vec<(u32, u32)> {
         s.split(',')
             .map(|part| {
@@ -1698,7 +1679,7 @@ mod tests {
             .collect()
     }
 
-    /// パスの`%XX`をデコードする（検査の側の手書き。サーバーの`decodeURIComponent`の代わり）。`%`の後が16進2桁でなければ落ちる。
+    /// パスの`%XX`をデコードする。サーバーの`decodeURIComponent`の代わりに検査の側で書いたもの。
     fn percent_decode(s: &str) -> String {
         let b = s.as_bytes();
         let mut out = Vec::new();
@@ -1760,7 +1741,7 @@ mod tests {
         assert!(RoomName::parse(&b64(max + 1)).is_err());
         let max_bytes = int(&mut used, "room_name_max_bytes") as usize;
         assert_eq!(max_bytes, ROOM_NAME_MAX_BYTES);
-        // 4 Bの文字（U+20BB7）で大きさの端を作る（ASCIIだと長さのガードが先に落ちるため）。
+        // ASCIIだと長さの上限に先に当たるので4バイトの文字（U+20BB7）で大きさの上限の境目を作る。
         let four = |n: usize| "\u{20BB7}".repeat(n);
         assert!(RoomName::parse_server_rules(&four(max_bytes / 4)).is_ok());
         assert_eq!(
@@ -1797,7 +1778,7 @@ mod tests {
         for n in &bad_names {
             assert_eq!(RoomName::parse(n), Err(RoomNameError::DotName), "{n}");
         }
-        // 揃えるのはサーバーだけ。こちらは手順の名を知っているだけ。打った文字のまま送る。
+        // 名前を揃えるのはサーバーだけ。こちらは打った文字のまま送る。
         assert_eq!(text(&mut used, "room_name_fold"), "nfkc,trim,lower");
         assert_eq!(RoomName::parse("RoOm_Z-9").unwrap().as_str(), "RoOm_Z-9");
 
@@ -1876,11 +1857,11 @@ mod tests {
         let close_keys = list.iter().filter(|(k, _)| k.starts_with("close_")).count();
         assert_eq!(close_keys, CloseCode::ALL.len(), "見本の閉じる番号の数");
 
-        // 読まなかったキーが無いこと（見本に足した値がここで比べられないまま通らないように）。
+        // 見本に足した値がここで比べられないまま通らないようにする。
         let unread: Vec<&str> = list
             .iter()
             .map(|(k, _)| k.as_ref())
-            // `random_`のキーはランダム対戦の値（`room_queue.rs`の検査が同じ見本と突き合わせる）。`watch_`のキーは一覧の値（`watch_list.rs`）。`lobby_`のキーはルーム名ごとの一覧の値（`lobby.rs`）。
+            // 次のキーは別のファイルの検査が比べる。`random_`: `room_queue.rs` / `watch_`: `watch_list.rs` / `lobby_`: `lobby.rs`
             .filter(|k| {
                 !k.starts_with("close_")
                     && !k.starts_with("random_")
@@ -1965,7 +1946,7 @@ mod tests {
         );
 
         // 日本語・全角・記号は通る。
-        // ASCII以外の名の長さはこちらでは数えない（揃えると縮む「ｶﾞ」40文字はサーバーで20文字になって通るので、こちらが断ってはいけない）。
+        // ASCII以外の名前の長さは数えない。「ｶﾞ」40文字はサーバーで揃えると20文字になって通るのでこちらが断ってはいけない。
         for ok in [
             "花映塚の部屋",
             "ＡＢＣ",
@@ -1990,14 +1971,6 @@ mod tests {
         assert_eq!(r.as_str(), "Room-1_X");
         assert_ne!(r, RoomName::parse("room-1_x").unwrap());
         assert_eq!(r.path(), "/v0/rooms/Room-1_X");
-        assert_eq!(
-            r.url("wss://example.workers.dev"),
-            "wss://example.workers.dev/v0/rooms/Room-1_X"
-        );
-        assert_eq!(
-            r.url("ws://127.0.0.1:8787//"),
-            "ws://127.0.0.1:8787/v0/rooms/Room-1_X"
-        );
     }
 
     #[test]
@@ -2142,8 +2115,8 @@ mod tests {
                 panic!("names.json の鍵の接頭を知らない: {k}")
             };
             let got = RoomName::parse_server_rules(name);
-            // dllの本番（`parse`）の期待: サーバーの決まりを通る名のうち使える文字（`accepts_char`）だけの名は前後の空白を除いて通る。
-            // ほかは`NotAscii`。サーバーの決まりで断る名は`parse`も断る（別の理由で）。
+            // `parse`はサーバーの決まりを通る名前のうち使える文字だけのものを前後の空白を除いて通す。ほかは`NotAscii`にする。
+            // サーバーの決まりで断る名前は`parse`も断る。
             let ascii_only = name.chars().all(RoomName::accepts_char);
             if client_passes {
                 let r = got.unwrap_or_else(|e| panic!("{k} をサーバーの決まりで断った: {e:?}"));
@@ -2180,7 +2153,7 @@ mod tests {
                 n_bad += 1;
             }
         }
-        // 母数（どれも0件で素通りにならないように）。
+        // どれかが0件だと比べないまま通ってしまう。
         assert!(
             n_pass > 0 && n_bad > 0 && n_dll_pass > 0 && n_dll_refuse > 0,
             "通す {n_pass}・断る {n_bad}・dll が通す {n_dll_pass}・dll だけが断る {n_dll_refuse}"
@@ -3048,7 +3021,7 @@ mod tests {
         guest.on_close(1000);
         assert_eq!(guest.ticket(), Some(ticket));
 
-        // チケットの無い成立（古いサーバー・鍵の無いサーバー）も手順は同じに進む。
+        // チケットのない成立（古いサーバー・鍵のないサーバー）も手順は同じに進む。
         let mut plain = RoomClient::new();
         joined(&mut plain, ROOM_ANSWER, 0);
         plain.on_text(t(30), r#"{"t":"peer","code":"OfferCode","ticket":"bad"}"#);
@@ -3482,10 +3455,6 @@ mod tests {
         assert_eq!(RoomName::parse_server_rules(spec.as_str()), Ok(spec));
         assert_eq!(spec.path(), "/v0/rooms/w.2cb5ddf410150fdf");
         assert!(!spec.path().contains('%'));
-        assert_eq!(
-            spec.url("wss://example.workers.dev/"),
-            "wss://example.workers.dev/v0/rooms/w.2cb5ddf410150fdf"
-        );
         let longest = RoomName::parse(&"A".repeat(ROOM_NAME_MAX))
             .unwrap()
             .spectate_of();

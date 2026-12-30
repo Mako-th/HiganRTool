@@ -1,14 +1,19 @@
-//! dllの通信層: UDPのソケット・受信スレッド・ガード・ゲームスレッドのインターフェース（`GameNet`）。
+//! UDPの通信層。ソケット・受信スレッド・送る直前のガード・ゲームのスレッド用のインターフェース（`GameNet`）を持つ。
 //!
-//! - **受信スレッド**は`recv_from`で受けた生のバイト列を`net_ring::RecvRing`へ書き、受信のイベントを立てるだけ。解析とステートマシンはゲームスレッド（`netplay.rs`）が担う。例外はPINGへのPONG。受信スレッドが受けたその場で返す（`answer_ping`。ゲームのスレッドのtickを待つとPONGが最大1 tick遅れ、相手の測るRTTがその分大きく出るため）。
-//!   ゲームスレッドの心拍が古ければPONGを返さず、ゲームスレッドがパニックで止まった後（`RecvThread::say_bye`）はPONGの代わりにBYEを返す。
-//!   観戦のホスト（`spectate_host`）と観戦者の受け取り（`spectate_watch::WatchRecv`）も受信スレッドで走る（ゲームのスレッドが止まっていても観戦のパケットを受け続ける）。
-//! - **ゲームスレッドのインターフェース** `GameNet`は`netplay::Net`の本物: 時計（`Instant`。QPC）・リングの取り出し・イベントか高分解能の待機タイマーでの待ち（`net_win.rs`）・送信（stdの`UdpSocket::send_to`。アドレスはスタックで詰めて確保しない）。
-//! - **ガード**: 開くときにソケットと相手の候補の全部がネットワークの範囲（iniの`scope`。既定loopback。`higanr_core::guard`）の中かを見る。違えば1通も送らずに断る。送る直前にも宛先が範囲の中かを見る（`Outlet::send`の`to`）。
-//! - **STUN・自動のソケット・外側のアドレスの維持**: 開いた後でネットワークを動かす前に読み取りのスレッドでSTUNのBindingを問い合わせる（`GameNet::stun_query`）。`bind = auto:ポート`と`stun = 名前:ポート`の解決（`resolve_bind` / `resolve_stun`）は読み取りのスレッドで1回だけ行い、ゲームのスレッドでは呼ばない（DNSはブロッキング）。
-//!   受信スレッドは同じソケットから同じSTUNへ15秒ごとにBindingを送って外側のポートの対応づけを維持する（`GameNet::keep_stun_mapping`）。対象は接続のハンドシェイクが成立するまでの間と観戦を配信している間。
+//! 動く場所:
+//! - ネットワークを開くスレッド（ゲームのスレッド以外）: ソケットを開いて受信スレッドを作る。名前解決・STUN・UPnPもここでする
+//! - 受信スレッド（IPv4とIPv6で1本ずつ）: 届いたバイト列をリング（`net_ring::RecvRing`）へ積み、受信のイベントを立てる
+//! - ゲームのスレッド（`GameNet`。`netplay::Net`の実装）: リングから取り出す・送る・待つ。パケットの解析とセッションは`netplay.rs`
 //!
-//! 開く・閉じる（スレッドを作る・止めて待つ）はゲームスレッドの外で行う（確保とブロッキングを含む）。
+//! 受信スレッドがリングへ積むほかにすること:
+//! - PINGにその場でPONGを返す（`answer_ping`）。ゲームのtickを待つと最大1 tick遅れ、相手の測る往復の時間がその分延びるため
+//! - ゲームのスレッドの心拍が古ければPONGを返さない。ゲームのスレッドがパニックで止まった後（`RecvThread::say_bye`）はPONGの代わりにBYEを返す
+//! - 接続した後は相手の候補でない送信元と別のセッションのパケットを捨てる（`match_datagram`）
+//! - 観戦者への配信（`spectate_host`）と観戦者としての受信（`spectate_watch::WatchRecv`）。ゲームのスレッドが止まっていても観戦のパケットを受け続けるため
+//! - 同じソケットからSTUNへ15秒ごとに問い合わせ直し、ルーターの外側のポートの対応づけを保つ（`GameNet::keep_stun_mapping`）。接続するまでの間と観戦を配信できる間だけ
+//!
+//! ガード（`higanr_core::guard`）: ソケットか相手の候補がネットワークの範囲（iniの`scope`。既定はloopback）の外なら開かない。送る直前にも宛先を調べる。
+//! 開く・閉じる・名前解決はメモリの確保と待ちを含むのでゲームのスレッドでは呼ばない。
 #![forbid(unsafe_code)]
 
 use std::io::ErrorKind;
@@ -32,65 +37,64 @@ use higanr_core::seal::{KeySeed, SEED_LEN};
 use higanr_core::stun;
 use higanr_core::upnp::OuterCheck;
 use higanr_core::wire::{self, ByeReason, Datagram, MAX_DATAGRAM};
+use windows_sys::Win32::Networking::WinSock::WSAEMSGSIZE;
 
 use crate::adapters_win;
 use crate::net_config::{AddrSource, NetSettings, OwnCandidates, StunTarget};
-use crate::net_ring::{RecvRing, RingCounts};
+use crate::net_ring::{RING_SLOTS, RecvRing, RingCounts};
 use crate::net_win::{Event, Waiter, Woke, os_random};
 use crate::netplay::{HANDSHAKE_RETRY_MS, Net};
 use crate::spectate_host::{self, Socks, SpectateSender};
 use crate::spectate_watch::{UpnpNews, WatchFeed, WatchRecv, WatchUpnp};
 use crate::trial_summary::Stun;
+use crate::udp_recv_win::UdpRecv;
 use crate::upnp;
 
-/// 受信スレッドが停止フラグを見に戻る間隔（`recv_from`の待ちの上限）。
-///
-/// **短くしない**: 上限を1 msにすると対戦の相手のパケットが受信スレッドに届かない実行が出た（50 msでは出なかった）。打ち切りが減るので起こりにくいだけで同じ競合は残る（推定）。ICMPの受信誤り（`WSAECONNRESET`）が原因ではない。
-/// 上限が短いほど打ち切りが多く、打ち切りと到着が重なった1通が落ちる形に見える（推測。Winsockの中は見ていない）。ゲームのスレッドの待ちは別でこの上限に依らない。
+/// 受信スレッドが1回に待つ上限。何も届かなくてもこの間隔で停止フラグ・観戦・STUN・BYEの処理をする。
+/// 待ちが切れても受け取りは出したままなので切れた瞬間に届いたパケットも失われない。ゲームのスレッドの待ちとは関係ない。
 pub(crate) const RECV_POLL: Duration = Duration::from_millis(50);
-/// 受信バッファ。`MAX_DATAGRAM`より大きいものも1回で受け、リングが「大きすぎる」と数えて捨てる。
-/// 小さいバッファで受けるとWindowsは`WSAEMSGSIZE`の誤りを返す。
-const RECV_BUF: usize = 2048;
 
+/// 受信スレッドと`GameNet`と`RecvThread`が共有するもの。
 struct Shared {
     ring: RecvRing,
-    /// 時計の起点（受信スレッドの受けた時刻とゲームスレッドの`now_us`は同じ起点のµs）。
+    /// 時計の起点。受信時刻も`GameNet::now_us`もここからのµs。
     t0: Instant,
     event: Arc<Event>,
     stop: AtomicBool,
     conn_resets: AtomicU32,
     recv_errors: AtomicU32,
+    /// 接続した後に相手のものでないので捨てたパケットの数。
+    foreign: AtomicU32,
     pong: PongSlot,
-    /// 対戦の往復の要約（`DelaySnapshot::pack`）。書き手はゲームのスレッド（`GameNet::note_delay`）。読み手は観戦者への送信（`spectate_service`）。
+    /// 対戦の往復の時間の要約（`DelaySnapshot::pack`）。ゲームのスレッドが書き（`GameNet::note_delay`）、受信スレッドが観戦者への送信の調整に読む（`spectate_service`）。
     delay: AtomicU64,
-    /// 自分の上り（B/s。0は分からない）。書き手と読み手は`delay`と同じ。
+    /// 自分の上り（B/s。0 = 不明）。書き手と読み手は`delay`と同じ。
     host_uplink: AtomicU32,
-    /// 観戦のホスト（iniの`[spectate] enable = 1`のときだけ設定する）。
+    /// 観戦者への配信（iniの`[spectate] enable = 1`のとき）。
     spectate: SpectateSlot,
-    /// 観戦者の受け取り（観戦者のネットワークだけ。`Net::watch_install`で設定する）。
+    /// 観戦者としての受信（観戦者のネットワークのとき。`Net::watch_install`で設定する）。
     watch: WatchRxSlot,
-    /// ネットワークの範囲（開くときに決まり、受信スレッドを作る前に設定するのでアトミック変数は要らない）。受信スレッドがPONGを送る直前のガードで使う。
+    /// ネットワークの範囲。受信スレッドを作る前に決まって変わらない。
     scope: Scope,
-    /// 外側のアドレスの維持（STUNの聞き直し）。設定しなければ受信スレッドは今までどおり。
+    /// STUNの聞き直し。
     keep: KeepSlot,
-    /// 2か所目のSTUN（宛先ごとに外側のポートが変わるかどうかの判別）。設定しなければ受信スレッドは今までどおり。
+    /// 2か所目のSTUN。宛先ごとに外側のポートが変わる回線かどうかを見分けるために聞く。
     second: SecondSlot,
-    /// 接続できなかった理由を読むための診断の数（人を特定する値は持たない）。
+    /// 接続できなかった理由を調べるための数。アドレスなど人を特定できる値は持たない。
     diag: DiagSlot,
-    /// IPv6のソケット（`GameNet::open_ipv6`が開くときに1回だけ設定する。設定しなければIPv4だけ）。
-    /// 送る側（ゲームのスレッド）はアトミックに1回読むだけ（確保しない）。
+    /// IPv6のソケット。`GameNet::open_ipv6`が1回だけ設定する。IPv4だけなら空。
     sock6: std::sync::OnceLock<Arc<UdpSocket>>,
-    /// IPv6のソケットの受信のリング。IPv4のリング（`ring`）とは別の単一書き手（IPv6の受信スレッド）・単一読み手（ゲームのスレッド）のペア。
+    /// IPv6の受信スレッドが積むリング。リングの書き手は1本に限るのでIPv4の`ring`と分ける。
     ring6: RecvRing,
-    /// IPv6の受信スレッドの持ち手（`RecvThread::halt`が止めて待つ）。
+    /// IPv6の受信スレッド。`RecvThread::halt`が止めて待つ。
     join6: Mutex<Option<JoinHandle<()>>>,
-    /// UPnPの割り当ての持ち手（`GameNet::upnp_attach`が開くときに1回だけ設定する。`RecvThread::halt`が止めて割り当てを消す）。
+    /// UPnPの割り当て。`GameNet::upnp_attach`が1回だけ設定し、`RecvThread::halt`が割り当てを消す。
     upnp: std::sync::OnceLock<upnp::Handle>,
-    /// 中継の配信側を持つ観戦者のUPnPの突き合わせの材料（`GameNet::plan_watch_upnp`。受信スレッドが結果を待たずに確認する）。
+    /// 中継する観戦者がUPnPの結果を確認するための材料（`GameNet::plan_watch_upnp`）。
     watch_upnp: std::sync::OnceLock<WatchUpnpPlan>,
 }
 
-/// 観戦者のUPnPの結果を受信スレッドが突き合わせて候補を作り直すための材料（開くときのSTUNの結果と候補の材料）。
+/// 中継する観戦者がUPnPの結果を確認し、自分の候補を作り直すための材料。観戦者は結果を待たずに接続するので、受信スレッドが後から確認する（`watch_upnp_news`）。
 #[derive(Debug)]
 pub struct WatchUpnpPlan {
     pub mode: OwnCandidates,
@@ -98,7 +102,8 @@ pub struct WatchUpnpPlan {
     /// 1か所目のSTUNで見えた自分のアドレス。
     pub mapped: Option<SocketAddr>,
     pub v6: Option<SocketAddr>,
-    /// 0は未通知（頼み始めたことを観戦者の受け取りへまだ渡していない）。1は結果待ち。2は通知済み（結果を観戦者の受け取りへ渡し終えた）。受信スレッドだけが書く（観戦者の受け取りのロックの中）。
+    /// 観戦者の受信処理（`WatchRecv`）へどこまで知らせたか。書くのは`WatchRxSlot::recv`のロックを持つ受信スレッドだけ。
+    /// 0 = まだ何も知らせていない、1 = 頼み始めたことを知らせて結果待ち、2 = 結果を知らせた
     told: AtomicU32,
 }
 
@@ -119,28 +124,27 @@ impl WatchUpnpPlan {
     }
 }
 
-/// 聞き直しを続ける上限（ms）。
-/// 接続のハンドシェイクを作り直して待つ長さ（`HANDSHAKE_RETRY_MS` = コードの期限と同じ30分）に、開いてからセッションを作るまでの余裕1分を足した値。
-/// 接続できないままネットワークが終わっても受信スレッドが生きている間は送り続けないための上限。観戦を配信できる間（`keep_wanted`）はこの上限にも接続にも依らず続ける。
+/// STUNの聞き直しを続ける上限（ms）。接続できないまま送り続けないようにする。
+/// 接続を待ち続ける時間（`HANDSHAKE_RETRY_MS`。接続コードの期限と同じ30分）に、開いてからセッションを作るまでの余裕の1分を足した。
+/// 観戦を配信できる間はこの上限を超えても続ける（`keep_wanted`）。
 const KEEP_MAX_MS: u32 = HANDSHAKE_RETRY_MS + 60_000;
 
 #[derive(Debug, Clone, Copy)]
 struct KeepSetup {
     server: SocketAddr,
-    /// 自分のコードに載せた外側のアドレス（最初のSTUNの答え）。
+    /// 自分の接続コードに載せた外側のアドレス（最初のSTUNの答え）。
     mapped: SocketAddr,
     interval_ms: u32,
 }
 
-/// 読み取りのスレッドから受信スレッドへ聞き直しの設定を受け渡す。
-/// 設定は1回だけ書き込まれ（`OnceLock`）、受信スレッドが周回ごとにアトミック変数を1つ読み取る。
-/// 数は受信スレッドが書き、読み取りのスレッドがログに読み出す。
+/// STUNの聞き直しの設定と結果。設定はネットワークを開くスレッドが1回だけ入れる。
+/// 下の数は受信スレッドが書く。読むのはログだけ。
 #[derive(Default)]
 struct KeepSlot {
     setup: std::sync::OnceLock<KeepSetup>,
-    /// 送ってよいかどうか。設定するときにtrueにし、接続したら（`Net::link_up`）ゲームのスレッドがfalseにする。
+    /// 接続を待っている間かどうか。設定時にtrueになり、接続したらゲームのスレッドがfalseにする（`Net::link_up`）。
     run: AtomicBool,
-    /// 受信スレッドが今も聞き直しているかどうか（休んだらfalse。ログ用）。
+    /// 受信スレッドが今も聞き直しているかどうか（ログ用）。
     running: AtomicBool,
     sent: AtomicU32,
     answered: AtomicU32,
@@ -151,10 +155,8 @@ struct KeepSlot {
     differs: AtomicBool,
 }
 
-/// 2か所目のSTUNの設定の受け渡し。
-/// 読み取りのスレッドが作る名前解決のスレッドが1回だけ宛先を設定する（`OnceLock`）。
-/// 受信スレッドは周回ごとにそれを1つ読み取る。
-/// 結果は`DiagSlot::second`に受信スレッドが書く。
+/// 2か所目のSTUNの宛先。名前解決のスレッド（`GameNet::ask_second_stun`）が1回だけ入れ、受信スレッドが読んで問い合わせる。
+/// 結果は`DiagSlot::second`に入る。
 #[derive(Default)]
 struct SecondSlot {
     setup: std::sync::OnceLock<SecondSetup>,
@@ -163,43 +165,46 @@ struct SecondSlot {
 #[derive(Debug, Clone, Copy)]
 struct SecondSetup {
     server: SocketAddr,
+    /// 1か所目のSTUNで見えた自分のアドレス。2か所目の答えと比べる。
     first: SocketAddr,
 }
 
-/// 診断の数（ゲームのスレッドは送信の誤りを足すだけ。ほかは読み取りのスレッドが設定する）。
+/// 診断の数。中身の意味は`NetDiag`と同じ。
 #[derive(Default)]
 struct DiagSlot {
+    /// 自分のコードに載せた候補の数と送信の誤りの数（どちらも候補の種類ごと。並びは`link::kind_slot`）。
     own_cands: [AtomicU32; KIND_SLOTS],
     send_errors: [AtomicU32; KIND_SLOTS],
-    /// 外側のポートがソケットのポートと同じかどうか。0は不明。1は同じ。2は違う。
+    /// 外側のポートがソケットのポートと同じかどうか。0 = 不明、1 = 同じ、2 = 違う
     port_kept: AtomicU32,
-    /// STUNで外側のアドレスを得た時刻（ネットワークを開いてからの ms + 1。0 = 得ていない）。
+    /// STUNで外側のアドレスを得た時刻。ネットワークを開いてからのms + 1。0 = 得ていない
     stun_at_ms: AtomicU32,
     /// 2か所目のSTUNの結果（`SecondStun::code`）。
     second: AtomicU32,
-    /// UPnPでソケットのポートを割り当てられたかどうか（自分のコードに載せるフラグ。ゲームのスレッドが`Net::own_nat`で読む）。
+    /// UPnPでポートを割り当てられて使っているかどうか。自分のネットワーク種別のフラグに入る（`nat_of`）。
     upnp_mapped: AtomicBool,
 }
 
-/// 2か所目のSTUNの結果（診断。1か所目の答えとの比較。アドレス・ポートの値は持たない）。
-/// 画面の左上の文（接続できなかった理由の行）を作るときもこの値を読む。
+/// 2か所目のSTUNの結果。1か所目の答えと比べて、宛先ごとに外側のポートが変わる回線かどうかを見分ける。
+/// 接続できなかった理由を画面の左上に出すときにも使う。アドレスとポートの値は持たない。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum SecondStun {
-    /// 聞いていない（iniに`stun2`が無い・scopeがinternetでない・1か所目の答えが無かったのどれか）。
+    /// 聞いていない。iniに`stun2`がない・scopeがinternetでない・1か所目の答えがなかったのどれか。
     #[default]
     NotAsked,
     Pending,
-    /// 宛先を決められず聞かなかった（名前を解決できない・範囲の外・1か所目と同じアドレス）。
+    /// 宛先が決まらず聞かなかった。名前を解決できない・範囲の外・1か所目と同じアドレスのどれか。
     Skipped,
     /// 8回聞いても答えが来なかった。
     NoAnswer,
-    /// 答えは来たがアドレスファミリが1か所目と違うため比較できなかった。
+    /// 答えは来たが、IPv4とIPv6の別が1か所目と違うので比較できなかった。
     Incomparable,
-    /// 1か所目の答えと比較できた。
+    /// 1か所目の答えと比較した。
     Compared(stun::Mapping),
 }
 
 impl SecondStun {
+    /// アトミック変数に入れるための番号。`from_code`で戻す。
     fn code(self) -> u32 {
         match self {
             SecondStun::NotAsked => 0,
@@ -228,7 +233,7 @@ impl SecondStun {
         }
     }
 
-    /// 宛先ごとに外側のアドレスが変わるかどうか（比較できたときだけSome）。画面の左上の文（作り直しの後の2行目）が読む。
+    /// 宛先ごとに外側のアドレスかポートが変わるかどうか。比較できていなければ`None`。
     pub fn depends_on_destination(self) -> Option<bool> {
         match self {
             SecondStun::Compared(m) => Some(m.depends_on_destination()),
@@ -236,7 +241,7 @@ impl SecondStun {
         }
     }
 
-    /// 本ログ・試験のまとめの句（アドレス・ポートの値は書かない）。
+    /// 本ログと試験のまとめに出す文。
     pub fn text(self) -> &'static str {
         match self {
             SecondStun::NotAsked => {
@@ -270,32 +275,31 @@ impl SecondStun {
     }
 }
 
-/// 接続できなかった理由を読むための診断（アドレス・ポートの値は持たない。数と真偽だけ）。本ログと試験のまとめが読む。
+/// 接続できなかった理由を調べるための数。本ログと試験のまとめに出すのでアドレスとポートの値は持たない。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct NetDiag {
-    /// 自分のコードに載せた候補の種類ごとの数（`link::kind_slot`の並び。記録していなければ全部0）。
+    /// 自分のコードに載せた候補の種類ごとの数（並びは`link::kind_slot`）。記録していなければ全部0。
     pub own_cands: [u32; KIND_SLOTS],
-    /// 送信の誤り（候補の種類ごと）。
+    /// 送信の誤りの数（宛先の種類ごと）。
     pub send_errors: [u32; KIND_SLOTS],
-    /// 外側のポートがソケットのポートと同じかどうか（STUNの答えが無ければNone）。違えばルーターが付け替えている。
+    /// 外側のポートがソケットのポートと同じかどうか。違えばルーターがポートを付け替えている。STUNの答えがなければ`None`。
     pub port_kept: Option<bool>,
-    /// STUNで外側のアドレスを得た時刻（ネットワークを開いてからのms。得ていなければNone）。
+    /// STUNで外側のアドレスを得た時刻（ネットワークを開いてからのms）。得ていなければ`None`。
     pub stun_at_ms: Option<u32>,
     pub keep: KeepDiag,
-    /// 2か所目のSTUNの結果（宛先ごとに外側のポートが変わるかどうかの判別）。
     pub second: SecondStun,
-    /// UPnPの割り当ての結果と数（頼んでいなければ`State::NotTried`）。
+    /// UPnPの割り当ての結果。頼んでいなければ`State::NotTried`。
     pub upnp: upnp::Stats,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct KeepDiag {
-    /// 聞き直しを設定したかどうか（STUNを使わない・範囲がinternetでない・答えが無いときはfalse）。
+    /// 聞き直しを設定したかどうか。STUNを使わない・scopeがinternetでない・STUNの答えがないときはfalse。
     pub installed: bool,
-    /// 受信スレッドが今も聞き直しているかどうか（接続した・上限に来たらfalse。観戦を配信できる間はtrue）。
+    /// 今も聞き直しているかどうか。接続したか上限に来たらfalse。観戦を配信できる間はtrue。
     pub running: bool,
     pub counts: stun::KeepCounts,
-    /// 送信の誤り・乱数を生成できなかったなどで送れなかった数。
+    /// 送信の誤りの数。
     pub send_errors: u32,
 }
 
@@ -342,11 +346,12 @@ impl NetDiag {
     }
 }
 
+/// STUNの聞き直しの段階。
 enum KeepPhase {
     NotYet,
-    /// 設定を取った後。接続した・上限に来たら休む（`KeepRun::active`がfalse）。観戦を配信し始めたら再び送る。
+    /// 設定を受け取った後。送ってよい間かどうかは`KeepRun::active`。休んだ後に観戦を配信できるようになればまた送る。
     Running(Box<KeepRun>),
-    /// 宛先がガードの外。もう送らない。
+    /// 宛先がネットワークの範囲の外。もう送らない。
     Done,
 }
 
@@ -354,7 +359,7 @@ struct KeepRun {
     server: SocketAddr,
     keep: stun::Keep,
     started: u32,
-    /// 前の周回で送ってよかったかどうか（`KeepSlot::running`へは変わったときだけ書く）。
+    /// 前の周回で送ってよい間だったかどうか。変わったときだけ`KeepSlot::running`へ書くために持つ。
     active: bool,
 }
 
@@ -373,7 +378,19 @@ fn publish_keep(shared: &Shared, k: &stun::Keep) {
     s.differs.store(c.differs_from_code, Ordering::Relaxed);
 }
 
-/// 受信スレッドの1周ごとの聞き直し: 設定を取り、送ってよい間かどうかを見て、送る時刻なら1通送る。設定していない実行は`OnceLock::get`を1回呼ぶだけ。
+/// STUNの問い合わせに付けるtransaction id。答えの取り違えを防ぐだけで秘密ではないので、乱数を取得できなければ時刻で埋める。
+fn txn_or_clock(shared: &Shared) -> [u8; stun::TRANSACTION_ID_LEN] {
+    let mut txn = [0u8; stun::TRANSACTION_ID_LEN];
+    if !os_random(&mut txn) {
+        let nanos = shared.t0.elapsed().as_nanos().to_le_bytes();
+        for (d, s) in txn.iter_mut().zip(nanos) {
+            *d = s;
+        }
+    }
+    txn
+}
+
+/// STUNの聞き直し。受信スレッドが周回ごとに呼ぶ。送ってよい間で、送る時刻が来ていれば1通送る。
 fn keep_step(phase: &mut KeepPhase, sock: &UdpSocket, shared: &Shared) {
     if matches!(phase, KeepPhase::NotYet) {
         let Some(setup) = shared.keep.setup.get() else {
@@ -405,25 +422,18 @@ fn keep_step(phase: &mut KeepPhase, sock: &UdpSocket, shared: &Shared) {
     if !active || !k.keep.due(now) {
         return;
     }
-    let mut txn = [0u8; stun::TRANSACTION_ID_LEN];
-    if !os_random(&mut txn) {
-        // 乱数を取得できなくても聞き直しは続ける（transaction idは答えの取り違えを防ぐだけで秘密ではない）。
-        let nanos = shared.t0.elapsed().as_nanos().to_le_bytes();
-        for (d, s) in txn.iter_mut().zip(nanos) {
-            *d = s;
-        }
-    }
-    let req = k.keep.send(now, txn);
+    let req = k.keep.send(now, txn_or_clock(shared));
     if sock.send_to(&req, k.server).is_err() {
         shared.keep.send_errors.fetch_add(1, Ordering::Relaxed);
     }
     publish_keep(shared, &k.keep);
 }
 
-/// 聞き直しを送ってよい間かどうか（設定してから`elapsed_ms`）。
-/// 接続するまで（上限`KEEP_MAX_MS`）と観戦を配信できる間（`OfferShared::keeps_mapping`。配信側のスレッドが動いているか、2人とも観戦を許可した試合のホスト）が対象。
-/// 配信できる間は、対戦がIPv6で接続してIPv4のソケットが黙っていても観戦用のコードに載せたIPv4の割り当てを切らさない。
-/// 接続の後に続けるのはSTUNの宛先`server`がIPv4のときだけ（IPv6の答えは観戦用のコードの作り直しに使わない）。
+/// STUNを聞き直してよい間かどうか。`elapsed_ms`は設定を受け取ってからの時間。次のどちらかならtrue。
+/// - 接続を待っている間（上限は`KEEP_MAX_MS`）
+/// - 観戦を配信できる間（`OfferShared::keeps_mapping`）。STUNの宛先がIPv4のときだけ。IPv6の答えは観戦用のコードに使わない
+///
+/// 対戦がIPv6で接続するとIPv4のソケットには何も流れない。聞き直さないと観戦用のコードに載せたIPv4の対応づけがルーターから消える。
 fn keep_wanted(shared: &Shared, elapsed_ms: u32, server: SocketAddr) -> bool {
     let waiting = shared.keep.run.load(Ordering::Acquire) && elapsed_ms < KEEP_MAX_MS;
     waiting
@@ -435,8 +445,8 @@ fn keep_wanted(shared: &Shared, elapsed_ms: u32, server: SocketAddr) -> bool {
                 .is_some_and(|s| s.offer.keeps_mapping()))
 }
 
-/// 聞き直しの答え（STUNのサーバーから来たSTUN）を受けたとき。セッションへは渡さない。
-/// 答えの外側のアドレスは観戦者へ配信する側（`spectate_offer`）へ渡す。変わっていれば観戦用のコードを作り直す。
+/// STUNの聞き直しの答えを処理する。
+/// 見えた外側のアドレスを観戦者へ配信する側（`spectate_offer`）へ渡す。変わっていれば観戦用のコードを作り直す。
 fn keep_answer(k: &mut KeepRun, shared: &Shared, bytes: &[u8]) {
     if k.keep.on_datagram(bytes).is_some()
         && let Some(s) = shared.spectate.shared.get()
@@ -446,10 +456,11 @@ fn keep_answer(k: &mut KeepRun, shared: &Shared, bytes: &[u8]) {
     publish_keep(shared, &k.keep);
 }
 
+/// 2か所目のSTUNの段階。
 enum SecondPhase {
     NotYet,
     Running(Box<SecondRun>),
-    /// 結論を書き込み済み（または宛先がガードの外）。もう送らない。
+    /// 結果を書いた後。もう送らない。
     Done,
 }
 
@@ -471,24 +482,15 @@ fn second_result(o: stun::SecondOutcome) -> SecondStun {
     }
 }
 
-/// 受信スレッドの1周ごとの2か所目のSTUN: 宛先を取り、問い合わせを送り直し（最大8通。250 msごと）、結論が出たら書く。
-/// 設定していない実行は`OnceLock::get`を1回呼ぶだけ。
+/// 2か所目のSTUNへの問い合わせ。受信スレッドが周回ごとに呼ぶ。250 msごとに最大8通送り、結果が出たら書く。
 fn second_step(phase: &mut SecondPhase, sock: &UdpSocket, shared: &Shared) {
     if matches!(phase, SecondPhase::NotYet) {
         let Some(setup) = shared.second.setup.get() else {
             return;
         };
-        let mut txn = [0u8; stun::TRANSACTION_ID_LEN];
-        if !os_random(&mut txn) {
-            // 乱数を取得できなくても続ける（transaction idは答えの取り違えを防ぐだけで秘密ではない。聞き直しと同じ）。
-            let nanos = shared.t0.elapsed().as_nanos().to_le_bytes();
-            for (d, s) in txn.iter_mut().zip(nanos) {
-                *d = s;
-            }
-        }
         *phase = SecondPhase::Running(Box::new(SecondRun {
             server: setup.server,
-            probe: stun::SecondProbe::new(txn, setup.first),
+            probe: stun::SecondProbe::new(txn_or_clock(shared), setup.first),
         }));
     }
     let SecondPhase::Running(r) = phase else {
@@ -499,7 +501,7 @@ fn second_step(phase: &mut SecondPhase, sock: &UdpSocket, shared: &Shared) {
         return;
     }
     if let Some(req) = r.probe.poll_send(now_ms(shared)) {
-        // 送れなくても次の周回で送り直す（8回の枠は`SecondProbe`が数える）。
+        // 送れなくても次の間隔でまた送る。送れなかった分も8回に数える。
         let _ = sock.send_to(&req, r.server);
     }
     if let Some(o) = r.probe.outcome() {
@@ -507,7 +509,7 @@ fn second_step(phase: &mut SecondPhase, sock: &UdpSocket, shared: &Shared) {
     }
 }
 
-/// 2か所目のサーバーから来たSTUNを受けたとき（呼び出し元が送信元とSTUNであることを検証してある）。セッションへは渡さない。
+/// 2か所目のSTUNの答えを処理する。送信元が2か所目のサーバーでSTUNの形であることは呼び手が調べてある。
 fn second_answer(phase: &mut SecondPhase, shared: &Shared, bytes: &[u8]) {
     let SecondPhase::Running(r) = phase else {
         return;
@@ -518,29 +520,28 @@ fn second_answer(phase: &mut SecondPhase, shared: &Shared, bytes: &[u8]) {
     }
 }
 
-/// 受信スレッドのPONGの応答役（`higanr_core::pong`）の受け渡し。
-/// ゲームのスレッドは接続したtickに応答役を設定する（`GameNet::pong_install`。ロックは`try_lock`だけで待たない）。生存の状態が変わったtickには`on`を書く（`NetPlay::sync_pong`）。
-/// 受信スレッドは`on`の間だけPINGにPONGを返す。応答役のコピーは自分で持ち、世代が変わったときだけロックを取ってコピーする。
+/// 受信スレッドがPINGに返答するための情報。
+/// ゲームのスレッドは接続したtickに応答役（`PongResponder`。返答に使う鍵と経路）を入れ、接続の状態が変わったtickに`on`を書く（`NetPlay::sync_pong`）。
+/// 受信スレッドは応答役のコピーを持ち、`generation`が変わったときだけロックを取ってコピーし直す。ゲームのスレッドは`try_lock`だけでロックを待たない。
 #[derive(Default)]
 struct PongSlot {
-    /// 設定した応答役の世代（0 = まだ無い）。応答役を書いた後にReleaseで進める。
+    /// 応答役を入れるたびに変わる番号（0 = まだない）。応答役を書いた後にReleaseで進める。
     generation: AtomicU32,
-    /// 返してよいかどうか（生存が「生きている」の間だけtrue）。
+    /// PONGを返してよいかどうか。接続の状態が`Alive`の間だけtrue。
     on: AtomicBool,
-    /// ゲームスレッドの心拍（`Net::heartbeat`がtickごとに書く`now_ms`。0はまだ書いていない）。
-    /// 古ければPONGを返さない（`liveness::heartbeat_fresh`）。
+    /// ゲームのスレッドの心拍。tickごとに書かれるms（0 = まだ書いていない）。古ければPONGを返さない（`liveness::heartbeat_fresh`）。
     beat: AtomicU32,
-    /// 0でなければゲームスレッドが止まったので受信スレッドがBYEを出す（値は`bye_code`の理由）。立ったらPINGにはPONGの代わりにBYEを返す。
+    /// 受信スレッドにBYEを送らせる理由（`bye_code`）。0 = 送らない。0以外ならPINGにもPONGの代わりにBYEを返す。
     bye: AtomicU32,
     responder: Mutex<Option<PongResponder>>,
-    /// PONGの通し番号。IPv4・IPv6の2本の受信スレッドと設定し直したどの応答役も、この1つを進める。
-    /// ネットワークと同じ寿命で0に戻さない（鍵はセッションごとに替わるので、鍵ごとに0からでなくても重ならないことだけが要る）。
+    /// PONGとBYEの通し番号。同じ鍵で番号が重なると暗号化のnonceが重なるので、2本の受信スレッドと入れ直した応答役の全部でこの1つを使う。
+    /// 接続ごとに鍵は変わるが0には戻さない。重なりさえしなければよい。
     seq: higanr_core::seal::Seq,
-    /// 返した数 / ガード（宛先がネットワークの範囲`Shared::scope`の中かどうか）で止めた数 / 送信の誤り（ログと検査用）。
+    /// 返したPONGの数 / 宛先がネットワークの範囲の外なので送らなかった数 / 送信の誤りの数。
     sent: AtomicU32,
     refused: AtomicU32,
     send_errors: AtomicU32,
-    /// 心拍が古いので返さなかったPINGの数と受信スレッドが出したBYEの数（頼まれずに出した1通とPINGへの返答）。
+    /// 心拍が古いので返さなかったPINGの数 / 送ったBYEの数。
     stale: AtomicU32,
     byes_sent: AtomicU32,
 }
@@ -553,31 +554,76 @@ fn bye_of(code: u32) -> Option<ByeReason> {
     ByeReason::from_u32(code)
 }
 
-/// 観戦のホストの置き場。読み取りのスレッドが開くときに1回だけ設定する。
-/// 観戦のパケットはIPv4・IPv6のどちらの受信スレッドにも届くので、送信側はロックの中に保持して両方が使う。
-/// **どちらの受信スレッドもロックを待たない**: 観戦のパケットはアドレスファミリごとのキュー(`q4`・`q6`。書き手は受信スレッド1本ずつ)に積む。
-/// ロックを取れた方が(`try_lock`)両方のキューを先に処理してから`tick`する。取れなかった方は積んで先へ進む(ロックを持っている側が離す前にキューを見直す)。
-/// 設定していなければ受信スレッドは今までどおり。
+/// 観戦のパケットを処理待ちにするキュー。受信スレッドは積むだけでロックを待たない。
+/// リングの書き手は1本に限るのでIPv4とIPv6で分ける。取り出すのは観戦のロックを取れた受信スレッドだけ。
+#[derive(Default)]
+struct TwinQueue {
+    v4: RecvRing,
+    v6: RecvRing,
+    /// 積んでまだ取り出していないパケットの数。
+    queued: AtomicU32,
+}
+
+impl TwinQueue {
+    /// 満杯なら積まずに捨てる（リングが数える）。
+    fn push(&self, v6: bool, from: SocketAddr, bytes: &[u8], t_us: u64) {
+        let q = if v6 { &self.v6 } else { &self.v4 };
+        // 積む前に足す。後で足すと先に取り出した側が引いて負になる。
+        self.queued.fetch_add(1, Ordering::AcqRel);
+        if !q.push(from, bytes, t_us) {
+            self.queued.fetch_sub(1, Ordering::AcqRel);
+        }
+    }
+
+    /// 積まれたパケットを`f`へ渡す。1回に渡すのはリングごとに`RING_SLOTS`通まで。残りは次の周回で渡す。
+    /// 上限がないと、もう片方の受信スレッドが積み続ける間ここから戻れず自分のソケットを読めない。
+    fn drain(&self, mut f: impl FnMut(SocketAddr, &[u8], u64)) {
+        let mut buf = [0u8; MAX_DATAGRAM];
+        for q in [&self.v4, &self.v6] {
+            for _ in 0..RING_SLOTS {
+                let Some((from, n, t_us)) = q.pop(&mut buf) else {
+                    break;
+                };
+                self.queued.fetch_sub(1, Ordering::AcqRel);
+                f(from, buf.get(..n).unwrap_or(&[]), t_us);
+            }
+        }
+    }
+
+    fn is_empty(&self) -> bool {
+        self.queued.load(Ordering::Acquire) == 0
+    }
+
+    /// 満杯か大きすぎて捨てたパケットの数。
+    fn dropped(&self) -> u32 {
+        [&self.v4, &self.v6].iter().fold(0, |a, q| {
+            let c = q.counts();
+            a.saturating_add(c.dropped_full)
+                .saturating_add(c.dropped_big)
+        })
+    }
+}
+
+/// 観戦者へ配信する側（`SpectateSender`）の置き場。ネットワークを開くスレッドが1回だけ設定する。
+/// 観戦のパケットはIPv4とIPv6のどちらの受信スレッドにも届くので`sender`を2本で共有する。
+/// どちらもロックを待たない。届いたパケットは`queue`に積み、`try_lock`でロックを取れた方がキューを処理して観戦者へ送る（`spectate_service`）。
 #[derive(Default)]
 struct SpectateSlot {
-    /// ロックを取れなかった間に届いた観戦のパケット。満杯なら新しい方を捨てて数える(観戦者はJOINを250 msごとに再送し、ACKも再送する)。
-    q4: RecvRing,
-    q6: RecvRing,
-    /// キューに積んでまだ処理していないパケットの数(積む前に足し、処理した後に引く。見直しのフラグ)。
-    queued: AtomicU32,
-    /// 設定済み（`session`と`sender`を書いた後に立てる）。この後に届いた観戦のパケットは観戦のホストが受ける。
+    /// 届いた観戦のパケット。溢れて捨てても観戦者がJOINとACKを送り直す。
+    queue: TwinQueue,
+    /// 設定したかどうか。`session`と`sender`を書いた後にtrueにする。
     installed: AtomicBool,
-    /// 観戦用のsession。受信スレッドがパケットのsessionと比べるだけなのでロックを取らない。
+    /// 観戦用のsession。ロックを取らずにパケットのsessionと比べるために外に出してある。
     session: AtomicU32,
-    /// 観戦のホストの中でパニックして観戦のホストを捨てたかどうか（対戦の受信は続く）。
+    /// 処理の中でパニックして`sender`を捨てたかどうか。対戦の受信は続く。
     stopped: AtomicBool,
     sender: Mutex<Option<SpectateSender>>,
-    /// 本ログの集計（設定した後は読み取りのスレッドが読める）。
+    /// 観戦の集計（本ログ用）。
     shared: std::sync::OnceLock<Arc<spectate_host::Shared>>,
 }
 
 impl SpectateSlot {
-    /// 観戦のホストが受けるパケットかどうか（設定済みで、捨てておらず、sessionが観戦用のもの）。
+    /// 観戦者へ配信する側が受けるパケットかどうか。
     fn owns(&self, bytes: &[u8]) -> bool {
         self.installed.load(Ordering::Acquire)
             && !self.stopped.load(Ordering::Acquire)
@@ -585,24 +631,22 @@ impl SpectateSlot {
     }
 }
 
-/// 観戦者の受け取りの置き場（`SpectateSlot`と同じ形）。
-/// 観戦者のネットワークに届くパケットは全部観戦者のものなので、設定した後は受けたパケットを全部アドレスファミリごとのキュー（`q4`・`q6`）に積む。
-/// 処理するのはロックを取れた受信スレッド。どちらの受信スレッドもロックを待たない。
-/// パニックしたら受け取りを捨て（`stopped`）、以後のパケットは今までどおり受信のリングへ書く。
+/// 観戦者としての受信処理（`WatchRecv`）の置き場。ロックとキューの使い方は`SpectateSlot`と同じ。
+/// 観戦者のネットワークには観戦のパケットしか届かないので、設定した後は全部`queue`に積む。
+/// 処理の中でパニックしたら`recv`を捨てて`stopped`をtrueにする。その後のパケットは対戦と同じリングへ積む。
 #[derive(Default)]
 struct WatchRxSlot {
-    q4: RecvRing,
-    q6: RecvRing,
-    queued: AtomicU32,
+    /// 溢れて捨ててもホストが送り直す。
+    queue: TwinQueue,
     installed: AtomicBool,
     stopped: AtomicBool,
     recv: Mutex<Option<WatchRecv>>,
-    /// 受け渡しのリング（パニックで受け取りを捨てた後も、ゲームのスレッドへ止まったことを知らせるため）。
+    /// ゲームのスレッドへ記録を渡すリング。パニックで`recv`を捨てた後も、止まったことをゲームのスレッドへ知らせるために持つ。
     feed: std::sync::OnceLock<Arc<WatchFeed>>,
     sent: AtomicU32,
     refused: AtomicU32,
     send_errors: AtomicU32,
-    /// 検査だけ: 観戦者が子とホストへ送るパケットを全部捨てる（中継役の強制終了と同じく何も届かなくする）。
+    /// 検査だけ: 観戦者が送るパケットを全部捨てるかどうか。中継役が強制終了したときと同じ状態を作る。
     #[cfg(test)]
     mute: AtomicBool,
 }
@@ -613,58 +657,61 @@ impl WatchRxSlot {
     }
 }
 
-/// 観戦者の受け取りの数（`RecvStats::watch`）。
+/// 観戦者としての受信の数。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct WatchRxCounts {
     pub installed: bool,
-    /// パニックして受け取りを捨てた。
+    /// 処理の中でパニックして受信をやめたかどうか。
     pub stopped: bool,
     pub sent: u32,
-    /// 宛先がネットワークの範囲の外で止めた数。
+    /// 宛先がネットワークの範囲の外なので送らなかった数。
     pub refused: u32,
     pub send_errors: u32,
-    /// ロック待ちのキューが溢れて捨てたパケット。
+    /// 処理待ちのキューから溢れて捨てたパケットの数。
     pub queue_dropped: u32,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct RecvStats {
     pub ring: RingCounts,
-    /// IPv6のソケットのリング（IPv6の経路を開いていなければ全部0）。
+    /// IPv6のリング。IPv6のソケットを開いていなければ全部0。
     pub ring6: RingCounts,
     pub conn_resets: u32,
     pub recv_errors: u32,
-    /// 受信スレッドがその場で返したPONG / 宛先のガードで止めたPONG / PONGを送るときの誤り（`PongSlot`）。
+    /// 接続した後に、相手の候補でない送信元か別のセッションなので捨てたパケットの数。
+    pub foreign: u32,
+    /// 受信スレッドが返したPONGの数 / 宛先が範囲の外なので送らなかった数 / 送信の誤りの数。
     pub pongs_sent: u32,
     pub pongs_refused: u32,
     pub pong_send_errors: u32,
-    /// ゲームスレッドの心拍が古いので返さなかったPING / ゲームスレッドが止まった後に受信スレッドが出したBYE。
+    /// ゲームのスレッドの心拍が古いので返さなかったPINGの数 / ゲームのスレッドが止まった後に受信スレッドが送ったBYEの数。
     pub pongs_stale: u32,
     pub byes_sent: u32,
-    /// 接続できなかった理由を読むための診断（STUNの聞き直し・送信の誤り・候補の数。`NetDiag`）。
     pub diag: NetDiag,
     pub watch: WatchRxCounts,
 }
 
+/// 受信スレッドの持ち主。破棄すると受信スレッドを止めて待つ。
 pub struct RecvThread {
     shared: Arc<Shared>,
     join: Option<JoinHandle<()>>,
 }
 
+/// ゲームのスレッドが使う送受信（`netplay::Net`の実装）。開いた直後の準備（STUNなど）だけはネットワークを開くスレッドが使う。
 pub struct GameNet {
     sock: Arc<UdpSocket>,
     shared: Arc<Shared>,
     waiter: Waiter,
     sends: u64,
     send_errors: u64,
-    /// ネットワークの範囲の外の宛先へ送ろうとして止めた数（セッションは候補と送信元にしか送らず、候補は開くときにガードを通してあるので0のはず）。
+    /// 宛先がネットワークの範囲の外なので送らなかった数。候補は開くときに調べてあるのでふつうは0。
     send_refused: u64,
-    /// ネットワークの範囲（開くときに受けたiniの`scope`）。送る直前のガードとSTUNの宛先のガードが使う。
+    /// ネットワークの範囲（iniの`scope`）。送る直前に宛先を調べるのに使う。
     scope: Scope,
 }
 
-/// 開く。`local`にbindし（ポート0ならOSが選ぶ）、受信スレッドを作る。
-/// ソケットか相手の候補（`peers`）のどれかがネットワークの範囲`scope`の外ならbindする前に断る。
+/// `local`にソケットを開いて受信スレッドを作る。ポートが0ならOSが選ぶ。
+/// `local`か相手の候補`peers`のどれかがネットワークの範囲`scope`の外なら、ソケットを開く前に断る。
 pub fn open_scoped(
     scope: Scope,
     local: SocketAddr,
@@ -680,8 +727,8 @@ pub fn open_scoped(
     open_socket(scope, local)
 }
 
-/// 相手の候補をまだ知らずに開く（接続コードの受け渡しの形。iniの`code_side`）。
-/// 相手の候補は接続コードから来る。`net_code`がセッションへ渡す前にガード（`guard::check_peer`）を通す。
+/// 相手の候補が決まる前に開く。候補を後から接続コードで受け取るとき（iniの`code_side`）に使う。
+/// 受け取った候補は`net_code`がセッションへ渡す前に調べる（`guard::check_peer`）。
 pub fn open_for_code_scoped(
     scope: Scope,
     local: SocketAddr,
@@ -690,13 +737,13 @@ pub fn open_for_code_scoped(
     open_socket(scope, local)
 }
 
-/// 検査の略記: 範囲loopbackで`open_scoped`。
+/// 検査だけ: 範囲をloopbackにした`open_scoped`。
 #[cfg(test)]
 pub fn open(local: SocketAddr, peers: &[SocketAddr]) -> Result<(GameNet, RecvThread), String> {
     open_scoped(Scope::Loopback, local, peers)
 }
 
-/// 検査の略記: 範囲loopbackで`open_for_code_scoped`。
+/// 検査だけ: 範囲をloopbackにした`open_for_code_scoped`。
 #[cfg(test)]
 pub fn open_for_code(local: SocketAddr) -> Result<(GameNet, RecvThread), String> {
     open_for_code_scoped(Scope::Loopback, local)
@@ -704,13 +751,14 @@ pub fn open_for_code(local: SocketAddr) -> Result<(GameNet, RecvThread), String>
 
 fn open_socket(scope: Scope, local: SocketAddr) -> Result<(GameNet, RecvThread), String> {
     let sock = UdpSocket::bind(local).map_err(|e| format!("bind 失敗: {e}"))?;
-    // bindした後の実際のソケットももう一度見る（ガードは2か所 —— peer_simと同じ）。
+    // OSが実際に割り当てたアドレスでもう一度調べる。
     let bound = sock
         .local_addr()
         .map_err(|e| format!("受信ソケットが不明: {e}"))?;
     guard::check_bind(bound, scope, "受信ソケット")?;
-    sock.set_read_timeout(Some(RECV_POLL))
-        .map_err(|e| format!("受信の待ちの上限を設定できません: {e}"))?;
+    let sock = Arc::new(sock);
+    let mut rx =
+        UdpRecv::new(Arc::clone(&sock)).map_err(|e| format!("受信の用意ができません: {e}"))?;
     let event = Arc::new(Event::new().ok_or("受信のイベントの作成不能")?);
     let shared = Arc::new(Shared {
         ring: RecvRing::new(),
@@ -719,6 +767,7 @@ fn open_socket(scope: Scope, local: SocketAddr) -> Result<(GameNet, RecvThread),
         stop: AtomicBool::new(false),
         conn_resets: AtomicU32::new(0),
         recv_errors: AtomicU32::new(0),
+        foreign: AtomicU32::new(0),
         pong: PongSlot::default(),
         delay: AtomicU64::new(NO_SNAPSHOT),
         host_uplink: AtomicU32::new(0),
@@ -734,15 +783,14 @@ fn open_socket(scope: Scope, local: SocketAddr) -> Result<(GameNet, RecvThread),
         upnp: std::sync::OnceLock::new(),
         watch_upnp: std::sync::OnceLock::new(),
     });
-    let sock = Arc::new(sock);
     let join = {
         let sock = Arc::clone(&sock);
         let shared = Arc::clone(&shared);
         std::thread::Builder::new()
             .name("higanr-recv".into())
             .spawn(move || {
-                // パニックは捕捉して外へ出さない（スレッドの入口）。捕捉したら受信をやめる（相手の沈黙としてlivenessが扱う）。
-                let _ = catch_unwind(AssertUnwindSafe(|| recv_loop(&sock, &shared)));
+                // パニックをスレッドの外へ出さない。起きたら受信をやめる。相手からは何も届かなくなり、セッションが切断とみなす。
+                let _ = catch_unwind(AssertUnwindSafe(|| recv_loop(&mut rx, &sock, &shared)));
             })
             .map_err(|e| format!("受信スレッドの作成不能: {e}"))?
     };
@@ -764,22 +812,45 @@ fn open_socket(scope: Scope, local: SocketAddr) -> Result<(GameNet, RecvThread),
     ))
 }
 
-fn recv_loop(sock: &UdpSocket, shared: &Shared) {
-    let mut buf = [0u8; RECV_BUF];
+/// 受信の誤りを数える。待ちが切れただけなら数えない。
+fn note_recv_error(shared: &Shared, e: &std::io::Error) {
+    match e.kind() {
+        ErrorKind::TimedOut => {}
+        ErrorKind::ConnectionReset => {
+            shared.conn_resets.fetch_add(1, Ordering::Relaxed);
+        }
+        _ => {
+            shared.recv_errors.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+    if pauses_after(e) {
+        std::thread::sleep(Duration::from_millis(1));
+    }
+}
+
+/// 受信の誤りの後に少し休むかどうか。同じ誤りが続くときに空回りしないため。
+/// 受信バッファより大きいパケットの誤り（`WSAEMSGSIZE`）では休まない。誰でも送れるので、休むと相手のパケットの処理を遅らせられる。
+fn pauses_after(e: &std::io::Error) -> bool {
+    !matches!(e.kind(), ErrorKind::TimedOut | ErrorKind::ConnectionReset)
+        && e.raw_os_error() != Some(WSAEMSGSIZE)
+}
+
+/// IPv4の受信スレッドの本体。届いたパケットを1通ずつ振り分け、周回ごとにBYE・STUN・観戦の処理をする。
+/// 振り分ける順: STUNの聞き直しの答え → 2か所目のSTUNの答え → 観戦者へ配信する側 → 観戦者としての受信 → 対戦のセッション
+/// iniの`bind`にIPv6のアドレスを書いたときはIPv6のソケットでもこの関数が動く。
+fn recv_loop(rx: &mut UdpRecv, sock: &UdpSocket, shared: &Shared) {
     let mut cache: (u32, Option<PongResponder>) = (0, None);
     let mut keep = KeepPhase::NotYet;
     let mut second = SecondPhase::NotYet;
     let mut bye_done = false;
     while !shared.stop.load(Ordering::Relaxed) {
-        // 受け待ちの上限（`RECV_POLL`）は変えない（短くすると対戦の相手のパケットを落とす）。
-        // リングバッファを空にして送る周回は、対戦の相手のパケットと観戦者のACKが来るたびと待ちが切れたときに回る。
-        match sock.recv_from(&mut buf) {
-            Ok((n, from)) => {
+        // 観戦者への送信はこの周回の終わりにする。対戦のパケットか観戦者のACKが届くたびと、待ちが切れたときに回ってくる。
+        match rx.recv(RECV_POLL) {
+            Ok((bytes, from)) => {
                 let t_us = shared.t0.elapsed().as_micros() as u64;
-                let bytes = buf.get(..n).unwrap_or(&[]);
                 let ours = shared.spectate.owns(bytes);
                 let keep_answer_for = match &mut keep {
-                    // 休んでいる間のSTUNは今までどおりセッションへ渡す。
+                    // 聞き直しを休んでいる間に届いたSTUNは対戦のセッションへ渡す。
                     KeepPhase::Running(k)
                         if k.active
                             && from == k.server
@@ -799,103 +870,69 @@ fn recv_loop(sock: &UdpSocket, shared: &Shared) {
                 } else if second_answer_for {
                     second_answer(&mut second, shared, bytes);
                 } else if ours {
-                    spectate_enqueue(shared, false, from, bytes, t_us);
+                    shared.spectate.queue.push(false, from, bytes, t_us);
                 } else if shared.watch.owns() {
-                    watch_enqueue(shared, false, from, bytes, t_us);
+                    shared.watch.queue.push(false, from, bytes, t_us);
                 } else {
-                    let pong_sent = answer_ping(sock, shared, &mut cache, from, bytes);
-                    shared.ring.push_marked(from, bytes, t_us, pong_sent);
-                    shared.event.set();
+                    match_datagram(sock, shared, &mut cache, &shared.ring, from, bytes, t_us);
                 }
             }
-            Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {}
-            Err(e) if e.kind() == ErrorKind::ConnectionReset => {
-                shared.conn_resets.fetch_add(1, Ordering::Relaxed);
-            }
-            Err(_) => {
-                shared.recv_errors.fetch_add(1, Ordering::Relaxed);
-                // 同じ誤りが続くときに空回りしない。
-                std::thread::sleep(Duration::from_millis(1));
-            }
+            Err(e) => note_recv_error(shared, &e),
         }
         bye_once(sock, shared, &mut cache, &mut bye_done);
         keep_step(&mut keep, sock, shared);
         second_step(&mut second, sock, shared);
-        spectate_service(shared, spectate_socks(sock, shared));
-        watch_service(shared, spectate_socks(sock, shared));
+        spectate_service(shared, send_socks(sock, shared));
+        watch_service(shared, send_socks(sock, shared));
     }
-    // 止める直前にゲームのスレッドが積んだ観戦者のBYEを出す（ネットワークを閉じる前の最後の周回）。
-    watch_service(shared, spectate_socks(sock, shared));
-    watch_close(shared, spectate_socks(sock, shared));
+    // 止める直前にゲームのスレッドが頼んだ観戦者のBYEをここで送る。
+    watch_service(shared, send_socks(sock, shared));
+    watch_close(shared, send_socks(sock, shared));
 }
 
-/// IPv6の受信スレッド。IPv4の`recv_loop`から対戦の相手の受信と観戦のパケットの処理だけを残した形。
-/// 受けた1通をIPv6のリング（`ring6`）へ積み、PINGならその場でPONGを返す。
-/// 返すソケットは`answer_ping`が経路のアドレスファミリで選ぶので、IPv4のソケット`sock4`も渡す。
-/// 観戦者のIPv6のパケット（JOIN・ACK・BYE）はIPv4と同じ観戦のホストが受け、返事はIPv6のソケット`sock6`から出す。
-/// STUNの聞き直しはIPv4のソケットの仕事。
-fn recv_loop_v6(sock6: &UdpSocket, sock4: &UdpSocket, shared: &Shared) {
-    let mut buf = [0u8; RECV_BUF];
+/// IPv6の受信スレッドの本体。対戦と観戦のパケットだけを扱う。STUNとBYEの処理はIPv4の`recv_loop`がする。
+/// PONGは接続した経路のアドレスファミリのソケットから返すのでIPv4のソケット`sock4`も受け取る（`send_to_path`）。
+fn recv_loop_v6(rx: &mut UdpRecv, sock6: &UdpSocket, sock4: &UdpSocket, shared: &Shared) {
     let mut cache: (u32, Option<PongResponder>) = (0, None);
     let socks = Socks {
         primary: sock4,
         v6: Some(sock6),
     };
     while !shared.stop.load(Ordering::Relaxed) {
-        match sock6.recv_from(&mut buf) {
-            Ok((n, from)) => {
+        match rx.recv(RECV_POLL) {
+            Ok((bytes, from)) => {
                 let t_us = shared.t0.elapsed().as_micros() as u64;
-                let bytes = buf.get(..n).unwrap_or(&[]);
                 if shared.spectate.owns(bytes) {
-                    spectate_enqueue(shared, true, from, bytes, t_us);
+                    shared.spectate.queue.push(true, from, bytes, t_us);
                 } else if shared.watch.owns() {
-                    watch_enqueue(shared, true, from, bytes, t_us);
+                    shared.watch.queue.push(true, from, bytes, t_us);
                 } else {
-                    let pong_sent = answer_ping(sock4, shared, &mut cache, from, bytes);
-                    shared.ring6.push_marked(from, bytes, t_us, pong_sent);
-                    shared.event.set();
+                    match_datagram(sock4, shared, &mut cache, &shared.ring6, from, bytes, t_us);
                 }
             }
-            Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {}
-            Err(e) if e.kind() == ErrorKind::ConnectionReset => {
-                shared.conn_resets.fetch_add(1, Ordering::Relaxed);
-            }
-            Err(_) => {
-                shared.recv_errors.fetch_add(1, Ordering::Relaxed);
-                std::thread::sleep(Duration::from_millis(1));
-            }
+            Err(e) => note_recv_error(shared, &e),
         }
         spectate_service(shared, socks);
         watch_service(shared, socks);
     }
 }
 
-/// 自分のアドレスを本ログの文に含めるときの形(種類 + ポート。`log_scrub`の決まり)。ログの出口でも伏せるが、文を作る所でIPアドレスを持ち出さない。
+/// 自分のアドレスを本ログに出すための文。IPアドレスは伏せて種類とポートだけにする。
 fn kind_port(a: SocketAddr) -> String {
     higanr_core::log_scrub::hide_addrs(&a.to_string())
 }
 
-/// 観戦の返事を出す2本のソケット（IPv4の受信スレッドの側から見たもの。IPv6のソケットを開いていなければ`v6`はNone）。
-fn spectate_socks<'a>(sock: &'a UdpSocket, shared: &'a Shared) -> Socks<'a> {
+/// 送信に使うソケット。宛先に合わせて`Socks::pick`で選ぶ。IPv6のソケットを開いていなければ`v6`は`None`。
+fn send_socks<'a>(sock: &'a UdpSocket, shared: &'a Shared) -> Socks<'a> {
     Socks {
         primary: sock,
         v6: shared.sock6.get().map(|s| &**s),
     }
 }
 
-/// 観戦者のパケット1通をロックを待たずにアドレスファミリごとのキューへ積む(書き手は受信スレッド1本ずつ)。処理は`spectate_service`。満杯なら捨てて数える。
-fn spectate_enqueue(shared: &Shared, v6: bool, from: SocketAddr, bytes: &[u8], t_us: u64) {
-    let slot = &shared.spectate;
-    let q = if v6 { &slot.q6 } else { &slot.q4 };
-    // 先に足す: 処理する側が引く前に足されているので、数が負にならない。
-    slot.queued.fetch_add(1, Ordering::AcqRel);
-    if !q.push(from, bytes, t_us) {
-        slot.queued.fetch_sub(1, Ordering::AcqRel);
-    }
-}
-
-/// 受信スレッドの周回ごと: ロックを取れたら、キューのパケットを処理してからリングバッファを空にして観戦者へ送る。
-/// 取れなければ(もう片方の受信スレッドが使っている)何もせず先へ進む。ロックを離した後にキューが空でなければもう一度取る(離す直前に積まれたパケットを次の周回まで残さない。数回で打ち切る)。
+/// 観戦者への配信。受信スレッドが周回ごとに呼ぶ。キューのパケットを処理してから新しい記録を観戦者へ送る。
+/// もう片方の受信スレッドが処理中なら何もせずに戻る。
+/// ロックを離す直前に積まれたパケットが次の周回まで残らないように、離した後にキューを見て空でなければやり直す。
 fn spectate_service(shared: &Shared, socks: Socks<'_>) {
     let slot = &shared.spectate;
     if !slot.installed.load(Ordering::Acquire) {
@@ -908,14 +945,9 @@ fn spectate_service(shared: &Shared, socks: Socks<'_>) {
                 Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
                 Err(std::sync::TryLockError::WouldBlock) => return,
             };
-            let mut buf = [0u8; MAX_DATAGRAM];
-            for q in [&slot.q4, &slot.q6] {
-                while let Some((from, n, t_us)) = q.pop(&mut buf) {
-                    slot.queued.fetch_sub(1, Ordering::AcqRel);
-                    let bytes = buf.get(..n).unwrap_or(&[]);
-                    run_spectate(&mut g, shared, |sp| sp.on_recv(socks, from, bytes, t_us));
-                }
-            }
+            slot.queue.drain(|from, bytes, t_us| {
+                run_spectate(&mut g, shared, |sp| sp.on_recv(socks, from, bytes, t_us));
+            });
             let now = (shared.t0.elapsed().as_micros() / 1_000) as u32;
             let delay = DelaySnapshot::unpack(shared.delay.load(Ordering::Acquire));
             let uplink = shared.host_uplink.load(Ordering::Relaxed);
@@ -925,17 +957,17 @@ fn spectate_service(shared: &Shared, socks: Socks<'_>) {
                 sp.tick(socks, now);
             });
         }
-        if slot.queued.load(Ordering::Acquire) == 0 {
+        if slot.queue.is_empty() {
             return;
         }
     }
 }
 
-/// `spectate_service`が、離した後にキューが空でなかったときに取り直す回数の上限(パケットが続けて届く間も受信スレッドをここに留めない)。
+/// 1回の周回でやり直す上限。パケットが届き続けても受信スレッドが自分のソケットへ戻れるようにする。
 const SERVICE_ROUNDS: usize = 3;
 
-/// 観戦のホストの呼び出し1回を包む（設定していなければ何もしない）。
-/// パニックしたら観戦のホストを捨てる。受信スレッド全体が止まると対戦の相手のパケットも受けられなくなるので、観戦だけを止めて対戦の受信を続ける。捨てたら`stopped`を立てる。
+/// 観戦者へ配信する側を1回呼ぶ。パニックしたら捨てて観戦だけを止める。
+/// 受信スレッドごと止まると対戦の相手のパケットも受けられなくなるため。
 fn run_spectate(
     spectate: &mut Option<SpectateSender>,
     shared: &Shared,
@@ -950,18 +982,8 @@ fn run_spectate(
     }
 }
 
-/// 観戦者のパケット1通をロックを待たずにアドレスファミリごとのキューへ積む（`spectate_enqueue`と同じ）。満杯なら捨てて数える（ホストが再送する）。
-fn watch_enqueue(shared: &Shared, v6: bool, from: SocketAddr, bytes: &[u8], t_us: u64) {
-    let slot = &shared.watch;
-    let q = if v6 { &slot.q6 } else { &slot.q4 };
-    slot.queued.fetch_add(1, Ordering::AcqRel);
-    if !q.push(from, bytes, t_us) {
-        slot.queued.fetch_sub(1, Ordering::AcqRel);
-    }
-}
-
-/// 受信スレッドの周回ごと: ロックを取れたら、キューのパケットを観戦者の受け取りへ渡し、周回の処理（JOINの再送・ACK・BYE）をする。
-/// 記録をリングへ移したら、ゲームのスレッドの待ちを起こす。取れなければ（もう片方の受信スレッドが使っている）何もせず先へ進む。
+/// 観戦者としての受信。受信スレッドが周回ごとに呼ぶ。キューのパケットを処理してからJOINの再送・ACK・BYEを送る。
+/// ゲームのスレッドへ渡す記録が増えたら受信のイベントを立てる。ロックの使い方は`spectate_service`と同じ。
 fn watch_service(shared: &Shared, socks: Socks<'_>) {
     let slot = &shared.watch;
     if !slot.owns() {
@@ -976,18 +998,13 @@ fn watch_service(shared: &Shared, socks: Socks<'_>) {
             };
             let mut out = WatchOut { socks, shared };
             let mut moved = false;
-            let mut buf = [0u8; MAX_DATAGRAM];
-            for q in [&slot.q4, &slot.q6] {
-                while let Some((from, n, t_us)) = q.pop(&mut buf) {
-                    slot.queued.fetch_sub(1, Ordering::AcqRel);
-                    let bytes = buf.get(..n).unwrap_or(&[]);
-                    run_watch(&mut g, shared, &mut out, |r, out| {
-                        moved |= r.on_datagram(from, bytes, t_us, out);
-                    });
-                }
-            }
+            slot.queue.drain(|from, bytes, t_us| {
+                run_watch(&mut g, shared, &mut out, |r, out| {
+                    moved |= r.on_datagram(from, bytes, t_us, out);
+                });
+            });
             let now_us = shared.t0.elapsed().as_micros() as u64;
-            // 受け取りがあるときだけ確認する（出た結果は1回しか渡さない）。UPnPのフラグはネットワーク種別のフラグより先に立てる。
+            // 結果は1回しか出ないので渡す先（`g`）があるときだけ取り出す。UPnPの割り当ては`nat_of`の値にも入るので先に確認する。
             let news = g.as_ref().and_then(|_| watch_upnp_news(shared));
             let nat = nat_of(shared);
             run_watch(&mut g, shared, &mut out, |r, out| {
@@ -1004,14 +1021,15 @@ fn watch_service(shared: &Shared, socks: Socks<'_>) {
                 shared.event.set();
             }
         }
-        if slot.queued.load(Ordering::Acquire) == 0 {
+        if slot.queue.is_empty() {
             return;
         }
     }
 }
 
-/// 観戦者のUPnPの結果を待たずに確認し、出ていれば突き合わせて1回だけ観戦者の受け取りへ渡す（`nat_settle`と同じ判定。合わなければ割り当てを消す）。
-/// 頼んでいなければ何もしない。確保は結果の出た1回の候補の作り直しだけ。
+/// 中継する観戦者のUPnPの結果を確認する。結果が出たら1回だけ返す。待たない。
+/// 割り当てを使う条件は`nat_settle`と同じ。使わなければ割り当てを消す。
+/// メモリを確保するのは結果が出て候補を作り直すときだけ。
 fn watch_upnp_news(shared: &Shared) -> Option<UpnpNews> {
     let plan = shared.watch_upnp.get()?;
     let h = shared.upnp.get()?;
@@ -1059,7 +1077,7 @@ fn watch_upnp_news(shared: &Shared) -> Option<UpnpNews> {
     Some(news)
 }
 
-/// 中継の配信側の無い受け取りが接続したので、合った割り当てを取り下げる（自分のネットワーク種別のフラグからもUPnPのフラグを外す）。
+/// UPnPの割り当てを取り消す。割り当てたが、中継の配信側を持たないまま接続したので要らないとき。
 fn drop_watch_upnp(shared: &Shared) {
     if let Some(h) = shared.upnp.get() {
         h.discard(upnp::State::NoRelay);
@@ -1067,7 +1085,7 @@ fn drop_watch_upnp(shared: &Shared) {
     shared.diag.upnp_mapped.store(false, Ordering::Relaxed);
 }
 
-/// 受信スレッドが止まる直前（最後の周回の後）: 観戦者の受け取りが残っていれば中継の子を元のホストへ戻す（`WatchRecv::abandon`）。
+/// 受信スレッドが止まる直前の後始末。中継していれば下の観戦者を元のホストへ戻す（`WatchRecv::abandon`）。
 fn watch_close(shared: &Shared, socks: Socks<'_>) {
     let slot = &shared.watch;
     if !slot.owns() {
@@ -1078,8 +1096,8 @@ fn watch_close(shared: &Shared, socks: Socks<'_>) {
     run_watch(&mut g, shared, &mut out, |r, out| r.abandon(out));
 }
 
-/// 観戦者の受け取りの呼び出し1回を包む。パニックしたら受け取りを捨てて`stopped`を立て、ゲームのスレッドへ知らせる（`run_spectate`と同じく受信スレッドは止めない）。
-/// 捨てる前に中継の子を元のホストへ戻す（そこでもパニックしたら戻さずに捨てる）。
+/// 観戦者としての受信処理を1回呼ぶ。パニックしたら捨ててゲームのスレッドへ知らせる。受信スレッドは止めない。
+/// 捨てる前に下の観戦者を元のホストへ戻す。戻す処理もパニックしたら戻さずに捨てる。
 fn run_watch<'a>(
     recv: &mut Option<WatchRecv>,
     shared: &Shared,
@@ -1101,7 +1119,7 @@ fn run_watch<'a>(
     }
 }
 
-/// 受信スレッドから観戦者のパケットを送る出口。送る直前のガードは`GameNet::may_send`と同じ関数・同じ範囲。
+/// 観戦者のパケットの送信。送る直前に`GameNet::may_send`と同じ判定で宛先を調べる。
 struct WatchOut<'a> {
     socks: Socks<'a>,
     shared: &'a Shared,
@@ -1118,11 +1136,7 @@ impl Outlet for WatchOut<'_> {
             slot.refused.fetch_add(1, Ordering::Relaxed);
             return;
         }
-        let sock = match (to.is_ipv6(), self.socks.v6) {
-            (true, Some(s6)) => s6,
-            _ => self.socks.primary,
-        };
-        if sock.send_to(bytes, to).is_err() {
+        if self.socks.pick(to).send_to(bytes, to).is_err() {
             slot.send_errors.fetch_add(1, Ordering::Relaxed);
             if let Some(a) = self.shared.diag.send_errors.get(kind_slot(kind_of(to))) {
                 a.fetch_add(1, Ordering::Relaxed);
@@ -1133,8 +1147,29 @@ impl Outlet for WatchOut<'_> {
     }
 }
 
-/// 受信スレッド: `bytes`がこの接続の本物のPINGで返してよい間なら、その場でPONGを返す（返したらtrue）。
-/// PINGでない1通はtypeの1バイトを見て素通りする（INPUTの受信にタグの計算を足さない）。送れなかったらfalse（セッションが返す）。
+/// 対戦のパケットをリングへ積み、受信のイベントを立てる。PINGならその前にPONGを返す。
+/// 接続した後は相手のものでないパケットを捨てる。接続する前は候補にない送信元を相手として認めることがあるので全部積む。
+fn match_datagram(
+    sock: &UdpSocket,
+    shared: &Shared,
+    cache: &mut (u32, Option<PongResponder>),
+    ring: &RecvRing,
+    from: SocketAddr,
+    bytes: &[u8],
+    t_us: u64,
+) {
+    if cached_responder(&shared.pong, cache).is_some_and(|r| !r.may_be_peer(from, bytes)) {
+        shared.foreign.fetch_add(1, Ordering::Relaxed);
+        return;
+    }
+    let pong_sent = answer_ping(sock, shared, cache, from, bytes);
+    ring.push_marked(from, bytes, t_us, pong_sent);
+    shared.event.set();
+}
+
+/// `bytes`が相手の本物のPINGならその場でPONG（ゲームのスレッドが止まった後はBYE）を返す。戻り値: 返したかどうか。
+/// 送れなかったときもfalse。そのときはセッションが返す。
+/// PINGでないパケットは種類の1バイトを見るだけで戻る。INPUTの受信にタグの計算を足さないため。
 fn answer_ping(
     sock: &UdpSocket,
     shared: &Shared,
@@ -1151,7 +1186,7 @@ fn answer_ping(
         if !slot.on.load(Ordering::Acquire) {
             return false;
         }
-        // 心拍を先に読んで時刻は後で取る（同じ時計なので書き手が先に進んでいても差は小さい）。
+        // 心拍を読んでから同じ時計で時刻を取る。逆にすると心拍の方が新しくなりやすい。
         let beat = slot.beat.load(Ordering::Acquire);
         if !liveness::heartbeat_fresh(beat, now_ms(shared)) {
             slot.stale.fetch_add(1, Ordering::Relaxed);
@@ -1181,7 +1216,7 @@ fn answer_ping(
     true
 }
 
-/// 設定された応答役のコピー（世代が変わったときだけロックを取ってコピーする。ゲームのスレッドはtry_lockしかしないので、ここで待つのは受信スレッドだけ）。
+/// 応答役のコピー。世代が変わったときだけコピーし直す。ロックを待つことがあるのは受信スレッドだけ。
 fn cached_responder<'a>(
     slot: &PongSlot,
     cache: &'a mut (u32, Option<PongResponder>),
@@ -1195,27 +1230,27 @@ fn cached_responder<'a>(
     cache.1.as_ref()
 }
 
-/// 受信スレッドが経路へ1通送る。送る直前のガードは`Outlet::send`（`GameNet::may_send`）と同じ関数・同じ範囲。
-/// 返す先（接続した経路）のアドレスファミリのソケットから送る（PINGが来たソケットと同じとは限らない。IPv6のソケットを開いていなければ`sock`のまま）。
+/// 接続した経路の宛先へ1通送る。戻り値: 送れたかどうか。送る直前に`GameNet::may_send`と同じ判定で宛先を調べる。
+/// ソケットは宛先のアドレスファミリで選ぶ。PINGが来たソケットと同じとは限らない。
 fn send_to_path(sock: &UdpSocket, shared: &Shared, to: SocketAddr, bytes: &[u8]) -> bool {
     let slot = &shared.pong;
     if !guard::allows(shared.scope, to) {
         slot.refused.fetch_add(1, Ordering::Relaxed);
         return false;
     }
-    let out_sock: &UdpSocket = match (to.is_ipv6(), shared.sock6.get()) {
-        (true, Some(s6)) => s6,
-        _ => sock,
-    };
-    if out_sock.send_to(bytes, to).is_err() {
+    if send_socks(sock, shared)
+        .pick(to)
+        .send_to(bytes, to)
+        .is_err()
+    {
         slot.send_errors.fetch_add(1, Ordering::Relaxed);
         return false;
     }
     true
 }
 
-/// ゲームスレッドが止まった（`RecvThread::say_bye`）後の最初の1回だけ頼まれずにBYEを出す。応答役が無い（接続する前）なら何も出さない。
-/// 以後は相手のPINGへの返答がBYEになる（`answer_ping`）ので、この1通が落ちても次のPINGで届く。
+/// ゲームのスレッドが止まった後（`RecvThread::say_bye`）に1回だけBYEを送る。接続する前なら何も送らない。
+/// このBYEが失われても次のPINGへの返答がBYEになるので届く（`answer_ping`）。
 fn bye_once(
     sock: &UdpSocket,
     shared: &Shared,
@@ -1249,6 +1284,7 @@ impl RecvThread {
             ring6: self.shared.ring6.counts(),
             conn_resets: self.shared.conn_resets.load(Ordering::Relaxed),
             recv_errors: self.shared.recv_errors.load(Ordering::Relaxed),
+            foreign: self.shared.foreign.load(Ordering::Relaxed),
             pongs_sent: p.sent.load(Ordering::Relaxed),
             pongs_refused: p.refused.load(Ordering::Relaxed),
             pong_send_errors: p.send_errors.load(Ordering::Relaxed),
@@ -1268,13 +1304,7 @@ impl RecvThread {
             sent: l(&w.sent),
             refused: l(&w.refused),
             send_errors: l(&w.send_errors),
-            queue_dropped: [&w.q4, &w.q6]
-                .iter()
-                .map(|q| q.counts())
-                .fold(0u32, |a, c| {
-                    a.saturating_add(c.dropped_full)
-                        .saturating_add(c.dropped_big)
-                }),
+            queue_dropped: w.queue.dropped(),
         }
     }
 
@@ -1313,21 +1343,21 @@ impl RecvThread {
         }
     }
 
-    /// ゲームスレッドが止まった（パニックを受けた）ので受信スレッドにBYEを出させる。PONGはもう返さない。アトミック変数を書くだけで待たない。
-    /// 最初の理由だけが効く。
+    /// ゲームのスレッドがパニックで止まった後に、受信スレッドにBYEを送らせてPONGを止める。アトミック変数を書くだけで待たない。
+    /// 何度呼んでも最初の理由だけを使う。
     pub fn say_bye(&self, reason: ByeReason) {
         let p = &self.shared.pong;
         p.on.store(false, Ordering::Release);
         let _ = p
             .bye
             .compare_exchange(0, bye_code(reason), Ordering::AcqRel, Ordering::Acquire);
-        // 観戦者のネットワークなら観戦も終える（受け取りがBYEを出し、以後はACKを返さない）。
+        // 観戦者のネットワークなら観戦も終える。観戦者としての受信処理がBYEを送り、その後はACKを返さない。
         if let Some(feed) = self.shared.watch.feed.get() {
             feed.end(Some(reason));
         }
     }
 
-    /// 観戦のホストを設定する（読み取りのスレッド。開くときに1回だけ）。2回目は設定せずにfalse。
+    /// 観戦者へ配信する側を設定する。ネットワークを開くスレッドが1回だけ呼ぶ。戻り値: 設定したかどうか（2回目はfalse）。
     pub fn install_spectate(&self, sender: SpectateSender) -> bool {
         let slot = &self.shared.spectate;
         if slot.shared.set(Arc::clone(sender.shared())).is_err() {
@@ -1339,14 +1369,14 @@ impl RecvThread {
         true
     }
 
-    /// 観戦のホストを設定したかどうか。設定した後に届く観戦者のパケットは観戦のホストが受ける。
-    /// それより前のJOINは対戦のセッションへ回って捨てられる。観戦者はJOINを再送する。
+    /// 観戦者へ配信する側を設定したかどうか。
+    /// 設定する前に届いたJOINは対戦のセッションへ渡って捨てられるが、観戦者が送り直すので問題ない。
     #[cfg_attr(not(test), allow(dead_code))]
     pub fn spectate_active(&self) -> bool {
         self.shared.spectate.installed.load(Ordering::Acquire)
     }
 
-    /// 検査だけ: 観戦のホストのロックを持つ(観戦のホストが忙しい間も受信スレッドがロックを待たないことを見る)。
+    /// 検査だけ: 観戦者へ配信する側のロックを取ったままにする。その間も受信スレッドがロックを待たないことを見るため。
     #[cfg(test)]
     pub fn hold_spectate_sender(&self) -> std::sync::MutexGuard<'_, Option<SpectateSender>> {
         self.shared
@@ -1366,32 +1396,24 @@ impl RecvThread {
         slot.shared.get().map(|s| {
             let mut snap = s.get();
             snap.stopped = slot.stopped.load(Ordering::Acquire);
-            // ロック待ちのキューが溢れて捨てたパケット(キューは受信スレッドの置き場にあり、観戦のホストの集計には入っていない)。
-            snap.via.queue_dropped =
-                [&slot.q4, &slot.q6]
-                    .iter()
-                    .map(|q| q.counts())
-                    .fold(0u32, |a, c| {
-                        a.saturating_add(c.dropped_full)
-                            .saturating_add(c.dropped_big)
-                    });
+            // キューから溢れた数は配信する側の集計に入っていないのでここで足す。
+            snap.via.queue_dropped = slot.queue.dropped();
             snap
         })
     }
 
-    /// 止めて待つ（最大で`RECV_POLL`ほど）。止めた後にゲームのスレッドのインターフェース（`GameNet`）も落ちていればソケットが閉じる。
-    /// 本物の経路で止めるのは、ゲーム内のメニューの再接続の後始末（`net_code_game::close_parts`）だけ。
-    /// ほかの実行では`script_win::RECV`がプロセスの終わりまで持つ。
+    /// 受信スレッドを止めて終わるまで待つ（ふつうは`RECV_POLL`以内）。`GameNet`も破棄されていればソケットが閉じる。
     pub fn stop(self) -> RecvStats {
         self.stop_with_spectate().0
     }
 
-    /// `stop`に加えて止めた後の観戦のホストの集計を返す。止めた後は受信スレッドの持ち手が無くなるので、本ログの終わりの全文が観戦者のツリー・上り回線速度の測定の行を読めなくなる。
+    /// `stop`と同じことをして観戦の最後の集計も返す。止めた後は受信スレッドの持ち主がなくなり、本ログの終わりの全文がこの集計を読めないため。
     pub fn stop_with_spectate(mut self) -> (RecvStats, Option<spectate_host::Snapshot>) {
         self.halt();
         (self.stats(), self.spectate_snapshot())
     }
 
+    /// 受信スレッドを2本とも止めてから、受信スレッドが使っていたものを後始末する。
     fn halt(&mut self) {
         self.shared.stop.store(true, Ordering::Relaxed);
         if let Some(j) = self.join.take() {
@@ -1406,14 +1428,13 @@ impl RecvThread {
         if let Some(j) = j6 {
             let _ = j.join();
         }
-        // 観戦のホスト(リングバッファ262,144記録 ≒ 9.4 MB)は両方の受信スレッドが終わったここで捨てる。`GameNet`が残っていても持ち続けない。
+        // 観戦の記録のリングバッファは約9.4 MBある。`GameNet`が残っていても持ち続けないようにここで捨てる。
         self.shared
             .spectate
             .sender
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .take();
-        // 観戦者の受け取り（`Watcher`）も、両方の受信スレッドが終わったここで捨てる。
         self.shared
             .watch
             .recv
@@ -1421,11 +1442,11 @@ impl RecvThread {
             .unwrap_or_else(|e| e.into_inner())
             .take();
         // 観戦の配信側のスレッド（`spectate_offer`）も止めて待つ。
-        // 接続の後始末は監視の処理を先に止めて待つので、ここより後に開始されることは無い。
+        // このスレッドを作る接続コードの監視は先に止めてあるので、ここより後に作られることはない。
         if let Some(s) = self.shared.spectate.shared.get() {
             s.stop_offer();
         }
-        // UPnPの割り当てを消す（機器が答えなくても数秒で戻る）。
+        // ルーターからUPnPの割り当てを消す。ルーターが答えなくても数秒で戻る。
         if let Some(h) = self.shared.upnp.get() {
             h.stop();
         }
@@ -1443,14 +1464,9 @@ impl GameNet {
         self.sock.local_addr().ok()
     }
 
-    /// VPNの範囲（`Scope::LanVpn`）で開いたかどうか。外側の候補のフィールドを「VPN」と書くかの判断に使う。
+    /// VPNの範囲（`Scope::LanVpn`）で開いたかどうか。画面で外側の候補を「VPN」と書くかの判断に使う。
     pub fn is_vpn(&self) -> bool {
         matches!(self.scope, Scope::LanVpn(_))
-    }
-
-    #[cfg(test)]
-    pub fn recv_timeout(&self) -> Option<Duration> {
-        self.sock.read_timeout().ok().flatten()
     }
 
     pub fn high_resolution_wait(&self) -> bool {
@@ -1462,7 +1478,7 @@ impl GameNet {
         (self.sends, self.send_errors)
     }
 
-    /// 送る直前のガード（`Outlet::send`が使う）。理由の文を作らない`guard::allows`（確保しない）。検査はこれを直接見る。
+    /// `to`へ送ってよいかどうか。送る直前に毎回調べるのでメモリを確保しない`guard::allows`を使う。
     fn may_send(&self, to: SocketAddr) -> bool {
         guard::allows(self.scope, to)
     }
@@ -1475,11 +1491,7 @@ impl Outlet for GameNet {
             return;
         }
         self.sends = self.sends.saturating_add(1);
-        // 宛先のアドレスファミリのソケットから送る。IPv6のソケットを開いていればIPv6の宛先はそちらから送り、それ以外はソケットのまま。
-        let sock: &UdpSocket = match (to.is_ipv6(), self.shared.sock6.get()) {
-            (true, Some(s6)) => s6,
-            _ => &self.sock,
-        };
+        let sock = send_socks(&self.sock, &self.shared).pick(to);
         if sock.send_to(bytes, to).is_err() {
             self.send_errors = self.send_errors.saturating_add(1);
             if let Some(a) = self.shared.diag.send_errors.get(kind_slot(kind_of(to))) {
@@ -1489,14 +1501,13 @@ impl Outlet for GameNet {
     }
 }
 
-/// STUNの問い合わせの間の待ちの間隔（µs）。答えが届けば受信のイベントで早く起きる。
+/// STUNの答えを1回に待つ長さ（µs）。何か届けば受信のイベントで先に戻る。
 const STUN_POLL_US: u32 = 5_000;
 
 impl GameNet {
-    /// STUNのBindingを`server`へ送り、見えた自分のアドレスを返す（`higanr_core::stun::Query`。250 msごとに8回、計2秒で打ち切る）。
-    /// **読み取りのスレッドでネットワークを動かす前（`start_net`の前）にだけ呼ぶ**（待つ・確保する）。
-    /// その間に届いたSTUN以外のもの（相手の早いHELLO）は捨てる（相手は20 msごとに再送する）。
-    /// transaction idはOSの乱数で生成する。宛先はネットワークの範囲の中だけ。
+    /// STUNサーバー`server`に問い合わせて、外側から見えた自分のアドレスを返す。250 msごとに8回送り、2秒で諦める。
+    /// 待つうえにメモリも確保するので、ネットワークを開くスレッドがゲームのスレッドへ渡す前（`start_net`の前）にだけ呼ぶ。
+    /// その間に届いたSTUN以外のパケットは捨てる。相手のHELLOを捨てても20 msごとに送り直される。
     pub fn stun_query(&mut self, server: SocketAddr) -> Result<SocketAddr, String> {
         guard::check_peer(server, self.scope)?;
         let mut txn = [0u8; stun::TRANSACTION_ID_LEN];
@@ -1538,10 +1549,10 @@ impl GameNet {
         self.send_refused
     }
 
-    /// 外側のアドレスの維持を設定する（読み取りのスレッド。開くときに1回だけ）。
-    /// 受信スレッドが`interval`ごとに`server`（最初のSTUNと同じサーバー）へBindingを送り、答えの外側のアドレスを`mapped`（自分のコードに載せたアドレス）と比べて数える。
-    /// 接続したら止める（観戦を配信している間は続ける）。
-    /// 2回目は設定せずにfalse。
+    /// STUNの聞き直しを始める。ルーターの外側のポートの対応づけが消えないように、受信スレッドが`interval`ごとに問い合わせる。
+    /// ネットワークを開くスレッドが1回だけ呼ぶ。戻り値: 設定したかどうか（2回目はfalse）。
+    /// `server`: 最初のSTUNと同じサーバー / `mapped`: 自分のコードに載せた外側のアドレス。答えがこれと違えば変わったと数える
+    /// 接続したら止まる。観戦を配信できる間は続ける（`keep_wanted`）。
     pub fn keep_stun_mapping(
         &self,
         server: SocketAddr,
@@ -1560,7 +1571,7 @@ impl GameNet {
             .is_ok()
     }
 
-    /// 最初のSTUNの答え（外側のアドレス`mapped`）を診断に残す: 得た時刻と外側のポートがソケットのポートと同じかどうか。値そのものは残さない。
+    /// 最初のSTUNの答え`mapped`から、得た時刻と、外側のポートがソケットのポートと同じかどうかを診断に残す。アドレスは残さない。
     pub fn note_stun_answer(&self, mapped: SocketAddr) {
         let d = &self.shared.diag;
         d.stun_at_ms
@@ -1580,13 +1591,13 @@ impl GameNet {
         );
     }
 
-    /// 2か所目のSTUNへ並行に聞き始める（読み取りのスレッド。最初のSTUNの答えを得た直後に1回だけ）。
-    /// 名前解決は別のスレッドで行う（解決を終えるまで接続コードの作成を待たせない。OSの名前解決は中断できないので、解決を終えなくても放っておく）。
-    /// 解決できたらそのスレッドが宛先を設定する。問い合わせ（最大8通）は受信スレッドが同じソケットから送る。
-    /// 同じソケットから送らないと宛先ごとに外側のポートが変わるかどうかを判別できない。
-    /// 結論は診断（`NetDiag::second`）に出る。答えが来なくても何も止めず、接続コードの候補にも加えない。
+    /// 2か所目のSTUNに聞き始める。答えを1か所目の`first_mapped`と比べて、宛先ごとに外側のポートが変わる回線かどうかを見分ける。
+    /// 1. このスレッドは名前解決のスレッドを作って戻る。名前解決は中断できないので、接続コードの作成を待たせないように分ける
+    /// 2. 名前解決のスレッドが宛先を設定する。解決できないか`first_server`と同じアドレスなら`Skipped`にする
+    /// 3. 受信スレッドが対戦と同じソケットから問い合わせる（`second_step`）。別のソケットでは外側のポートを比べられない
     ///
-    /// 戻り値は聞き始めたかどうか（スレッドを作れなければfalse）。`first_server`と宛先が同じアドレスなら聞かない（同じ宛先へ2回聞いても比べる意味が無い）。
+    /// 結果は`NetDiag::second`に出る。答えが来なくても何も止めない。答えは接続コードの候補に入れない。
+    /// ネットワークを開くスレッドが最初のSTUNの答えを得た直後に1回だけ呼ぶ。戻り値: 名前解決のスレッドを作れたかどうか。
     pub fn ask_second_stun(
         &self,
         target: StunTarget,
@@ -1604,7 +1615,7 @@ impl GameNet {
         let job = {
             let shared = Arc::clone(&shared);
             move || {
-                // 名前解決の中のパニックは捕捉して聞かなかったことにする（スレッドの入口）。
+                // パニックをスレッドの外へ出さない。起きたら聞かなかったことにする。
                 let found = catch_unwind(AssertUnwindSafe(|| {
                     resolve_stun(&target, scope, want_v4, lookup)
                 }));
@@ -1634,47 +1645,47 @@ impl GameNet {
         spawned.is_ok()
     }
 
-    /// 2か所目のSTUNの今の結果。
     pub fn second_stun(&self) -> SecondStun {
         SecondStun::from_code(self.shared.diag.second.load(Ordering::Relaxed))
     }
 
-    /// 検査だけ: 2か所目のSTUNの結果を置く（loopbackでは聞かないので、ネットワーク種別のフラグを作るため）。
+    /// 検査だけ: 2か所目のSTUNの結果を直接入れる。loopbackでは聞かないため。
     #[cfg(test)]
     pub(crate) fn set_second_stun_for_test(&self, s: SecondStun) {
         self.shared.diag.second.store(s.code(), Ordering::Relaxed);
     }
 
-    /// UPnPの割り当ての持ち手を設定する（読み取りのスレッド。開くときに1回だけ）。2回目は設定せずにfalse。
-    /// 受け取った持ち手は破棄され、割り当てを消す。
+    /// UPnPの割り当てを登録する。ネットワークを開くスレッドが1回だけ呼ぶ。戻り値: 登録したかどうか。
+    /// 2回目は登録しない。渡された`h`は破棄され、その割り当ても消える。
     pub fn upnp_attach(&self, h: upnp::Handle) -> bool {
         self.shared.upnp.set(h).is_ok()
     }
 
-    /// 中継の配信側を持つ観戦者のUPnPの材料を置く（開くスレッド。`upnp_begin`で頼み始めた後に1回だけ）。結果は待たない。
-    /// 受信スレッドが周回ごとに確認する（`watch_upnp_news`）。2回目は置かずにfalse。
+    /// 中継する観戦者がUPnPの結果を後から確認するための材料を入れる。`upnp_begin`の後に1回だけ呼ぶ。戻り値: 入れたかどうか（2回目はfalse）。
+    /// 観戦者は結果を待たずに接続し、受信スレッドが周回ごとに確認する（`watch_upnp_news`）。
     pub fn plan_watch_upnp(&self, plan: WatchUpnpPlan) -> bool {
         self.shared.watch_upnp.set(plan).is_ok()
     }
 
-    /// 検査だけ: 観戦者の受け取りが送るパケットを全部捨てる（中継役が停止したのと同じく子にもホストにも何も届かない）。
+    /// 検査だけ: 観戦者が送るパケットを全部捨てるかどうかを変える。中継役が止まったときと同じ状態を作る。
     #[cfg(test)]
     pub fn mute_watch_for_test(&self, on: bool) {
         self.shared.watch.mute.store(on, Ordering::Relaxed);
     }
 
-    /// UPnPの結果を、頼み始めてから`total`まで待つ。頼んでいなければ`None`。
+    /// UPnPの結果を待つ。`total`は頼み始めてからの上限。頼んでいなければ`None`。
     pub fn upnp_outcome(&self, total: Duration) -> Option<upnp::Outcome> {
         self.shared.upnp.get().map(|h| h.wait_until(total))
     }
 
-    /// 割り当てられたが使わないUPnPの割り当てを消すよう通知する（待たない）。
+    /// UPnPで割り当てたが使わないときに、消すように知らせる。消し終わるのは待たない。
     pub fn upnp_discard(&self, why: upnp::State) {
         if let Some(h) = self.shared.upnp.get() {
             h.discard(why);
         }
     }
 
+    /// 自分のコードに載せた候補の種類ごとの数を診断に残す。
     pub fn note_own_candidates(&self, own: &[Candidate]) {
         let mut n = [0u32; KIND_SLOTS];
         for c in own {
@@ -1687,12 +1698,11 @@ impl GameNet {
         }
     }
 
-    /// IPv6のソケットを別に1本開き、受信スレッドとリングを1つずつ追加する（読み取りのスレッドで、ネットワークを動かす前に1回だけ）。
-    /// IPv4の経路は何も変わらない。
-    /// `bind`はIPv6のアドレス（全部のインターフェース`::`は断る。ガードはIPv4と同じ`guard::check_bind`）。戻り値はbindした後の実際のアドレス。2回目は開かずにErr。
+    /// IPv6のソケットを開いて受信スレッドを1本足す。戻り値はOSが割り当てた実際のアドレス。2回目は開かずにErr。
+    /// ネットワークを開くスレッドがゲームのスレッドへ渡す前に1回だけ呼ぶ。`bind`には全部のインターフェースを表す`::`は使えない。
     ///
-    /// IPv6のソケットはIPv4と別のソケット（IPV6_V6ONLYが既定で真のWindowsでは1本で両方は受けられない）。
-    /// 送る側は宛先のアドレスファミリでソケットを選び（`Outlet::send`）、受ける側はゲームのスレッドが2つのリングを順に見る（`Net::recv`）。
+    /// WindowsのIPv6のソケットは既定でIPv4を受けない（IPV6_V6ONLY）ので、IPv4のソケットとは別に開く。
+    /// 送るときは宛先のアドレスファミリでソケットを選ぶ（`Outlet::send`）。受けるときはゲームのスレッドが2つのリングを順に見る（`Net::recv`）。
     pub fn open_ipv6(&self, bind: SocketAddr) -> Result<SocketAddr, String> {
         if !bind.is_ipv6() {
             return Err(format!(
@@ -1703,7 +1713,7 @@ impl GameNet {
         if self.shared.sock6.get().is_some() {
             return Err("IPv6 の受信ソケットは既に開いています".to_string());
         }
-        // ソケットそのものがIPv6のとき（iniの`bind`にIPv6のアドレスを書いた形）はIPv6の宛先をそのソケットが受け持つので足さない。
+        // iniの`bind`にIPv6のアドレスを書いたときは元のソケットがIPv6なので足さない。
         if self.sock.local_addr().is_ok_and(|a| a.is_ipv6()) {
             return Err(
                 "受信ソケットが既に IPv6 です（IPv6 の経路は IPv4 の受信ソケットに足す形）"
@@ -1716,18 +1726,18 @@ impl GameNet {
             .local_addr()
             .map_err(|e| format!("IPv6 の受信ソケットが不明: {e}"))?;
         guard::check_bind(bound, self.scope, "IPv6 の受信ソケット")?;
-        sock.set_read_timeout(Some(RECV_POLL))
-            .map_err(|e| format!("IPv6 の受信の待ちの上限を設定できません: {e}"))?;
         let sock = Arc::new(sock);
+        let mut rx = UdpRecv::new(Arc::clone(&sock))
+            .map_err(|e| format!("IPv6 の受信の用意ができません: {e}"))?;
         let join = {
             let (sock6, sock4) = (Arc::clone(&sock), Arc::clone(&self.sock));
             let shared = Arc::clone(&self.shared);
             std::thread::Builder::new()
                 .name("higanr-recv6".into())
                 .spawn(move || {
-                    // パニックは捕捉して外へ出さない（スレッドの入口）。捕捉したらIPv6の受信だけをやめる（IPv4の経路は続く）。
+                    // パニックをスレッドの外へ出さない。起きたらIPv6の受信だけをやめる。IPv4は続く。
                     let _ = catch_unwind(AssertUnwindSafe(|| {
-                        recv_loop_v6(&sock6, &sock4, &shared);
+                        recv_loop_v6(&mut rx, &sock6, &sock4, &shared);
                     }));
                 })
                 .map_err(|e| format!("IPv6 の受信スレッドの作成不能: {e}"))?
@@ -1741,9 +1751,7 @@ impl GameNet {
     }
 }
 
-/// 開いた後、ネットワークを動かす前の用意（読み取りのスレッド。`script_win::open_net`から）。内容は秘密の乱数（iniに無ければOSの乱数で生成する）・STUNの問い合わせ（iniの`stun`があるとき）・接続のセッションの設定。
-/// 戻り値の文はログの1行に追加する（秘密の乱数を生成したときは自分の始める側の接続コード —— peer_simの`--code`で読む —— を含む）。
-/// STUNが答えなくてもネットワークは開く。
+/// 検査だけ: STUNの結果の種類を返さない`prepare_link_stun`。
 #[cfg(test)]
 pub fn prepare_link(
     s: &NetSettings,
@@ -1753,7 +1761,10 @@ pub fn prepare_link(
     prepare_link_stun(s, net, role_nonce).map(|(c, n, _)| (c, n))
 }
 
-/// `prepare_link`の、STUNの結果の種類も返す形（試験のまとめの「STUN の答え」の行）。
+/// 相手のアドレスをiniに書く形で接続するときの準備。秘密の乱数・STUN・IPv6のソケット・セッションの設定を用意する。
+/// ネットワークを開くスレッドが動かす前に呼ぶ（`script_win::open_net`）。STUNが答えなくても続ける。
+/// 戻り値: セッションの設定 / 本ログの1行に足す文 / STUNの結果の種類（試験のまとめ用）
+/// iniに秘密の乱数がなければOSの乱数で作る。そのときは相手が使えるように自分の接続コードも文に入れる。
 pub fn prepare_link_stun(
     s: &NetSettings,
     net: &mut GameNet,
@@ -1767,7 +1778,7 @@ pub fn prepare_link_stun(
         None => {
             let b = draw_secret()?;
             let local = net.local_addr().ok_or("受信ソケットが不明")?;
-            // `peer`の形では読むときにsessionを必ずSomeにしてある（`net_config::from_ini`）。
+            // 相手のアドレスをiniに書く形ではsessionが必ずある（`net_config::from_ini`が調べる）。
             let session = s.session_id.ok_or("session がありません")?;
             let code = s.initiator_code(b, session, local, mapped, v6, now_unix())?;
             note.push_str(&format!(
@@ -1780,17 +1791,15 @@ pub fn prepare_link_stun(
     Ok((s.link_config(role_nonce, secret, key_seed), note, stun))
 }
 
-/// 名前解決を待つ上限。オフラインのDNSは何秒も返らないことがあるので、ネットワークを開くのが止まらないようにする。
+/// 名前解決を待つ上限。オフラインのDNSは何秒も返らないことがあり、ネットワークを開く処理がその間止まるため。
 const DNS_TIMEOUT: Duration = Duration::from_secs(2);
 
-/// 経路表を調べるための文書用の宛先（RFC 5737のTEST-NET-1。実在の相手ではない）。
-/// UDPの`connect`は何も送らず、OSが「この宛先へ出るときの自分のアドレス」を決めるだけ。
+/// 経路表を調べるための宛先。実在しない文書用のアドレス（RFC 5737のTEST-NET-1）。
+/// UDPの`connect`は何も送らない。OSが「この宛先へ出るときの自分のアドレス」を決めるだけ。
 const ROUTE_PROBE: SocketAddr = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1)), 9);
 
-/// 外へ出る経路の自分のIPv4のアドレスをOSの経路表から取得する（`Bind::resolve`の`route`）。
-/// 0.0.0.0:0のソケットを作って`ROUTE_PROBE`へ`connect`するだけで、1通も送らない。
-/// 経路が無ければ（例: オフライン）`connect`が誤りを返すので、その文を返す。
-/// 読み取りのスレッドで開くときにだけ呼ぶ。
+/// 外へ出るときに使われる自分のIPv4のアドレスをOSの経路表から調べる。`ROUTE_PROBE`へ`connect`するだけで何も送らない。
+/// オフラインなどで経路がなければErr。ネットワークを開くスレッドだけで呼ぶ。
 pub fn probe_route_ip() -> Result<IpAddr, String> {
     let sock = UdpSocket::bind(SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0))
         .map_err(|e| format!("経路表を引くソケットの作成不能: {e}"))?;
@@ -1798,11 +1807,9 @@ pub fn probe_route_ip() -> Result<IpAddr, String> {
     judge_route(connected, sock.local_addr())
 }
 
-/// 経路を調べたOSの答え（`connect`の結果とその後の自分のアドレス）から、使えるIPv4のアドレスか誤りの文を決める（pure）。
-/// OSの状態に依らず決まった入力で判断を検査するために切り出した。
-/// 「アドレスが無い」（0.0.0.0）と「マルチキャスト」は経路が無いのと同じ扱いで断る。
-/// loopback・IPv6・範囲のガードは、呼び出し元の`Bind::resolve`が決める。
-/// リンクローカル169.254はルーターの無いLAN直結の相手には正しいアドレスなので、ここでは断らない。
+/// `connect`の結果と、その後の自分のアドレスから、使えるアドレスかどうかを決める。OSの状態によらずに検査できるように分けてある。
+/// 0.0.0.0とマルチキャストは経路がないのと同じ扱いにする。loopback・IPv6・範囲の外は呼び手の`Bind::resolve_by`が断る。
+/// 169.254（リンクローカル）は断らない。ルーターなしでLANを直結した相手には正しいアドレスなため。
 fn judge_route(
     connected: std::io::Result<()>,
     local: std::io::Result<SocketAddr>,
@@ -1819,17 +1826,18 @@ fn judge_route(
     Ok(ip)
 }
 
-/// iniの`bind`から開くソケットのアドレスを決める（`auto:ポート`なら経路表を調べる）。
-/// 戻り値の文は`auto`から何に決まったかを表す。手で書いたアドレスなら空。
-/// 読み取りのスレッドで開くときにだけ呼ぶ。
+/// iniの`bind`から実際に開くアドレスを決める。`auto:ポート`なら自分のアドレスを調べる。
+/// 戻り値の文は`auto`がどう決まったかの説明（本ログ用）。アドレスが書いてあれば空。
+/// ネットワークを開くスレッドだけで呼ぶ。
 pub fn resolve_bind(s: &NetSettings) -> Result<(SocketAddr, String), String> {
     s.bind.resolve_by(s.scope, || {
         route_or_adapters(probe_route_ip(), adapters_win::list)
     })
 }
 
-/// 経路が取得できたらその送信元を使う（今までの動き）。取得できなかったときだけアダプターの一覧からLANのアドレスを選ぶ（ルーターなしの直結などデフォルト経路の無いPCのため）。
-/// 選べなければ、経路が取得できなかった理由と一覧で選べなかった理由を並べて返す。
+/// 自分のアドレスを決める。経路表で決まればそれを使い、決まらなければアダプターの一覧からLANのアドレスを選ぶ。
+/// 一覧を使うのは、ルーターなしの直結などでデフォルト経路がないPCのため。
+/// 選べなければ両方の理由を並べて返す。
 fn route_or_adapters(
     route: Result<IpAddr, String>,
     adapters: impl FnOnce() -> Result<Vec<Adapter>, String>,
@@ -1844,18 +1852,17 @@ fn route_or_adapters(
         .map_err(|r| format!("{route_err}。{}", r.text()))
 }
 
-/// IPv6の経路を調べるための文書用の宛先（RFC 3849の2001:db8::/32。実在の相手ではない）。`ROUTE_PROBE`のIPv6バージョン。
+/// IPv6の経路表を調べるための宛先。実在しない文書用のアドレス（RFC 3849の2001:db8::/32）。
 const ROUTE_PROBE_V6: SocketAddr = SocketAddr::new(
     IpAddr::V6(Ipv6Addr::new(0x2001, 0x0DB8, 0, 0, 0, 0, 0, 1)),
     9,
 );
 
-/// 外へ出る経路の自分のIPv6のアドレス（OSの既定の送信元）をOSの経路表から取得する。`[::]:0`のソケットを作って`ROUTE_PROBE_V6`へ`connect`するだけで、1通も送らない。
-/// OSが決めた送信元をそのまま使うので、Windowsの既定どおり一時アドレス（RFC 4941。一定の時間で替わる）が選ばれる。
-/// 固定のアドレス（EUI-64・安定プライバシー）を自分で選ばないのは、相手に見せるアドレスが長く変わらない値だと、同じアドレスで別の機会にも辿れるため。
-/// 接続コードの有効期限は30分で、一時アドレスの有効期間より十分短い。
-/// 接続のたびにソケットを開き直し、そのとき取得し直すので、替わったアドレスを持ち越さない。
-/// 経路が無ければ誤りの文を返す。読み取りのスレッドで開くときにだけ呼ぶ。
+/// 外へ出るときに使われる自分のIPv6のアドレスをOSの経路表から調べる。何も送らない。経路がなければErr。
+/// OSが選んだアドレスをそのまま使う。Windowsの既定では一定の時間で変わる一時アドレス（RFC 4941）になる。
+/// 変わらないアドレス（EUI-64など）を選ばないのは、相手に見せたアドレスから別の機会の自分を辿れるようにしないため。
+/// 一時アドレスの有効期間は接続コードの期限（30分）より十分長い。ネットワークを開くたびに調べ直すので古いアドレスは残らない。
+/// ネットワークを開くスレッドだけで呼ぶ。
 pub fn probe_route_ipv6() -> Result<IpAddr, String> {
     let sock = UdpSocket::bind(SocketAddr::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED), 0))
         .map_err(|e| format!("IPv6 の経路表を引くソケットの作成不能: {e}"))?;
@@ -1863,9 +1870,8 @@ pub fn probe_route_ipv6() -> Result<IpAddr, String> {
     judge_route(connected, sock.local_addr())
 }
 
-/// 経路を調べた結果から、IPv6の経路のソケットに使うアドレスを決める（pure）。
-/// 採るのは世界に通じる2000::/3（`candidate::is_global_unicast_v6`）だけ。
-/// IPv4・リンクローカル・ユニークローカル・Teredo・6to4・文書用はErr（呼び出し元はIPv6の経路を開かずにIPv4だけで続ける）。
+/// 調べたアドレスをIPv6のソケットに使ってよいかを決める。使うのはインターネットで通じる2000::/3だけ（`candidate::is_global_unicast_v6`）。
+/// IPv4・リンクローカル・ユニークローカル・Teredo・6to4・文書用はErr。そのときはIPv4だけで続ける。
 fn choose_v6_source(route: Result<IpAddr, String>) -> Result<Ipv6Addr, String> {
     match route? {
         IpAddr::V6(ip) if is_global_unicast_v6(ip) => Ok(ip),
@@ -1878,16 +1884,17 @@ fn choose_v6_source(route: Result<IpAddr, String>) -> Result<Ipv6Addr, String> {
     }
 }
 
-/// IPv6の経路を開く（読み取りのスレッドでネットワークを動かす前に1回）。開いたときのソケットのアドレスを返す（自分のコードの候補に載せる）。
-/// Noneは開かなかったことを表す（IPv4だけで続ける。理由は`note`に追加する。`scope`がinternetでないときは理由も書かない）。
+/// IPv6のソケットを開く。戻り値は開いたアドレス。自分の接続コードの候補に載せる。
+/// 開かなければ`None`を返してIPv4だけで続ける。理由は`note`に足す。scopeがinternetでないときは理由も書かない。
 ///
-/// 開くアドレスはOSの既定の送信元（`probe_route_ipv6`）。
-/// ポートはIPv4のソケットと同じ番号を先に試し、使えなければOSに選ばせる（ファイアウォールの許可やルーターのポート開放が同じ番号で済む）。
+/// アドレスはOSが選んだもの（`probe_route_ipv6`）。
+/// ポートはIPv4と同じ番号を先に試し、使えなければOSに選ばせる。同じ番号ならファイアウォールの許可やルーターのポート開放が1つで済む。
+/// ネットワークを開くスレッドがゲームのスレッドへ渡す前に1回だけ呼ぶ。
 pub fn open_ipv6(s: &NetSettings, net: &GameNet, note: &mut String) -> Option<SocketAddr> {
     open_ipv6_with(s, net, note, probe_route_ipv6)
 }
 
-/// `open_ipv6`の中身（経路を調べるツールを渡す。検査はOSの経路表を調べずにアドレスを注入する）。
+/// `open_ipv6`の本体。`route`は自分のアドレスを調べる関数。検査は決まったアドレスを返す関数を渡す。
 fn open_ipv6_with(
     s: &NetSettings,
     net: &GameNet,
@@ -1911,7 +1918,7 @@ fn open_ipv6_with(
     open_ipv6_on(net, ip, note)
 }
 
-/// IPv6のソケットをアドレス`ip`で開く（ポートの決め方は`open_ipv6`のdoc。検査は`::1`を渡す）。
+/// アドレス`ip`でIPv6のソケットを開く。検査は`::1`を渡す。
 fn open_ipv6_on(net: &GameNet, ip: Ipv6Addr, note: &mut String) -> Option<SocketAddr> {
     let want_port = net.local_addr().map_or(0, |a| a.port());
     let ports: &[u16] = if want_port == 0 {
@@ -1936,18 +1943,19 @@ fn open_ipv6_on(net: &GameNet, ip: Ipv6Addr, note: &mut String) -> Option<Socket
     None
 }
 
+/// 別のスレッドに任せた処理が結果を返さなかった理由。
 #[derive(Debug, PartialEq, Eq)]
 enum Stalled {
-    /// スレッドを作れなかった（仕事は始まってもいない。文はOSの返した理由）。
+    /// スレッドを作れなかった。処理は始まっていない。中身はOSが返した理由。
     NotStarted(String),
     /// 上限の時間内に終わらなかった。
     TimedOut,
-    /// スレッドが結果を送る前に終わった（仕事の中のpanic）。
+    /// 処理の中でパニックして結果を返さずにスレッドが終わった。
     Died,
 }
 
-/// `f`を別のスレッドで走らせ、`timeout`内に終われば結果を返す（終わらなければ`Stalled`）。
-/// 走っているスレッドは放っておく。OSの名前解決は中断できず、終われば結果を捨てて自分で終わる。
+/// `f`を別のスレッドで実行し、`timeout`まで結果を待つ。
+/// 間に合わなくてもスレッドは止めない。OSの名前解決は中断できないため。後で終わったら結果は捨てられる。
 fn run_with_timeout<T: Send + 'static>(
     f: impl FnOnce() -> T + Send + 'static,
     timeout: Duration,
@@ -1964,7 +1972,7 @@ fn run_with_timeout<T: Send + 'static>(
     )
 }
 
-/// `run_with_timeout`の中身（スレッドを作るツール`spawn`を渡す）。
+/// `run_with_timeout`の本体。`spawn`はスレッドを作る関数。検査は失敗する関数を渡す。
 fn run_with_timeout_via<T: Send + 'static>(
     spawn: impl FnOnce(Box<dyn FnOnce() + Send>) -> std::io::Result<()>,
     f: impl FnOnce() -> T + Send + 'static,
@@ -1981,9 +1989,8 @@ fn run_with_timeout_via<T: Send + 'static>(
     })
 }
 
-/// 名前解決が結果を返さなかったときの誤りの文（pure）。
-/// 打ち切った場合・スレッドを作れなかった場合・仕事が途中で終わった場合を取り違えない。
-/// 作れなかったのに「打ち切った」と書くと、原因をDNSの遅さと読んで的を外す。
+/// 名前解決の結果が返らなかったときの誤りの文。
+/// 理由を書き分ける。スレッドを作れなかったのに「打ち切った」と出すとDNSが遅いと誤解されるため。
 fn lookup_stalled_text(name: &str, timeout: Duration, why: &Stalled) -> String {
     match why {
         Stalled::NotStarted(e) => {
@@ -1997,8 +2004,7 @@ fn lookup_stalled_text(name: &str, timeout: Duration, why: &Stalled) -> String {
     }
 }
 
-/// 名前を解決する（OSの名前解決。`ToSocketAddrs`）。別のスレッドで`timeout`まで待ち、打ち切ったら誤りの文を返す。
-/// **読み取りのスレッドだけで呼ぶ**（ゲームのスレッドでは絶対に呼ばない）。
+/// OSの名前解決を別のスレッドで行い、`timeout`まで待つ。その間止まるのでゲームのスレッドでは呼ばない。
 pub fn lookup_with_timeout(
     host: &str,
     port: u16,
@@ -2010,9 +2016,8 @@ pub fn lookup_with_timeout(
         .unwrap_or_else(|why| Err(lookup_stalled_text(&name, timeout, &why)))
 }
 
-/// 名前を解決する（OSの名前解決。上限なしで待つ）。
-/// 呼んでよいのは、呼ぶスレッドが待たされてよいときだけ。
-/// `lookup_with_timeout`の別のスレッドと、2か所目のSTUNの名前解決のスレッド（解決を終えなくても誰も待たない）が該当する。
+/// OSの名前解決。返るまで上限なしに待つ。
+/// 止まってよいスレッドだけで呼ぶ。今は`lookup_with_timeout`が作るスレッドと2か所目のSTUNの名前解決のスレッド。
 fn lookup_blocking(host: &str, port: u16) -> Result<Vec<SocketAddr>, String> {
     (host, port)
         .to_socket_addrs()
@@ -2020,10 +2025,10 @@ fn lookup_blocking(host: &str, port: u16) -> Result<Vec<SocketAddr>, String> {
         .map_err(|e| format!("名前 {host} の名前解決不能: {e}"))
 }
 
-/// STUNの問い合わせ先をアドレスにする。名前は`lookup`で解決する。
-/// 解決できたアドレスのうち、ソケットと同じアドレスファミリ（今はIPv4だけ）で`guard::check_peer`（ネットワークの範囲）を通る最初の1つを使う。
-/// Errは「STUNを使わない」理由（STUNなしで続ける）。
-/// 範囲loopbackでは`localhost`以外の名前は解決しない（DNSの問い合わせは外への通信）。
+/// STUNサーバーのアドレスを決める。名前なら`lookup`で解決する。
+/// 解決したアドレスのうち、ソケットと同じアドレスファミリ（`want_v4`: IPv4かどうか）でネットワークの範囲の中にある最初の1つを使う。
+/// Errの文はSTUNを使わない理由。呼び手はSTUNなしで続ける。
+/// 範囲がloopbackなら`localhost`以外の名前は解決しない。DNSへの問い合わせも外への通信になるため。
 pub fn resolve_stun(
     target: &StunTarget,
     scope: Scope,
@@ -2053,11 +2058,9 @@ pub fn resolve_stun(
         })
 }
 
-/// iniの`stun`があれば問い合わせて、見えた自分のアドレスを返す（答えの有無は`note`に追加する）。
-/// 答えなくてもネットワークは開く。名前が解決できなくても、解決できたアドレスが範囲の外でも、STUNなしで続ける。
-/// 読み取りのスレッドでネットワークを動かす前にだけ呼ぶ。
-///
-/// 戻り値の2つ目は結果の種類（試験のまとめの「STUN の答え」の行）。
+/// iniの`stun`のサーバーに聞いて自分の外側のアドレスを調べる。ネットワークを開くスレッドがゲームのスレッドへ渡す前にだけ呼ぶ。
+/// 戻り値: 見えたアドレス / 結果の種類（試験のまとめ用）。結果の説明は`note`に足す。
+/// 名前を解決できない・範囲の外・答えがないときもネットワークは開き、STUNなしで続ける。
 pub fn stun_state(
     s: &NetSettings,
     net: &mut GameNet,
@@ -2073,31 +2076,31 @@ pub fn stun_state(
     )
 }
 
-/// 待っている間にSTUNへ聞き直す範囲かどうか。外の相手と接続する範囲（internet）だけが対象。
-/// 家の中（lan）の相手とはルーターの対応づけを通らない。通ってもSTUNのサーバーが範囲の外なので問い合わせない。
-/// 同じPCの中（loopback）でSTUNを使うのは検査の偽のサーバーだけで、聞き直しを送ると検査の数が揺れる。
+/// STUNを聞き直す範囲かどうか。internetだけが対象。
+/// - lan: 相手との間にルーターの対応づけがない。STUNサーバーも範囲の外
+/// - loopback: STUNを使うのは検査の偽のサーバーだけ。聞き直すと検査で数える通数が変わる
 pub fn keeps_mapping_fresh(scope: Scope) -> bool {
     scope == Scope::Internet
 }
 
-/// 2か所目のSTUN（`stun2`）へ聞く範囲かどうか。聞き直しと同じガードで、internetだけ。
-/// lanではSTUNのサーバーが範囲の外になり、loopbackでは外へ出ない約束なので、2か所目へは名前解決も1通の送信もしない。
+/// 2か所目のSTUN（`stun2`）に聞く範囲かどうか。internetだけが対象。
+/// ほかの範囲ではSTUNサーバーが範囲の外になるので名前解決も送信もしない。
 pub fn asks_second_stun(scope: Scope) -> bool {
     scope == Scope::Internet
 }
 
-/// UPnPを頼む範囲かどうか。外の相手と接続する範囲（internet）だけ（lan / loopbackの相手とはルーターの割り当てが要らない）。
+/// UPnPを頼む範囲かどうか。lanとloopbackの相手とはルーターの割り当てが要らないのでinternetだけ。
 pub fn asks_upnp(scope: Scope) -> bool {
     scope == Scope::Internet
 }
 
-/// 2か所目のSTUNの結果を待つ上限。出なければネットワーク種別を「不明」にして先へ進む。
+/// 2か所目のSTUNの結果を待つ上限。過ぎたらネットワーク種別を「不明」にして進む。
 pub const SECOND_STUN_WAIT: Duration = Duration::from_secs(1);
 
-/// 開いたソケットのポートの割り当てを、家のルーターへUPnPで頼み始める（読み取りのスレッドでネットワークを動かす前に1回）。
-/// STUNと並行に走らせるため、STUNの問い合わせより前に呼ぶ。
-/// 頼まない理由があれば`note`に書く（scopeがinternetでないときは書かない）。
-/// 戻り値は頼み始めたかどうか。
+/// ソケットのポートを外から届くように割り当ててほしいと家のルーターへUPnPで頼み始める。戻り値: 頼み始めたかどうか。
+/// STUNと並行に進めるためSTUNの問い合わせより前に呼ぶ。結果は`nat_settle`で待つ。
+/// 頼まない理由は`note`に足す。scopeがinternetでないときは書かない。
+/// ネットワークを開くスレッドがゲームのスレッドへ渡す前に1回だけ呼ぶ。
 pub fn upnp_begin(s: &NetSettings, net: &GameNet, note: &mut String) -> bool {
     if !asks_upnp(s.scope) {
         return false;
@@ -2125,7 +2128,7 @@ pub fn upnp_begin(s: &NetSettings, net: &GameNet, note: &mut String) -> bool {
     )
 }
 
-/// `upnp_begin`の中身（通信のツール・順に試す外側のポート・頼み直す間隔を渡す。検査は偽のルーターを渡す）。
+/// `upnp_begin`の本体。`wire`: ルーターとの通信 / `ports`: 順に試す外側のポート / `renew`: 頼み直す間隔。検査は偽のルーターを渡す。
 pub fn upnp_begin_with(
     net: &GameNet,
     wire: Box<dyn upnp::Wire>,
@@ -2154,22 +2157,21 @@ pub fn upnp_begin_with(
     }
 }
 
-/// 開くときに決まった自分の回線の情報（`nat_settle`の戻り値）。
+/// ネットワークを開くときに分かった自分の回線の情報。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct OwnNat {
     /// 自分のコードに載せるネットワーク種別のフラグ。
     pub mark: NatMark,
-    /// UPnPで割り当てた外側のポート（自分の候補に載せる）。
+    /// UPnPで割り当てた外側のポート。自分の候補に載せる。使わなければ`None`。
     pub upnp_port: Option<u16>,
 }
 
-/// 2か所目のSTUNの結果とUPnPの結果が出るのを待って自分のネットワーク種別のフラグを決める（読み取りのスレッドで、STUNの問い合わせの後・自分のコードを作る前に1回）。
-/// 待つ上限は、2か所目のSTUNが`SECOND_STUN_WAIT`、UPnPが頼み始めてから`upnp::OPEN_BUDGET`まで。
-/// 出なければネットワーク種別は「不明」、UPnPは「使えない」にして先へ進む。待った時間は`note`（本ログ）に書く。
+/// 2か所目のSTUNとUPnPの結果を待って自分の回線の情報を決める。
+/// 待つ上限は、2か所目のSTUNが`SECOND_STUN_WAIT`、UPnPが頼み始めてから`upnp::OPEN_BUDGET`。過ぎたらネットワーク種別は「不明」、UPnPは「使えない」にして進む。
+/// ネットワークを開くスレッドがSTUNの問い合わせの後、自分のコードを作る前に1回だけ呼ぶ。待った時間は`note`に足す。
 ///
-/// UPnPを使うのは、ルーターの外側のアドレスが`mapped`（1か所目のSTUNで見えた自分のアドレス）と同じIPv4で、世界に通じるときだけ。
-/// 違えば（二重NATなど）割り当てを消し、フラグも候補も付けない。
-/// `mapped`がIPv4のこのときだけ候補が足されるので、フラグは候補と同じ条件。
+/// UPnPの割り当てを使うのは、ルーターが答えた外側のアドレスが`mapped`（1か所目のSTUNで見えたアドレス）と同じで、インターネットで通じるIPv4のときだけ。
+/// 違えばルーターの外側にさらにNATがあって（二重NATなど）外から届かない見込み。違うときと比べられないときは割り当てを消し、フラグも候補も付けない。
 pub fn nat_settle(
     s: &NetSettings,
     net: &GameNet,
@@ -2276,12 +2278,31 @@ fn stun_mapped_with(
     stun_state_with(s, net, note, lookup, KEEP_OFF).0
 }
 
-/// 検査の「聞き直しの間隔」: 十分長くして検査の間に1通も送らせない。
+/// 検査で使う聞き直しの間隔。検査の間に1通も送らない長さ。
 #[cfg(test)]
 const KEEP_OFF: Duration = Duration::from_secs(3_600);
 
-/// `stun_state`の中身（1か所目の名前を解決するツール・聞き直しの間隔・2か所目の名前を解決するツールを渡す）。
-/// 検査は実在の名前を解決せず、解決できたアドレスを注入して間隔を短くする。
+/// STUNの答え`mapped`を診断に残し、範囲がinternetなら聞き直しを始める。`to`は本ログに書く聞き直し先の名前。
+fn use_stun_answer(
+    net: &GameNet,
+    scope: Scope,
+    server: SocketAddr,
+    mapped: SocketAddr,
+    keep_every: Duration,
+    to: &str,
+    note: &mut String,
+) {
+    net.note_stun_answer(mapped);
+    if keeps_mapping_fresh(scope) && net.keep_stun_mapping(server, mapped, keep_every) {
+        note.push_str(&format!(
+            " / STUN の聞き直し: {} 秒ごとに{to} へ（接続まで。観戦の配信中は接続後も継続）",
+            keep_every.as_secs_f32()
+        ));
+    }
+}
+
+/// `stun_state`の本体。`lookup`・`lookup2`は1か所目と2か所目の名前を解決する関数、`keep_every`は聞き直しの間隔。
+/// 検査は決まったアドレスを返す関数と短い間隔を渡す。
 fn stun_state_inner(
     s: &NetSettings,
     net: &mut GameNet,
@@ -2310,13 +2331,7 @@ fn stun_state_inner(
                 " / STUN {server} から見えた自分のアドレス {}",
                 kind_port(a)
             ));
-            net.note_stun_answer(a);
-            if keeps_mapping_fresh(s.scope) && net.keep_stun_mapping(server, a, keep_every) {
-                note.push_str(&format!(
-                    " / STUN の聞き直し: {} 秒ごとに同じ STUN へ（接続まで。観戦の配信中は接続後も継続）",
-                    keep_every.as_secs_f32()
-                ));
-            }
+            use_stun_answer(net, s.scope, server, a, keep_every, "同じ STUN", note);
             if asks_second_stun(s.scope)
                 && let Some(t2) = s.stun2.as_ref()
                 && net.ask_second_stun(t2.clone(), server, a, lookup2)
@@ -2330,9 +2345,9 @@ fn stun_state_inner(
         }
         Err(e) => {
             note.push_str(&format!(" / STUN: {e}"));
-            // 1か所目が答えないときは2か所目に同じように聞き、答えをコードに載せる（1か所目だけが答えない回線があった）。
-            // 宛先ごとに外側のポートが変わるかどうかの比較は比べる相手が無いのでしない（診断は「聞いていない」のまま）。
-            // 待ちが延びるのは1か所目が答えないときだけ（名前解決2秒 ＋ 問い合わせ2秒まで）。
+            // 1か所目が答えなければ2か所目に聞いた答えをコードに載せる。1か所目だけが答えない回線があったため。
+            // 比べる相手がないので宛先ごとにポートが変わるかどうかは調べない。`SecondStun`は`NotAsked`のまま。
+            // 余計に待つのは最大で名前解決2秒 + 問い合わせ2秒。
             if asks_second_stun(s.scope)
                 && let Some(t2) = s.stun2.as_ref()
             {
@@ -2350,15 +2365,8 @@ fn stun_state_inner(
                             t2.text(),
                             kind_port(a)
                         ));
-                        net.note_stun_answer(a);
-                        if keeps_mapping_fresh(s.scope)
-                            && net.keep_stun_mapping(server2, a, keep_every)
-                        {
-                            note.push_str(&format!(
-                                " / STUN の聞き直し: {} 秒ごとに 2 か所目の STUN へ（接続まで。観戦の配信中は接続後も継続）",
-                                keep_every.as_secs_f32()
-                            ));
-                        }
+                        let to = " 2 か所目の STUN";
+                        use_stun_answer(net, s.scope, server2, a, keep_every, to, note);
                         return (Some(a), Stun::Seen);
                     }
                     Err(e2) => note.push_str(&format!(" / 2 か所目の STUN も使えない: {e2}")),
@@ -2369,7 +2377,7 @@ fn stun_state_inner(
     }
 }
 
-/// 接続の秘密の乱数をOSの乱数で生成する（coreは乱数を持たない）。
+/// 接続の秘密の乱数をOSの乱数で作る。
 pub fn draw_secret() -> Result<Secret, String> {
     let mut b = [0u8; SECRET_LEN];
     if !os_random(&mut b) {
@@ -2378,8 +2386,8 @@ pub fn draw_secret() -> Result<Secret, String> {
     Ok(Secret(b))
 }
 
-/// 使い捨ての鍵の種をOSの乱数で生成する（coreは乱数を持たない）。
-/// 接続のセッションの設定・観戦の配信側・観戦者を作るたびに1回呼ぶ（同じ種を2つのセッションに使い回さない）。ゲームのスレッドでは呼ばない。
+/// 使い捨ての鍵の種をOSの乱数で作る。同じ種を2つのセッションに使わない。
+/// 対戦のセッション・観戦の配信側・観戦者を作るたびに1回呼ぶ。ゲームのスレッドでは呼ばない。
 pub fn draw_key_seed() -> Result<KeySeed, String> {
     let mut b = [0u8; SEED_LEN];
     if !os_random(&mut b) {
@@ -2388,7 +2396,7 @@ pub fn draw_key_seed() -> Result<KeySeed, String> {
     Ok(KeySeed(b))
 }
 
-/// 今のUNIX秒（接続コードの有効期限。時計が1970年より前なら0）。
+/// 今のUNIX時刻（秒）。接続コードの期限に使う。時計が1970年より前なら0。
 pub fn now_unix() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -2480,17 +2488,13 @@ impl Net for GameNet {
         self.shared.keep.run.store(false, Ordering::Release);
     }
 
-    fn own_port_varies(&mut self) -> Option<bool> {
-        self.second_stun().depends_on_destination()
-    }
-
     fn own_nat(&mut self) -> NatMark {
         nat_of(&self.shared)
     }
 }
 
-/// 自分のネットワーク種別のフラグ（2か所目のSTUNの今の結果とUPnPの割り当て）。
-/// ゲームのスレッドの`own_nat`と、観戦者の受け取り（中継役を選ぶJOINのフィールド）が読む。
+/// 自分のネットワーク種別のフラグ。2か所目のSTUNの今の結果とUPnPの割り当てから作る。
+/// ゲームのスレッド（`own_nat`）と、観戦者としての受信処理が読む。観戦者のJOINに載り、ホストが中継役を選ぶのに使う。
 fn nat_of(shared: &Shared) -> NatMark {
     NatMark {
         symmetry: Symmetry::from_depends(
@@ -2511,8 +2515,7 @@ mod tests {
     }
 
     /// ソケットを使う検査を1本ずつ走らせるロック。
-    /// `connection_reset_is_skipped_*`は閉じたばかりのポートへわざと送る。
-    /// 同じ時に走る別の検査がそのポートを割り当てられると、その検査が余計な3通を受ける。
+    /// `connection_reset_is_skipped_*`は閉じたばかりのポートへ送る。同時に走る検査がそのポートを割り当てられると余計なパケットを受けてしまう。
     fn socket_lock() -> std::sync::MutexGuard<'static, ()> {
         static L: std::sync::Mutex<()> = std::sync::Mutex::new(());
         L.lock().unwrap_or_else(|e| e.into_inner())
@@ -2595,7 +2598,7 @@ mod tests {
         }
     }
 
-    /// 通るアドレスへは送らない（`may_send`は判定だけ。26/8は実在する世界のアドレスなので検査から外へ出さない）。
+    /// 26.0.0.0/8は実在するアドレスなので、許可される宛先へは送らずに`may_send`の判定だけを見る。
     #[test]
     fn a_lan_vpn_scope_passes_its_network_on_every_gate_and_a_lan_scope_does_not() {
         let _g = socket_lock();
@@ -2622,7 +2625,7 @@ mod tests {
             open_scoped(Scope::Lan, lo(0), &[vpn]).is_err(),
             "lan が VPN の宛先を通した"
         );
-        // 受信ソケットのアドレスの検査（このPCに26.xは無いのでOSのbindまでは行かない。ガードだけ見る）。
+        // 受信ソケットのアドレスの検査。このPCに26.xのアドレスはないのでbindはせずにガードだけを見る。
         assert!(guard::check_bind(vpn, radmin, "受信ソケット").is_ok());
         assert!(guard::check_bind(vpn, Scope::Lan, "受信ソケット").is_err());
         assert!(guard::check_bind(vpn_lo, radmin, "受信ソケット").is_err());
@@ -2645,7 +2648,7 @@ mod tests {
         );
         lan_net.send(vpn, b"x");
         assert_eq!((lan_net.send_counts(), lan_net.send_refused()), ((0, 0), 1));
-        // 受信スレッドがPINGへ返信する前のガード（`answer`の検査は`pong_gate_tests`）が使う範囲も、開いた範囲そのもの。
+        // 受信スレッドがPONGを返す前のガードも開いた範囲を使う。返す動作の検査は`pong_gate_tests`にある。
         let (_net, th) = open_for_code_scoped(radmin, lo(0)).unwrap();
         assert_eq!(th.shared.scope, radmin);
     }
@@ -2689,6 +2692,31 @@ mod tests {
         let s = th.stop();
         assert_eq!((s.ring.pushed, s.ring.dropped_big), (1, 1));
         assert_eq!(net.send_counts(), (1, 0));
+    }
+
+    /// 受信バッファを越える1通ごとに休むと、大きなパケットを続けて送るだけで相手のパケットの処理が遅れる。
+    #[test]
+    fn oversized_datagrams_are_counted_without_a_pause() {
+        let err = std::io::Error::from_raw_os_error;
+        assert!(!pauses_after(&err(WSAEMSGSIZE)));
+        assert!(!pauses_after(&ErrorKind::TimedOut.into()));
+        assert!(!pauses_after(&err(10_054)), "WSAECONNRESET");
+        assert!(pauses_after(&err(10_055)), "WSAENOBUFS");
+        let _g = socket_lock();
+        let (mut net, th) = open(lo(0), &[lo(40_000)]).unwrap();
+        let me = net.local_addr().unwrap();
+        let other = UdpSocket::bind(lo(0)).unwrap();
+        for _ in 0..5 {
+            other.send_to(&[0u8; 3_000], me).unwrap();
+        }
+        other.send_to(b"next", me).unwrap();
+        let mut buf = [0u8; MAX_DATAGRAM];
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while net.recv(&mut buf).is_none() {
+            assert!(Instant::now() < deadline, "次の1通を受けない");
+            net.wait(2_000);
+        }
+        assert_eq!(th.stop().recv_errors, 5);
     }
 
     #[test]
@@ -2750,6 +2778,99 @@ mod tests {
         net.pong_enable(false);
         let used = crate::test_alloc::count() - before;
         assert_eq!(used, 0, "ゲームスレッドの口で確保した");
+    }
+
+    /// 取り出している間に片方のリングへ積まれ続けても決まった数で戻り、もう片方の分も渡す。
+    #[test]
+    fn a_drain_of_the_spectate_queue_stops_while_one_family_keeps_filling() {
+        let from: SocketAddr = "127.0.0.1:9".parse().expect("アドレス");
+        let q = TwinQueue::default();
+        q.push(false, from, b"4", 0);
+        q.push(true, from, b"6", 0);
+        let (mut v4, mut v6) = (0, 0);
+        q.drain(|_, bytes, _| {
+            if bytes == b"6" {
+                v6 += 1;
+                return;
+            }
+            v4 += 1;
+            // 上限がなくなったときも検査が終わるように積み足すのは1,000通までにする。
+            if v4 < 1_000 {
+                q.push(false, from, b"4", 0);
+            }
+        });
+        assert_eq!((v4, v6), (RING_SLOTS, 1));
+        assert!(!q.is_empty(), "残りは次の周回で渡す");
+        q.drain(|_, _, _| {});
+        assert!(q.is_empty());
+    }
+
+    /// 接続した後は他人のパケットをいくら送ってもリングが埋まらず、相手の1通は全部届く。
+    #[test]
+    fn a_flood_from_others_cannot_push_out_the_peer_after_connecting() {
+        use higanr_core::wire::Message;
+        const SID: u32 = 0x4D11_0001;
+        let _g = socket_lock();
+        let peer = UdpSocket::bind(lo(0)).unwrap();
+        let stranger = UdpSocket::bind(lo(0)).unwrap();
+        let pa = peer.local_addr().unwrap();
+        let (mut net, th) = open(lo(0), &[pa]).unwrap();
+        let me = net.local_addr().unwrap();
+        let dir = higanr_core::seal::DirKeys::from_raw([1; 32], [2; 32]);
+        let key = higanr_core::auth::AuthKey::derive(&higanr_core::auth::Secret([1; 16]), SID);
+        let mine = |sid: u32| {
+            let mut out = [0u8; MAX_DATAGRAM];
+            let n = wire::seal(
+                &dir.swapped().sealer(higanr_core::seal::Sender::Link),
+                &higanr_core::seal::Seq::new(),
+                sid,
+                &Message::Bye(ByeReason::Finished),
+                &mut out,
+            )
+            .unwrap();
+            out[..n].to_vec()
+        };
+        let settle = |want: u32| {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            loop {
+                let s = th.stats();
+                let seen = s.ring.pushed + s.ring.dropped_full + s.foreign;
+                if seen >= want || Instant::now() > deadline {
+                    return s;
+                }
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        };
+        // 接続する前は送信元を学ぶことがあるので全部積む。
+        stranger.send_to(b"junk", me).unwrap();
+        assert_eq!((settle(1).ring.pushed, th.stats().foreign), (1, 0));
+        assert!(net.pong_install(&PongResponder::new(
+            SID,
+            key,
+            dir.opener(),
+            dir.sealer(higanr_core::seal::Sender::Pong),
+            higanr_core::candidate::Candidates::from_addrs(&[pa]).unwrap(),
+            pa,
+        )));
+        let flood = 3 * crate::net_ring::RING_SLOTS as u32;
+        for i in 0..flood {
+            // 順に、送信元が違うもの・送信元は相手だがセッションが違うもの・パケットの形でないもの。
+            match i % 3 {
+                0 => stranger.send_to(&mine(SID), me).unwrap(),
+                1 => peer.send_to(&mine(SID ^ 1), me).unwrap(),
+                _ => peer.send_to(b"junk", me).unwrap(),
+            };
+            settle(2 + i);
+        }
+        peer.send_to(&mine(SID), me).unwrap();
+        let s = settle(2 + flood);
+        assert_eq!(
+            (s.ring.pushed, s.ring.dropped_full, s.foreign),
+            (2, 0, flood)
+        );
+        let mut buf = [0u8; MAX_DATAGRAM];
+        assert!(net.recv(&mut buf).is_some());
+        assert_eq!(net.recv(&mut buf).map(|x| x.0), Some(pa));
     }
 
     #[test]
@@ -2837,22 +2958,21 @@ mod tests {
                         let _ = self.0.send_to(bytes, to);
                     }
                 }
-                psock
-                    .set_read_timeout(Some(Duration::from_millis(1)))
-                    .unwrap();
+                let psock = Arc::new(psock);
+                let mut prx = UdpRecv::new(Arc::clone(&psock)).unwrap();
+                let poll = Duration::from_millis(1);
                 let t0 = Instant::now();
                 let now = || t0.elapsed().as_millis() as u32;
-                let mut buf = [0u8; RECV_BUF];
                 let mut link = Link::new(cfg(0x0001, daddr), 0);
                 while !(link.connected().is_some() && dll_connected.load(Ordering::Acquire)) {
                     assert!(t0.elapsed() < Duration::from_secs(5), "繋がらない");
-                    if let Ok((n, from)) = psock.recv_from(&mut buf) {
-                        link.on_datagram(from, &buf[..n], now(), &mut Out(&psock));
+                    if let Ok((bytes, from)) = prx.recv(poll) {
+                        link.on_datagram(from, bytes, now(), &mut Out(&psock));
                     }
                     link.poll(now(), &mut Out(&psock));
                 }
-                // 以後はセッションを回さない（PINGは自分で作り、返ってきたものは自分で解く）。
-                // 手で作るPINGはセッションの送信（`Sender::Link`）と番号が重ならないよう、検査だけ別の印（観戦者の印）で封じる。
+                // ここからはセッションを動かさず、PINGを自分で作って返答を自分で読む。
+                // 同じ鍵で番号が重ならないように、作るPINGはセッション（`Sender::Link`）とは別の送信者（観戦者）として暗号化する。
                 let key = AuthKey::derive(&SECRET, SID);
                 let keys = link.dir_keys().expect("繋がった");
                 let seq = higanr_core::seal::Seq::new();
@@ -2867,8 +2987,6 @@ mod tests {
                         std::thread::sleep(Duration::from_millis(1));
                     }
                 };
-                let mut rb = [0u8; RECV_BUF];
-                let mut drain = || while psock.recv_from(&mut rb).is_ok() {};
                 let send_ping = |t: u32| {
                     let mut out = [0u8; MAX_DATAGRAM];
                     let sealer = keys.sealer(higanr_core::seal::Sender::Spectator);
@@ -2882,12 +3000,11 @@ mod tests {
                     .expect("封じられる");
                     psock.send_to(&out[..n], daddr).unwrap();
                 };
-                let collect = |from: Instant, dur: Duration| {
+                let collect = |prx: &mut UdpRecv, from: Instant, dur: Duration| {
                     let mut got = Vec::new();
-                    let mut b = [0u8; RECV_BUF];
                     while from.elapsed() < dur {
-                        if let Ok((n, _)) = psock.recv_from(&mut b)
-                            && let Ok(p) = wire::decode(&key, Some(&keys.opener()), &b[..n])
+                        if let Ok((bytes, _)) = prx.recv(poll)
+                            && let Ok(p) = wire::decode(&key, Some(&keys.opener()), bytes)
                         {
                             got.push((from.elapsed(), p.msg));
                         }
@@ -2902,10 +3019,10 @@ mod tests {
                 };
 
                 set_mode(STALL);
-                drain();
+                while prx.recv(poll).is_ok() {}
                 let t = Instant::now();
                 send_ping(0xA1);
-                let got_a = collect(t, Duration::from_millis(300));
+                let got_a = collect(&mut prx, t, Duration::from_millis(300));
                 let a = pongs(&got_a, 0xA1);
                 assert_eq!(a.len(), 1, "(A) tick を止めている間の PONG の数: {got_a:?}");
                 assert!(
@@ -2917,7 +3034,7 @@ mod tests {
                 set_mode(TICK);
                 let t = Instant::now();
                 send_ping(0xA2);
-                let got_b = collect(t, Duration::from_millis(300));
+                let got_b = collect(&mut prx, t, Duration::from_millis(300));
                 assert_eq!(pongs(&got_b, 0xA2).len(), 1, "(B) PONG の数: {got_b:?}");
                 assert_eq!(
                     pongs(&got_b, 0xA1).len(),
@@ -2928,17 +3045,17 @@ mod tests {
                 set_mode(CLOSE);
                 std::thread::sleep(Duration::from_millis(50));
                 set_mode(STALL);
-                drain();
+                while prx.recv(poll).is_ok() {}
                 let t = Instant::now();
                 send_ping(0xA3);
-                let got_c = collect(t, Duration::from_millis(200));
+                let got_c = collect(&mut prx, t, Duration::from_millis(200));
                 assert_eq!(
                     pongs(&got_c, 0xA3).len(),
                     0,
                     "(C) 閉じた後に PONG を返した: {got_c:?}"
                 );
                 set_mode(TICK);
-                let got_d = collect(t, Duration::from_millis(400));
+                let got_d = collect(&mut prx, t, Duration::from_millis(400));
                 assert_eq!(
                     pongs(&got_d, 0xA3).len(),
                     0,
@@ -3266,7 +3383,7 @@ mod tests {
             Ok((route_ok, AddrSource::Route))
         );
         let no_route = || Err("外へ出る経路が無い: 到達できない".to_string());
-        // 直結: 経路は無く、169.254が1つだけ。
+        // 直結: 経路はなく、169.254が1つだけ。
         let direct = vec![nic("169.254.20.5", false, 25)];
         let (ip, src) = route_or_adapters(no_route(), || Ok(direct)).unwrap();
         assert_eq!(
@@ -3298,7 +3415,7 @@ mod tests {
         );
     }
 
-    /// `scope = internet`でも169.254を断る。
+    /// 外へ出る経路がなければアダプターの一覧から選んだと文に書く。`scope = internet`でも直結の169.254を選べる。
     #[test]
     fn bind_auto_names_the_adapter_list_when_it_picks_from_it() {
         use crate::net_config::Bind;
@@ -3310,7 +3427,7 @@ mod tests {
             .unwrap();
         assert_eq!(a, "169.254.20.5:17723".parse::<SocketAddr>().unwrap());
         assert!(note.contains("アダプターの一覧"), "{note}");
-        // scope = internet でも直結の169.254を選べる（ルーターなしの直結はインターネットの設定のままでも使える）。
+        // scope = internet でも直結の169.254を選べる。
         let (a, note) = Bind::Auto(17723)
             .resolve_by(Scope::Internet, || {
                 route_or_adapters(Err("外へ出る経路が無い: x".to_string()), list)
@@ -3318,7 +3435,7 @@ mod tests {
             .unwrap();
         assert_eq!(a, "169.254.20.5:17723".parse::<SocketAddr>().unwrap());
         assert!(note.contains("scope = internet"), "{note}");
-        // 経路が引けたときの文は今までのまま。
+        // 経路が決まったときはアダプターの一覧を使わない。
         let (_, note) = Bind::Auto(17723)
             .resolve_by(Scope::Lan, || {
                 route_or_adapters(Ok("192.168.0.7".parse().unwrap()), list)
@@ -3435,9 +3552,9 @@ mod tests {
         assert_ne!(lc3.key_seed, lc.key_seed);
     }
 
-    // ---- 外側のアドレスの維持（STUNの聞き直し）----
+    // ---- STUNの聞き直し ----
     //
-    // 本物のSTUNへは送らない。偽の応答役（peer_simの`stun_fake`。loopback）へ短くした間隔で聞かせる。
+    // 本物のSTUNへは送らない。loopbackの偽のSTUNサーバー（peer_simの`stun_fake`）に短い間隔で聞く。
 
     fn wait_for(limit: Duration, mut cond: impl FnMut() -> bool) -> bool {
         let t = Instant::now();
@@ -3596,7 +3713,7 @@ mod tests {
         );
     }
 
-    /// 観戦の配信側を用意して受信スレッドに置き、この接続の`LinkSlot`を観戦用のコード（`OnewayCode`）へ渡す（配信側のスレッドは作らない）。
+    /// 観戦者へ配信する側を受信スレッドに設定し、接続の状態（`LinkSlot`）を観戦コードを作る`OnewayCode`へ渡す。配信側のスレッドは作らない。
     fn armed_spectate(
         th: &RecvThread,
         me: SocketAddr,
@@ -3629,9 +3746,8 @@ mod tests {
         (sp, a.oneway, slot)
     }
 
-    /// 本番の組み合わせ（ルームで配信する試合のホスト: 2人とも許可・配信側のスレッドあり）は、接続の後も続ける。
-    /// 止まるのはネットワークを閉じたときだけ（本番で`stop_offer`を呼ぶのは`RecvThread::halt`の中だけ）。
-    /// STUNの宛先がIPv6なら接続の後は続けない。
+    /// ルームで配信する試合のホスト（2人とも観戦を許可・配信側のスレッドあり）は、接続した後もネットワークを閉じるまで聞き直す。
+    /// STUNの宛先がIPv6なら接続した後は聞き直さない。
     #[test]
     fn a_casting_host_keeps_asking_past_the_link_until_the_network_closes() {
         use higanr_core::lockstep::Role;
@@ -3640,7 +3756,7 @@ mod tests {
         let (sp, _oneway, slot) = armed_spectate(&th, net.local_addr().unwrap(), mapped);
         let v4 = fake.addr();
         let v6: SocketAddr = "[::1]:3478".parse().unwrap();
-        // 接続の前（上限の31分は実時間で待てないので経過を渡して見る）。宛先のアドレスファミリに依らない。
+        // 接続する前はアドレスファミリによらず上限まで聞き直す。上限の31分は待てないので経過時間を渡して見る。
         assert!(keep_wanted(&th.shared, KEEP_MAX_MS - 1, v4));
         assert!(keep_wanted(&th.shared, KEEP_MAX_MS - 1, v6));
         assert!(!keep_wanted(&th.shared, KEEP_MAX_MS, v4));
@@ -3657,7 +3773,7 @@ mod tests {
         let at = sent();
         assert!(wait_for(Duration::from_secs(5), || sent() >= at + 4));
         assert!(th.diag().keep.running);
-        // 配信側のフラグが倒れても2人とも許可したホストの間は続ける。
+        // 配信側のスレッドが止まっても、2人とも観戦を許可した試合のホストなら続ける。
         sp.stop_offer();
         assert!(keep_wanted(&th.shared, 0, v4));
         let at = sent();
@@ -3670,7 +3786,7 @@ mod tests {
         assert_eq!(fake.received(), seen, "閉じた後も STUN へ届いた");
     }
 
-    /// 観戦コード（Ctrl+C）だけで配信する試合: 2人とも許可したホストだけが接続の後も聞き直しを続け、観戦コードは今の外側のアドレスで書く。
+    /// 観戦コード（Ctrl+C）だけで配信する試合では、2人とも観戦を許可したときのホストだけが聞き直しを続ける。観戦コードには今の外側のアドレスを書く。
     #[test]
     fn a_host_both_allow_keeps_asking_for_the_watch_code_and_writes_the_new_port() {
         use higanr_core::lockstep::Role;
@@ -3691,15 +3807,15 @@ mod tests {
             n
         };
         net.link_up();
-        // 対戦のゲスト（2人とも許可）は休む。
+        // 2人とも許可していてもゲストは休む。
         slot.mark_may_list(true);
         slot.mark_role(Role::Guest);
         resting("ゲスト");
-        // 片方が禁止のホストは休む。
+        // 片方が禁止していればホストも休む。
         slot.mark_role(Role::Host);
         slot.mark_may_list(false);
         let rested = resting("片方が禁止のホスト");
-        // 2人とも許可したホストは接続の後も上限に依らず続ける。
+        // 2人とも許可した試合のホストは接続の後も上限なく続ける。
         slot.mark_may_list(true);
         assert!(keep_wanted(&th.shared, u32::MAX, v4));
         assert!(wait_for(Duration::from_secs(5), || sent() >= rested + 4));
@@ -3739,7 +3855,7 @@ mod tests {
                 "[netplay]\nenable = 1\nscope = {scope}\nbind = 127.0.0.1:0\npeer = 127.0.0.1:7002\nsession = 1\n{stun}\n"
             )
         };
-        // `keeping`がtrueの行は聞き直しが3通届くまで（最大5秒）待つ。falseの行は400 ms待って、1通も来ないことを見る。
+        // `keeping`がtrueなら聞き直しが3通届くまで待つ（最大5秒）。falseなら400 ms待って1通も来ないことを見る。
         let run = |scope: Scope, ini: &str, keeping: bool| {
             let s = crate::net_config::from_text(ini).unwrap().unwrap();
             let (mut net, th) = open_for_code_scoped(scope, lo(0)).unwrap();
@@ -3766,6 +3882,7 @@ mod tests {
         assert_eq!(r.1, Stun::Seen);
         assert!(d.keep.installed && extra >= 3, "{d:?} {extra}");
         assert!(note.contains("STUN の聞き直し: "), "{note}");
+        assert!(note.contains("秒ごとに同じ STUN へ"), "{note}");
         assert!(d.port_kept == Some(true) && d.stun_at_ms.is_some(), "{d:?}");
         for scope in [Scope::Lan, Scope::Loopback] {
             let (r, note, d, extra) = run(scope, &text(scope.name(), &stun), false);
@@ -3841,6 +3958,7 @@ mod tests {
             "{note}"
         );
         assert!(th.diag().keep.installed, "聞き直しを置いていない");
+        assert!(note.contains("秒ごとに 2 か所目の STUN へ"), "{note}");
         let before = f2.received();
         assert!(wait_for(Duration::from_secs(2), || f2.received() > before));
         assert!(f1.received() <= stun::QUERY_TRIES);
@@ -3865,10 +3983,10 @@ mod tests {
         assert!(!*looked.lock().unwrap(), "lan で 2 か所目の名前を引いた");
     }
 
-    // ---- 2か所目のSTUN（宛先ごとに外側のポートが変わるかどうかの判別）----
+    // ---- 2か所目のSTUN ----
     //
-    // 本物のSTUNへは送らない。偽の応答役（loopback）を2つ立て、1か所目を`stun`、2か所目を`stun2`に指定する。
-    // 指定は名前の形で行い、名前解決には検査のツールを注入する。
+    // 本物のSTUNへは送らない。loopbackの偽のSTUNサーバーを2つ作り、`stun`と`stun2`に指定する。
+    // `stun2`は名前で書き、偽の名前解決の関数を渡す。
 
     fn second_settings(scope: &str, first: SocketAddr, stun2: &str) -> NetSettings {
         crate::net_config::from_text(&format!(
@@ -3919,7 +4037,10 @@ mod tests {
                 Some(("stun2.test.example".to_string(), 3478))
             );
             assert_eq!(th.diag().second.depends_on_destination(), Some(shift != 0));
-            assert_eq!(net.own_port_varies(), Some(shift != 0));
+            assert_eq!(
+                net.own_nat().symmetry,
+                Symmetry::from_depends(Some(shift != 0))
+            );
             assert!(wait_for(Duration::from_secs(2), || f2
                 .last_from()
                 .is_some()));
@@ -3961,7 +4082,7 @@ mod tests {
                 },
             );
             if expect_ask {
-                // 聞く側は別スレッドなので負荷の下では届くまでに400 msを超えることがある。
+                // 問い合わせは別のスレッドが送るので、PCの負荷が高いと届くまでに400 msを超えることがある。
                 wait_for(Duration::from_secs(3), || f2.received() > before);
             } else {
                 std::thread::sleep(Duration::from_millis(400));
@@ -4175,8 +4296,7 @@ mod tests {
             "{:?}",
             th.diag().second
         );
-        // 上限は厳密に、下限は2通の取りこぼしを許す。
-        // 負荷の下で、送信は8回ともOkなのに偽のSTUNが3秒待っても6〜7通しか受けない実行があった（loopbackのUDPの取りこぼし）。
+        // 上限は厳密に見る。下限はloopbackのUDPが失われることがあるので2通少なくてもよい。
         wait_for(Duration::from_secs(3), || {
             f2.received() >= stun::QUERY_TRIES
         });
@@ -4231,8 +4351,8 @@ mod tests {
         SocketAddr::new(IpAddr::V6(Ipv6Addr::LOCALHOST), port)
     }
 
-    /// このPCでIPv6のloopback（`::1`）が使えるかどうか。使えなければ標準エラーに「測れなかった」と書いてfalseを返す。
-    /// その検査は何も検証していない。通ったように見せない。
+    /// このPCでIPv6のloopback（`::1`）が使えるかどうか。
+    /// 使えないと検査は何も調べずに通るので、測れなかったことを標準エラーに書く。
     fn v6_loopback_or_unmeasured(what: &str) -> bool {
         match UdpSocket::bind(v6lo(0)) {
             Ok(_) => true,
@@ -4550,8 +4670,7 @@ mod tests {
         for s in [&peer6, &peer4] {
             s.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
         }
-        // 経路はIPv6（p6）。受けてよい送信元はp6とp4の両方（候補）。向きごとの鍵は0x61…（送る向き）と0x62…（受ける向き）。
-        // 相手役はその逆で封じて開く。
+        // 接続した経路はIPv6（p6）。相手の候補はp6とp4の両方。鍵は0x61が送る向き、0x62が受ける向き。相手役は逆の鍵を使う。
         let dir = higanr_core::seal::DirKeys::from_raw([0x61; 32], [0x62; 32]);
         let peer_dir = dir.swapped();
         let r = PongResponder::new(
@@ -4581,7 +4700,7 @@ mod tests {
             out[..n].to_vec()
         };
         let pong_of = |s: &UdpSocket| {
-            let mut rb = [0u8; RECV_BUF];
+            let mut rb = [0u8; MAX_DATAGRAM];
             let (n, from) = s.recv_from(&mut rb).expect("PONG が返らない");
             (
                 from,
@@ -4601,7 +4720,7 @@ mod tests {
             .set_read_timeout(Some(Duration::from_millis(300)))
             .unwrap();
         stranger.send_to(&ping(0x63), a6).unwrap();
-        let mut rb = [0u8; RECV_BUF];
+        let mut rb = [0u8; MAX_DATAGRAM];
         assert!(
             stranger.recv_from(&mut rb).is_err(),
             "候補にない送り元に返した"
@@ -4780,9 +4899,8 @@ mod tests {
         assert!(lb.path().is_some_and(|p| same(p, a4)), "{:?}", lb.path());
         assert_eq!(atha.stats().ring6.pushed, 0, "A の IPv6 のソケットに届いた");
         assert!(atha.stats().ring.pushed > 0 && bth.stats().ring.pushed > 0);
-        // Bのv6宛ての送信は誤りに数えられ、A側に誤りは無い。
-        // 宛先は`[::1]`（世界に通じるアドレスではない）なので、`kind_of`はIPv6のフィールドではなく別のフィールド（添字0）へ入れる。
-        // フィールドの合計が送信の誤りの数と一致するかを見る。
+        // BがIPv6の宛先へ送った分だけが誤りになる。
+        // 宛先の`[::1]`はloopbackなので、IPv6でなく同じPCの中の候補として数えられる（添字0）。ここでは合計だけを見る。
         let errs = bn.send_counts().1;
         assert!(errs > 0, "B の送りの誤りが数えられていない");
         assert_eq!(
@@ -4812,6 +4930,7 @@ mod pong_gate_tests {
             stop: AtomicBool::new(false),
             conn_resets: AtomicU32::new(0),
             recv_errors: AtomicU32::new(0),
+            foreign: AtomicU32::new(0),
             pong: PongSlot::default(),
             delay: AtomicU64::new(NO_SNAPSHOT),
             host_uplink: AtomicU32::new(0),
@@ -4846,7 +4965,7 @@ mod pong_gate_tests {
         s.pong.beat.store(now_ms(s).max(1), Ordering::Release);
     }
 
-    /// 向きごとの鍵。相手役は入れ替えた鍵で封じる。
+    /// 送る向きと受ける向きの鍵。相手役は逆の鍵で暗号化する。
     fn test_dir() -> higanr_core::seal::DirKeys {
         higanr_core::seal::DirKeys::from_raw([0x33; 32], [0x34; 32])
     }
@@ -4865,7 +4984,7 @@ mod pong_gate_tests {
         buf[..n].to_vec()
     }
 
-    /// (sent, refused, send_errors)と`answer_ping`の戻り値。
+    /// PINGを1つ渡したときの結果。(`answer_ping`の戻り値, 返した数, 範囲の外で送らなかった数, 送信の誤りの数)
     fn answer(scope: Scope, path: SocketAddr) -> (bool, u32, u32, u32) {
         let sock = UdpSocket::bind(SocketAddr::from(([127, 0, 0, 1], 0))).unwrap();
         let s = shared(scope);
@@ -4900,7 +5019,7 @@ mod pong_gate_tests {
         }
     }
 
-    /// 通る宛先（VPNのネットワークの中）へは外へ出るため送らないので、断る側だけ数える。
+    /// 許可される宛先（VPNのネットワークの中）へは実際に送ってしまうので、断る側だけを見る。
     #[test]
     fn the_receive_thread_gate_refuses_outside_a_widened_lan_scope() {
         let radmin =
@@ -4923,7 +5042,7 @@ mod pong_gate_tests {
         );
     }
 
-    /// 相手役の受信（向きを逆にした鍵で開く）。
+    /// 相手役として1通受けて読む。
     fn read_at_peer(dest: &UdpSocket) -> Option<Message> {
         let mut buf = [0u8; 2048];
         let (n, _) = dest.recv_from(&mut buf).ok()?;
@@ -4976,7 +5095,7 @@ mod pong_gate_tests {
         install(&s, path);
         let mut cache = (0, None);
         let mut done = false;
-        // 立てる前は何も出さない（下のBYEがいつも出る形でないことの隣）。
+        // 理由が入る前は何も送らない。
         bye_once(&sock, &s, &mut cache, &mut done);
         assert!(!done);
         assert_eq!(read_at_peer(&dest), None);
@@ -4984,7 +5103,7 @@ mod pong_gate_tests {
         s.pong
             .bye
             .store(bye_code(ByeReason::Cancelled), Ordering::Release);
-        // 心拍が古くてもBYEは返す（止まった後こそ返す）。
+        // ゲームのスレッドが止まった後なので、心拍が古くてもBYEは返す。
         s.pong.beat.store(0, Ordering::Release);
         assert!(answer_ping(&sock, &s, &mut cache, path, &ping()));
         assert_eq!(
@@ -5032,7 +5151,7 @@ mod pong_gate_tests {
             "最初の理由で出ない"
         );
         assert!(!th.shared.pong.on.load(Ordering::Acquire));
-        // カウントは送った後に足すので、相手が受けた直後はまだ0のことがある。
+        // 数は送った後に足すので、相手が受けた直後はまだ0のことがある。
         let t = std::time::Instant::now();
         while th.stats().byes_sent == 0 && t.elapsed() < Duration::from_secs(2) {
             std::thread::sleep(Duration::from_millis(5));
@@ -5041,7 +5160,7 @@ mod pong_gate_tests {
     }
 }
 
-/// 開くときのUPnPとネットワーク種別のフラグ（`upnp_begin` / `nat_settle`）。偽のルーターは2つの返答（記述・SOAP）を決まった文面で返すだけ。
+/// ネットワークを開くときのUPnPとネットワーク種別のフラグの検査。偽のルーターは機器の記述とSOAPの2つの返答を決まった文面で返す。
 #[cfg(test)]
 pub(crate) mod nat_tests {
     use std::net::{Ipv4Addr, SocketAddrV4};
@@ -5059,15 +5178,15 @@ pub(crate) mod nat_tests {
         Silent,
     }
 
-    /// 偽のルーター。数えるものは持ち手（`Arc`）で検査の側へ見せる。
+    /// 偽のルーター。数は`Arc`で検査の側と共有する。
     pub(crate) struct Quick {
         mode: Mode,
-        /// GetExternalIPAddressの答え（Noneは断る）。
+        /// 外側のアドレスを聞かれたとき（GetExternalIPAddress）の答え。`None`なら断る。
         outer: Option<Ipv4Addr>,
         adds: Arc<AtomicU32>,
         deletes: Arc<AtomicU32>,
         ports: Arc<Mutex<Vec<u16>>>,
-        /// 立っている間は探索の答えを返さない（結果が出る時刻を検査が決める。最長10秒）。
+        /// trueの間は探索に答えない（最長10秒）。結果が出る時刻を検査が決めるために使う。
         hold: Option<Arc<AtomicBool>>,
     }
 
@@ -5148,10 +5267,10 @@ pub(crate) mod nat_tests {
         ports: Arc<Mutex<Vec<u16>>>,
     }
 
-    /// 偽のルーターの外側のアドレス（STUNにも同じアドレスが見えている普通の家）。
+    /// 偽のルーターの外側のアドレス。ふつうの家と同じくSTUNで見えるアドレスと同じ。
     pub(crate) const PUBLIC: Ipv4Addr = Ipv4Addr::new(8, 8, 4, 4);
 
-    /// STUNの1か所目で見えたアドレス（ポートはルーターが付け替えた値）。
+    /// 1か所目のSTUNで見えたアドレス。ポートはルーターが付け替えた値。
     fn stun_seen(ip: &str) -> Option<SocketAddr> {
         Some(SocketAddr::new(ip.parse().unwrap(), 50_000))
     }
@@ -5179,7 +5298,7 @@ pub(crate) mod nat_tests {
         )
     }
 
-    /// `quick_outer`の、`hold`が下りるまで答えない形。
+    /// `quick_outer`と同じ。`hold`がfalseになるまで探索に答えない。
     pub(crate) fn held(
         mode: Mode,
         outer: Option<Ipv4Addr>,
@@ -5301,7 +5420,7 @@ pub(crate) mod nat_tests {
         let cases = [
             (Some("8.8.4.4"), Some("8.8.4.4:50000"), true, Mapped),
             (Some("8.8.8.8"), Some("8.8.4.4:50000"), false, OuterBehind),
-            // 同じでも私設・事業者の中のアドレスはさらに外側にNATがある。
+            // 同じでもインターネットで通じないアドレスなら使わない。さらに外側にNATがある。
             (
                 Some("192.168.1.2"),
                 Some("192.168.1.2:50000"),
@@ -5343,7 +5462,7 @@ pub(crate) mod nat_tests {
             assert_eq!(nat.mark.upnp, used, "{why}");
             let mut net = net;
             assert_eq!(net.own_nat().upnp, used, "{why}");
-            // フラグが真のときだけ割り当てたポートの候補が自分のコードに載る。
+            // 割り当てを使うときだけそのポートの候補が自分のコードに載る。
             let local = SocketAddr::from(([192, 168, 0, 7], 47_001));
             let cands = s
                 .candidates_for_upnp(local, mapped, None, nat.upnp_port)
@@ -5359,7 +5478,7 @@ pub(crate) mod nat_tests {
             }
             let stats = th.stop();
             assert_eq!(stats.diag.upnp.state, state, "{why}");
-            // 使わない割り当ても追加したものはネットワークを閉じるまでに消える。
+            // 使わない割り当てもネットワークを閉じるまでに消す。
             assert_eq!(c.deletes.load(Ordering::Relaxed), 1, "{why}");
             assert_eq!(stats.diag.upnp.release, upnp::Release::Done, "{why}");
         }
@@ -5373,7 +5492,7 @@ pub(crate) mod nat_tests {
         assert!(!upnp_begin(&settings(""), &net, &mut note));
         assert_eq!(note, "");
         assert!(net.upnp_outcome(Duration::from_millis(1)).is_none());
-        // scope = internet でもソケットがloopback（家の中のアドレスでない）なら頼まない。
+        // scope = internet でもソケットがloopbackなら頼まない。
         assert!(!upnp_begin(
             &settings("scope = internet\n"),
             &net,
@@ -5388,7 +5507,7 @@ pub(crate) mod nat_tests {
             &mut note
         ));
         assert!(note.contains("upnp = off"), "{note}");
-        // 頼まなかった実行のフラグ: UPnPなし・ネットワーク種別は不明。
+        // 頼まなければUPnPなし・ネットワーク種別は不明になる。
         let nat = nat_settle(&settings(""), &net, None, &mut String::new());
         assert_eq!(nat, OwnNat::default());
         assert_eq!(th.stop().diag.upnp.state, upnp::State::NotTried);
@@ -5398,7 +5517,7 @@ pub(crate) mod nat_tests {
 
     #[test]
     fn a_pending_second_stun_is_waited_for_up_to_the_cap_and_then_the_type_is_unknown() {
-        // 途中で結果が出る: 待つ。
+        // 途中で結果が出たらそこで進む。
         let (net, th) = net();
         net.shared
             .diag
@@ -5420,7 +5539,7 @@ pub(crate) mod nat_tests {
         assert_eq!(nat.mark.symmetry, Symmetry::Yes);
         assert!(note.contains("結果が出た"), "{note}");
         flip.join().unwrap();
-        // 出ないまま: 上限で進む。ネットワーク種別は不明。待った時間が本ログに出る。
+        // 結果が出なければ上限で進み、待った時間を本ログに書く。
         net.shared
             .diag
             .second

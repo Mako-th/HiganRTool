@@ -1,10 +1,21 @@
 //! 観戦者の役（`peer_sim --watch`）。
-//! 観戦用の接続コード（または対戦のホストの観戦のポートのアドレス＋session・秘密の乱数）でホストへSPECTATE_JOINを送る。
-//! 流れてくる記録をcoreの`Watcher`で並べ、マッチのワードをCSVに書く。対戦する2人の`_net_frames.csv`と突き合わせる（`compare_spectate`）。
-//! プロトコルの決まりは`higanr_core::spectate`にあり、ここは呼ぶだけ。
-//! 終わり方は次のとおり。ホストの`Record::End`を受けたら`LINGER_MS`の間ホストの再送へACKを返し、BYE(終了)を1通出して終える。JOINを断られた・流れが`silent_end_ms`途切れた・`max_ms`に達したときも終える。
-//! CSVは2本（実行ごとに別名）。マッチのワードの`seg,frame,p1,p2`と、SELECT・押下・MENUのワード・segの始まり・終わりを記録の番号つきで並べた`index,type,fields`。
-//! 観戦者からホストへの送信（JOIN・ACK・BYE）に`FaultConfig`を掛けられる。`drop_after`は「接続した後に黙る観戦者」の検査用。
+//! ホストへJOINを送り、届いた記録をcoreの`Watcher`で順番に並べてCSVに書く。
+//! マッチの入力の列は、対戦する2人の`_net_frames.csv`と`compare_spectate`で突き合わせる。
+//! 接続先は観戦用の接続コードから取る。ホストのアドレスとsession・秘密の乱数を直接渡してもよい。
+//!
+//! 終わる条件（`WatchEnd`）:
+//! - ホストから終わりの記録（`Record::End`）を受けた。`LINGER_MS`の間はホストの再送にACKを返してから終える
+//! - JOINを断られた
+//! - 受信が`silent_end_ms`の間途絶えた
+//! - `max_ms`を過ぎた
+//!
+//! どの終わり方でも、ホストのアドレスが分かっていればBYE(終了)を1通送る。
+//!
+//! CSVは2つ:
+//! - `frames_csv`: マッチの入力（`seg,frame,p1,p2`）
+//! - `events_csv`: それ以外の記録（SELECT・押下・MENUのワード・マッチの始まり・名前・終わり）を記録の番号つきで並べたもの（`index,type,fields`）
+//!
+//! 観戦者からホストへの送信（JOIN・ACK・BYE）は`FaultConfig`で壊せる。`drop_after`は接続した後に応答しなくなる観戦者の検査に使う。
 
 use std::fmt::Write as _;
 use std::io::ErrorKind;
@@ -21,11 +32,11 @@ use higanr_core::wire::{ByeReason, Record, Seat, Select, Step};
 use crate::fault::{FaultConfig, FaultCounts};
 use crate::sim::{At, SimError, Tx};
 
-/// 終わりの記録の後にホストの再送へACKを返し続ける長さ（ms）。最後のACKが失われた場合に備える。
+/// 終わりの記録を受けた後もホストの再送にACKを返し続ける長さ（ms）。最後のACKが失われたときに備える。
 pub const LINGER_MS: u32 = 300;
 
-/// マッチのワードのCSVのヘッダ（1P・2Pはdllの`_net_frames.csv`と同じ16進4桁）。
-pub const FRAMES_CSV_HEADER: &str = "seg,frame,p1,p2";
+/// マッチの入力のCSVのヘッダ。1P・2PはDLLの`_net_frames.csv`と同じ16進4桁。
+pub use higanr_core::replay_compare::WATCH_FRAMES_CSV_HEADER as FRAMES_CSV_HEADER;
 pub const EVENTS_CSV_HEADER: &str = "index,type,fields";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -33,14 +44,14 @@ pub struct WatchConfig {
     pub host: Vec<SocketAddr>,
     pub session_id: u32,
     pub secret: Secret,
-    /// ホストの観戦用の公開鍵（観戦用のコードから）。
+    /// ホストの観戦用の公開鍵。観戦用のコードに入っている。
     pub host_public: [u8; higanr_core::seal::PUBLIC_LEN],
     pub name: String,
     pub nonce: u64,
     pub fault: FaultConfig,
-    /// 実行し始めてから最初のJOINまでの長さ（ms）。遅れて入る検査用。
+    /// 実行を始めてから最初のJOINを送るまでの長さ（ms）。途中から観戦する検査に使う。
     pub start_after_ms: u32,
-    /// 流れを聞いた後にこれだけ何も聞かなければ「ホストが黙った」で終える（ms）。
+    /// ホストからの受信がこの長さ（ms）途絶えたら終える。最初の受信の後から数える。
     pub silent_end_ms: u32,
     pub max_ms: u32,
 }
@@ -48,9 +59,9 @@ pub struct WatchConfig {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum WatchEnd {
     HostEnded(ByeReason),
-    /// 流れを聞いた後で`silent_end_ms`の間何も聞かなかった。
+    /// 最初の受信の後、`silent_end_ms`の間ホストからの受信が途絶えた。
     HostSilent,
-    /// JOINを断られた（観戦者が上限）。
+    /// JOINを断られた（観戦者の数が上限）。
     Refused(ByeReason),
     Deadline,
 }
@@ -75,7 +86,7 @@ pub enum WEvent {
         p1: u16,
         p2: u16,
     },
-    /// サイドごとの名前（ホストが各segの`Seg`の直後に積む。UTF-8）。
+    /// サイドごとの名前（UTF-8）。ホストが`Seg`の直後に積む。
     Name {
         seat: Seat,
         name: Name,
@@ -86,15 +97,15 @@ pub enum WEvent {
 #[derive(Debug, Clone)]
 pub struct WatchReport {
     pub end: WatchEnd,
-    /// 最初のSTREAMを受けたかどうか（JOINが通った）。
+    /// STREAMを受けたかどうか（JOINが通った）。
     pub joined: bool,
     pub host_addr: Option<SocketAddr>,
     pub frames: Vec<WFrame>,
     pub events: Vec<(u32, WEvent)>,
-    /// 取り出した記録の数（`jumps`は`reset`で今のsegの始まりへ飛んだ回数）。
+    /// 取り出した記録の数。`jumps`は記録の番号が飛んだ回数（受信の途中で今のマッチの始まりへ飛んだとき）。
     pub records: u32,
     pub jumps: u32,
-    /// 直前の`Seg`が無いまま届いたワードの数（0のはず。あればseg 0として記録し数える）。
+    /// `Seg`を1つも受けないうちに届いたマッチの入力の数。0のはず。あればマッチの番号を0として記録する。
     pub frames_without_seg: u32,
     pub counts: WatcherCounts,
     pub asm: AsmCounts,
@@ -114,7 +125,7 @@ fn host_candidates(cfg: &WatchConfig, scope: Scope) -> Result<Candidates, SimErr
     })
 }
 
-/// 観戦者を1回走らせる。`sock`はネットワークの範囲の中にbindしたUDPソケット。
+/// 観戦者を1回実行する。`sock`は`scope`の範囲の中のアドレスにbindしたUDPソケット。
 pub fn run(cfg: &WatchConfig, sock: UdpSocket, scope: Scope) -> Result<WatchReport, SimError> {
     let local = sock.local_addr()?;
     guard::check_bind(local, scope, "観戦者の受信ソケット").map_err(SimError::Refused)?;
@@ -201,7 +212,7 @@ pub fn run(cfg: &WatchConfig, sock: UdpSocket, scope: Scope) -> Result<WatchRepo
                 Record::Step(s) => rep.events.push((idx, WEvent::Step(s))),
                 Record::Menu { p1, p2 } => rep.events.push((idx, WEvent::Menu { p1, p2 })),
                 Record::Name { seat, len, bytes } => {
-                    // 読めなければ空の名前（パニックしない）。
+                    // UTF-8として読めなければ空の名前にする。
                     let text = bytes
                         .get(..usize::from(len))
                         .and_then(|b| std::str::from_utf8(b).ok())
@@ -214,7 +225,7 @@ pub fn run(cfg: &WatchConfig, sock: UdpSocket, scope: Scope) -> Result<WatchRepo
                         },
                     ));
                 }
-                // 対戦の状態は画面の行に出すだけの値で、照合は観戦者のゲームと比べる値。どちらも突き合わせ用のCSVには書き込まない（ホストが1秒ごとに積むため）。
+                // 対戦の状態（`Stats`）は画面に出すための値、`Check`は観戦者のゲームと比べるための値。突き合わせには使わず、1秒ごとに積まれて行が増えるだけなのでCSVに書かない。
                 Record::Stats { .. } | Record::Check { .. } => {}
                 Record::End(reason) => {
                     rep.events.push((idx, WEvent::End(reason)));
@@ -241,7 +252,7 @@ pub fn run(cfg: &WatchConfig, sock: UdpSocket, scope: Scope) -> Result<WatchRepo
         std::thread::sleep(Duration::from_millis(1));
     };
     let now = now_ms(t0);
-    // 抜けるときはBYE(終了)を1通。失われればホストは黙った観戦者として外す。
+    // BYE(終了)を1通送って抜ける。失われてもホストはACKが途絶えた観戦者として外す。
     if w.host_addr().is_some() {
         w.bye(ByeReason::Finished, &mut At { tx: &mut tx, now });
         tx.flush(now.wrapping_add(u32::MAX / 2));
@@ -279,7 +290,7 @@ fn event_type(e: &WEvent) -> &'static str {
     }
 }
 
-/// 押下1つの文字列の形（`record::log_text`の`# 押下`の行と同じ。突き合わせが文字で比べる）。
+/// 押下1つを文字列にする。`compare_spectate`が文字列のまま比べるので`record::log_text`の`# 押下`の行と同じ形にする。
 pub fn step_fields(st: &Step) -> String {
     format!(
         "step={} kind={:?} value={:#04X} screen={}",
@@ -323,7 +334,7 @@ fn event_fields(e: &WEvent) -> String {
     }
 }
 
-/// 記録のCSV（マッチのワードは含めない。`frames_csv`）。
+/// マッチの入力以外の記録のCSV。
 pub fn events_csv(rep: &WatchReport) -> String {
     let mut s = String::new();
     let _ = writeln!(s, "{EVENTS_CSV_HEADER}");
@@ -373,11 +384,11 @@ pub fn summary(rep: &WatchReport) -> String {
     s
 }
 
-/// 記録のCSVから`--compare-spectate`が使う2つを取り出したもの。
+/// `events_csv`のCSVのうち`--compare-spectate`が使う値。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EventsCsv {
     pub steps: Vec<String>,
-    /// 最初の行の記録の番号。0ならリングバッファの先頭から全部受けた。0でなければいまのsegの始まり`Seg(k)`から受けた。行が無ければNone。
+    /// 最初の行の記録の番号。0 = 先頭から全部受けた、0以外 = 途中のマッチの始まり（`Seg`）から受けた、None = 行がない。
     pub first_index: Option<u32>,
 }
 

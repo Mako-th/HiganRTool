@@ -20,8 +20,8 @@ import { freshIp } from "./helpers";
 
 const BASE = "https://dist.example/releases/latest/download/";
 
-// ファイル名の規則のサンプル。src/core/src/update.rsのNAME_RULE_ACCEPT / NAME_RULE_REJECTと同じ表。
-// tools/make_dist.pyが2つの一致を見る。片方だけ直すと止まる。
+// ファイル名の規則の例。src/core/src/update.rsのNAME_RULE_ACCEPT / NAME_RULE_REJECTと同じ表にする。
+// tools/make_dist.pyが2つを比べ、違えば止まる。
 const ACCEPT: readonly string[] = [
   "HiganRTool.exe",
   "HiganRTool.dll",
@@ -85,7 +85,7 @@ const REJECT: readonly string[] = [
   "logs\\x.csv",
 ];
 
-// redirect: "manual" —— 既定のfetchは302を辿って外へ出ようとするのでリダイレクト先を読むだけにする。
+// 既定のfetchは302を辿って外へ出ようとする。redirect: "manual"で止めてリダイレクト先を読むだけにする。
 function get(path: string, init: RequestInit = {}): Promise<Response> {
   return exports.default.fetch(`http://rooms.test${path}`, {
     redirect: "manual",
@@ -94,8 +94,8 @@ function get(path: string, init: RequestInit = {}): Promise<Response> {
   });
 }
 
-// 目録を取得するWorkerのfetchはこの検査では必ず偽物に差し替える（配布元へ本当に接続しない）。
-// 差し替えを忘れた検査が外へ出ないよう、既定は「接続しない」。
+// 目録を取るfetchは必ず偽物に差し替え、配布場所へ本当に接続しない。
+// 検査が応答を決め忘れても外へ出ないように、既定の偽物は失敗を返す。
 let outbound: string[] = [];
 let outboundReply: (url: string) => Promise<Response> = () => Promise.reject(new TypeError("blocked in test"));
 

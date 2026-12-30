@@ -1,5 +1,6 @@
-//! 読み込まれているd3d8.dllの場所・大きさ・バージョン情報を集めるWin32の層（unsafeはこのファイルに閉じ込める。1つずつ`// SAFETY:`）。
-//! 行の組み立ては`higanr_core::d3d8_module`。読み取りのスレッドで1回呼ぶ（DllMainの中では呼ばない: version.dllのAPIはローダーロックの外で使う）。
+//! 読み込まれているd3d8.dllの場所・大きさ・バージョン情報を集める。クラッシュしたときにOSのd3d8.dllか差し替えられたものかを見分けるため。
+//! 本ログの行の文は`higanr_core::d3d8_module`が作る。
+//! 読み取りのスレッドで1回呼ぶ。version.dllのAPIはローダーロックの外で使うのでDllMainの中では呼ばない。
 //! ファイルは読むだけで、ゲームのフォルダには何も書かない。
 
 use core::ffi::c_void;
@@ -17,10 +18,11 @@ use windows_sys::Win32::System::SystemInformation::{GetSystemDirectoryW, GetWind
 
 use crate::win::module_path;
 
-/// バージョン情報のブロックの上限（暴走した値で大きな確保をしない）。
+/// バージョン情報のブロックの上限（バイト）。壊れた値で大きな確保をしないため。
 const MAX_VERSION_BLOCK: u32 = 1 << 20;
 
-/// 翻訳の表に無かったときに試す言語とコードページ（米国英語・日本語。リソースを作るツールが最もよく書く組み合わせ）。
+/// 翻訳の表で値が見つからないときに試す言語（上位16ビット）とコードページ（下位16ビット）。リソースを作るツールが最もよく書く組み合わせ。
+/// 言語は`0409` = 米国英語、`0411` = 日本語、`0000` = 指定なし。コードページは`04B0` = Unicode、`04E4` = 1252
 const FALLBACK_LANGS: [u32; 4] = [0x0409_04B0, 0x0409_04E4, 0x0411_04B0, 0x0000_04B0];
 
 fn wide_nul(s: &str) -> Vec<u16> {
@@ -34,7 +36,7 @@ fn path_wide_nul(p: &Path) -> Vec<u16> {
         .collect()
 }
 
-/// プロセスに読み込まれている`d3d8.dll`の材料。読み込まれていなければ`None`。
+/// プロセスに読み込まれている`d3d8.dll`の情報。読み込まれていなければ`None`。
 pub fn loaded_d3d8() -> Option<D3d8Module> {
     let name = wide_nul("d3d8.dll");
     // SAFETY: 0終わりのUTF-16の名前。読み込み済みのモジュールを取得するだけで参照カウントは増えない。
@@ -42,7 +44,7 @@ pub fn loaded_d3d8() -> Option<D3d8Module> {
     (!h.is_null()).then(|| module_facts(h))
 }
 
-/// `h`のモジュールの場所・大きさ・バージョン情報。取れなかったフィールドは`None`。
+/// モジュール`h`の場所・大きさ・バージョン情報。取得できなかったフィールドは`None`。
 fn module_facts(h: HMODULE) -> D3d8Module {
     let path = module_path(h);
     let game_dir = module_path(core::ptr::null_mut())
@@ -59,8 +61,8 @@ fn module_facts(h: HMODULE) -> D3d8Module {
     }
 }
 
-/// システムのフォルダ。32ビットのプロセスが見るもの（64ビットのWindowsではSysWOW64）に加えてWindowsのフォルダの下のSystem32 / SysWOW64も追加する。
-/// Wineなどで`GetSystemDirectoryW`と読み込み元の綴りが違っても外れないようにするため。
+/// システムのフォルダの一覧。32ビットのプロセスから見えるもの（64ビットのWindowsではSysWOW64）に、Windowsのフォルダの下のSystem32とSysWOW64を足す。
+/// Wineなどでは`GetSystemDirectoryW`の答えと読み込み元のパスの綴りが違うことがあるため。
 fn system_dirs() -> Vec<String> {
     let mut v = Vec::new();
     if let Some(s) = fill_dir(|buf| {
@@ -79,7 +81,8 @@ fn system_dirs() -> Vec<String> {
     v
 }
 
-/// フォルダを返すWin32の関数（戻り値は書いた文字数。足りなければ必要な長さ、0は失敗）を呼ぶ。
+/// フォルダのパスを返すWin32の関数を`call`で呼び、文字列にする。
+/// `call`の戻り値: 0 = 失敗、バッファの長さ以下 = 書いた文字数、それより大きい = 必要な長さ
 fn fill_dir(call: impl Fn(&mut [u16]) -> u32) -> Option<String> {
     let mut buf = vec![0u16; 260];
     let mut n = call(&mut buf) as usize;
@@ -125,8 +128,8 @@ fn read_version_block(path: &Path) -> Option<Vec<u8>> {
     (ok != 0).then_some(block)
 }
 
-/// `block`の中を指す`VerQueryValueW`の答え（先頭のアドレス, 長さ）。答えが`block`の外を指していたら`None`。
-/// 長さの単位は呼ぶ側が決める（文字列は文字数、翻訳の表はバイト）。
+/// `VerQueryValueW`の答え（先頭のアドレス, 長さ）。答えが`block`の外を指していたら`None`。
+/// 長さの単位は聞くものによって違う。文字列は文字数、翻訳の表はバイト数。
 fn query(block: &[u8], sub: &str) -> Option<(usize, u32)> {
     let w = wide_nul(sub);
     let mut ptr: *mut c_void = core::ptr::null_mut();
@@ -144,7 +147,7 @@ fn query(block: &[u8], sub: &str) -> Option<(usize, u32)> {
 fn query_string(block: &[u8], sub: &str) -> Option<String> {
     let (start, len) = query(block, sub)?;
     let end = block.as_ptr() as usize + block.len();
-    // 長さが範囲を越えていてもブロックの終わりまでで切る。0で終わるところまで読む。
+    // 長さが範囲を越えていればブロックの終わりで切る。読むのは最初の0の手前まで。
     let avail = (end - start) / 2;
     let n = (len as usize).min(avail);
     let units: Vec<u16> = (0..n)
@@ -157,7 +160,8 @@ fn query_string(block: &[u8], sub: &str) -> Option<String> {
     Some(String::from_utf16_lossy(&units))
 }
 
-/// 翻訳の表（言語16ビット + コードページ16ビットのペア）。`StringFileInfo`の枝の名前（上位16ビットが言語）にそろえた値。
+/// 翻訳の表（値がどの言語とコードページで入っているか）を読む。8組まで。
+/// 戻り値は上位16ビットが言語、下位16ビットがコードページ。`StringFileInfo`の枝の名前と同じ並びにそろえてある。
 fn translations(block: &[u8]) -> Vec<u32> {
     let Some((start, bytes)) = query(block, "\\VarFileInfo\\Translation") else {
         return Vec::new();
@@ -174,7 +178,7 @@ fn translations(block: &[u8]) -> Vec<u32> {
         .collect()
 }
 
-/// 本ログの1行。読み込まれていなければ「読み込まれていません」。この後の起動の手順を止めないようパニックは受けて1行にする。
+/// 本ログに書く1行。パニックしてもこの後の起動の手順が止まらないようにここで受けて1行にする。
 pub fn d3d8_line() -> String {
     std::panic::catch_unwind(|| d3d8_module::line(loaded_d3d8().as_ref()))
         .unwrap_or_else(|_| "d3d8.dllの情報: 取得不能（パニック）".to_string())
@@ -202,7 +206,7 @@ mod tests {
         assert!(v.company.as_deref().is_some_and(|s| !s.is_empty()), "{v:?}");
     }
 
-    /// 入れ替わっても既定の組み合わせが当たってフィールドは読めてしまうので、表そのものを見る。
+    /// 言語とコードページを取り違えても予備の組み合わせで値は読めてしまう。そのため表そのものを見る。
     #[test]
     fn translation_table_is_language_then_code_page() {
         let p = module_path(kernel32()).expect("kernel32 のパス");

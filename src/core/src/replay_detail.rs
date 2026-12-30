@@ -1,14 +1,14 @@
-//! 印（`replay.rs`）に足すマッチの情報の型と書式。ラウンドごとの記録、同期方式、ビルド番号、開始時刻、通信の要約、接続の中の何マッチ目か。
+//! リプレイの印（`replay.rs`）に書くマッチの情報の型と書式。ラウンドごとの記録・同期方式・通信の要約など。
+//! 印のバージョンは1のまま`Mark`の後ろに任意のキーとして足す。読み手は知らないキーを読み飛ばす。
 //!
-//! 印のバージョンは1のまま`Mark`の後ろに任意のキーを足す（読み手は知らないキーを読み飛ばす）。
-//! 足すのは`ALLOWED_KEYS`のキーだけ。値は数字・`-`・`.`と決まった語なので`%XX`のエスケープを通しても変わらない。
-//! IP・ポート・接続コード・ルーム名・接続IDのフィールドは持たない。
-//! ゲームのスレッドの外（保管庫のスレッドと検査）で使うのでヒープを使い、どんなバイト列でもパニックしない。
+//! 書くキーは`ALLOWED_KEYS`だけ。IP・ポート・接続コード・ルーム名・接続IDのキーは作らない。
+//! 値は数字・`-`・`.`と決まった単語だけなので`%XX`のエスケープを通しても変わらない。
+//! ゲームのスレッドの外（保管庫のスレッドと検査）で使うのでヒープを使う。どんなバイト列を読んでもパニックしない。
 #![forbid(unsafe_code)]
 
 use crate::replay::MarkError;
 
-/// `rN`のキーの上限。ゲームはMatchの勝ちに要る数を2に決める（`0x0041AFBA`）ので3ラウンドが最大。上限は余裕を持たせた値。
+/// `rN`のキーの上限。ゲームのMatchは2本先取（`0x0041AFBA`）なので最大3ラウンド。上限は余裕を持たせた値。
 pub const MAX_ROUND_KEYS: usize = 16;
 
 const ROUND_KEY_NAMES: [&str; MAX_ROUND_KEYS] = [
@@ -26,7 +26,15 @@ const KEY_CHARGE: usize = 6;
 const KEY_ROUNDS: usize = 7;
 const KEY_COUNT: usize = KEY_ROUNDS + MAX_ROUND_KEYS;
 
-/// このモジュールが書く・読むキー（並びは`values`の添字と同じ）。
+/// このモジュールが書く・読むキー。並びは`KEY_SYNC`などの番号と同じ。値の意味:
+/// - `sync`: 同期方式（`rollback`か`delay`）
+/// - `build`: HiganRToolのビルド番号（開発ビルドは0）
+/// - `start`: マッチの開始時刻（UTCのUNIX秒）
+/// - `n`: 接続の中で何マッチ目か
+/// - `net`: 通信の要約（`CommSummary::to_value`）
+/// - `rx`: 上限を超えて記録できなかったラウンドの数。0なら書かない
+/// - `charge`: チャージ型。`<1P>.<2P>`の形で 0 = slow、1 = charge
+/// - `r1`〜`r16`: ラウンドごとの記録（`RoundRec::to_value`）
 pub const ALLOWED_KEYS: [&str; KEY_COUNT] = {
     let mut k = [""; KEY_COUNT];
     k[KEY_SYNC] = "sync";
@@ -59,7 +67,7 @@ impl SyncKind {
     }
 }
 
-/// ラウンドの勝者（サイドの番号。1P / 2P）。勝ち数の増えたサイドが1つに決まらなければ`Unknown`。
+/// ラウンドの勝者のサイド。勝ち数の増えたサイドが1つに決まらなければ`Unknown`。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Winner {
     P1,
@@ -68,20 +76,21 @@ pub enum Winner {
 }
 
 /// 1ラウンドの記録。`[0]`が1P、`[1]`が2P。`None`は読めなかった値。
-/// カウンタ（`c23`・`boss`・`rev`）はそのラウンドの分（境目どうしの差）。ライフとスコアは境目のtickの値そのまま。
+/// カウンタ（`c23`・`boss`・`rev`）はこのラウンドで増えた数。ライフとスコアはラウンドが終わったtickの値。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RoundRec {
-    /// ラウンドの時間（`round_frames`）。
+    /// ラウンドの経過フレーム（ゲームの`round_frames`）。
     pub frames: u32,
     pub winner: Winner,
+    /// 残りライフ（0〜10）。
     pub life: [Option<u32>; 2],
-    /// C2とC3の数（Playerの`spell_attacks`）。
+    /// C2とC3を撃った数（Playerの`spell_attacks`）。
     pub c23: [Option<u32>; 2],
     /// ボスアタックの数（`boss_attacks`）。
     pub boss: [Option<u32>; 2],
-    /// リバーサルの数（`boss_reversals`。ボスアタックの内数）。
+    /// リバーサルの数（`boss_reversals`）。ボスアタックの数にも含まれる。
     pub rev: [Option<u32>; 2],
-    /// 画面に出るスコア（内部値 × 10。マッチ通しの値）。
+    /// 画面に出るスコア（内部値 × 10）。マッチを通した累計。
     pub score: [Option<u64>; 2],
 }
 
@@ -90,9 +99,9 @@ pub struct RoundRec {
 pub struct CommSummary {
     pub ping_median_ms: Option<u32>,
     pub ping_max_ms: Option<u32>,
-    /// 相手のワードを待って止まった回数（delay方式は描画だけにしたフレーム、rollbackは入力の地点が待った回数）。
+    /// 相手の入力を待って止まった回数。delay方式は描画だけにしたフレームの数、rollbackは入力の地点で待った回数。
     pub stalls: u32,
-    /// 進め直し（書き戻し）の回数とそのために余分に進めたtickの数。
+    /// 進め直し（巻き戻し）の回数と、進め直しで余分に更新したtickの数。
     pub rewinds: u32,
     pub resim_ticks: u32,
 }
@@ -106,9 +115,9 @@ pub struct MatchDetail {
     pub match_no: Option<u32>,
     pub comm: Option<CommSummary>,
     pub rounds: Vec<RoundRec>,
-    /// 記録の上限を越えて捨てたラウンドの数。
+    /// 上限を超えて記録できなかったラウンドの数。
     pub rounds_dropped: u32,
-    /// 生きた試合で使った1P / 2Pのチャージ型（ヘッダへ書いたのと同じ値）。書き込めなかった・読み取れなかったときは`None`。
+    /// 試合中に使った1P / 2Pのチャージ型。リプレイのヘッダに書いた値と同じ。書き込めなかった・読み取れなかったときは`None`。
     pub charge: Option<[u8; 2]>,
 }
 
@@ -121,6 +130,8 @@ fn opt_u64(v: Option<u64>) -> String {
 }
 
 impl RoundRec {
+    /// 印に書く形。`フレーム数.勝者.ライフ.C2とC3.ボス.リバーサル.スコア`で、ライフから後ろは1P・2Pの順に2つずつ並ぶ（全部で12フィールド）。
+    /// 勝者は`1`か`2`。決まらない勝者と読めなかった値は`-`。
     pub fn to_value(&self) -> String {
         let w = match self.winner {
             Winner::P1 => "1",
@@ -169,6 +180,7 @@ impl RoundRec {
 }
 
 impl CommSummary {
+    /// 印に書く形。`pingの中央値.pingの最大.止まった回数.進め直しの回数.進め直しのtick数`。測れなかったpingは`-`。
     pub fn to_value(&self) -> String {
         format!(
             "{}.{}.{}.{}.{}",
@@ -265,7 +277,7 @@ impl MatchDetail {
         out
     }
 
-    /// 書き込めない値（`rN`のキーが足りない）なら読むときに壊れていることになるので書く前に断る。
+    /// 印に書けるかどうかを書く前に調べる。ラウンドが`MAX_ROUND_KEYS`を超えると`rN`のキーが足りない。
     pub fn check(&self) -> Result<(), MarkError> {
         if self.rounds.len() > MAX_ROUND_KEYS {
             return Err(MarkError::BadValue("rounds"));
@@ -310,7 +322,10 @@ impl DetailFields {
         }
     }
 
-    /// 何も無ければ`Ok(None)`（足す前の印）。値が読み取れなければそのkeyの`BadValue`。`rN`は`r1`から途切れず並ぶこと。
+    /// 集めた値から`MatchDetail`を組み立てる。
+    /// - 値が1つもない: `Ok(None)`。このモジュールのキーを足す前の印
+    /// - 値が読めない: そのキーの`BadValue`
+    /// - `rN`が`r1`から途切れずに並んでいない: 途切れた後の`rN`の`BadValue`
     pub fn finish(self) -> Result<Option<MatchDetail>, MarkError> {
         if self.values.iter().all(Option::is_none) {
             return Ok(None);
@@ -464,7 +479,7 @@ mod tests {
         for k in &keys {
             assert!(ALLOWED_KEYS.contains(k), "{k}");
         }
-        // 接続ID・ルーム名・接続コード・IP・ポートのフィールドは無い。
+        // 接続ID・ルーム名・接続コード・IP・ポートのフィールドはない。
         for k in ALLOWED_KEYS {
             for forbidden in ["room", "conn", "code", "ip", "addr", "port", "host", "sid"] {
                 assert_ne!(k, forbidden);
@@ -520,7 +535,7 @@ mod tests {
             );
         }
         assert_eq!(err(&[("r1", "1.2")]), MarkError::BadValue("r1"));
-        // r1が無いのにr2がある（途切れている）。
+        // r1がないのにr2がある（途切れている）。
         assert_eq!(err(&[("r2", &r2)]), MarkError::BadValue("r2"));
         assert_eq!(err(&[("r1", &r1), ("r3", &r2)]), MarkError::BadValue("r3"));
     }
@@ -542,7 +557,7 @@ mod tests {
         // サイドは1P . 2Pの順。
         let d = feed(&[("charge", "1.0")]).finish().unwrap().unwrap();
         assert_eq!(d.charge, Some([1, 0]));
-        // 無いときは出さない。
+        // ないときは出さない。
         let none = MatchDetail {
             sync: Some(SyncKind::Delay),
             ..MatchDetail::default()

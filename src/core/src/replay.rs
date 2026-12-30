@@ -1,12 +1,19 @@
-//! リプレイ（`.rpy`）の平文の部分を読み、HiganRToolの印（USERチャンク）を作って読む。
+//! リプレイ（`.rpy`）の末尾に付けるHiganRToolの印を作る・読む。
 //!
-//! - 読むのは平文だけ: 先頭の`"T9RP"`、`comp_size`（`+0x0C`）、`comp_size`から末尾までのUSERチャンクの列。
-//!   `+0x18`から`comp_size`の手前（暗号化と圧縮）は読まない。
-//!   印には要らない。また復号を実装しても合成のサンプルを同じ実装で作ることになり、復号の間違いを検査が見つけられない。
-//! - `comp_size`は`0x0042063B`（実測1455/1455）。USERの全長の丸めは`0x00420F49`。
-//! - 印はthpracの`ReplaySaveParam`と同じ形（末尾にUSERを1つ足し、`+0x08`をタグにする）。仕組みだけの参考でコードはコピーしていない。タグは`HGRT`。
+//! リプレイの形:
+//! - `+0x00`: `T9RP`
+//! - `+0x0C`: `comp_size`（u32）。暗号化と圧縮をした部分の終わりの位置（`0x0042063B`）
+//! - `+0x18`〜`comp_size`の手前: 暗号化と圧縮をした部分。印には要らないので読まない（読むのは`replay_decode`）
+//! - `comp_size`〜末尾: USERチャンクの列。ゲームは1つ書く
 //!
-//! ファイルには触らない（バイト列を受け、足すバイト列・読めた印・理由を返すだけ）。書くのはdll。ゲームスレッドの外で呼ぶのでヒープを使う。
+//! USERチャンクの形:
+//! - `+0x00`: `USER`
+//! - `+0x04`: 全長（u32。ヘッダの12バイトを含む）。偶数へ切り上げる（`0x00420F49`）
+//! - `+0x08`: ゲームのUSERでは初期化されていない4バイト。印ではタグの`HGRT`
+//! - `+0x0C`: 本文とNUL
+//!
+//! 印はUSERチャンクを末尾に1つ足したもの。thpracがリプレイに付ける印と同じ形（仕組みだけを参考にした）。
+//! ファイルの読み書きはDLLがする。ゲームのスレッドの外で呼ぶのでヒープを使う。
 //! どんなバイト列でもパニックしない（添字は`get`、足し算は`checked_add`）。
 
 use crate::frame::MAX_DELAY;
@@ -15,29 +22,30 @@ use crate::wire::NAME_MAX;
 
 /// ファイルの先頭4バイト（`0x000`）。
 pub const MAGIC: [u8; 4] = *b"T9RP";
-/// `comp_size`（u32 LE）の位置（`= 0xC0 + LZSS の長さ`）。
-const COMP_SIZE_OFFSET: usize = 0x0C;
-/// これより短いファイルはヘッダすら無い（`0x018`から暗号化）。
+/// `comp_size`（u32 LE）の位置。値は`0xC0` + 圧縮した本体の長さ。
+pub(crate) const COMP_SIZE_OFFSET: usize = 0x0C;
+/// 読むリプレイのファイルの大きさの上限。壊れた指定でメモリを使い切らないため。
+pub const MAX_REPLAY_FILE: u64 = 64 << 20;
+/// これより短いファイルにはヘッダもない（`0x18`から暗号化されている）。
 pub const MIN_FILE_LEN: usize = 0x18;
 /// `comp_size`の下限。LZSSの長さが0でも`0xC0`はある。
 pub const MIN_COMP_SIZE: u32 = 0xC0;
 pub const USER_MAGIC: [u8; 4] = *b"USER";
 /// USERチャンクのヘッダの長さ（`"USER"` 4 ＋ 全長4 ＋ `+0x08`の4）。
 pub const USER_HEADER_LEN: usize = 12;
-/// 印のタグ（USERの`+0x08`）。ゲームのUSERではここは未初期化の残り物（実測ほぼ`0x7FFFFF00`）なので`HGRT`と偶然一致することは考えない。
+/// 印のタグ（USERチャンクの`+0x08`）。ゲームのUSERではここは初期化されていない値（実測ではほぼ`0x7FFFFF00`）なので偶然`HGRT`になることは考えない。
 pub const MARK_TAG: [u8; 4] = *b"HGRT";
 pub const MARK_HEAD: &str = "HIGANR";
 pub const MARK_VERSION: &str = "1";
-/// ゲームのメニューから保存したリプレイの印のバージョン。
-/// ネット対戦の印（`MARK_VERSION`）は必須のkeyを7つ持つが、こちらは持たない別の形なのでバージョンを分けた。
-/// バージョン1しか知らない読み手はこの印を`UnknownVersion`として読み飛ばせる。
+/// ゲームのメニューから保存したリプレイに付ける印のバージョン。
+/// ネット対戦の印（`MARK_VERSION`）と必須のkeyが違うので分けた。バージョン1しか知らない読み手は`UnknownVersion`として読み飛ばす。
 pub const MENU_MARK_VERSION: &str = "2";
-/// メニューの保存の印の`kind`の値。知らない値（後で足す種類）は`UnknownVersion`として読み飛ばす。
+/// メニューから保存したリプレイの印の`kind`の値。ほかの値は後で足す種類とみなし、`UnknownVersion`として読み飛ばす。
 pub const MENU_KIND: &str = "menu";
-/// メニューの保存の印の`ver`（バージョン名）の最大バイト数。
+/// メニューから保存したリプレイの印の`ver`（バージョン名）の最大バイト数。
 pub const MENU_VER_MAX: usize = 32;
 
-/// ファイルの平文の部分が読めなかった理由（印を付けずにログへ出す）。ゲームの保存が壊れている可能性があるので直さずに返す。
+/// リプレイを読めなかった理由。ゲームの保存が壊れている可能性があるので直さず、印も付けずにログへ出す。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ReplayError {
     /// 長さが`0x18`未満。
@@ -60,7 +68,7 @@ pub enum ReplayError {
     },
     /// 最後のチャンクの後ろにチャンクのヘッダ（12バイト）にも満たない余りがある。
     TrailingBytes { offset: usize, len: usize },
-    /// USERチャンクが1つも無い（ゲームは必ず1つ書く）。
+    /// USERチャンクが1つもない（ゲームは必ず1つ書く）。
     NoUserChunk,
 }
 
@@ -74,7 +82,7 @@ pub struct UserChunk {
 }
 
 impl UserChunk {
-    /// 本文（`+0x0C`から全長まで。末尾のNULと詰め物を含む）。違うバイト列に当てても範囲外なら`None`を返す。パニックしない。
+    /// 本文（`+0x0C`から全長まで。末尾のNULと詰め物を含む）。別のファイルを渡して範囲の外になったら`None`。
     pub fn body<'a>(&self, file: &'a [u8]) -> Option<&'a [u8]> {
         let start = self.offset.checked_add(USER_HEADER_LEN)?;
         let end = self.offset.checked_add(self.len)?;
@@ -88,7 +96,7 @@ impl UserChunk {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Layout {
-    /// `+0x0C`。`[0, comp_size)`がチェックサムの範囲を含む。
+    /// `+0x0C`の値。チェックサムの範囲は`[0, comp_size)`に収まる。
     pub comp_size: u32,
     /// `comp_size`から末尾まで、隙間なく並んだUSERチャンク（1つ以上）。
     pub chunks: Vec<UserChunk>,
@@ -100,10 +108,15 @@ impl Layout {
     }
 }
 
-fn read_u32(bytes: &[u8], off: usize) -> Option<u32> {
+pub(crate) fn read_u32(bytes: &[u8], off: usize) -> Option<u32> {
     let end = off.checked_add(4)?;
     let s = bytes.get(off..end)?;
     Some(u32::from_le_bytes([s[0], s[1], s[2], s[3]]))
+}
+
+/// 組み立てるバッファの`off`へu32（LE）を書く。範囲の外ならパニックする。
+pub(crate) fn put_u32(b: &mut [u8], off: usize, x: u32) {
+    b[off..off + 4].copy_from_slice(&x.to_le_bytes());
 }
 
 fn read_tag(bytes: &[u8], off: usize) -> Option<[u8; 4]> {
@@ -112,9 +125,8 @@ fn read_tag(bytes: &[u8], off: usize) -> Option<[u8; 4]> {
     Some([s[0], s[1], s[2], s[3]])
 }
 
-/// 平文の部分を読む。暗号化・圧縮された部分は読まない。
-/// 残りが12バイト未満なら`TrailingBytes`を返す。
-/// 12バイト以上あって`"USER"`で始まらなければ`NotUser`を返す（どちらも印を付けない）。
+/// リプレイの平文の部分を読む。暗号化と圧縮をした部分は読まない。
+/// `comp_size`から末尾までがUSERチャンクで隙間なく埋まっていなければ`Err`。
 pub fn parse(bytes: &[u8]) -> Result<Layout, ReplayError> {
     let len = bytes.len();
     if len < MIN_FILE_LEN {
@@ -232,7 +244,7 @@ fn days_in_month(year: u16, month: u8) -> u8 {
 }
 
 impl Timestamp {
-    /// 4桁の年、暦にある月日、`00:00:00`〜`23:59:59`（閏秒は書かない）のとき真。範囲外を書き出すと読むときに「壊れている」になる。
+    /// 暦にある日時かどうか。年は4桁まで。閏秒は認めない。範囲の外の値を書くと読むときに壊れている扱いになる。
     pub fn is_valid(&self) -> bool {
         self.year <= 9999
             && (1..=12).contains(&self.month)
@@ -287,41 +299,42 @@ impl Timestamp {
     }
 }
 
-/// 印を残した側。観戦者の手元にも観戦したマッチのリプレイを残す。
-/// keyは`role`・`p1`・`p2`（バージョン1のまま足した任意のkey）。
-/// 知らないkeyは読み飛ばす約束なので足す前の読み手も観戦の印を普通の印として読める。
+/// 印を残した人の立場。観戦者の手元にも観戦したマッチのリプレイが残る。
+/// 観戦の印にだけ`role`・`p1`・`p2`のkeyを足す。バージョンは1のまま。
+/// 知らないkeyは読み飛ばす約束なのでこれらのkeyを知らない読み手も普通の印として読める。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum MarkRole {
-    /// 対戦に参加して遊んだ（`role`のkeyは書かない。足す前の印と同じバイト列）。
+    /// 対戦した人。`role`のkeyは書かない。
     Play,
-    /// 観戦者として見た（`role=watch`）。`p1`・`p2`はマッチの1P・2Pの名前（無害化の前。UTF-8で32バイトまで）。
-    /// この印の`self_name`は観戦した人の名前、`peer`は空、`side`は1、`result`は1Pから見た結果、`lat`・`ping`は0。
+    /// 観戦した人（`role=watch`）。`p1`・`p2`は1P・2Pの名前（UTF-8で32バイトまで。ファイル名に使えない文字も元のまま）。
+    /// この印では`self_name`が観戦した人の名前、`peer`は空、`side`は1、`result`は1Pから見た結果、`lat`と`ping`は0。
     Watch { p1: String, p2: String },
 }
 
+/// ネット対戦の印（バージョン1）。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Mark {
-    /// 相手の名前。無害化の前（UTF-8で32バイトまで。HELLOと同じ上限）。
+    /// 相手の名前（UTF-8で32バイトまで。HELLOと同じ上限）。ファイル名に使えない文字も元のまま。
     pub peer: String,
     pub self_name: String,
     pub side: Side,
-    /// latency（0〜9。`frame::MAX_DELAY`）。
+    /// ディレイ（0〜`MAX_DELAY`）。マッチの中で最も長く使った値。
     pub lat: u8,
+    /// 保存を呼んだときの往復の時間。測れていなければ0。
     pub ping_ms: u32,
     pub result: MatchResult,
     pub at: Timestamp,
     pub role: MarkRole,
-    /// マッチの情報（ラウンドごとの記録・同期方式・ビルド番号・開始時刻・通信の要約。`replay_detail`）。
-    /// `None`なら足す前の印と同じバイト列になる。
+    /// マッチの詳しい情報（ラウンドごとの記録・同期方式・ビルド番号・開始時刻・通信の要約。`replay_detail`）。`None`ならそのkeyを書かない。
     pub detail: Option<MatchDetail>,
 }
 
-/// ゲームのメニュー（Story・Extra・Matchの保存）で保存したリプレイの印。ネット対戦の記録を持たない。
-/// `ver`は保存したHiganRToolのバージョン名（dllの`CARGO_PKG_VERSION`。1〜`MENU_VER_MAX`バイト）。
-/// `build`はそのビルド番号（`update::BUILD_NUMBER`。開発バージョンは0）。
+/// ゲームのメニュー（Story・Extra・Matchの保存）から保存したリプレイの印（バージョン2）。ネット対戦の記録は持たない。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MenuMark {
+    /// 保存したHiganRToolのバージョン名（DLLの`CARGO_PKG_VERSION`。1〜`MENU_VER_MAX`バイト）。
     pub ver: String,
+    /// 保存したHiganRToolのビルド番号（`update::BUILD_NUMBER`）。開発バージョンは0。
     pub build: u32,
 }
 
@@ -329,7 +342,7 @@ pub struct MenuMark {
 pub enum MarkError {
     NotHiganr,
     MissingVersion,
-    /// 第3フィールドから先に`=`の無いフィールドがある（空のフィールドを含む）。
+    /// 第3フィールドから先に`=`のないフィールドがある（空のフィールドを含む）。
     FieldWithoutEquals,
     DuplicateKey(&'static str),
     MissingKey(&'static str),
@@ -340,21 +353,21 @@ pub enum MarkError {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AppendError {
-    /// ファイルの平文の部分が読めない（ゲームの保存が壊れている可能性。直さずにログへ）。
+    /// リプレイを読めない。ゲームの保存が壊れている可能性があるので直さずにログへ出す。
     Broken(ReplayError),
     AlreadyMarked,
-    /// 渡された印の値が範囲の外（書けば読むときに「壊れている」になる）。
+    /// 印の値が範囲の外。書くと読むときに壊れている扱いになる。
     InvalidMark(MarkError),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum MarkRead {
     Absent,
-    /// `HGRT`はあるが、どれも知らないバージョン（読み飛ばした。§2）。
+    /// `HGRT`はあるが、どれも知らないバージョンだった。
     UnknownVersion,
     Broken(MarkError),
     Found(Mark),
-    /// ゲームのメニューから保存したリプレイの印。ネット対戦の記録（相手・結果・ラウンドの記録）は無い。
+    /// ゲームのメニューから保存したリプレイの印。
     Menu(MenuMark),
 }
 
@@ -365,7 +378,7 @@ pub enum BodyRead {
     Menu(MenuMark),
 }
 
-/// 値の逃がし方: `[0-9A-Za-z-_.~]`以外のバイトを`%XX`（大文字の16進）にする。タブ・`=`・`%`を含む名前でもフィールドが崩れない。
+/// 値の中の`[0-9A-Za-z-_.~]`以外のバイトを`%XX`（大文字の16進）にする。タブ・`=`・`%`を含む名前でもフィールドの区切りが崩れない。
 fn escape_value(value: &[u8]) -> String {
     let mut out = String::with_capacity(value.len());
     for &b in value {
@@ -478,13 +491,12 @@ pub fn mark_body(mark: &Mark) -> Result<String, MarkError> {
     Ok(body)
 }
 
-/// 印のチャンク1つ: `"USER"` ＋ 全長 ＋ `"HGRT"` ＋ 本文 ＋ NUL ＋ 詰め物の0。
-/// 全長はゲームのUSERと同じく偶数へ切り上げる（`strlen + 13`を偶数へ。`0x00420F49`）。
+/// 印のUSERチャンクを作る。本文の後ろにNULを付け、全長が偶数になるように0で埋める（ゲームのUSERと同じ。`0x00420F49`）。
 pub fn mark_chunk(mark: &Mark) -> Result<Vec<u8>, MarkError> {
     frame_chunk(&mark_body(mark)?)
 }
 
-/// メニューの保存の印の本文（1行）: `HIGANR<TAB>2<TAB>kind=menu<TAB>ver=<バージョン名><TAB>build=<n>`。
+/// メニューから保存したリプレイの印の本文（1行）: `HIGANR<TAB>2<TAB>kind=menu<TAB>ver=<バージョン名><TAB>build=<n>`。
 pub fn menu_mark_body(mark: &MenuMark) -> String {
     format!(
         "{MARK_HEAD}\t{MENU_MARK_VERSION}\tkind={MENU_KIND}\tver={}\tbuild={}",
@@ -493,7 +505,7 @@ pub fn menu_mark_body(mark: &MenuMark) -> String {
     )
 }
 
-/// メニューの保存の印のチャンク1つ（枠は`mark_chunk`と同じ）。`ver`が空か長すぎるものは読むときに壊れている扱いになるので書かない。
+/// メニューから保存したリプレイの印のUSERチャンクを作る。`ver`が空か長すぎると読むときに壊れている扱いになるので`Err`。
 pub fn menu_mark_chunk(mark: &MenuMark) -> Result<Vec<u8>, MarkError> {
     if mark.ver.is_empty() || mark.ver.len() > MENU_VER_MAX {
         return Err(MarkError::BadValue("ver"));
@@ -516,15 +528,14 @@ fn frame_chunk(body: &str) -> Result<Vec<u8>, MarkError> {
     Ok(out)
 }
 
-/// `file`の末尾へ足す印のチャンクを返す（dllはそのままファイルの末尾へ書く）。
-/// 壊れている・既に印がある・印の値が範囲外のそれぞれを分けて断る。
-/// `parse`が最後のチャンクの後ろに余りが無いことを検証しているので、足したチャンクもたどれる。
+/// `file`の末尾に足す印のチャンクを作る。DLLはそのままファイルの末尾へ書く。
+/// リプレイが壊れている・印がもうある・印の値が範囲の外のどれかならその理由を`Err`で返す。
 pub fn chunk_to_append(file: &[u8], mark: &Mark) -> Result<Vec<u8>, AppendError> {
     check_appendable(file)?;
     mark_chunk(mark).map_err(AppendError::InvalidMark)
 }
 
-/// `chunk_to_append`のメニューの保存の印用。断る条件は同じ（壊れている・どの種類でも印が既にある）。
+/// `chunk_to_append`のメニューから保存したリプレイ用。断る条件は同じ。印がもうあればどの種類でも断る。
 pub fn chunk_to_append_menu(file: &[u8], mark: &MenuMark) -> Result<Vec<u8>, AppendError> {
     check_appendable(file)?;
     menu_mark_chunk(mark).map_err(AppendError::InvalidMark)
@@ -551,7 +562,7 @@ fn parse_name(key: &'static str, value: Vec<u8>) -> Result<String, MarkError> {
     String::from_utf8(value).map_err(|_| MarkError::BadValue(key))
 }
 
-/// 1つの`HGRT`の本文を読む。本文は最初のNULまで。バージョンが`1`でなければ`UnknownVersion`。
+/// 1つの`HGRT`の本文を読む。本文は最初のNULまで。バージョン1はネット対戦の印、2はメニューから保存した印（`BodyRead::Menu`）。ほかは`UnknownVersion`。
 /// バージョン1は7つのkeyが1回ずつそろい、値が範囲の中のときだけ`Mark`。
 /// 知らないkeyは無視する（後のバージョンで足せるように）。
 pub fn parse_mark_body(body: &[u8]) -> Result<BodyRead, MarkError> {
@@ -602,7 +613,7 @@ pub fn parse_mark_body(body: &[u8]) -> Result<BodyRead, MarkError> {
     let ping = take(4)?;
     let result = take(5)?;
     let at = take(6)?;
-    // 任意のkey。`role`が無い（か`play`）なら対戦に参加した側の印。`p1`・`p2`があっても使わない（後のバージョンで意味を足せるように）。
+    // 任意のkey。`role`がないか`play`なら対戦した人の印。そのとき`p1`・`p2`があっても使わない（後のバージョンで意味を足せるように）。
     let role_value = values[7].take();
     let p1 = values[8].take();
     let p2 = values[9].take();
@@ -654,7 +665,7 @@ pub fn parse_mark_body(body: &[u8]) -> Result<BodyRead, MarkError> {
     }))
 }
 
-/// メニューの保存の印（バージョン2）のkeyと値。`kind`が`menu`でなければ後で足す種類として読み飛ばす。知らないkeyは無視する。
+/// メニューから保存したリプレイの印（バージョン2）のkeyと値を読む。`kind`が`menu`でなければ後で足す種類とみなして読み飛ばす。知らないkeyは無視する。
 fn parse_menu_fields<'a>(fields: impl Iterator<Item = &'a [u8]>) -> Result<BodyRead, MarkError> {
     let mut kind: Option<Vec<u8>> = None;
     let mut ver: Option<Vec<u8>> = None;
@@ -698,7 +709,7 @@ fn parse_menu_fields<'a>(fields: impl Iterator<Item = &'a [u8]>) -> Result<BodyR
 }
 
 /// ファイルから印を読む。`comp_size`からUSERを順にたどり、タグ`HGRT`のものだけを見る。
-/// 知らないバージョンは読み飛ばして最初のバージョン1の結果（読めた / 壊れている）を返す。
+/// 知らないバージョンは読み飛ばして最初に読めるバージョンの印の結果（読めた / メニューの印 / 壊れている）を返す。
 /// ファイル自体が読めなければ`Err`。
 pub fn read_mark(file: &[u8]) -> Result<MarkRead, ReplayError> {
     let layout = parse(file)?;
@@ -720,6 +731,14 @@ pub fn read_mark(file: &[u8]) -> Result<MarkRead, ReplayError> {
     } else {
         MarkRead::Absent
     })
+}
+
+/// 印を足した後に読み直したファイル`back`から印を読む。足す前の中身`before`と足した`chunk`がそのまま並んでいなければ`None`。
+pub fn read_back(before: &[u8], chunk: &[u8], back: &[u8]) -> Option<MarkRead> {
+    if back.strip_prefix(before) != Some(chunk) {
+        return None;
+    }
+    read_mark(back).ok()
 }
 
 #[cfg(test)]
@@ -1082,6 +1101,28 @@ mod tests {
     }
 
     #[test]
+    fn read_back_refuses_a_file_whose_old_part_or_added_part_changed() {
+        let file = synthetic_replay(0xD0, 9);
+        let mark = sample_mark("p", "s");
+        let chunk = chunk_to_append(&file, &mark).unwrap();
+        let good = [file.as_slice(), &chunk].concat();
+        assert_eq!(
+            read_back(&file, &chunk, &good),
+            Some(MarkRead::Found(mark.clone()))
+        );
+        let mut broken = good.clone();
+        broken[0x40] ^= 1;
+        assert_eq!(
+            read_mark(&broken),
+            Ok(MarkRead::Found(mark)),
+            "印だけでは壊れに気づけない壊し方"
+        );
+        assert_eq!(read_back(&file, &chunk, &broken), None);
+        let longer = [good.as_slice(), &[0]].concat();
+        assert_eq!(read_back(&file, &chunk, &longer), None);
+    }
+
+    #[test]
     fn out_of_range_mark_values_are_not_written() {
         let file = synthetic_replay(0xC0, 3);
         let mut m = sample_mark(&"a".repeat(33), "s");
@@ -1269,7 +1310,7 @@ mod tests {
         };
         assert_eq!(back, sample_mark("a b", "Z"));
         assert_eq!(back.detail, None);
-        // 逆向き: 今の読みは足す前の印（V1）を読む。マッチの情報は無い。
+        // 逆向き: 今の読みは足す前の印（V1）を読む。マッチの情報はない。
         let BodyRead::Mark(v1) = parse_mark_body(V1.as_bytes()).unwrap() else {
             panic!("V1 が読めない");
         };
@@ -1302,7 +1343,7 @@ mod tests {
             parse_mark_body(old.join("\t").as_bytes()).unwrap(),
             BodyRead::Mark(detail_mark())
         );
-        // 無いときは書かない。
+        // ないときは書かない。
         assert!(!mark_body(&detail_mark()).unwrap().contains("charge"));
         // 知らないkeyは無視して読む約束（足す前の読みはこの経路で`charge`を飛ばす）。
         assert!(parse_mark_body(format!("{V1}\tcharge=1.0").as_bytes()).is_ok());
@@ -1406,7 +1447,7 @@ mod tests {
         assert_eq!(mark_chunk(&m), Err(MarkError::BadValue("rounds")));
     }
 
-    /// 印に入るkeyは閉じた一覧だけ。IP・ポート・接続コード・ルーム名・接続IDのフィールドは無い（足せばここで落ちる）。
+    /// 印に入るkeyは閉じた一覧だけ。IP・ポート・接続コード・ルーム名・接続IDのフィールドはない（足せばここで落ちる）。
     #[test]
     fn the_mark_has_only_the_listed_keys() {
         let mut keys: Vec<&str> = KEYS.to_vec();
@@ -1673,7 +1714,7 @@ mod tests {
             read("HIGANR\t2\tkind=menu\tver=1.1.1"),
             Err(MarkError::MissingKey("build"))
         );
-        // `ver`は必須（まだ配布していない形なのでkeyの無い古い形は読まない）。
+        // `ver`は必須（まだ配布していない形なのでkeyのない古い形は読まない）。
         assert_eq!(
             read("HIGANR\t2\tkind=menu\tbuild=5"),
             Err(MarkError::MissingKey("ver"))

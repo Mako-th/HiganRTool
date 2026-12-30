@@ -1,6 +1,6 @@
-//! Win32の呼び出しを素通しにしながら呼ばれた順を記録する包み。
-//! 開いたのに閉じていないハンドルと確保したのに返していない領域も帳簿に付ける。
-//! 偽物の検査（`launch.rs`）と自己検査（`selftest.rs`）で共用する。本番の起動では包まない。
+//! Win32の呼び出しをそのまま`inner`へ渡しながら、呼ばれた順と引数を記録する。
+//! 閉じていないハンドルと解放していない領域も覚えるので起動の手順に後始末の漏れがないかを検査できる。
+//! 使うのは偽物のWin32での検査（`launch.rs`）と本物のWin32での自己検査（`selftest.rs`）だけ。普段の起動では使わない。
 
 use std::collections::BTreeSet;
 use std::ffi::OsString;
@@ -101,7 +101,7 @@ pub struct Traced<W: Win32> {
     calls: Vec<Call>,
     open_handles: BTreeSet<Handle>,
     live_regions: BTreeSet<(Handle, Remote)>,
-    /// 開いた覚えの無い、または2回目のハンドルを閉じようとした記録。
+    /// 開いた記録がないハンドルや、すでに閉じたハンドルを閉じようとした記録。
     bad_closes: Vec<Handle>,
     created_pids: Vec<u32>,
 }
@@ -154,7 +154,7 @@ impl<W: Win32> Traced<W> {
     }
 
     fn opened(&mut self, h: Handle) {
-        // 同じ値が2度開くのは本物では起こらない。起きたら二重のcloseと同じ扱いで記録する。
+        // 閉じていないハンドルと同じ値がまた返ることは本物では起こらない。起きたら二重に閉じたときと同じ扱いで記録する。
         if !self.open_handles.insert(h) {
             self.bad_closes.push(h);
         }

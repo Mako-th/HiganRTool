@@ -1,14 +1,13 @@
-//! 検査だけの偽物: ゲームのウィンドウの模型（`FakeGame`）と、仮の時計で動くネットワーク（`FakeNet`）。
+//! 検査用の偽物。ゲーム（`FakeGame`）と、仮の時計で動くネットワーク（`FakeNet`）。
 //!
-//! `FakeGame`が持つゲームの動き:
-//! - 入力の地点の後に、同じtickの優先度0の後半で場面の切替が走る（今1・次2 → 場面2と読み込み、今2・次10 → 場面2を作り直して読み込み、今2・次1 → メニュー）。**描画だけのフレームでは切替も更新も走らない。**
-//! - 読み込みは`load_*` tick。読み込みを終えた後の最初の更新の中で開始のフック（`on_match_start`）が実行される。次のtickがframe 0。
-//! - マッチの中の更新はfeedされた3本から「乱数」を進める（CHECKをゲームから読むときの値）。segに設定されたフレーム数（`seg_frames`）を使うと最後のフレームの更新が次の要求を書く（再戦10、最後なら1）。
-//! - メニューでは接続して選択に入ってから`menu_before_decide` tickで「マップの決定」（次の要求2）を書く。
-//! - `end_menu`を立てるとsegのフレーム数を使った後に次の要求を書かず、マッチ終了時のメニュー（`higanr_core::end_pick::model`）を出す。
-//!   メニューはfeedされた`[2]`の押した瞬間で動き、閉じたフレームに決定済みの項目の次の要求（再戦10・キャラを変更1・リプレイを保存して終了6）を書く。
+//! `FakeGame`は本物のゲームの次の動きをまねる:
+//! - 場面の切替: 入力の地点の後、同じtickの更新の中で行う。1 → 2（試合を読み込む）・2で要求10（再戦。作り直して読み込む）・2で要求1（メニューへ）。描画だけのフレームでは切替も更新もしない
+//! - 読み込み: `load_*` tickかかる。終わった後の最初の更新で開始のフック（`on_match_start`）を呼び、次のtickがframe 0になる
+//! - 試合: feedされた入力で「乱数」を進める（CHECKをゲームから読むときの値）。決めたフレーム数（`seg_frames`）を使い終えたら、最後のフレームの更新が次の要求を書く（再戦なら10、最後なら`leave_req`）
+//! - メニュー: 選択に入ってから`menu_before_decide` tickでマップを決めたことにする（次の要求2）
+//! - `end_menu`がtrue: フレーム数を使い終えたらマッチ終了時のメニュー（`higanr_core::end_pick::model`）を出す。メニューはfeedされた`[2]`の押した瞬間で動き、閉じたフレームに決まった項目の要求を書く（再戦10・キャラを変更1・リプレイを保存して終了6）
 //!
-//! 偽物の中で起きた食い違い（feedした3本が戻り値と合わないなど）はその場で落とす。
+//! feedした3本が戻り値と合わないなど、`NetPlay`の誤りを見つけたらその場でパニックする。
 #![forbid(unsafe_code)]
 
 use std::cell::{Cell, RefCell};
@@ -42,7 +41,7 @@ fn mix(x: u64) -> u64 {
     z ^ (z >> 31)
 }
 
-/// `seed`の偽のゲームがn回目（1から）に読むローカル入力。`SEND_MASK`（0x00FF）の中で0を避ける。
+/// `seed`の偽のゲームがn回目（1から）に読む自分の入力ワード。`SEND_MASK`（0x00FF）の範囲で0にならない値。
 pub fn local_word(seed: u64, n: u64) -> u16 {
     (mix(seed ^ (n << 20)) % 255) as u16 + 1
 }
@@ -57,14 +56,14 @@ pub struct FakeGame {
     loading_left: u32,
     in_match: bool,
     pub frames_per_seg: u32,
-    /// 空でなければn番目（0から）のマッチのフレーム数（マッチごとに長さが違う形。尽きたら`frames_per_seg`）。
+    /// マッチごとのフレーム数（n番目は0から）。空か足りなければ`frames_per_seg`を使う。
     pub seg_frames: Vec<u32>,
     segs_done: usize,
     /// 1回の選択で続けるマッチの数（2つ目からは再戦）。
     pub segs_per_session: u32,
-    /// 選択からマッチまで（と再戦の続き）を何回するか。回と回の間はマッチを出てメニューへ戻る。
+    /// 選択からマッチ（と再戦）までを繰り返す回数。回と回の間はメニューへ戻る。
     pub sessions: u32,
-    /// 各回の終わりにマッチを出る次の要求（既定 1 = キャラを変更。6 = リプレイを保存して終了）。
+    /// 各回の終わりに書く次の要求。1 = キャラを変更（既定）、6 = リプレイを保存して終了。
     pub leave_req: u32,
     frames_in_seg: u32,
     segs_in_session: u32,
@@ -80,7 +79,7 @@ pub struct FakeGame {
     pub zero: u64,
     pub local: u64,
     pub rng: u64,
-    /// マッチのフレームを使った数がこれになったら乱数を1ビット壊す（ズレの検査）。
+    /// 使ったフレームの数がこの値になったら乱数を1ビット変える（同期ズレの検査用）。
     pub corrupt_at: Option<u64>,
     pub select_chara: u8,
     /// 自分のSELECTに載せるマップ（両者で違えばホストの値を採る）。
@@ -88,36 +87,38 @@ pub struct FakeGame {
     pub agreed: Vec<(Seat, Agreed)>,
     pub charges: Vec<(u8, u8)>,
     pub match_starts: u32,
-    /// `Some`なら`apply_agreed`がこの値で断る（範囲の外のSELECTの検査）。
+    /// `Some`なら`apply_agreed`がこの値で断る（SELECTが範囲の外だった場合の検査用）。
     pub reject_agreed: Option<BadValue>,
-    /// `local_input`に渡されたサイド（bit 0 = 1P、bit 1 = 2P）。
+    /// `local_input`に渡されたサイドの集合。bit0 = 1P、bit1 = 2P。
     pub seats_seen: u8,
-    /// 人がEscを押している（`peek_local_input`が`ESC`を返す）。同期ズレで止めたマッチのEscの検査用。
+    /// 人がEscを押しているかどうか。trueなら`peek_local_input`が`ESC`を返す。
     pub esc_down: bool,
-    /// `local_input`のワードに足すビット（既定0）。マスクの内外のビットを人が押した形の検査用。
+    /// `local_input`のワードに足すビット。マスクの内と外のビットを人が押した場合の検査用。
     pub local_or: u16,
-    /// 数字キー0〜9・Tab・Ctrl・Alt/Winの今の押下の集合（`Game::digit_keys`。bitの並びは`digit_keys`）。`None`は読んではいけない間。検査がtickの合間に設定する。
+    /// 今押されている数字・Tab・Ctrl・Alt/Winの集合（`Game::digit_keys`。bitの並びは`digit_keys`）。`None` = 読んではいけない間。検査がtickの間に設定する。
     pub digit_held: Option<u16>,
-    /// `digit_keys`を呼ばれた回数（1 tickに1回。読んでよいphaseだけ —— マッチの外は`dispatch`、マッチの間は取得で）。
+    /// `digit_keys`が呼ばれた回数。読んでよい段階で1 tickに1回だけ呼ばれる（マッチの外は`dispatch`、マッチの間は入力の取得のとき）。
     pub digit_reads: u64,
-    /// 台本の付いている実行（`Game::scripted_run`）かどうかのフラグ。検査が立てる（既定は false = 台本の無い実行）。
+    /// 台本の付いた実行かどうか（`Game::scripted_run`）。
     pub scripted: bool,
-    /// 台本の段階の押下（`Game::digit_script`）。検査が設定し、取り出したら空になる（1回だけ）。既定は`None`。
+    /// 台本の押下（`Game::digit_script`）。取り出すと空になる。
     pub script_press: Option<u16>,
-    /// マッチ終了時のメニューを出すかどうか（既定 false = 今までのsegの終わり）。`end_menus`回閉じたら`done`。
+    /// マッチ終了時のメニューを出すかどうか。falseならフレーム数を使い終えたときに次の要求を書く。`end_menus`回閉じたら`done`になる。
     pub end_menu: bool,
     pub end_menus: u32,
     menu: EndMenu,
     im2: InputState,
-    /// 閉じたメニューの (seg, 最後に使ったframe, 次の要求)・画面へ渡したもの・積んだカーソルの音・本ログへの知らせ。
+    /// 閉じたメニューの (マッチの番号, 最後に使ったframe, 次の要求)。続く2つは画面へ渡した縁取りと、鳴らしたカーソルの音の数。
     pub end_reqs: Vec<(u16, u32, u32)>,
     pub end_shows: Vec<end_pick::Show>,
     pub end_se: u32,
-    /// 積んだ終わりのメニューの音（種類の順）。
+    /// 鳴らしたマッチ終了時のメニューの音（順番どおり）。
     pub end_sounds: Vec<end_pick::Se>,
     pub end_notes: Vec<(u16, end_pick::Note, u32)>,
     /// `Game::end_shadow`の答え。
     pub end_shadow: bool,
+    /// `Some`なら`Game::end_view`がメニューの代わりにこの値を返す。
+    pub view: Option<end_pick::View>,
 }
 
 impl FakeGame {
@@ -154,7 +155,7 @@ impl FakeGame {
             corrupt_at: None,
             select_chara: (seed % 16) as u8,
             select_map: 1,
-            // 割り当ての検査で`on_input`の中から呼ばれるpushが伸びないように先に広げておく。
+            // `on_input`が確保しないことを調べる検査がある。その中のpushで広がらないように先に確保しておく。
             agreed: Vec::with_capacity(64),
             charges: Vec::with_capacity(64),
             match_starts: 0,
@@ -176,6 +177,7 @@ impl FakeGame {
             end_sounds: Vec::with_capacity(64),
             end_notes: Vec::with_capacity(64),
             end_shadow: false,
+            view: None,
         }
     }
 
@@ -213,7 +215,7 @@ impl FakeGame {
             }
             Action::Menu => panic!("選択の画面を持たない偽のゲームでネットの選択が動いた"),
             Action::Played(r) => {
-                // メニューの外は`[2]`が2人のワードのOR。メニューの間はメニューのキーだけが変わりうる。
+                // `[2]`は2人のワードのOR。メニューが出ている間だけはメニューのキーが変わることがある。
                 let keep = if self.menu.shown {
                     !MENU_KEYS
                 } else {
@@ -308,7 +310,7 @@ impl FakeGame {
 }
 
 impl FakeGame {
-    /// マッチ終了時のメニューの1フレーム（AsciiManagerの更新。使ったフレームの後）。所定のフレーム数を使ったらメニューを出す。
+    /// マッチ終了時のメニューの1フレーム。使ったフレームの更新の最後に呼ぶ。決めたフレーム数を使い終えたらメニューを出す。
     fn end_menu_frame(&mut self, len: u32) {
         if let Some(item) = self.menu.frame(self.im2.pressed) {
             let req = [10, 1, 6][usize::from(item)];
@@ -333,12 +335,12 @@ impl Game for FakeGame {
     }
 
     fn end_view(&mut self) -> end_pick::View {
-        end_pick::View {
+        self.view.unwrap_or(end_pick::View {
             shown: self.menu.shown,
             paused: false,
             state: self.menu.state,
             frames: self.menu.frames,
-        }
+        })
     }
 
     fn end_se(&mut self, se: end_pick::Se) -> bool {
@@ -381,8 +383,8 @@ impl Game for FakeGame {
         self.scripted
     }
 
-    /// 観戦者のEscの読み。この偽物の`local_input`はEscを含む疑似乱数のワードを返すのでそのまま読むと観戦者が勝手に抜ける。
-    /// 人は既定では何も押していない（0。`esc_down`を立てた検査だけEsc）。`word_n`も進めない。
+    /// 押しているのは`esc_down`のときのEscだけにする。`local_input`は疑似乱数のワードでEscも含むので、そのまま返すと観戦者が勝手に抜ける。
+    /// `word_n`も進めない。
     fn peek_local_input(&mut self) -> u16 {
         if self.esc_down {
             higanr_core::input_model::keys::ESC
@@ -410,7 +412,7 @@ impl Game for FakeGame {
             cpu_1p: 0,
             cpu_2p: 0,
             background: 0,
-            // マッチごとに変える（再戦で積み直すシードが切替のtickの値かを見分けるため）。
+            // マッチごとに変える。再戦で送り直すシードが切替のtickの値かどうかを見分けるため。
             rng_seed: if role == Role::Host {
                 777u16.wrapping_add(self.segs_done as u16)
             } else {
@@ -448,36 +450,36 @@ struct Packet {
 
 type Inbox = Rc<RefCell<VecDeque<Packet>>>;
 
-/// 仮の時計で動くネットワーク。2つを`pair`で作り、互いの受信キューへ送る。送信で確保しない（受信キューは先に広げておく）。
+/// 仮の時計で動くネットワーク。`pair`で2つ作り、互いの受信キューへ送る。送信で確保しないように受信キューは先に広げておく。
 pub struct FakeNet {
     me: SocketAddr,
-    /// 相手のアドレス（これ以外の宛先へ送ったものは届かない。`misdirected`に数える）。
+    /// 相手のアドレス。ほかの宛先へ送ったパケットは届かず`misdirected`に数える。
     peer: SocketAddr,
-    /// 相手以外の宛先へ送った数（候補が1つの検査では0のはず）。
+    /// 相手以外の宛先へ送った数。候補が1つの検査では0になる。
     pub misdirected: u32,
     clock: Rc<Cell<u64>>,
     inbox: Inbox,
     peer_inbox: Inbox,
     pub delay_us: u64,
-    /// 送ったn通目（1から）がこの倍数なら落とす（0なら落とさない）。
+    /// 送ったパケットの番号（1から）がこの値の倍数なら届けない。0なら全部届ける。
     pub drop_every: u32,
     pub sent: u32,
     pub dropped: u32,
     pub waits: u32,
-    /// 送ったHGRTの1通をヘッダのtype（offset 5）ごとに数えた数。対戦の成立の前にMENU・INPUT・CHECKなどを送っていないことを見る。
+    /// 送ったパケットのtype（offset 5）ごとの数。対戦が成立する前にMENU・INPUT・CHECKなどを送っていないことを見るのに使う。
     pub types: [u32; 32],
-    /// `link_up`（接続の手順が成り立った知らせ）を受けた回数。本物はSTUNの聞き直しをこれで止める。
+    /// `link_up`が呼ばれた回数。
     pub link_ups: u32,
-    /// `own_port_varies`が返す値（2か所目のSTUNとの比較の偽の結果。既定は比較していない`None`）。
+    /// 送信元ポートが相手ごとに変わるかどうか。`own_nat`が返す値の元にする。`None`は分からない。
     pub varies: Option<bool>,
-    /// `own_nat`が返すUPnPの割り当ての有無（偽。既定は割り当てなし）。
+    /// `own_nat`が返す、UPnPで割り当てられているかどうか。
     pub upnp: bool,
-    /// `note_delay`で受けた往復の要約のうち最後の「サンプルあり」とその回数。
+    /// `note_delay`で渡された最後の往復の要約（`None`は入れない）。`delay_notes`はその回数。
     pub delay_last: Option<higanr_core::rtt_probe::DelaySnapshot>,
     /// 最後に渡された自分の上り（B/s）。
     pub host_uplink_last: u32,
     pub delay_notes: u32,
-    /// 観戦者の受け取り（`watch_install`）。設定されたら届いたパケットは全部これが受ける（本物の受信スレッドの代わりに`run_watch`が回す）。
+    /// 観戦者の受信の処理（`watch_install`）。設定した後に届いたパケットは全部これに渡る。本物では受信スレッドが動かす。ここでは`run_watch`が動かす。
     watch: Option<WatchRecv>,
 }
 
@@ -514,7 +516,7 @@ impl FakeNet {
         (na, nb, clock)
     }
 
-    /// 相手でない送り元`from`から1通届いた形にする（今の時刻に着く。「候補に無い送り元」の検査用）。
+    /// 相手ではない送信元`from`から1通届いたことにする。候補にない送信元の検査用。
     pub fn inject_from(&self, from: SocketAddr, bytes: &[u8]) {
         let mut p = Packet {
             due: self.clock.get(),
@@ -532,9 +534,9 @@ impl FakeNet {
         self.inbox.borrow().front().map(|p| p.due)
     }
 
-    /// 受信スレッドの代わりの1周: 届いているパケットを観戦者の受け取りへ渡し、周回の処理をする。
-    /// ゲームのスレッドが時計を読む・待つたびに回るので、本物の受信スレッドと同じくゲームのスレッドのtickの間にも受ける。
-    /// ゲームのスレッドが止まっている形では、検査がこれを直接呼ぶ。
+    /// 本物の受信スレッドの1周の代わり。届いたパケットを観戦者の受信の処理へ渡し、定期処理をする。
+    /// ゲームのスレッドが時計を読むたび・待つたびに動くので、本物と同じくtickの間にも受ける。
+    /// ゲームのスレッドが止まった場合の検査では、検査がこれを直接呼ぶ。
     pub fn run_watch(&mut self) {
         let Some(mut r) = self.watch.take() else {
             return;
@@ -635,10 +637,6 @@ impl Net for FakeNet {
 
     fn note_host_uplink(&mut self, bps: u32) {
         self.host_uplink_last = bps;
-    }
-
-    fn own_port_varies(&mut self) -> Option<bool> {
-        self.varies
     }
 
     fn own_nat(&mut self) -> higanr_core::nat::NatMark {

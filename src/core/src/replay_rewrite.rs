@@ -1,23 +1,21 @@
-//! リプレイ（`.rpy`）のヘッダの1P / 2Pのチャージ型を書き換えたコピーを作る（再生のずれを直す）。
+//! リプレイ（`.rpy`）のヘッダにある1P / 2Pのチャージ型を書き換えたコピーを作る。再生のずれを直すために使う。
+//! 再生はヘッダの値から試合の設定を作る。ヘッダのチャージ型が試合中の値と違うと再生がずれる。
 //!
-//! ヘッダのオプションのブロック（`+0xDC`から0xCCバイト。`th09.cfg`と同じ並び）の`+0xB4` / `+0xB5`が1P / 2Pのチャージ型。
-//! 展開した本体の座標では`+0x190` / `+0x191`。
-//! 再生はこのブロックから試合の設定を作る。
-//! 書き換えたら本体を圧縮し直す。
-//! そのうえで`comp_size`・LZSSの長さ・チェックサムを付け直して暗号化し直す。
+//! 位置: ヘッダのオプションのブロック（`+0xDC`から0xCCバイト。`th09.cfg`と同じ並び）の`+0xB4`が1P、`+0xB5`が2P。
+//! 展開した本体の座標では`+0x190`と`+0x191`になる。
+//!
+//! 書き換えた後は本体を圧縮し直し、`comp_size`・LZSSの長さ・チェックサムを付け直して暗号化し直す。
 //! `comp_size`より後ろ（USERチャンクの列。印`HGRT`を含む）はそのまま付ける。
-//!
-//! ファイルには触らない（バイト列を受けてバイト列を返す）。
+//! バイト列を受けてバイト列を返す。ファイルには触らない。
 #![forbid(unsafe_code)]
 
 use crate::replay::{
-    BodyRead, MarkError, MarkRead, MarkRole, ReplayError, Side, mark_chunk, parse, parse_mark_body,
-    read_mark,
+    BodyRead, COMP_SIZE_OFFSET, MarkError, MarkRead, MarkRole, ReplayError, Side, mark_chunk,
+    parse, parse_mark_body, put_u32, read_mark, read_u32,
 };
-use crate::replay_build::lzss_compress;
 use crate::replay_decode::{
-    BODY_START, CHECKSUM_OFFSET, DecodeError, ENC_START, KEY_OFFSET, checksum, decode_image,
-    encrypt_in_place,
+    BODY_START, CHECKSUM_OFFSET, DECOMP_SIZE_OFFSET, DecodeError, ENC_START, KEY_OFFSET,
+    LZSS_LEN_OFFSET, checksum, decode_image, encrypt_in_place, lzss_compress,
 };
 
 /// ヘッダのオプションのブロックの先頭（展開した本体の座標）。
@@ -27,10 +25,8 @@ pub const OPT_CHARGE: usize = 0xB4;
 /// 1Pのチャージ型の位置（展開した本体の座標）。
 pub const CHARGE_OFFSET: usize = OPTIONS_OFFSET + OPT_CHARGE;
 const _: () = assert!(CHARGE_OFFSET == 0x190);
-
-const COMP_SIZE_OFFSET: usize = 0x0C;
-const LZSS_LEN_OFFSET: usize = 0x18;
-const DECOMP_SIZE_OFFSET: usize = 0x1C;
+/// チャージ型の値の上限（0 = slow、1 = charge）。
+const CHARGE_MAX: u8 = 1;
 
 /// ヘッダの (1P, 2P)のチャージ型。
 pub fn charge(image: &[u8]) -> Option<(u8, u8)> {
@@ -39,16 +35,20 @@ pub fn charge(image: &[u8]) -> Option<(u8, u8)> {
 
 /// `file`のチャージ型を (`p1`, `p2`)に書き換えたコピー。読めないリプレイは`decode_image`の理由で断る。
 pub fn with_charge(file: &[u8], p1: u8, p2: u8) -> Result<Vec<u8>, DecodeError> {
-    let mut image = decode_image(file)?;
-    image[CHARGE_OFFSET] = p1;
-    image[CHARGE_OFFSET + 1] = p2;
-    Ok(reencode(file, &image))
+    Ok(recharged(file, decode_image(file)?, p1, p2))
 }
 
-/// `decode_image`の形の`image`から`file`と同じ鍵・同じ末尾のファイルを組み直す。
-/// `image`は`decode_image(file)`が通ったものを書き換えたものであること（ヘッダと長さは呼ぶ側が保つ）。
+/// `decode_image(file)`の結果の`image`のチャージ型を (`p1`, `p2`)にして組み直す。
+fn recharged(file: &[u8], mut image: Vec<u8>, p1: u8, p2: u8) -> Vec<u8> {
+    image[CHARGE_OFFSET] = p1;
+    image[CHARGE_OFFSET + 1] = p2;
+    reencode(file, &image)
+}
+
+/// `image`を圧縮・暗号化し直してファイルの形にする。鍵と`comp_size`より後ろは`file`と同じにする。
+/// `image`は`decode_image(file)`の結果を書き換えたものであること。ヘッダのほかの値と長さは呼び手が保つ。
 fn reencode(file: &[u8], image: &[u8]) -> Vec<u8> {
-    let old_comp = u32_at(file, COMP_SIZE_OFFSET) as usize;
+    let old_comp = read_u32(file, COMP_SIZE_OFFSET).map_or(file.len(), |n| n as usize);
     let body = &image[BODY_START..];
     let lzss = lzss_compress(body);
     let comp_size = BODY_START + lzss.len();
@@ -67,16 +67,15 @@ fn reencode(file: &[u8], image: &[u8]) -> Vec<u8> {
 
 // ---- 古いリプレイの直し ----
 //
-// ヘッダは保存したPCのth09.cfgの (1Pの枠, 2Pの枠)のまま。
-// 生きた試合の値は保存した人のPCからは分からない（相手の値が要る）。
-// そのため直す値は呼び出し側（人）が決める。
+// 古いバージョンが保存したリプレイのヘッダは保存したPCの`th09.cfg`の値（1Pの枠, 2Pの枠）のままになっている。
+// 試合中の値には相手の設定も要るので保存した人のPCだけでは分からない。そのため直す値は呼び手（利用者）が決める。
 
-/// 1本のリプレイの直しの下調べ。
+/// 1本のリプレイを直す前に調べた結果。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FixPlan {
-    /// 保存した人の側。観戦者のリプレイは`None`。
+    /// 保存した人のサイド。観戦者のリプレイは`None`。
     pub side: Option<Side>,
-    /// (1P, 2P)の名前（印から。対戦した側のリプレイは自分と相手を`side`で並べる）。
+    /// 印から読んだ (1P, 2P)の名前。対戦した人のリプレイは自分と相手を`side`の順に並べる。
     pub names: (String, String),
     /// ヘッダの今の (1P, 2P)のチャージ型。
     pub current: (u8, u8),
@@ -84,24 +83,28 @@ pub struct FixPlan {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PlanError {
-    /// 印`HGRT`が無い（このツールが保存したものでない）か、読めない。
+    /// 印`HGRT`がない（このツールが保存したものでない）か、読めない。
     NoMark,
-    /// ゲームのメニューから保存したリプレイの印（ネット対戦の記録が無く、チャージ型を直す対象ではない）。
+    /// ゲームのメニューから保存したリプレイの印。ネット対戦の記録がないので直す対象ではない。
     MenuMark,
-    /// 印に`charge`がある（ヘッダを生きた試合の値に直して保存したバージョンか直し済み）。直すものは無い。
+    /// 印に`charge`がある。ヘッダを試合中の値に直して保存したリプレイか直し済みのコピーなので直すものはない。
     Recorded([u8; 2]),
     /// 印のビルド番号が`LAST_UNFIXED_BUILD`より新しい（ヘッダを直して保存するバージョン）。
     Newer(u32),
     Decode(DecodeError),
 }
 
-/// ヘッダのチャージ型を直さずに保存した最後の配布ビルド（v1.0.0）。
-/// これより新しい配布ビルドのリプレイは直さない。
-/// 開発バージョンのビルド番号は0なので対象に残る。
+/// ヘッダのチャージ型を直さずに保存する最後の配布ビルド（v1.0.0）。これより新しい配布ビルドのリプレイは直さない。
+/// 開発ビルドの番号は0なので直す対象に残る。
 pub const LAST_UNFIXED_BUILD: u32 = 411_272;
 
-/// 印とヘッダから名前・側・今の値を出す。
+/// 印とヘッダから名前・サイド・今の値を調べる。直す対象でなければ理由を返す。
 pub fn plan(file: &[u8]) -> Result<FixPlan, PlanError> {
+    plan_image(file).map(|(p, _)| p)
+}
+
+/// `plan`の結果と展開した`image`を返す。直したコピーを作るときに展開し直さないため。
+fn plan_image(file: &[u8]) -> Result<(FixPlan, Vec<u8>), PlanError> {
     let mark = match read_mark(file) {
         Ok(MarkRead::Found(m)) => m,
         Ok(MarkRead::Menu(_)) => return Err(PlanError::MenuMark),
@@ -132,16 +135,17 @@ pub fn plan(file: &[u8]) -> Result<FixPlan, PlanError> {
         ),
         MarkRole::Watch { p1, p2 } => (None, (p1, p2)),
     };
-    Ok(FixPlan {
+    let plan = FixPlan {
         side,
         names,
         current,
-    })
+    };
+    Ok((plan, image))
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MarkEditError {
-    /// 印が無い・読めない・知らないバージョンだけ。
+    /// 印がない・読めない・知らないバージョンだけ。
     NoMark,
     /// 平文の部分（USERチャンクの列）が読めない。
     Replay(ReplayError),
@@ -149,7 +153,7 @@ pub enum MarkEditError {
     Mark(MarkError),
 }
 
-/// 印の`charge`を (`p1`, `p2`)にしたコピー。印の他の項目と他のUSERチャンクはそのまま。ヘッダは触らない。
+/// 印の`charge`を (`p1`, `p2`)にしたコピー。印のほかの項目・ほかのUSERチャンク・ヘッダは変えない。
 pub fn with_mark_charge(file: &[u8], p1: u8, p2: u8) -> Result<Vec<u8>, MarkEditError> {
     let layout = parse(file).map_err(MarkEditError::Replay)?;
     for chunk in layout.chunks.iter().filter(|c| c.is_mark()) {
@@ -158,7 +162,7 @@ pub fn with_mark_charge(file: &[u8], p1: u8, p2: u8) -> Result<Vec<u8>, MarkEdit
         };
         let mut mark = match parse_mark_body(body) {
             Ok(BodyRead::Mark(m)) => m,
-            // メニューの保存の印は直す対象のネット対戦の印ではない。
+            // メニューから保存したときの印はネット対戦の印ではないので飛ばす。
             Ok(BodyRead::UnknownVersion | BodyRead::Menu(_)) => continue,
             Err(_) => return Err(MarkEditError::NoMark),
         };
@@ -176,30 +180,25 @@ pub fn with_mark_charge(file: &[u8], p1: u8, p2: u8) -> Result<Vec<u8>, MarkEdit
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FixError {
     Plan(PlanError),
-    /// 渡した値がヘッダに入っている値と同じ（変えるものが無い）。
+    /// ヘッダの今の (1P, 2P)のどちらかが0 / 1でない。
+    OddValue(u8, u8),
+    /// 渡した値がヘッダに入っている値と同じ（変えるものがない）。
     Unchanged,
     Mark(MarkEditError),
 }
 
-/// ヘッダのチャージ型を (`p1`, `p2`)にし、印にも`charge=<p1>.<p2>`（直し済みの印）を書き込んだコピー。
-/// 印に`charge`があるリプレイ・印が読めないリプレイ・値が今と同じリプレイは断る。
+/// ヘッダのチャージ型を (`p1`, `p2`)に直したコピー。印にも`charge`を書き、もう一度直そうとしたときに断れるようにする。
+/// 断るのは`plan`が断るリプレイ・今の値が0 / 1でないリプレイ・今の値が渡した値と同じリプレイ。
 pub fn fixed_copy(file: &[u8], p1: u8, p2: u8) -> Result<Vec<u8>, FixError> {
-    let plan = plan(file).map_err(FixError::Plan)?;
+    let (plan, image) = plan_image(file).map_err(FixError::Plan)?;
+    let (c1, c2) = plan.current;
+    if c1.max(c2) > CHARGE_MAX {
+        return Err(FixError::OddValue(c1, c2));
+    }
     if plan.current == (p1, p2) {
         return Err(FixError::Unchanged);
     }
-    let body = with_charge(file, p1, p2).map_err(|e| FixError::Plan(PlanError::Decode(e)))?;
-    with_mark_charge(&body, p1, p2).map_err(FixError::Mark)
-}
-
-fn u32_at(b: &[u8], off: usize) -> u32 {
-    let mut x = [0u8; 4];
-    x.copy_from_slice(&b[off..off + 4]);
-    u32::from_le_bytes(x)
-}
-
-fn put_u32(b: &mut [u8], off: usize, x: u32) {
-    b[off..off + 4].copy_from_slice(&x.to_le_bytes());
+    with_mark_charge(&recharged(file, image, p1, p2), p1, p2).map_err(FixError::Mark)
 }
 
 #[cfg(test)]
@@ -245,7 +244,7 @@ mod tests {
             decode_inputs(&g).unwrap(),
             "入力が変わった"
         );
-        let tail = |x: &[u8]| x[u32_at(x, COMP_SIZE_OFFSET) as usize..].to_vec();
+        let tail = |x: &[u8]| x[read_u32(x, COMP_SIZE_OFFSET).unwrap() as usize..].to_vec();
         assert_eq!(tail(&f), tail(&g), "USER チャンクの列が変わった");
         assert!(matches!(read_mark(&g), Ok(MarkRead::Absent)));
     }
@@ -335,7 +334,7 @@ mod tests {
         assert_eq!(w.names, ("B".to_string(), "A".to_string()));
     }
 
-    /// 印の差し替えで印の他の項目と他のUSERチャンクが変わらないことを検証するための、チャンクを2つ足したリプレイ。
+    /// 印の前後にほかのUSERチャンクがあるリプレイ。印を差し替えてもほかのチャンクが変わらないことを見るために使う。
     fn marked_between_other_chunks(detail: Option<crate::replay_detail::MatchDetail>) -> Vec<u8> {
         let game_chunk = |text: &[u8]| {
             let total = (text.len() + 13 + 1) & !1;
@@ -348,7 +347,7 @@ mod tests {
             c
         };
         let plain = with_charge(&sample(), 0, 1).unwrap();
-        let comp = u32_at(&plain, COMP_SIZE_OFFSET) as usize;
+        let comp = read_u32(&plain, COMP_SIZE_OFFSET).unwrap() as usize;
         let mut f = plain[..comp].to_vec();
         f.extend(game_chunk(b"first chunk"));
         let mark = crate::replay::Mark {
@@ -383,7 +382,7 @@ mod tests {
         };
         let f = marked_between_other_chunks(Some(detail));
         let g = with_mark_charge(&f, 1, 0).unwrap();
-        let comp = u32_at(&f, COMP_SIZE_OFFSET) as usize;
+        let comp = read_u32(&f, COMP_SIZE_OFFSET).unwrap() as usize;
         assert_eq!(&f[..comp], &g[..comp], "見出しと本体は触らない");
         let (lf, lg) = (parse(&f).unwrap(), parse(&g).unwrap());
         assert_eq!(lf.chunks.len(), 3);
@@ -440,7 +439,7 @@ mod tests {
         };
         assert_eq!(m.detail.unwrap().charge, Some([1, 0]));
         assert_eq!(m.peer, "Peer");
-        // 直したコピーは「直し済み」なのでもう一度直そうとしても断る（反転が戻る事故を防ぐ）。
+        // 直したコピーをもう一度直そうとしても断る。続けて直すと値が元に戻りうるため。
         assert_eq!(
             fixed_copy(&g, 0, 0),
             Err(FixError::Plan(PlanError::Recorded([1, 0])))
@@ -451,6 +450,10 @@ mod tests {
     fn a_fixed_copy_is_refused_when_nothing_would_change_or_the_mark_is_missing() {
         let f = marked(0, 1, Side::P1, MarkRole::Play);
         assert_eq!(fixed_copy(&f, 0, 1), Err(FixError::Unchanged));
+        for (h1, h2) in [(2, 0), (0, 7)] {
+            let odd = marked(h1, h2, Side::P1, MarkRole::Play);
+            assert_eq!(fixed_copy(&odd, 0, 0), Err(FixError::OddValue(h1, h2)));
+        }
         assert_eq!(
             fixed_copy(&sample(), 0, 1),
             Err(FixError::Plan(PlanError::NoMark))
@@ -472,14 +475,13 @@ mod tests {
             charge: Some([1, 0]),
             ..Default::default()
         };
-        // 新しいバージョンのゲストのリプレイ: ヘッダは直してあり (1, 0)。1Pの枠を自分の値と読むと1になって壊す。
+        // 新しいバージョンで保存したゲストのリプレイ。ヘッダは直してあるのでもう一度直すと壊れる。
         let f = marked_with(1, 0, Side::P2, MarkRole::Play, Some(d));
         assert_eq!(plan(&f), Err(PlanError::Recorded([1, 0])));
         let without = marked_with(1, 0, Side::P2, MarkRole::Play, Some(Default::default()));
         assert!(plan(&without).is_ok(), "charge の無い印は直す対象");
     }
 
-    /// 境目はv1.0.0のビルド番号411272（`847dc03`の配布zip）。
     #[test]
     fn a_replay_from_a_build_newer_than_v1_0_0_is_not_planned() {
         let with_build = |b| crate::replay_detail::MatchDetail {

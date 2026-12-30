@@ -1,16 +1,13 @@
-//! 受信スレッドがその場で返すPONGの応答役。
+//! 相手のPING（生存確認）に受信スレッドがその場でPONGを返す。
+//! ゲームのスレッドが受信のリングを読むのはtickの始まりだけ。そこで返すとマッチの外ではPINGが最大1 tick待たされ、相手の測る往復の時間がその分長くなる。
 //!
-//! ゲームのスレッドがリングを空にするのはtickの始まりだけ。
-//! そのためPINGへのPONGをゲームのスレッド側のセッション（`link.rs` → `liveness.rs`）が返すと、マッチの外ではPINGが最大1 tick（16.7 ms）待たされ、相手の測るRTTがその分大きく出た。
-//! PONGはPINGのsend_timeを返すだけでゲームの状態も自分の時計も要らない。そのため受信スレッドが受けたその場で返す。
-//! マッチの入力への遅延の増分は0。PINGでない1通はtypeの1バイトを見て素通りさせる。
-//! 応答役が持つのは接続した後にセッションが作る値のコピー（session_id・鍵・相手の候補・採った経路。`Link::pong_responder`）だけ。生存の状態は持たない。
-//! **返してよいかどうかは呼び手が生存の状態から判断し、「生きている」の間だけ呼ぶ**（dllは`NetPlay`がtickごとに見て、受信スレッドへアトミック変数で渡す）。
-//! 受信のガードはセッション（`Link::on_datagram`）と同じ順と条件: typeがPING → 候補（接続する前に学んだ候補を含む）のどれかから来た → session_idが同じ → タグが合う → 解ける。外れたら何も返さない。
-//! 返した1通も受信スレッドはリングへ積む（生存の「届いた」フラグを失わないため）。
-//! このとき「PONGを返した」フラグを添えて、セッションがPONGを重ねないようにする（`Link::on_datagram_marked`）。
-//! 受信スレッドで1通ごとに呼ぶのでヒープを使わない。パニックしうる添字とunwrapも使わない（パニックすると以後何も受けない）。
-//! 返すバイト列は呼び手のスタックの`[u8; MAX_DATAGRAM]`に作る。
+//! 1. 受けたパケットが本物のPINGかを調べる: PINGである → 知っている送信元から来た → session_idが同じ → タグが合う。順も条件もセッション（`Link::on_datagram`）と同じ
+//! 2. 本物ならPINGのsend_timeをそのまま入れたPONGを作る。違えば何も返さない
+//! 3. 返したPINGも受信スレッドがリングへ積む。相手から届いた記録をセッションが更新するため。「PONGを返した」というフラグを添え、セッションが重ねて返さないようにする（`Link::on_datagram_marked`）
+//!
+//! 応答役は接続が生きているかどうかを知らない。呼び手が判断し、生きている間だけ呼ぶ（DLLでは`NetPlay`がtickごとに判断し、アトミック変数で受信スレッドへ渡す）。
+//! 持つのは接続した後のセッションの値のコピーだけ（`Link::pong_responder`が作る）。
+//! 受信スレッドが1通ごとに呼ぶのでヒープ・パニックしうる添字・unwrapを使わない。パニックすると以後何も受信できない。
 
 use std::net::SocketAddr;
 
@@ -19,25 +16,25 @@ use crate::candidate::{Candidates, Learned};
 use crate::seal::{Opener, Sealer, Seq};
 use crate::wire::{self, ByeReason, MAX_DATAGRAM, Message};
 
-/// 受信スレッドのPONGの応答役（接続した後のセッションの値のコピー）。接続ごとに1つ。
+/// PONGの応答役。接続ごとに1つ作る。
 ///
-/// PINGもPONGも封をしたパケットなので、相手からの向きの`Opener`と、送信元の識別子`Sender::Pong`の`Sealer`を持つ。
-/// 通し番号は応答役に持たせず、返すたびに呼び手が渡す（[`PongResponder::answer`]）。
-/// dllでは、ゲームのスレッドから受信スレッドへ応答役を渡すコンテナが`Seq`を1つだけ持ち、0に戻さない。
-/// 2本の受信スレッドと差し替えた応答役が全部これを使うので、同じ番号を2回使わない。
-/// ゲームのスレッド側のセッションとは送信元の識別子が違うので重ならない。
+/// 通し番号は持たず、返すたびに呼び手が渡す（[`PongResponder::answer`]）。同じ番号を2回使うと暗号のnonceが重なるため。
+/// DLLでは2本の受信スレッドと差し替えた後の応答役が全部で1つの`Seq`を使い、0に戻さない。
+/// ゲームのスレッドのセッションとは送信元の識別子（`Sender::Pong`）が違うので番号が同じでも重ならない。
 #[derive(Debug, Clone)]
 pub struct PongResponder {
     session_id: u32,
-    /// バージョン違いの見分けにだけ使う鍵（`wire::decode`のガード）。
+    /// バージョン違いを見分けるためだけの鍵（`wire::decode`が使う）。
     key: AuthKey,
+    /// 相手からのパケットを開く鍵。
     open: Opener,
+    /// 相手へのパケットを暗号化する鍵（送信元の識別子は`Sender::Pong`）。
     seal: Sealer,
-    /// 受ける送信元（セッションの`Paths::accepts`と同じ: 候補のどれか）。
+    /// 受け付ける送信元（相手の候補）。セッションの`Paths::accepts`と同じ。
     peers: Candidates,
-    /// 接続する前に学んだ候補（`Paths::learn`）。接続した経路が学んだアドレスのことがあるので受ける送信元にも含める（セッションと同じガード）。
+    /// 接続する前に学んだ相手のアドレス（`Paths::learn`）。接続した経路がこのアドレスのことがあるのでここからも受け付ける。
     learned: Learned,
-    /// 返す先（セッションが接続した後の送信に使う経路と同じ）。
+    /// 送り先。接続した後のセッションが送信に使う経路と同じ。
     path: SocketAddr,
 }
 
@@ -61,7 +58,7 @@ impl PongResponder {
         }
     }
 
-    /// 接続する前に学んだ候補も受ける送信元に加える（`Link::pong_responder`が`Paths::learned`を渡す）。
+    /// 接続する前に学んだ相手のアドレスからも受け付ける（`Link::pong_responder`が`Paths::learned`を渡す）。
     #[must_use]
     pub fn with_learned(mut self, learned: Learned) -> Self {
         self.learned = learned;
@@ -76,10 +73,8 @@ impl PongResponder {
         self.path
     }
 
-    /// 受けた1データグラム`bytes`（送信元`from`）が本物のPINGなら、同じsend_timeのPONGを`out`に作る。
-    /// 返り値は（返す先, 長さ）。
-    /// それ以外（PINGでない・候補にない送信元・別のsession・タグ違い・解けない・短すぎる）はNone。
-    /// `seq`はPONGの通し番号。**この応答役とそのコピーの全部が同じ1つを渡す**（同じ鍵の別の`Seq`だとnonceが重なる）。
+    /// 受けたパケット`bytes`が本物のPINGなら`out`にPONGを作り、(送り先, 長さ)を返す。それ以外は`None`。
+    /// `seq`はPONGの通し番号。**この応答役とそのコピーの全部に同じ1つを渡す**。同じ鍵で別の`Seq`を使うとnonceが重なる。
     pub fn answer(
         &self,
         seq: &Seq,
@@ -91,8 +86,8 @@ impl PongResponder {
         self.seal_to_path(seq, &Message::Pong { send_time }, out)
     }
 
-    /// `answer`と同じガードで、本物のPINGへの返答をPONGの代わりにBYEにする。
-    /// 自分のゲームスレッドが止まった後に、閉じたことを相手のPINGのたびに知らせ直すため。セッションの`Liveness::close`の後と同じ形。
+    /// 本物のPINGにPONGの代わりにBYEを返す。PINGの調べ方は`answer`と同じ。
+    /// 自分のゲームのスレッドが止まった後に使う。接続を閉じたことを相手のPINGのたびに知らせ直すため。セッションが`Liveness::close`の後にすることと同じ。
     pub fn answer_bye(
         &self,
         seq: &Seq,
@@ -105,7 +100,7 @@ impl PongResponder {
         self.seal_to_path(seq, &Message::Bye(reason), out)
     }
 
-    /// 頼まれずに出すBYE（返す先は経路）。
+    /// PINGを待たずに送るBYE。
     pub fn bye(
         &self,
         seq: &Seq,
@@ -115,16 +110,18 @@ impl PongResponder {
         self.seal_to_path(seq, &Message::Bye(reason), out)
     }
 
-    /// 本物のPINGならsend_time。
+    /// 接続した相手のパケットかもしれないかどうか。送信元とsession_idだけを見る。タグは調べない。
+    /// falseのパケットは受信スレッドがリングへ積まずに捨てる。他人のパケットでリングが溢れて相手のパケットが失われないようにするため。
+    /// 条件はセッションが接続した後に捨てる条件（`Link::on_datagram`）と同じにする。広げても狭めてもいけない。
+    pub fn may_be_peer(&self, from: SocketAddr, bytes: &[u8]) -> bool {
+        (self.peers.contains(from) || self.learned.contains(from))
+            && wire::peek_session(bytes) == Some(self.session_id)
+    }
+
+    /// 本物のPINGなら中のsend_timeを返す。
     fn real_ping(&self, from: SocketAddr, bytes: &[u8]) -> Option<u32> {
-        // 先にtypeだけを見る（INPUTなどにタグの計算を足さない）。
-        if !wire::peek_is_ping(bytes) {
-            return None;
-        }
-        if !self.peers.contains(from) && !self.learned.contains(from) {
-            return None;
-        }
-        if wire::peek_session(bytes) != Some(self.session_id) {
+        // 種類を先に見る。INPUTなどPINGでないパケットにタグの計算を足さないため。
+        if !wire::peek_is_ping(bytes) || !self.may_be_peer(from, bytes) {
             return None;
         }
         let pkt = wire::decode(&self.key, Some(&self.open), bytes).ok()?;
@@ -191,7 +188,7 @@ mod tests {
         static SEQ: Seq = const { Seq::new() };
     }
 
-    /// 相手が送る1通（HMACのパケットは秘密`secret_byte`の鍵・封をするパケットは`keys`の送る向き）。
+    /// 相手が送る1通（HMACのパケットは秘密`secret_byte`の鍵・暗号化するパケットは`keys`の送る向き）。
     fn packet_with(secret_byte: u8, keys: DirKeys, sid: u32, msg: &Message) -> Vec<u8> {
         let mut buf = [0u8; MAX_DATAGRAM];
         let n = if wire::is_signed(msg) {
@@ -236,6 +233,28 @@ mod tests {
             Some(&peer().opener()),
             bytes,
         )
+    }
+
+    #[test]
+    fn only_packets_of_this_session_from_a_known_source_may_be_the_peer() {
+        let mut paths = crate::candidate::Paths::new(responder().peers);
+        paths.learn(sa("127.0.0.1:4009")).unwrap();
+        let r = responder().with_learned(*paths.learned());
+        let input = packet(SID, &Message::Bye(ByeReason::Finished));
+        for from in ["127.0.0.1:4001", "127.0.0.1:4002", "127.0.0.1:4009"] {
+            assert!(r.may_be_peer(sa(from), &input), "{from}");
+            assert!(!r.may_be_peer(sa(from), b"junk"), "{from}: 別の形");
+            assert!(
+                !r.may_be_peer(
+                    sa(from),
+                    &packet(SID ^ 1, &Message::Bye(ByeReason::Finished))
+                ),
+                "{from}: 別のセッション"
+            );
+        }
+        for from in ["127.0.0.1:4003", "127.0.0.2:4001"] {
+            assert!(!r.may_be_peer(sa(from), &input), "{from}");
+        }
     }
 
     #[test]

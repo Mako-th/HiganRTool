@@ -1,21 +1,22 @@
-//! 長く続く選択の画面に遅れて入った観戦者を追う検査（実回線の試験で「キャラ選択の最中にルームに入ると、対戦に進まない」となった）。
-//! 初めから観戦している観戦者が「キャラ変更」で別のキャラを選ぶ2回目の選択も追う。
-//! `watch_tests.rs`の`Rig`（ホスト・仮のネットワーク・観戦者）と偽のゲームをそのまま使う。
+//! 選択の画面に遅れて入った観戦者がホストに追いつき、マッチへ進めるかの検査。
+//! 初めから観戦している人が2回目の選択で別のキャラを選ばれても付いていけるかも見る。
+//! ホスト・仮のネットワーク・観戦者の組み立ては`watch_tests.rs`の`Rig`と偽のゲームをそのまま使う。
 //!
-//! 原因: 選択の画面でホストが積む`Menu`（そのtickの両サイドのワード）は1 tickに1つ。
-//! 遅れて入った観戦者はsegの始まりから1 tickに1つずつ使う。
-//! そのためホストが選択の画面に居た時間がそのまま観戦者の遅れになり、その間はマッチに進まない。
+//! 遅れる理由: ホストは選択の画面で1 tickに1つ`Menu`（そのtickの両サイドのワード）を積む。
+//! 観戦者がsegの始まりから1 tickに1つずつ使うとホストが選択の画面にいた時間だけ遅れたままになる。そのため途中の`Menu`を捨てて追いつく。
 //!
-//! 比べるもの: マッチの最初のフレームを使ったtickの差（ホストと観戦者）。マッチのワード・押下の列・決定済みのキャラ・マップ（観戦者の列がホストと全行一致するか）。
+//! 見る所:
+//! - マッチの最初のフレームを使ったtick（ホストと観戦者の差）
+//! - マッチのワード・押下の列・決定したキャラ・マップがホストと全部一致するか
 use std::cell::Cell;
 
 use higanr_core::input_model::keys::{LEFT, RIGHT};
 
 use super::*;
 
-/// 画面に長くとどまるtickの数（60 Hzで25秒）。観戦者はその半ばで入る。
+/// ホストが1つの画面にとどまるtickの数（60 Hzで25秒）。観戦者はその半ばで入る。
 const IDLE: u32 = 1_500;
-/// 観戦者が入ってから、ホストのマッチの最初のフレームより何tick遅れてよいか（接続・押下の再生・余裕待ちの分。2.5秒）。
+/// 観戦者のマッチの最初のフレームがホストより何tick遅れてよいか（2.5秒）。接続・押下の再生・余裕待ちの分。
 const LAG_OK_TICKS: u32 = 150;
 const MATCH_FRAMES: u32 = 60;
 
@@ -37,9 +38,9 @@ impl Idle {
     }
 }
 
-/// 台本。1回目の選択は`idle0`の画面で`IDLE` tick止まる（Noneは止まらない）。
-/// 2回目の選択（1マッチ終えてキャラ選択から）は、両者とも1回目と違うキャラを選ぶ（`idle1`が真ならキャラ選択で`IDLE` tick止まる）。
-/// A（ホスト1P）がカーソルを動かして決定し、B（ゲスト2P）はAの後に決定する。
+/// 2人の台本を作る。A（ホスト・1P）がカーソルを動かして先に決定し、B（ゲスト・2P）が後で決定する。
+/// `idle0`: 1回目の選択で`IDLE` tickとどまる画面。`None`ならとどまらない
+/// `idle1`: 1マッチ終えた後の2回目の選択でキャラ選択に`IDLE` tickとどまるかどうか。2回目は2人とも1回目と違うキャラを選ぶ
 fn plans_with(idle0: Option<Idle>, idle1: bool) -> (Vec<Act>, Vec<Act>) {
     let wait = |here: Idle, base: u32| if idle0 == Some(here) { IDLE } else { base };
     let mut a = vec![
@@ -111,14 +112,15 @@ struct Probe {
     b: MenuGame,
     npa: NetPlay,
     rig: Rig,
+    /// マッチごとの最初のフレームを使ったtick。`a_first`がホスト、`w_first`が観戦者。
     a_first: Vec<u32>,
     w_first: Vec<u32>,
     joined_at: Option<u32>,
-    /// 観戦者が追いつくために`Menu`を捨てた最後のtick（止まった = ホストの積んだ分を受け終えて追いついた）。
+    /// 観戦者が追いつくために`Menu`を捨てた最後のtick。ホストが積んだ分を受け終えて追いついた時点になる。
     last_skip_at: Option<u32>,
 }
 
-/// `run_rig`と同じ組み立て（AとBを回し、W（観戦者）を付ける）で、マッチの最初のフレームを使ったtickを記録する。
+/// A・B・観戦者を動かし、マッチの最初のフレームを使ったtickを記録する。組み立ては`run_rig`と同じ。
 fn run_probe(
     a: MenuGame,
     b: MenuGame,
@@ -213,7 +215,7 @@ fn run_probe_with(
     }
 }
 
-/// `screen`の画面に入ってから`after` tick経ったら入る（ホストAを見る）。画面に入ったtickは最初に見たときに記録する。
+/// 観戦者が入るときを決める関数を作る。ホストAが`matches`マッチ終えた後に`screen`の画面へ入り、`after` tick経ったらtrueを返す。
 fn join_in_screen(screen: u32, matches: u32, after: u32) -> impl Fn(&MenuGame) -> bool {
     let seen = Cell::new(0u32);
     move |a: &MenuGame| {
@@ -224,9 +226,10 @@ fn join_in_screen(screen: u32, matches: u32, after: u32) -> impl Fn(&MenuGame) -
     }
 }
 
-/// 観戦者が見たマッチ（ホストの`skip`マッチ目から）のワード・押下・キャラ・マップがホストと全行一致すること。
-/// マッチの最初のフレームをホストから`LAG_OK_TICKS` tick以内に使うこと。
-/// ホストの終わりで終えること。自分の入力が届かず、読まれない押下も無いこと。
+/// 観戦者がホストに追いついて最後まで見られたことを確認する。`skip`は観戦者が入る前に終わったマッチの数。比べるのはその後のマッチだけ。
+/// - ワード・押下・キャラ・マップがホストと全部一致する
+/// - どのマッチも最初のフレームをホストから`LAG_OK_TICKS` tick以内に使う
+/// - ホストが終わったら観戦も終わる。自分の入力は届かず、読まれない押下もない
 fn assert_caught_up(p: &Probe, skip: usize, tag: &str) {
     let (wp, wg) = (&p.rig.wp, &p.rig.wg);
     let s = wp.stats();
@@ -312,7 +315,7 @@ fn a_watcher_joining_in_the_middle_of_a_long_selection_screen_reaches_the_match_
         let p = run_probe(a, b, w, &when, 12_000);
         assert!(p.joined_at.is_some(), "{idle:?}: 観戦者を起こせていない");
         assert_caught_up(&p, 0, &format!("{idle:?} の半ばで入る"));
-        // 追いつきの経路を通った（`Menu`の大半を捨てた）。通っていなければ上の遅れの検査は別の理由で通っている。
+        // `Menu`の大半を捨てたことも見る。捨てていなければ上の遅れの検査は追いつく処理とは別の理由で通っている。
         let skipped = p.rig.wp.stats().menu_skipped;
         assert!(skipped >= 400, "{idle:?}: 捨てた Menu {skipped}");
     }
@@ -351,9 +354,8 @@ fn a_watcher_catches_up_over_a_slow_line_before_the_host_decides() {
     let p = run_probe_with(a, b, w, &when, 12_000, 100_000);
     assert!(p.joined_at.is_some(), "観戦者を起こせていない");
     assert_caught_up(&p, 0, "片道 100 ms");
-    // 入ってから、ホストがsegの始まりから積んだ780ほどの`Menu`を観戦者が受け終える（最後に捨てる）まで。
-    // ウィンドウ512記録を1往復（片道100 ms ＋観戦者の17 msの周回）ずつ受けるので2往復ほどになる（測りは41 tick）。
-    // 上限は3倍の余裕で120 tick（約2秒）。
+    // 入ってから最後に`Menu`を捨てるまで = ホストがsegの始まりから積んだ約780個を受け終えるまで。
+    // 1往復（片道100 ms ＋ 観戦者の周期17 ms）で512記録ずつ受けるので2往復ほどかかる。上限は約3倍の120 tick（約2秒）にした。
     let (j, c) = (p.joined_at.unwrap_or(0), p.last_skip_at);
     eprintln!(
         "片道 100 ms: 入ってから最後の Menu を捨てるまで {:?} tick",

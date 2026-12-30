@@ -1,10 +1,11 @@
-//! 本物の遅延読み込み（link.exeの /DELAYLOADとdelayimp.libのhelper）を通して、2つのhookが代わりの関数に着くことを見る。
-//! bcryptprimitives.dllはこのPCでは読めて関数もあるので、同じ形の失敗を偽のimportで作る。
-//! - `higanr_absent_prng.dll`（存在しないDLL）: helperはLoadLibraryの失敗でdliFailLoadLibを呼ぶ。返ったハンドルからGetProcAddressを試して失敗し、dliFailGetProcを呼ぶ。
-//! - `version.dll!HigMissingPrng`（DLLはあるがexportが無い）: dliFailGetProcだけが来る。
-//! - `shlwapi.dll!StrChrA` / `StrChrW`（exportがあり、`ProcessPrng`と同じ (ポインタ, 数)の2引数。バッファが空なら何も起きず0を返す）: exportはあるが穴埋めの関数（Wineの`@ stub`）の形。dliNotePreGetProcAddressのhookがWineの上と判定したときだけ代わりに差し替わる。そうでなければ本物が使われる。
+//! 本物の遅延読み込み（link.exeの`/DELAYLOAD`とdelayimp.libのhelper）を通して、2つのhookが代わりの関数へ差し替えることを見る。
+//! 検査するPCには`bcryptprimitives.dll!ProcessPrng`があるので同じ失敗を別のimportで起こす:
+//! - `higanr_absent_prng.dll`（存在しないDLL）: `dliFailLoadLib`の後に`dliFailGetProc`が来る
+//! - `version.dll!HigMissingPrng`（DLLはあるが関数がない）: `dliFailGetProc`だけが来る
+//! - `shlwapi.dll!StrChrA`と`StrChrW`（関数がある）: `dliNotePreGetProcAddress`が来る。Wineと判定したときだけ代わりに差し替わり、そうでなければ本物が使われる。`ProcessPrng`と同じ (ポインタ, 数)の2引数で、空のバッファなら0を返すだけなので選んだ
 //!
-//! hookはこのファイルのラッパー。DLL名と関数名をbcryptprimitives.dll!ProcessPrngに読み替え、Wineの判定を差し替えて、製品のhook（`delay_load_failure_hook` / `notify_hook_with`）へ渡す。名前の判定そのものはlib.rsの単体の検査が持つ。
+//! このファイルのhookは、DLL名と関数名を`bcryptprimitives.dll!ProcessPrng`に読み替えて製品のhook（`delay_load_failure_hook`・`notify_hook_with`）へ渡す。Wineの判定も差し替える。
+//! 名前の判定は`lib.rs`の検査が見る。
 
 #![cfg(all(windows, target_env = "msvc"))]
 
@@ -27,7 +28,7 @@ unsafe extern "system" {
     fn HigMissingPrng(buf: *mut u8, len: usize) -> i32;
 }
 
-// i686のstdcallは既定で`_StrChrA@8`の名前でimportするので、素の名前にする。
+// i686のstdcallは既定では`_StrChrA@8`の名前でimportするので飾りのない名前にする。
 #[link(name = "shlwapi", kind = "raw-dylib", import_name_type = "undecorated")]
 unsafe extern "system" {
     fn StrChrA(buf: *mut u8, ch: usize) -> *mut u8;
@@ -38,10 +39,10 @@ static ABSENT_LOAD: AtomicU32 = AtomicU32::new(0);
 static ABSENT_GETPROC: AtomicU32 = AtomicU32::new(0);
 static MISSING_LOAD: AtomicU32 = AtomicU32::new(0);
 static MISSING_GETPROC: AtomicU32 = AtomicU32::new(0);
-/// 差し替えたWineの判定の答え（`STRCHR_LOCK`を持つ間だけ書く）。
+/// 差し替えたWineの判定の結果。`STRCHR_LOCK`を持っている間だけ書く。
 static WINE: AtomicBool = AtomicBool::new(false);
 static NOTE_SEEN: AtomicU32 = AtomicU32::new(0);
-/// Wineの判定と代わりの呼び出し回数を共有するので、4本とも1本ずつ走らせる。
+/// 4つの検査を1つずつ走らせるロック。Wineの判定と代わりの関数の回数を共有しているため。
 static STRCHR_LOCK: Mutex<()> = Mutex::new(());
 
 #[allow(non_upper_case_globals)]
@@ -68,7 +69,7 @@ fn names(info: *const DelayLoadInfo) -> (Vec<u8>, Vec<u8>) {
     }
 }
 
-/// `bcryptprimitives.dll!ProcessPrng`を求められた形の構造体に読み替えて返す。
+/// `bcryptprimitives.dll!ProcessPrng`のimportに読み替えた構造体を返す。
 fn as_prng(orig: &DelayLoadInfo) -> DelayLoadInfo {
     DelayLoadInfo {
         cb: orig.cb,
@@ -136,7 +137,7 @@ fn missing_dll_goes_through_load_failure_then_get_proc_failure() {
     assert_filled(r, &buf);
     assert_eq!(ABSENT_LOAD.load(Ordering::SeqCst), 1);
     assert_eq!(ABSENT_GETPROC.load(Ordering::SeqCst), 1);
-    // 2回目はIATに結ばれているので、フックは来ない。
+    // 2回目はIAT（importの表）に結ばれているのでhookは呼ばれない。
     let mut buf2 = [0u8; 64];
     // SAFETY: 同上。
     let r = unsafe { HigAbsentPrng(buf2.as_mut_ptr(), buf2.len()) };

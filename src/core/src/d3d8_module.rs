@@ -1,14 +1,13 @@
-//! 読み込まれている`d3d8.dll`を本ログの1行にする（純粋な文字の組み立て）。
-//!
-//! 落ちたときに「どのd3d8.dllの上か」（OSのものかゲームのフォルダの差し替えか）をVEHの`d3d8.dll+RVA`と突き合わせて読むため。
-//! フォルダ名にはユーザー名が入りうるのでパスは書かず「場所の種類」だけにする。
+//! 読み込まれている`d3d8.dll`の情報を本ログの1行にする。
+//! クラッシュの記録の`d3d8.dll+RVA`と突き合わせてOSのものかゲームのフォルダに置かれた差し替えかを見分けるため。
+//! パスにはユーザー名が入りうるので書かない。書くのは場所の種類（`Place`）だけ。
 
 #![forbid(unsafe_code)]
 
-/// 欄が取れなかったときに書く語。
+/// 取れなかったフィールドに書く文字。空のままだとログを読む側が「0件」と取り違える。
 pub const NONE_TEXT: &str = "無し";
 
-/// 1つのフィールドの最大の文字数（バージョンの文字列に長い説明が入っていても行が伸びないように）。
+/// 1つのフィールドの最大の文字数。バージョン情報に長い説明が入っていても行が長くなりすぎないようにする。
 const FIELD_MAX_CHARS: usize = 64;
 
 /// 場所の種類。
@@ -41,7 +40,7 @@ pub struct VersionFields {
     pub company: Option<String>,
 }
 
-/// 読み込まれているd3d8.dllの材料。
+/// 読み込まれている`d3d8.dll`の情報。dllの`d3d8_info_win`が集める。
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct D3d8Module {
     /// モジュールのパス。取れなければ`None`。
@@ -55,8 +54,8 @@ pub struct D3d8Module {
     pub version: VersionFields,
 }
 
-/// パスの比べ方をそろえる。
-/// `/`を`\`に変え、`\\?\`の接頭と末尾の`\`を外し、小文字にする（Windowsのパスは大文字小文字を区別しない）。
+/// 比べるためにパスの形をそろえる。
+/// 区切りを`\`にし、`\\?\`の接頭辞と末尾の`\`を外し、小文字にする（Windowsのパスは大文字小文字を区別しない）。
 fn normalize(p: &str) -> String {
     let p = p.replace('/', "\\");
     let p = p.strip_prefix("\\\\?\\").unwrap_or(&p);
@@ -68,12 +67,12 @@ pub fn file_name(path: &str) -> &str {
     path.rsplit(['\\', '/']).next().unwrap_or(path)
 }
 
-/// パスのフォルダの部分（最後の区切りより前）。区切りが無ければ`None`。
+/// パスのフォルダの部分（最後の区切りより前）。区切りがなければ`None`。
 fn parent(path: &str) -> Option<&str> {
     path.rfind(['\\', '/']).map(|i| &path[..i])
 }
 
-/// `path`の置かれているフォルダの種類。ゲームのフォルダとシステムのフォルダはフォルダが完全に一致するものだけ（その下は`Other`）。
+/// `path`が置かれているフォルダの種類。`Game`と`System`はその直下にあるときだけ。さらに下のフォルダにあれば`Other`。
 pub fn place_of(path: &str, game_dir: Option<&str>, system_dirs: &[String]) -> Place {
     let Some(dir) = parent(path).map(normalize) else {
         return Place::Other;
@@ -90,7 +89,7 @@ pub fn place_of(path: &str, game_dir: Option<&str>, system_dirs: &[String]) -> P
     Place::Other
 }
 
-/// フィールドを1行に収める。制御文字は空白にして前後の空白を落とす。長ければ切って「…」を付ける。空なら`無し`。
+/// フィールドを1行に収める。制御文字は空白にする。長ければ切って「…」を付ける。空なら`NONE_TEXT`。
 fn field(v: Option<&str>) -> String {
     let cleaned: String = v
         .unwrap_or("")
@@ -249,7 +248,6 @@ mod tests {
         assert!(l.contains("その他のフォルダ"), "{l}");
     }
 
-    /// 取れないフィールドが空のままだと読む側が「0件」と取り違える。
     #[test]
     fn missing_pieces_are_written_as_none() {
         let m = D3d8Module::default();

@@ -1,14 +1,16 @@
-//! 2台の模型（`lockstep`の検査の中だけで使う）。
+//! 2台で対戦する模型。`lockstep`の検査だけで使う。
+//! 時計は1 ms単位で、1フレームは16 ms（`FRAME_MS`）の枠。2台の枠の始まりはずらしてある（`Scenario::start_ms`）。
 //!
-//! - 1 ms単位の時計。フレームは16 msごとの枠。2台の枠の始まりはずらしてある。
-//! - 枠の始まりにそのフレームを未取得なら`capture` → INPUTを送る。
-//!   枠の中は1 msごとに`advance`を試し、揃わない間は4 msごとに`build_input()`を送り直す。
-//!   枠の終わりまで揃わなければstallとして数え、次の枠で同じフレームをやり直す。
-//! - 送ったものは必ずencode → decodeを通す。方向ごとに`fate`が落とす・遅らせる（入れ替え）・重ねるを決める。
-//! - マッチの最後のフレームを使ったら`begin_seg`して読み込みに入る。
-//!   最後のマッチを終えた台も`begin_seg`して、前のマッチのバックアップの返信だけを続ける。
+//! 1フレームの流れ:
+//! 1. 枠の始まり: そのフレームの入力をまだ取っていなければ`capture`し、INPUTを送る
+//! 2. 枠の中: 1 msごとに`advance`を試す。入力が揃わない間は4 ms（`RESEND_MS`）ごとに`build_input()`を送り直す
+//! 3. 枠の終わり: 揃わなければ`stalls`に数え、次の枠で同じフレームをやり直す
 //!
-//! 台 0 = ホスト（サイド2P）、台 1 = ゲスト（サイド1P）。サイドと台の番号をわざと入れ違いにしてある（揃えるとby_seatの入れ違いが見えない）。
+//! 送るものは必ずencode → decodeを通す。失わせる・遅らせる（順が入れ替わる）・重ねるのどれにするかは1通ごとに`fate`が決める。
+//! マッチの最後のフレームを使ったら`begin_seg`し、読み込みの時間だけ待つ。
+//! 最後のマッチを終えた台も`begin_seg`し、前のマッチの入力を求められたときの返信だけを続ける。
+//!
+//! 台0がホストで2P、台1がゲストで1P。台の番号とサイドをわざと逆にしてある。揃えると`by_seat`が1Pと2Pを取り違えても気づけない。
 
 use super::*;
 use crate::wire::{self, MAX_DATAGRAM, Message};
@@ -18,7 +20,7 @@ fn net_key() -> &'static crate::auth::AuthKey {
     K.get_or_init(|| crate::auth::AuthKey::derive(&crate::auth::Secret([0x7E; 16]), 0x5EED))
 }
 
-/// 模型の向きの鍵（封じた形だけを通す）。鍵の交換は接続のセッションの仕事なので両方向に同じ1本を使う。
+/// パケットを暗号化する鍵。鍵の交換は接続のセッションの仕事なので模型では両方向に同じ鍵を使う。
 fn net_dir() -> crate::seal::DirKeys {
     crate::seal::DirKeys::from_raw([0x7F; 32], [0x7F; 32])
 }
@@ -74,11 +76,12 @@ pub struct Scenario {
     pub one_way_ms: u64,
     pub start_ms: [u64; 2],
     pub load_ms: [u64; 2],
-    /// ホストが (マッチの番号, frame, 値)の取得の前に`request_delay`する。
+    /// (マッチの番号, フレーム, 値)。ホストがそのフレームの取得の前に`request_delay`を呼ぶ。
     pub requests: Vec<(u32, u32, u8)>,
     pub retry_busy: bool,
     pub reply_prev: bool,
-    /// Ctrl＋数字の押下: (台, マッチの番号, frame, 値)。その台がその取得の前に`press_delay`する（ホストは次の取得で切替、ゲストは要求）。
+    /// Ctrl+数字を押す予定: (台, マッチの番号, フレーム, 値)。その台がそのフレームの取得の前に`press_delay`を呼ぶ。
+    /// ホストは次の取得で切り替え、ゲストはホストに要求する。
     pub presses: Vec<(usize, u32, u32, u8)>,
 }
 
@@ -130,7 +133,7 @@ pub struct Outcome {
     pub stalls: [u32; 2],
     pub stats: [Stats; 2],
     pub counts: Counts,
-    /// ホストの`request_delay`の結果: (マッチの番号, frame, 新しいdelay, 結果)。
+    /// ホストの`request_delay`の結果: (マッチの番号, フレーム, 新しいディレイ, 結果)。
     pub requests: Vec<(u32, u32, u8, Result<(), LatError>)>,
 }
 
@@ -153,6 +156,7 @@ struct Node {
 }
 
 struct Net<'f> {
+    /// 届く前のパケット: (届く時刻, 送った順, 宛先の台, 中身)。
     in_flight: Vec<(u64, u64, usize, Vec<u8>)>,
     order: u64,
     one_way: u64,
@@ -197,7 +201,7 @@ impl Net<'_> {
     }
 }
 
-/// 模型を走らせる。全部のマッチを両台が終えるか時間切れ（`finished = false`）まで。
+/// 模型を動かす。両方の台が全部のマッチを終えるか、時間切れ（`finished`がfalse）で返る。
 pub fn run(sc: &Scenario, fate: &mut dyn FnMut(&SendInfo) -> Fate) -> Outcome {
     let mut nodes: Vec<Node> = (0..2)
         .map(|i| Node {

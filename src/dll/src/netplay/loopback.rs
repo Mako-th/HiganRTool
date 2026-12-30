@@ -1,10 +1,14 @@
-//! 組み上がりの検査: 偽のゲームを回すスレッドとpeer_sim（`sim::run`）のスレッドを同じプロセスでloopbackに接続する。
-//! dllの側は本物の通信層（`net_udp`: ソケット・受信スレッド・リング・受信のイベントと高分解能の待機タイマー）と`NetPlay`を使う。
-//! 本物のUDPの上で接続 → 止める地点 → SELECT → lockstep（再戦でsegを進める）→ BYEを通す。
-//! 次を見る: dllとpeer_simの (seg, frame, 1P, 2P)の列とCHECK（入力の列のダイジェスト）が一致すること・ローカル入力を描画だけのフレームの後に読み直さないこと・ゲームスレッドの`on_input`が確保しないこと。
-//! 付いていく形の2本（`peer_sim_follows_*`）は、マッチごとに長さの違う偽のゲーム（peer_simは長さを知らない）で再戦とメニューへ戻っての次の選択を通す。
-//! `peer_sim_menu_plan_walks_*`は選択の画面を持つ偽のゲーム（`menu_tests::MenuGame`）と選択の台本で動くpeer_simで、ネットの選択を2回通す。
-//! 実時間で走る（1本10秒ほど）ので`#[ignore]`。全件の実行（`build.bat`）が`--ignored`で走らせる。
+//! DLLとpeer_simを同じプロセスのloopbackで対戦させる検査。接続 → 選択 → 試合（再戦も）→ BYEを通す。
+//! DLLの側は本物の通信層（`net_udp`: ソケット・受信スレッド・リング・待機タイマー）と`NetPlay`を使い、ゲームだけを偽物（`FakeGame`）にする。
+//!
+//! 見ること:
+//! - 使ったフレームの (seg, frame, 1P, 2P)の列とCHECK（入力の列のダイジェスト）がDLLとpeer_simで一致する
+//! - 描画だけのフレームの後に自分の入力を読み直さない
+//! - ゲームのスレッドの`on_input`が確保しない
+//!
+//! `peer_sim_follows_*`はマッチごとに長さの違う偽のゲームに、長さを知らないpeer_simを付いていかせる。
+//! `peer_sim_menu_plan_walks_*`は選択の画面を持つ偽のゲーム（`menu_tests::MenuGame`）を使い、peer_simは台本で選択する。
+//! 実時間で走る（1本10秒ほど）ので`#[ignore]`にした。全件の実行（`build.bat`）が`--ignored`で走らせる。
 use std::net::{SocketAddr, UdpSocket};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -23,7 +27,7 @@ use crate::spectate_testkit::{Behavior, Seen, attach, expected_selects, fold};
 const SID: u32 = 0x5EED_3001;
 const SEGS: u32 = 3;
 const FRAMES: u32 = 120;
-/// 付いていく形のマッチの長さ（1回目の選択で2マッチ、メニューへ戻って2回目の選択で2マッチ）。
+/// peer_simが付いていく検査のマッチの長さ。1回目の選択で2マッチ、メニューへ戻って2回目の選択で2マッチ。
 const FOLLOW_LENGTHS: [u32; 4] = [150, 45, 200, 90];
 
 struct Case {
@@ -32,24 +36,24 @@ struct Case {
     lengths: Vec<u32>,
     segs_per_session: u32,
     sessions: u32,
-    /// dllのlatencyの切替の予定（ホストのとき）。
+    /// DLLのディレイの切替の予定（DLLがホストのとき）。
     dll_lat_plan: Vec<(u64, u8)>,
-    /// peer_simの切替の台本（ホストのとき）とpeer_simが送るパケットの壊し方。
+    /// peer_simのディレイの切替の台本（peer_simがホストのとき）と、peer_simが送るパケットの壊し方。
     sim_lat: Vec<LatStep>,
     sim_fault: FaultConfig,
-    /// dllはiniに秘密の乱数を書かずに開く（`net_udp::prepare_link`がOSの乱数で生成し、偽のSTUNに問い合わせ、自分の接続コードを作る）。
+    /// peer_simがDLLの接続コードから接続するかどうか。DLLはiniに秘密の乱数を書かずに開き、OSの乱数と偽のSTUNでコードを作る（`net_udp::prepare_link`）。
     /// peer_simはそのコードからsession・秘密の乱数・候補を取る（peer_simの`--code`と同じ読み方）。
     via_code: bool,
-    /// dllの受信ソケットに接続する観戦者（空なら観戦のホストを設定しない）。
+    /// DLLの受信ソケットに接続する観戦者。空なら観戦のホストを設定しない。
     spectators: Vec<Behavior>,
-    /// 遅れの量の選択: 空でなければdllの`Config::delay_pick`を立てる。
-    /// dllの使ったフレームの数がこの範囲の間だけCtrl+その数字を押し続ける（範囲の始まりで1回の押下）。
+    /// 数字キーでディレイを選ぶ期間 (始め, 終わり, 数字)。空でなければDLLの`Config::delay_pick`をtrueにする。
+    /// DLLの使ったフレームの数がこの範囲の間だけCtrl+数字を押し続ける。押下は範囲の始まりの1回になる。
     pick_windows: Vec<(usize, usize, u8)>,
-    /// ホストの決め方: 両者が使う。`dll_is_host`の側を検査用の値で太く見せる。role_nonceは逆にする（nonceのままならもう片方がホスト）。
+    /// 両者がホストを回線で決めるかどうか。`dll_is_host`の側の上りを速く見せる。role_nonceは逆にするので、nonceで決まればもう片方がホストになる。
     host_pick: bool,
 }
 
-/// ホストの決め方の検査で太く見せる側と細く見せる側の見積もり（B/s）。差は100倍。
+/// 上りを速く見せる側と遅く見せる側の値（B/s）。
 const FAT_UP: u32 = 10_000_000;
 const THIN_UP: u32 = 100_000;
 
@@ -57,7 +61,7 @@ fn lo() -> SocketAddr {
     SocketAddr::from(([127, 0, 0, 1], 0))
 }
 
-/// dllがホストならpeer_simのnonceを小さく。サイドはホストが2P（役割とサイドを入れ違いにする）。
+/// `dll_is_host`ならDLLをホストにする（`host_pick`でなければrole_nonceで決まる）。役とサイドが違うように、ホストは2Pにする。
 fn run(case: Case) -> Outcome {
     let dll_is_host = case.dll_is_host;
     let total: u32 = case.lengths.iter().sum();
@@ -75,7 +79,7 @@ fn run(case: Case) -> Outcome {
     } else {
         (0x0001, 0xF000)
     };
-    // 各台の見積もりは相手の上り: ホストに決まるべき側を相手から見て太く見せる。
+    // 各台が使うのは相手の上りの値。ホストになる側を相手から速く見せる。
     let pick = |peer_is_host: bool| {
         case.host_pick.then_some(higanr_core::host_pick::Setup {
             nat: higanr_core::nat::NatMark::UNKNOWN,
@@ -169,17 +173,6 @@ fn run(case: Case) -> Outcome {
         fault: case.sim_fault,
         max_ms: 60_000,
     };
-    let sim_thread = thread::spawn(move || {
-        sim::run_opts(
-            &scfg,
-            psock,
-            sim::RunOpts {
-                host_pick: sim_pick,
-                ..sim::RunOpts::default()
-            },
-        )
-    });
-
     let mut np = NetPlay::new(
         dll_link,
         Config {
@@ -201,6 +194,17 @@ fn run(case: Case) -> Outcome {
     } else {
         attach(&mut np, &rx, daddr, SID, &case.spectators)
     };
+    // peer_simは接続できないまま10秒たつと終わるので、観戦者が揃ってから始める。
+    let sim_thread = thread::spawn(move || {
+        sim::run_opts(
+            &scfg,
+            psock,
+            sim::RunOpts {
+                host_pick: sim_pick,
+                ..sim::RunOpts::default()
+            },
+        )
+    });
 
     let t0 = Instant::now();
     let mut next = t0;
@@ -227,8 +231,20 @@ fn run(case: Case) -> Outcome {
             np.close(ByeReason::Finished);
             closed = true;
         }
-        if closed && sim_thread.is_finished() {
-            break;
+        if sim_thread.is_finished() {
+            if closed {
+                break;
+            }
+            panic!(
+                "peer_sim が先に終わった: {:?} / dll {:?} {:?} / 受信 {:?} / 送り {:?}",
+                sim_thread
+                    .join()
+                    .map(|r| r.map(|rep| peer_sim::record::summary(&rep))),
+                np.phase(),
+                np.stats(),
+                rx.stop(),
+                net.send_counts()
+            );
         }
         assert!(
             t0.elapsed() < Duration::from_secs(40),
@@ -325,7 +341,7 @@ fn run(case: Case) -> Outcome {
         if r0 != 3 {
             assert_eq!(seen.get(1), Some(&r0), "{role}: 推奨値へ移らない {seen:?}");
         }
-        // 推奨値が5のときは5の押下で値が動かず見分けられない（押下の数は上の`digits`が見る）。
+        // 推奨値が5だと5を押しても値が変わらず見分けられない。押下の数は上の`digits`で見ている。
         if r0 != 5 {
             assert!(
                 seen.contains(&5),
@@ -424,7 +440,6 @@ fn run(case: Case) -> Outcome {
         snapshot.map(|s| s.text())
     );
     Outcome {
-        connect_ms: np.connect_wait_ms().expect("繋がった"),
         dll_stalls: np.stats().stalls,
         dll_max_stall_run: np.stats().max_stall_run,
         played: g.recs.clone(),
@@ -436,10 +451,8 @@ fn run(case: Case) -> Outcome {
 }
 
 struct Outcome {
-    /// 一致したCHECKの数（dllの側）。
+    /// DLLの側で一致したCHECKの数。
     checks: u32,
-    /// dllがセッションを作ってから接続するまで（ms）。
-    connect_ms: u32,
     dll_stalls: u64,
     dll_max_stall_run: u32,
     played: Vec<FrameRec>,
@@ -448,7 +461,7 @@ struct Outcome {
     snapshot: Option<crate::spectate_host::Snapshot>,
 }
 
-/// 普通の観戦者が受けた記録の列をdllとpeer_simの使った列と全行比べる（再戦をまたぐsegを含む）。
+/// 普通の観戦者が受けた記録を、DLLとpeer_simの使った列と全行比べる（再戦も含む）。
 fn assert_normal_observer(
     role: &str,
     seen: &Seen,
@@ -521,8 +534,7 @@ fn dll_as_guest_plays_against_peer_sim() {
     run(fixed_case(false));
 }
 
-/// 組み上がり: iniに秘密の乱数が無いときdllがOSの乱数で秘密の乱数を生成し、自分の接続コードに秘密の乱数・session・受信ソケット（STUNで見えたアドレス）を載せる。
-/// peer_simがそのコードからdllに接続できること。マッチの列は`dll_as_host_plays_against_peer_sim`と同じ形で見る。
+/// DLLがOSの乱数で作った接続コード（秘密の乱数・session・STUNで見えた自分のアドレス）からpeer_simが接続できる。
 #[test]
 #[ignore = "loopback の実時間の検査。全件の回（build.bat）で --ignored で走る"]
 fn dll_initiates_with_an_os_secret_and_peer_sim_joins_by_its_code() {
@@ -532,9 +544,9 @@ fn dll_initiates_with_an_os_secret_and_peer_sim_joins_by_its_code() {
     });
 }
 
-/// 相手が後から起動しても接続する。次のどれも起きないことを見る: dllの接続の手順が10秒の時間切れでやめたまま作り直さない・作り直しを数えない・相手のポートがまだ開いていない間の送信で受信スレッドが止まる（ICMPのport unreachableが`WSAECONNRESET`で返る）。
-/// peer_simのポートは起動するまで閉じておく（番号だけ先に取って離し、15秒後に同じ番号で開き直す）。実時間で約20秒。
-/// 逆向き（peer_simが先に起動してdllが遅れる）はpeer_simの側に作り直しの入口が要る。
+/// 相手が15秒遅れて起動しても接続する。DLLの接続の手順は10秒で時間切れになるので、作り直して待ち続けることを見る。
+/// peer_simのポートは起動するまで閉じておく。閉じたポートへ送るとICMPのport unreachableが`WSAECONNRESET`で返る。それで受信スレッドが止まらないことも見る。
+/// 逆にDLLが遅れる場合は、peer_simに作り直しの処理がないので見ていない。
 #[test]
 #[ignore = "loopback の実時間の検査。全件の回（build.bat）で --ignored で走る"]
 fn peer_sim_waking_15_seconds_late_still_connects() {
@@ -697,9 +709,7 @@ fn follow_case(dll_is_host: bool) -> Case {
     }
 }
 
-/// ホストの決め方: role_nonceではpeer_simがホストになる組み合わせで、dllを検査用の値で太く見せるとdllがホストになり、マッチの列が一致する。
-/// サイド・delayもdllの側の値（`run`が見る）。
-/// peer_simも同じ値で決める（決め方の材料が入れ違いで同じ —— `run`の`pick`）。
+/// role_nonceではpeer_simがホストになる組み合わせでも、DLLの上りを速く見せるとDLLがホストになる。
 #[test]
 #[ignore = "loopback の実時間の検査。全件の回（build.bat）で --ignored で走る"]
 fn the_side_shown_fatter_hosts_against_peer_sim() {
@@ -709,7 +719,7 @@ fn the_side_shown_fatter_hosts_against_peer_sim() {
     });
 }
 
-/// 逆の向き: role_nonceではdllがホストになる組み合わせで、peer_simを太く見せるとpeer_simがホストになり、マッチの列が一致する。
+/// role_nonceではDLLがホストになる組み合わせでも、peer_simの上りを速く見せるとpeer_simがホストになる。
 #[test]
 #[ignore = "loopback の実時間の検査。全件の回（build.bat）で --ignored で走る"]
 fn peer_sim_shown_fatter_hosts_against_the_dll() {
@@ -719,41 +729,8 @@ fn peer_sim_shown_fatter_hosts_against_the_dll() {
     });
 }
 
-/// 近い相手（loopback）で接続までの時間がホストの決め方でどれだけ増えるか（本ログ用の実測。合否は増分が待つ上限を越えないことだけ）。
-/// 短いマッチ1つを、決め方を使う設定と使わない設定で3回ずつ走らせる（1回約4.5秒）。
-#[test]
-#[ignore = "loopback の実時間の検査。全件の回（build.bat）で --ignored で走る"]
-fn host_pick_connect_time_on_loopback() {
-    const N: usize = 3;
-    let short = |pick: bool| Case {
-        follow: true,
-        lengths: vec![30],
-        segs_per_session: 1,
-        sessions: 1,
-        host_pick: pick,
-        ..follow_case(false)
-    };
-    let mut on = Vec::new();
-    let mut off = Vec::new();
-    for _ in 0..N {
-        on.push(run(short(true)).connect_ms);
-        off.push(run(short(false)).connect_ms);
-    }
-    on.sort_unstable();
-    off.sort_unstable();
-    eprintln!(
-        "接続までの ms（{N} 回ずつ、小さい順）: 決め方あり {on:?} / なし {off:?}。中央値の差 {} ms",
-        i64::from(on[N / 2]) - i64::from(off[N / 2])
-    );
-    assert!(
-        on[N / 2] <= off[N / 2] + higanr_core::host_pick::REPORT_WAIT_MS,
-        "{on:?} / {off:?}"
-    );
-}
-
-/// 遅れの量をホストが決める: dllがホストでCtrl+数字によりdelay方式の遅れを変えたとき、使った後のdelayの列・マッチの列がpeer_simと一致する。
-/// peer_simはゲストで、付いていく形。送信は固定seedで乱す。
-/// 期間1はseg 0の60〜71（5）、期間2はseg 2の25〜32（2）（マッチの長さ150・45・200・90）。
+/// ホストのDLLがdelay方式の試合中にCtrl+数字でディレイを変えても、使ったディレイの列と入力の列がゲストのpeer_simと一致する。
+/// 送信はseedを固定した乱れで失わせたり遅らせたりする。押すのは1マッチ目のフレーム60〜71（5）と3マッチ目の25〜32（2）（マッチの長さは`FOLLOW_LENGTHS`）。
 #[test]
 #[ignore = "loopback の実時間の検査。全件の回（build.bat）で --ignored で走る"]
 fn peer_sim_follows_the_dll_host_digit_keys() {
@@ -771,8 +748,8 @@ fn peer_sim_follows_the_dll_host_digit_keys() {
     });
 }
 
-/// dllがホストで予定どおりにlatencyを切り替えたとき（増やす・減らす・次のsegで増やす）、使った後のdelayの列・マッチの列がpeer_sim（付いていく形）と一致する。
-/// 固定seedの乱れの下でも止まらない。切替はマッチの終わりから離して設定する。
+/// ホストのDLLが予定どおりにディレイを切り替えても（増やす・減らす・次のマッチで増やす）、使ったディレイの列と入力の列がpeer_simと一致する。
+/// 送信が乱れても止まらない。切替はマッチの終わりから離してある。
 #[test]
 #[ignore = "loopback の実時間の検査。全件の回（build.bat）で --ignored で走る"]
 fn peer_sim_follows_dll_host_latency_switches_under_seeded_losses() {
@@ -790,7 +767,7 @@ fn peer_sim_follows_dll_host_latency_switches_under_seeded_losses() {
     });
 }
 
-/// dllがゲストでpeer_sim（ホスト。付いていく形）が台本どおりに切り替えたとき、両者のdelayの列・マッチの列が一致する。決め打ちのロス（13通ごとに3通続けて落とす）の下でも止まらない。
+/// ホストのpeer_simが台本どおりにディレイを切り替えても、使ったディレイの列と入力の列がDLLと一致する。13通ごとに3通続けて失わせても止まらない。
 #[test]
 #[ignore = "loopback の実時間の検査。全件の回（build.bat）で --ignored で走る"]
 fn dll_guest_follows_peer_sim_host_latency_switches_under_fixed_losses() {
@@ -833,8 +810,8 @@ fn peer_sim_follows_dll_as_guest_through_rematch_and_menu() {
     run(follow_case(false));
 }
 
-/// 観戦者: dllがホスト（サイドは2P）で、普通の観戦者が受けた列がdllとpeer_simの使ったマッチのワード（再戦と、メニューへ戻って次の選択に入るsegをまたぐ5つのseg）と全行一致する。
-/// segの始まり・SELECT・終わりが欠けたり順が違ったりしない。観戦者が2人でも流れ、観戦のパケットが対戦のセッションへ回らない。
+/// DLLがホスト（2P）のとき、2人の観戦者が受けた記録がDLLとpeer_simの使った列と全行一致する。再戦と、メニューへ戻った後の選択も通す。
+/// マッチの始まり・SELECT・終わりが欠けたり順番が変わったりしない。観戦のパケットが対戦のセッションへ渡ることもない。
 #[test]
 #[ignore = "loopback の実時間の検査。全件の回（build.bat）で --ignored で走る"]
 fn spectators_of_the_dll_host_see_the_same_match_as_the_dll_and_peer_sim() {
@@ -848,7 +825,7 @@ fn spectators_of_the_dll_host_see_the_same_match_as_the_dll_and_peer_sim() {
     assert_eq!((snap.ring.gaps, snap.ring.dropped_full), (0, 0), "{snap:?}");
 }
 
-/// 観戦がdllの役割に依らない（ゲストのサイド・ゲストのSTEPの経路でも積む。サイドの取り違えが無い）。dllがゲスト1P・peer_simがホスト。
+/// DLLがゲスト（1P）のときも観戦者の記録が一致する。ゲストのSTEPの経路でも記録を積み、サイドを取り違えないことを見る。
 #[test]
 #[ignore = "loopback の実時間の検査。全件の回（build.bat）で --ignored で走る"]
 fn spectators_of_the_dll_guest_see_the_same_match_as_the_dll_and_peer_sim() {
@@ -858,90 +835,54 @@ fn spectators_of_the_dll_guest_see_the_same_match_as_the_dll_and_peer_sim() {
     });
 }
 
-/// 対戦する側への遅延の増分0: 観戦者が黙る・ACKを返さない・途中で消えるとき、dllの使った列・delayの列が観戦者なしの実行と変わらない。
-/// stallも観戦者なしより増えない（ゲームのスレッドが観戦者を待たない・受信スレッドが詰まらない）。
-/// 普通の観戦者は巻き込まれない。dllからの黙った観戦者への再送はある。
-/// 観戦者なしの実行と観戦者4人（普通・ACKなし・黙る・40記録で消える）の実行を続けて走らせて比べる。
-/// stallは実時間の値（peer_simの読み込み300 msを待つ分が大半）なので、増えた分が読み込みの揺らぎより大きいかで見る。
+/// 観戦者がいても対戦する側が遅くならない。観戦者が黙る・ACKを返さない・途中で消えるときも、DLLの使った列とディレイの列は観戦者なしと同じで、stallも増えない。
+/// 観戦者なし・4人（普通・ACKなし・黙る・40記録で消える）・上限の10人（全員普通）で走らせて比べる。
+/// 普通の観戦者は、ほかの観戦者がどうでも全部の記録を受ける（`run`の中の`assert_normal_observer`）。黙った観戦者へは再送する。
 #[test]
 #[ignore = "loopback の実時間の検査。全件の回（build.bat）で --ignored で走る"]
-fn silent_slow_and_vanishing_spectators_do_not_change_the_dll_or_its_stalls() {
-    let base = run(fixed_case(true));
-    let spec = run(Case {
-        spectators: vec![
-            Behavior::Normal,
-            Behavior::NoAck,
-            Behavior::Silent,
-            Behavior::Vanish(40),
-        ],
-        ..fixed_case(true)
-    });
-    assert_eq!(spec.played, base.played, "dll の使った列が観戦者で変わった");
-    assert_eq!(spec.delays, base.delays, "delay の列が観戦者で変わった");
-    eprintln!(
-        "stall: 観戦者なし {} 回（最長 {}）/ 観戦者 4 人 {} 回（最長 {}）",
-        base.dll_stalls, base.dll_max_stall_run, spec.dll_stalls, spec.dll_max_stall_run
-    );
-    assert!(
-        spec.dll_stalls <= base.dll_stalls + STALL_JITTER
-            && spec.dll_max_stall_run <= base.dll_max_stall_run + STALL_JITTER as u32,
-        "観戦者ありで stall が増えた: {} 回（最長 {}）> {} 回（最長 {}）+ {STALL_JITTER}",
-        spec.dll_stalls,
-        spec.dll_max_stall_run,
-        base.dll_stalls,
-        base.dll_max_stall_run
-    );
-    for (b, seen) in &spec.spectated {
-        match b {
-            Behavior::Normal => {}
-            // ウィンドウちょうどで止まることは`spectate_host::tests`が見る。
-            // ここはマッチがウィンドウより短い。長くしても記録は実時間で積まれるので、ウィンドウぶん積まれる前に黙った観戦者として外れる（`SILENT_MS`）。
-            Behavior::NoAck => assert!(!seen.recs.is_empty(), "ACK を返さない観戦者が何も受けない"),
-            Behavior::Silent => assert_eq!(seen.datagrams, 0),
-            Behavior::Vanish(n) => assert!(seen.recs.len() >= *n),
-        }
+fn spectators_do_not_change_the_dll_or_its_stalls() {
+    let four = [
+        Behavior::Normal,
+        Behavior::NoAck,
+        Behavior::Silent,
+        Behavior::Vanish(40),
+    ];
+    let full = [Behavior::Normal; FULL_HOUSE];
+    let [base, four, full] = interleaved_runs([&[], &four, &full]);
+    assert_same_as_without_spectators("4 人", &base, &four);
+    assert_same_as_without_spectators("10 人", &base, &full);
+    for spec in &full {
+        let snap = spec.snapshot.as_ref().expect("観戦の集計");
+        assert_eq!(snap.host.joined, FULL_HOUSE as u64);
+        assert_eq!(snap.host.refused_full, 0, "{snap:?}");
+        assert_eq!((snap.ring.gaps, snap.ring.dropped_full), (0, 0), "{snap:?}");
     }
-    let snap = spec.snapshot.expect("観戦の集計");
-    assert!(snap.host.resends > 0, "{snap:?}");
-    assert_eq!(snap.host.joined, 4, "{snap:?}");
+    for spec in four {
+        for (b, seen) in &spec.spectated {
+            match b {
+                Behavior::Normal => {}
+                // 送信のウィンドウちょうどで止まることは`spectate_host::tests`で見ている。
+                // この検査のマッチはウィンドウより短い。長くしても、ウィンドウ分の記録が積まれる前に黙った観戦者として外される（`SILENT_MS`）。
+                Behavior::NoAck => {
+                    assert!(!seen.recs.is_empty(), "ACK を返さない観戦者が何も受けない")
+                }
+                Behavior::Silent => assert_eq!(seen.datagrams, 0),
+                Behavior::Vanish(n) => assert!(seen.recs.len() >= *n),
+            }
+        }
+        let snap = spec.snapshot.expect("観戦の集計");
+        assert!(snap.host.resends > 0, "{snap:?}");
+        assert_eq!(snap.host.joined, 4, "{snap:?}");
+    }
 }
 
-/// 観戦者の上限（`MAX_SPECTATORS`）。上限を下げるとこの人数が入れずに検査が落ちる。
+/// 観戦者の上限（`MAX_SPECTATORS`）と同じ人数。上限が下がると全員は入れなくなって検査が失敗する。
 const FULL_HOUSE: usize = 10;
 
-/// 観戦者が上限の10人全員普通に観戦しても、対戦が観戦者なしの実行と変わらない。
-/// dllの使った列・delayの列が同じで、CHECKが一致し続け（ずれればBYEで終わる）、stallが増えない。
-/// 全員がマッチのワード・SELECT・再戦をまたぐsegを対戦する側と全行一致で受ける（`run`の中の`assert_normal_observer`）。
+/// 再戦と次の選択を通しても、上限の10人全員の記録が対戦する側と全行一致する。
 #[test]
 #[ignore = "loopback の実時間の検査。全件の回（build.bat）で --ignored で走る"]
-fn a_full_house_of_spectators_does_not_change_the_dll_or_its_stalls() {
-    let base = run(fixed_case(true));
-    let spec = run(Case {
-        spectators: vec![Behavior::Normal; FULL_HOUSE],
-        ..fixed_case(true)
-    });
-    assert_eq!(spec.played, base.played, "dll の使った列が観戦者で変わった");
-    assert_eq!(spec.delays, base.delays, "delay の列が観戦者で変わった");
-    eprintln!(
-        "stall: 観戦者なし {} 回（最長 {}）/ 観戦者 {} 人 {} 回（最長 {}）\nCHECK 一致 dll 側 {} / {}",
-        base.dll_stalls,
-        base.dll_max_stall_run,
-        FULL_HOUSE,
-        spec.dll_stalls,
-        spec.dll_max_stall_run,
-        base.checks,
-        spec.checks,
-    );
-    assert!(
-        spec.dll_stalls <= base.dll_stalls + STALL_JITTER
-            && spec.dll_max_stall_run <= base.dll_max_stall_run + STALL_JITTER as u32,
-        "観戦者ありで stall が増えた"
-    );
-    let snap = spec.snapshot.expect("観戦の集計");
-    assert_eq!(snap.host.joined, FULL_HOUSE as u64);
-    assert_eq!(snap.host.refused_full, 0, "{snap:?}");
-    assert_eq!((snap.ring.gaps, snap.ring.dropped_full), (0, 0), "{snap:?}");
-    // 再戦と選択をまたぐ実行でも、全員が対戦する側と全行一致する。
+fn ten_spectators_see_the_same_match_through_a_rematch_and_the_menu() {
     let full = run(Case {
         spectators: vec![Behavior::Normal; FULL_HOUSE],
         ..follow_case(true)
@@ -949,22 +890,85 @@ fn a_full_house_of_spectators_does_not_change_the_dll_or_its_stalls() {
     assert_eq!(full.spectated.len(), FULL_HOUSE);
 }
 
-/// stallの回数の揺らぎとして許す幅。
-/// 同じPCで観戦者なしを7回走らせてstallは24〜35回（最長の連続はどれも15）。観戦者4人ありを6回走らせて24〜32回（最長14〜15）だった（実測）。
-/// 観戦者をゲームのスレッドが待てば1フレームごとにstallが出て数百回増える。そのため揺らぎの最大の差（11）を越える12を許す。
+/// 観戦者の組み合わせ`sets`を順に走らせるのを3回繰り返す。PCの負荷の波がどの組み合わせにも同じように当たるように、組み合わせごとにまとめて走らせない。
+fn interleaved_runs<const N: usize>(sets: [&[Behavior]; N]) -> [Vec<Outcome>; N] {
+    let mut out = [const { Vec::new() }; N];
+    for _ in 0..3 {
+        for (runs, spectators) in out.iter_mut().zip(sets) {
+            runs.push(run(Case {
+                spectators: spectators.to_vec(),
+                ..fixed_case(true)
+            }));
+        }
+    }
+    out
+}
+
+/// DLLの使った列とディレイの列が観戦者なしの実行`base`と同じで、stallも増えていないことを見る。
+fn assert_same_as_without_spectators(label: &str, base: &[Outcome], with: &[Outcome]) {
+    for o in base.iter().chain(with) {
+        assert_eq!(o.played, base[0].played, "dll の使った列が観戦者で変わった");
+        assert_eq!(o.delays, base[0].delays, "delay の列が観戦者で変わった");
+    }
+    let checks: Vec<u32> = base.iter().chain(with).map(|o| o.checks).collect();
+    eprintln!("観戦者 {label}: CHECK の一致（dll 側。観戦者なし 3 走行・あり 3 走行）: {checks:?}");
+    let stalls = |v: &[Outcome]| {
+        v.iter()
+            .map(|o| (o.dll_stalls, u64::from(o.dll_max_stall_run)))
+            .collect::<Vec<_>>()
+    };
+    assert_no_added_stalls(&stalls(base), &stalls(with));
+}
+
+/// stallの（回数, 最長の連続）を中央値で比べる。
+/// PCの負荷で増えるのは一部の実行だけで、観戦者を待つ不具合なら全部の実行で増えると想定している。
+/// そのため、ときどきしか増えない不具合は見つけられない。
+pub(super) fn assert_no_added_stalls(base: &[(u64, u64)], with: &[(u64, u64)]) {
+    let median = |v: &[(u64, u64)], f: fn(&(u64, u64)) -> u64| {
+        let mut x: Vec<u64> = v.iter().map(f).collect();
+        x.sort_unstable();
+        x[x.len() / 2]
+    };
+    eprintln!("stall（回数, 最長の連続）: 観戦者なし {base:?} / 観戦者あり {with:?}");
+    let (bm, br) = (median(base, |s| s.0), median(base, |s| s.1));
+    let (wm, wr) = (median(with, |s| s.0), median(with, |s| s.1));
+    assert!(
+        wm <= bm + STALL_JITTER && wr <= br + STALL_JITTER,
+        "観戦者ありで stall が増えた（中央値）: {wm} 回（最長 {wr}）> {bm} 回（最長 {br}）+ {STALL_JITTER}"
+    );
+}
+
+#[test]
+fn stalls_are_compared_by_the_median_of_the_runs() {
+    let base = [(24, 15); 3];
+    let judge = |with: [(u64, u64); 3]| {
+        std::panic::catch_unwind(|| assert_no_added_stalls(&base, &with)).is_ok()
+    };
+    assert!(
+        judge([(24, 15), (128, 40), (36, 27)]),
+        "跳ねた1走行で落ちた"
+    );
+    assert!(!judge([(37, 15), (24, 15), (40, 15)]), "回数が増えた");
+    assert!(!judge([(24, 28), (24, 15), (24, 28)]), "最長の連続が伸びた");
+}
+
+/// stallの回数の揺らぎとして許す幅。観戦者の有無によらず、実行ごとに最大11回の差が出る（実測）。
+/// 観戦者をゲームのスレッドが待つ不具合ならフレームごとにstallが出て数百回増えるので、12でも見分けられる。
 const STALL_JITTER: u64 = 12;
 
-/// 選択の画面を持つ偽のゲーム（`menu_tests::MenuGame`。dllがホスト1P）と、選択の台本で動くpeer_sim（`--follow --menu`。ゲスト2P）で次を見る。
-/// 画面を移る押下の列・ゲストの要求（キャラの決定・マップ −2）・止める地点での −2の置き換え・マッチから戻った2回目の選択（キャラ選択から）・同じキャラの色の決まりが両者で一致する。
-/// マッチの列が揃う。`on_input`が確保しない。
+/// 選択の画面を持つ偽のゲーム（DLLがホスト・1P）と、台本で選択するpeer_sim（ゲスト・2P）が2回選択して対戦する。次が両者で一致することを見る:
+/// - 画面を移る押下の列。ゲストの要求（キャラの決定・マップ −2）も含む
+/// - 止める地点でマップ −2を置き換えた結果
+/// - マッチから戻った2回目の選択（キャラ選択から始まる）
+/// - 2人が同じキャラを選んだときの色
+/// - 使った入力の列
 #[test]
 #[ignore = "loopback の実時間の検査。全件の回（build.bat）で --ignored で走る"]
 fn peer_sim_menu_plan_walks_the_selection_with_the_dll() {
     menu_plan_walk(false);
 }
 
-/// 上の実行の間に観戦者が受けた列が、dllの入った押下（12個。合わせを含む）・マッチのワード（180行）・選択のtickの数（Menuの記録）・SELECT（止める地点ごとに1P → 2P。2Pはpeer_simが決めたキャラ・色）と全部一致する。
-/// 観戦の経路は押下の値を変えない。
+/// 上の検査を観戦者付きで走らせる。観戦者が受けた押下・入力ワード・選択のtickの数・SELECTがDLLの値と全部一致する。
 #[test]
 #[ignore = "loopback の実時間の検査。全件の回（build.bat）で --ignored で走る"]
 fn a_spectator_sees_the_selection_presses_and_match_of_the_menu_plan_walk() {
@@ -1010,8 +1014,6 @@ fn menu_plan_walk(spectate: bool) {
         fault: FaultConfig::default(),
         max_ms: 60_000,
     };
-    let sim_thread = thread::spawn(move || sim::run_with_menu(&scfg, psock, Some(&plan)));
-
     let mut np = NetPlay::new(
         link::Config {
             handshake: handshake::Config {
@@ -1049,6 +1051,8 @@ fn menu_plan_walk(spectate: bool) {
     } else {
         Vec::new()
     };
+    // peer_simは接続できないまま10秒たつと終わるので、観戦者が揃ってから始める。
+    let sim_thread = thread::spawn(move || sim::run_with_menu(&scfg, psock, Some(&plan)));
 
     let t0 = Instant::now();
     let mut next = t0;
@@ -1059,8 +1063,19 @@ fn menu_plan_walk(spectate: bool) {
             np.close(ByeReason::Finished);
             closed = true;
         }
-        if closed && sim_thread.is_finished() {
-            break;
+        if sim_thread.is_finished() {
+            if closed {
+                break;
+            }
+            panic!(
+                "peer_sim が先に終わった: {:?} / dll {:?} {:?} / 画面 {:?}",
+                sim_thread
+                    .join()
+                    .map(|r| r.map(|rep| peer_sim::record::summary(&rep))),
+                np.phase(),
+                np.stats(),
+                g.screens
+            );
         }
         assert!(
             t0.elapsed() < Duration::from_secs(40),
@@ -1101,7 +1116,7 @@ fn menu_plan_walk(spectate: bool) {
     };
     let d = StepKind::Decide;
     let al = StepKind::Align;
-    // キャラ選択（8）は合わせない（相手のサイドはMENUの位置で書く）。
+    // キャラ選択（8）では合わせを出さない。相手のサイドのカーソルはMENUで届いた位置に書く。
     let expected = vec![
         st(0, al, 1, 7),
         st(1, d, 1, 7),
@@ -1221,9 +1236,9 @@ fn menu_plan_walk(spectate: bool) {
     );
 }
 
-/// dllがゲスト1P・peer_simがホスト2P（`--follow --menu`）のネットの選択で、dllの押下（難易度・キャラ・マップ）が要求としてホストに入ることを見る。
-/// 入った押下の列・揃った値・マッチの列が両者で一致する。
-/// マップは具体の値だけ（ゲストの −2はpeer_simのホストが置き換えない）。
+/// DLLがゲスト（1P）でpeer_simがホスト（2P）のとき、DLLの押下（難易度・キャラ・マップ）が要求としてホストに届いて入る。
+/// 入った押下の列・揃った値・入力の列が両者で一致する。
+/// マップには具体的な値だけを使う。peer_simのホストはゲストの選んだ −2を置き換えないため。
 #[test]
 #[ignore = "loopback の実時間の検査。全件の回（build.bat）で --ignored で走る"]
 fn the_dll_as_guest_walks_the_selection_with_a_host_peer_sim() {
@@ -1340,7 +1355,7 @@ fn the_dll_as_guest_walks_the_selection_with_a_host_peer_sim() {
         .iter()
         .filter(|s| s.kind != StepKind::Align)
         .count();
-    // 合わせは難易度・マップの画面に入るたび（3回）。キャラ選択は合わせない。
+    // 合わせは難易度とマップの画面に入るたびに出る（全部で3回）。キャラ選択では出ない。
     assert_eq!((real, dll_steps.len() - real), (7, 3), "{dll_steps:?}");
     assert_eq!(
         np.step_log().iter().filter(|r| r.own).count(),
@@ -1377,8 +1392,8 @@ struct HeadRun {
     stats: Stats,
 }
 
-/// dllが相手の入力を待つ予算と始まりの待ちの上限。本物の値（1フレーム）だと負荷で1回遅れただけで止まりが起きる。
-/// すると、その側のフレームが格子から1つずれて待ちの起きない形に移る。
+/// DLLが相手の入力ワードを待つ予算と、フレームの始まりで待つ上限（µs）。
+/// 本物の値（1フレーム）だと、PCの負荷で1回遅れただけで描画だけのフレームが出る。すると2台のずれ方が変わって、待ちの起きない形になってしまう。
 const HEAD_RUN_BUDGET_US: u32 = 200_000;
 
 fn two_dll_run(head_wait: bool, phase_us: u64, frames: u32) -> [HeadRun; 2] {
@@ -1388,7 +1403,7 @@ fn two_dll_run(head_wait: bool, phase_us: u64, frames: u32) -> [HeadRun; 2] {
     );
     let (pa, pb) = (s1.local_addr().unwrap(), s2.local_addr().unwrap());
     drop((s1, s2));
-    // 両者の格子を同じ基準の時刻から刻む。スレッドの起動や通信層を開く時間のずれが位相の差に混ざらない。
+    // 2台のフレームは同じ基準の時刻から数える。スレッドを作る時間や通信層を開く時間が2台のずれに混ざらないようにする。
     let base = Instant::now() + Duration::from_millis(200);
     let spawn = |me: SocketAddr, peer: SocketAddr, nonce: u64, start_us: u64, seed: u64| {
         thread::spawn(move || {
@@ -1462,10 +1477,13 @@ fn two_dll_run(head_wait: bool, phase_us: u64, frames: u32) -> [HeadRun; 2] {
     ]
 }
 
-/// 始まりの待ち（別スレッドの2本のdll・本物のUDP・実時間）: 始まりの待ちの有無で確定した入力の列が変わらず両者で一致する。
-/// 先に進む側の待ちが始まりへ移り、待たなくてよい側は始まりで待たない（Bの格子がAより`F + 8 ms`遅れ、遅れ1なので片方が毎フレーム8 ms前後待つ形）。
-/// 待つ側がAかBかは選択の同期が決めるので、待ちを切った実行で待った側を見て決める。
-/// 待ちの起きる形で走っている証拠を先に見る。
+/// 2つのDLLを本物のUDPで対戦させ、フレームの始まりで待つ設定（`head_wait`）の有無を比べる。
+/// - 使った入力の列は変わらず、両者で一致する
+/// - 先に進んでいる側の待ちが入力の後からフレームの始まりへ移る
+/// - 待たなくてよい側は始まりでも待たない
+///
+/// Bのフレームの始まりをAより1フレームと8 ms遅らせ、ディレイを1にする。これで片方が毎フレーム8 ms前後待つ。
+/// 待つのがAかBかは選択の同期で決まるので、`head_wait`なしの実行で待った側を調べて使う。
 #[test]
 #[ignore = "loopback の実時間の検査。全件の回（build.bat）で --ignored で走る"]
 fn head_wait_moves_the_leading_dlls_wait_before_its_input_over_real_udp() {

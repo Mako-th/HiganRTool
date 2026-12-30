@@ -1,14 +1,14 @@
-// 検査のツール: ルームへWebSocketで接続する関数と届いた文を順に待つバッファ。送り元のIPは文書用のアドレスだけを使う。
+// 検査で共通に使う関数。ルームへのWebSocketの接続と、届いた文を順に待つClientなど。
 import { env, exports } from "cloudflare:workers";
 import { expect } from "vitest";
 import { TICKET_MAC_CHARS, normalizeRoomName } from "../src/rules";
 import { mintTicket, seatKey } from "../src/ticket";
 
-// 送り元は文書用のIPv6（RFC 3849の2001:db8::/32）。
-// ファイルごとに乱数の区切りを変えて回数の制限が持ち越されないようにする（/64で数えるので3・4グループ目を変える）。
+// 接続元のIPは文書用のIPv6（RFC 3849の2001:db8::/32）だけを使う。
+// 接続の回数は /64ごとに制限されるのでファイルごと（fileTag）と検査ごと（ipSeq）に別の /64にして前の回数を持ち越さない。
 const fileTag = Math.floor(Math.random() * 0xffff).toString(16);
 let ipSeq = 0;
-/** 検査ごとに別の送り元（別の /64）にする。 */
+/** 呼ぶたびに別の接続元（別の /64）を返す。 */
 export function freshIp(): string {
   ipSeq += 1;
   return `2001:db8:${fileTag}:${ipSeq.toString(16)}::1`;
@@ -104,7 +104,7 @@ export class Client {
   }
 }
 
-/** ルームのパス。ticketは観戦用のルームのhostが出す席のチケット（符号化して載せる）。 */
+/** ルームに入るパス。ticketは観戦用のルームのhostになるときに付ける。 */
 export function roomPath(room: string, cid?: string, ticket?: string): string {
   const q: string[] = [];
   if (cid !== undefined) q.push(`cid=${cid}`);
@@ -112,7 +112,7 @@ export function roomPath(room: string, cid?: string, ticket?: string): string {
   return `/v0/rooms/${encodeURIComponent(room)}${q.length === 0 ? "" : `?${q.join("&")}`}`;
 }
 
-/** ルーム名（打った文字のまま）で接続する。dllと同じくUTF-8をパーセント符号化してパスに載せる。 */
+/** ルーム名で接続する。DLLと同じく、ルーム名をUTF-8のパーセント符号化でパスに入れる。 */
 export async function connect(room: string, ip?: string, cid?: string, ticket?: string): Promise<Client> {
   const res = await rawConnect(roomPath(room, cid, ticket), { ip });
   if (res.status !== 101 || res.webSocket === null) {
@@ -122,7 +122,7 @@ export async function connect(room: string, ip?: string, cid?: string, ticket?: 
 }
 
 let buildSeq = 0;
-/** 検査ごとに別のビルド番号（別の待ち列）。ほかの検査の待ち人とペアにならないように。 */
+/** 呼ぶたびに別のビルド番号を返す。待ち列はビルド番号ごとに別なのでほかの検査の人とペアにならない。 */
 export function freshBuild(): number {
   buildSeq += 1;
   return 1_000_000 + parseInt(fileTag, 16) * 1000 + buildSeq;
@@ -138,7 +138,7 @@ export async function connectRandom(build: number, ip?: string, cid?: string): P
   return new Client(res.webSocket);
 }
 
-/** 進行中のランダム対戦の一覧へ接続する（post = 載せる口・view = 見る口。パス`/v0/watch/<ビルド番号>/<post|view>`）。 */
+/** 進行中のランダム対戦の一覧へ接続する。post = 載せる接続、view = 見る接続。 */
 export async function connectWatch(build: number, kind: "post" | "view", ip?: string): Promise<Client> {
   const res = await rawConnect(`/v0/watch/${build}/${kind}`, { ip });
   if (res.status !== 101 || res.webSocket === null) {
@@ -156,7 +156,7 @@ export async function connectLobby(build: number, name: string, ip?: string): Pr
   return new Client(res.webSocket);
 }
 
-/** 揃えた名`name`の一覧のDurable Object（入口と同じ`b<ビルド番号>:<揃えた名>`）。 */
+/** ルーム名ごとの一覧のDurable Object。名前は入口（index.ts）と同じ`b<ビルド番号>:<正規化したルーム名>`。 */
 export function lobbyStub(build: number, name: string): DurableObjectStub {
   const key = normalizeRoomName(name);
   if (key === null) throw new Error(`部屋名の決まりの外: ${JSON.stringify(name)}`);
@@ -164,7 +164,7 @@ export function lobbyStub(build: number, name: string): DurableObjectStub {
 }
 
 let cidSeq = 0;
-/** 起動ごとの乱数の見本（16進32文字）。検査ごとに別の値。 */
+/** クライアントが起動ごとに作る乱数（cid。16進32文字）の代わり。呼ぶたびに別の値を返す。 */
 export function freshCid(): string {
   cidSeq += 1;
   return `${fileTag.padStart(4, "0")}${cidSeq.toString(16).padStart(4, "0")}`.padEnd(32, "c");
@@ -177,12 +177,12 @@ export function sleep(ms: number): Promise<void> {
 /** チケットの形（発行.期限.MAC）。 */
 export const TICKET_RE = new RegExp(`^\\d+\\.\\d+\\.[A-Za-z0-9_-]{${TICKET_MAC_CHARS}}$`);
 
-/** guestが受けるpeer（対戦のルームではチケットが載る）。 */
+/** guestに届くpeer。対戦のルームなのでチケットも入っている。 */
 export function peerWithTicket(code: string): unknown {
   return { t: "peer", code, ticket: expect.stringMatching(TICKET_RE) };
 }
 
-/** 検査のSEAT_KEYで観戦用のルーム名wについてチケットを作る（既定はいま発行の24時間）。 */
+/** 観戦用のルームwのチケットを検査用のSEAT_KEYで作る。期限を省くと発行から24時間。 */
 export async function ticketFor(w: string, issued = Math.floor(Date.now() / 1000), expires?: number): Promise<string> {
   const key = await seatKey(env.SEAT_KEY);
   if (key === null) throw new Error("検査の SEAT_KEY が無い");

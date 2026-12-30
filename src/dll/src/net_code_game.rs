@@ -1,14 +1,21 @@
-//! ゲーム内メニューの監視の処理（iniの`code_side = game`）。
+//! ゲーム内メニューの指示で対戦相手と接続する監視の処理（iniの`code_side = game`）。専用のスレッドで動く。
+//! 相手と接続コードを受け渡し、できたセッションの設定を`LinkSlot`に登録する。登録した設定で接続するのはゲームのスレッドの`NetPlay`。
 //!
-//! `offer` / `answer`の監視の処理（`net_code.rs`の`Watcher`）は起動時に側が決まり、ファイルを250 msごとに読む。
-//! こちらは**側を決めずに待ち**、ゲームのスレッドのメニューからの指示（`net_ui::UiLink`）で動く。
-//! ファイルは使わず、コードはクリップボード（`clipboard::Clipboard`。開発用は`clipboard = file`）で受け渡す。指示は対戦コード作成・対戦コード入力・取りやめる・ルームマッチ・ランダムマッチ。
-//! ルームマッチとランダムマッチ（`net_room::RoomConn` / `QueueConn`）では**どちらの側もクリップボードへコピーしない**（人のクリップボードの中身を黙って替えない）。ルーム名とルームサーバーが割り当てたルーム名は画面にだけ出し、本ログには書かない。
-//! 対戦の形の値（`UiLink::shape`）はセッションの設定を登録する直前に読んでHELLOで名乗る形に使う（`ModeCtx::choose_pick`）。設定した後に利用者がメニューで変えたら「この接続では変わりません」のイベント（`Event::ShapeLate`）を返す。
-//! 監視の処理からメニューへは、文字列でなく「種類（`Event` / `CodeState`）＋数」の`Note`を`UiLink::publish`で渡す。相手の名前だけは文字の表に無い文字を`?`に直してから載せる（`sanitize_name`）。
-//! 選んだ項目・自分の側・待った秒数は`Shared`の数（`CodeFacts`）に記録する。接続したとき（と接続できずに終わったとき）は`link_log`が本ログの1行にする。接続したのを見たら本ログへその行と決まった形を残し、通知（`Notify`。音と点滅）を1回呼ぶ。
-//! ゲームのスレッドはこのスレッドに触らない（指示のリングバッファと状態のコンテナだけ）。遅延の増分は0（接続する前はメニューの指示だけ、接続した後は観戦コードの頼みとルームの接続のpingだけを見る）。
-//! 対戦のルームの接続は成立の後もネットワークが終わるまで持ち、30秒ごとのpingだけを送る（同じルーム名を使用中にする）。接続した後の定期処理を終えるときに閉じる。
+//! 接続コードは1往復する。先にコードを作る側を「始める側」（`CodeSide::Offer`）、そのコードを読んで返答コードを作る側を「返す側」（`CodeSide::Answer`）と呼ぶ。
+//! `net_code.rs`の`Watcher`は起動時に側が決まる。こちらは決めずに待ち、メニューで選んだ項目かルームに入った順で決める。
+//!
+//! 接続の経路と接続コードの受け渡し方:
+//! - 対戦コード作成・対戦コード入力: クリップボード（開発用の`clipboard = file`ならファイル）
+//! - LAN: 運び手（`lan_link`）
+//! - ルームマッチ: 打ったルーム名のルーム。ルーム名ごとの一覧から相手を選んだときはサーバーが割り当てたルーム
+//! - ランダムマッチ: 待ち列でペアになった2人にサーバーが割り当てたルーム
+//!
+//! 守ること:
+//! - ルームマッチとランダムマッチでは接続コードをクリップボードへ書かない。利用者がコピーしていた中身を黙って消さないため
+//! - 打ったルーム名は画面とiniにだけ書き、本ログには書かない。サーバーが割り当てたルーム名とチケットはどれにも出さない
+//! - ゲームのスレッドを待たせない。受け渡しは指示のリングバッファと状態（`Note`）だけ
+//!
+//! 接続した後も`serve_linked`で動き続ける。観戦コードの頼みを受け、ルームの接続を保って同じルーム名を使用中にする（30秒ごとのping）。
 #![forbid(unsafe_code)]
 
 use std::panic::{AssertUnwindSafe, catch_unwind};
@@ -38,7 +45,7 @@ use higanr_core::update::wire_build;
 use higanr_core::watch_list::{Posting, WatchName};
 use higanr_core::wire::{Arrival, Mode, Seat};
 
-/// メニューの形式・遅延の値（`UiLink::shape`と`UiLink::start_delay`）。セッションの設定を登録したときの値と今の値を比べて設定した後に変えられたかを見る。
+/// メニューの同期方式とディレイ（`UiLink::shape`と`UiLink::start_delay`）。登録したときの値と今の値を比べて登録した後に変えられたかどうかを見る。
 type MenuShape = (Option<Pick>, Option<DelayChoice>);
 
 use crate::clipboard::Clipboard;
@@ -59,42 +66,40 @@ use crate::spectate_offer::{self, ListingInfo, OfferKit, OnewayCode, Parts};
 use crate::spectate_refuse::{self, Refuser};
 use crate::trial_summary::{Refusal, Route};
 
-/// 監視の処理が指示を見に来る間隔（指示が無い間はアトミック変数を1つ読むだけ）。
+/// 監視の処理の1周の間隔。1周ごとにメニューの指示・ルームのイベント・接続の状態を見る。
 const GAME_POLL: Duration = Duration::from_millis(50);
 
 pub struct GameUi {
     pub link: Arc<UiLink>,
     pub clip: Box<dyn Clipboard>,
-    /// ルームサーバーへ接続する設定（iniの`room_server`から）。Noneなら対戦の「ルームマッチ」の指示は来ない（メニューが項目を出さない）。
+    /// ルームサーバーへ接続する設定（iniの`room_server`から）。`None`ならメニューはルームマッチの項目を出さないので指示も来ない。
     pub room: Option<RoomOptions>,
-    /// 入ったルーム名を`room`に書くini（Noneなら書かない）。書くのは監視のスレッドだけ。
+    /// 入ったルーム名を`room`に書き戻すini。`None`なら書かない。書くのは監視のスレッドだけ。
     pub ini_path: Option<PathBuf>,
-    /// この起動の前の接続のsession。同じsessionのコードを貼られたら読まない（`Event::Spent`）。
-    /// 後始末した後もクリップボードには前の相手のコードが残りうる。
-    /// そのまま貼ると前の相手（もう別の受信ソケット・別のコードで待っている）へ接続しに行き30分の期間まで待ち続ける。
-    /// 最初の接続は空。
+    /// この起動の中で前に接続したときのsession。同じsessionのコードを貼られたら読まずに断る（`Event::Spent`）。最初の接続では空。
+    /// 接続が終わってもクリップボードには前の相手のコードが残っていることがある。
+    /// 読むと前の相手（もう別のコードで待っている）へ接続しに行き、30分の期限まで待ち続ける。
     pub spent: Vec<u32>,
-    /// LANの接続のときの運び手との受け渡し（`lan_link`）。
-    /// あればコードの受け渡し先はクリップボードでなく運び手（`clip`が`LanClip`）になる。
-    /// 作成・入力・観戦コードの頼みも指示のリングバッファでなく運び手から来る。
+    /// LANの接続のときの運び手（`lan_link`）との受け渡し。LANでなければ`None`。
+    /// あるときは`clip`が運び手につながる`LanClip`になる。作成・入力・観戦コードの頼みもメニューではなく運び手から来る。
     pub lan: Option<Arc<LanBridge>>,
-    /// 観戦コードのコピー（Ctrl+C）の書き先。`clip`が人のクリップボードでないとき（LAN）だけ持つ。無ければ`clip`へ書く。
+    /// 観戦コードのコピー（Ctrl+C）で書く利用者のクリップボード。LANの接続だけが持つ。`None`なら`clip`へ書く。
     pub spectate_clip: Option<Box<dyn Clipboard>>,
 }
 
-/// LANで相手のコードを読んでから接続が成立するまで待つ上限。越えたら「接続できませんでした」で待ちをやめる。
+/// LANで相手のコードを読み始めてから接続が成立するまでの上限。越えたら「接続できませんでした」で終える。
 const LAN_LINK_LIMIT: Duration = Duration::from_secs(45);
 
-/// 作った人が来るのを待つ長さ。一覧の待機中の行から入った側が割り当てのルームのhostになったときに使う。
-/// サーバーは`created`を送った直後に一覧を配信するので作った人より先に入ることがある。
+/// 一覧から選んだ相手より先に割り当てのルームへ入ってしまったときに相手を待つ長さ。越えたら一覧へ戻す。
+/// サーバーは作った人へ`created`を送った直後に一覧を配信するので作った人がルームに入る前に選んで入れることがある。
 const LOBBY_HOST_GRACE: Duration = Duration::from_secs(3);
 
-/// 対戦の成立で入室許可のチケットを受けていない（古いルームサーバー・鍵の無いルームサーバー）。
-/// 観戦用のルームに入ることと一覧への投稿にはチケットが要るので、どちらも行わない。
+/// 対戦は成立したが入室許可のチケットを受けていないときの文。ルームサーバーが古いか、チケットの鍵が設定されていない。
+/// チケットは観戦用のルームに入るのにも一覧へ載せるのにも要るのでどちらもしない。
 const NO_TICKET_OFFER: &str = "観戦の受付: 未作成（ルームサーバーが観戦用のルームの入室許可を未発行。サーバーが古いか未設定）。対戦は続きます。";
 const NO_TICKET_REFUSE: &str = "このマッチは観戦を受け付けていません。ルームサーバーが観戦用のルームの入室許可を発行していないので、観戦拒否も返しません。";
 
-/// LANの接続でのイベントの言い換え。「クリップボードにコピーしました」の文は使えないので、接続の手順に入った1つのイベントにまとめる。
+/// LANの接続ではコードを作った・読んだというイベントを「接続の手順に入った」の1つにまとめる。元の文は「クリップボードにコピーしました」で、LANには合わない。
 fn lan_event(e: Event) -> Event {
     match e {
         Event::Made | Event::ReplyMade | Event::PeerRead => Event::LanPeer,
@@ -105,39 +110,39 @@ fn lan_event(e: Event) -> Event {
 
 struct RoomRun {
     conn: RoomConn,
-    /// 入ったルームの名（入り直しで同じ名を使う。`RoomName`は名を`Debug`に出すので本ログに`{:?}`で書かない）。
+    /// 入ったルームの名前。入り直すときにも使う。`Debug`に名前が出るので本ログに`{:?}`で書かない。
     name: RoomName,
-    /// ルームで決まった側（`Joined`の役割を`net_room::code_side`でコピーしたもの。来る前はNone）。
+    /// ルームに入った順で決まった側。`Joined`が届くまでは`None`。
     side: Option<CodeSide>,
-    /// 相手がルームに来た（`room::Event::Matched`。来た後の期限切れは入り直さない —— `room_rejoin`）。
+    /// 相手がルームに来たかどうか（`room::Event::Matched`を受けたかどうか）。来た後に期限が切れたときは入り直さない（`room_rejoin`）。
     peer_came: bool,
-    /// 始める側: ルームへ渡した自分のコード（相手の返すコードをこれで読む）。
+    /// 始める側がルームへ渡した自分のコード。相手の返答コードを読むのに使う。
     sw: Option<Swapper>,
-    /// セッションの設定を登録した（以後のルームの手順の失敗は画面に出さず、接続するかはP2Pの側に任せる）。
+    /// セッションの設定を登録したかどうか。登録した後はルームの手順が失敗しても画面に出さない。接続できるかどうかはP2Pの側で決まる。
     placed: bool,
-    /// ルーム名ごとの一覧の経路で入ったルームならその一覧の材料。
+    /// ルーム名ごとの一覧から入ったルームのときだけ持つ。
     lobby: Option<LobbyMeet>,
-    /// 作った人が来るのを待つ期限（`LOBBY_HOST_GRACE`）。一覧から入った側が先にhostになったときに使う。
+    /// 選んだ相手が来るのを待つ期限（`LOBBY_HOST_GRACE`）。一覧から選んだ相手より先にルームへ入ったときだけ持つ。
     lobby_wait_until: Option<Instant>,
 }
 
-/// ルーム名ごとの一覧の経路で入った2人用のルームの材料。`RoomName`は名を`Debug`に出すので本ログに`{:?}`で書かない。
+/// ルーム名ごとの一覧を通して入った割り当てのルームの情報。`Debug`に名前が出るので本ログに`{:?}`で書かない。
 #[derive(Clone, Copy)]
 struct LobbyMeet {
-    /// 打ったルーム名（一覧のパスの元）。
+    /// 利用者が打ったルーム名。一覧はこの名前ごとにある。
     name: RoomName,
-    /// 割り当てのルーム名（試合中の1件を載せる`post`の`room`）。
+    /// サーバーが割り当てたルーム名。一覧に試合中として載せるときにも使う。
     room: LobbyRoom,
-    /// 一覧へ`create`した側かどうか（偽は一覧の待機中の行から入った側）。
+    /// 自分が一覧に募集を載せた側かどうか。falseなら一覧から相手を選んで入った側。
     created: bool,
 }
 
-/// 一覧へ`create`して待機中の1件として載る接続（作った人が待つ間だけ持つ）。
+/// 一覧に自分の募集を載せておくための接続。閉じると一覧から消えるので相手と会うまで持つ。
 struct LobbyRun {
     conn: LobbyConn,
-    /// 打ったルーム名。
+    /// 利用者が打ったルーム名。
     name: RoomName,
-    /// `create`を送った。
+    /// 募集を載せる`create`を送ったかどうか。
     sent: bool,
 }
 
@@ -145,11 +150,12 @@ pub(crate) struct GameWatcher {
     s: NetSettings,
     nonce: u64,
     own_cands: Candidates,
-    /// 作った（始める側）か返す側として読み始めた後の状態。無ければまだどちらでもない。
+    /// 自分のコードと相手のコードを読むための状態。始める側か返す側かが決まるまでは`None`。
     sw: Option<Swapper>,
-    /// 最後に読めた（セッションの設定を登録した）相手のコードの文字列。同じ文字列がもう一度貼られたら読み直さない。
+    /// 最後に読めた相手のコード。同じコードをもう一度貼られたら「もう読んでいます」と答える。
     accepted: Option<String>,
     slot: Arc<LinkSlot>,
+    /// 本ログの文と、接続ごとの1行の材料（`CodeFacts`。選んだ項目・側・待った秒数）を貯める。
     shared: Arc<Shared>,
     timing: Timing,
     notify: Notify,
@@ -157,61 +163,60 @@ pub(crate) struct GameWatcher {
     ui: GameUi,
     glyphs: Vec<char>,
     t0: Instant,
-    /// 待ち始めた時刻。最初の「対戦コード作成」「対戦コード入力」から数える（使えるコードが届かないまま`timing.window`経ったら待ちをやめる）。
+    /// 待ち始めた時刻。「対戦コード作成」を選んだときか、作らずに「対戦コード入力」を選んだときから数える。
+    /// 使えるコードが届かないまま`timing.window`が過ぎたら待ちをやめる（`check_window`）。
     started: Option<Instant>,
     note: Note,
+    /// セッションの設定を登録したときのメニューの値。登録していなければ`None`。
     placed_shape: Option<MenuShape>,
     room: Option<RoomRun>,
-    /// ルームの経路を作り直した回数。1回のポーリングの途中でルームの経路が入れ替わったら、`room_tick`が古いルームのイベントを捨てるために見る。
+    /// ルームか待ち列を入れ替えるたびに増える番号。1回のポーリングで受けたイベントを処理している途中で変わったら残りは古いルームのイベントなので捨てる。
     room_gen: u32,
-    /// 前の自動の入り直しの時刻（`room_rejoin::should_rejoin`の60秒の間隔。人が対戦の「ルームマッチ」を選び直すと忘れる）。
+    /// 前に自動で入り直した時刻。60秒空けるために見る（`should_rejoin`）。利用者がルームマッチを選び直すと`None`に戻す。
     last_rejoin: Option<Instant>,
-    /// 観戦の配信側の材料（`[spectate] enable = 1`で用意できたときだけ。接続したら`start_casting`が使って空にする）。
+    /// 観戦の受付に使う材料。`[spectate] enable = 1`で用意できたときだけある。接続したときに`start_casting`が取り出す。
     spectate: Option<OfferKit>,
-    /// 観戦コードの材料（`spectate`と同じ観戦のホストのもの）。接続した後も持ち、頼まれるたび（LANの観戦の申し込み・観戦コードのコピー）にコードを書く。
+    /// 観戦コードを作る材料。接続した後も持ち、頼まれるたびに作る（LANの観戦の申し込み・観戦コードのコピー）。
     oneway: Option<OnewayCode>,
-    /// 自分のコードに載せるネットワーク種別のフラグ（ネットワークを開いたときに決まる。`start_game`）。
+    /// 自分のコードに載せるネットワーク種別のフラグ。ネットワークを開いたときに決まる（`start_game`）。
     nat: NatMark,
-    /// 対戦の「ルームマッチ」で相手のコードを読んでセッションの設定を登録したときのルーム名。
-    /// 観戦用のルームの名を導く元になる。`Debug`に名が出るので本ログに`{:?}`で書かない。
-    /// ルームの経路でない操作では持たない。
+    /// 相手と会ったルームの名前。観戦用のルームの名前をここから導く。ルームを使わない経路では`None`。
+    /// `Debug`に名前が出るので本ログに`{:?}`で書かない。
     met_room: Option<RoomName>,
-    /// `met_room`のルームで対戦が成立したときに受けた入室許可のチケット。
-    /// 観戦用のルームにhostとして入る資格と一覧への投稿の資格になる。ログに出さない。
-    /// 古いサーバー・鍵の無いサーバーはチケットを載せないので、`met_room`があっても無いことがある。
+    /// `met_room`で対戦が成立したときに受けた入室許可のチケット。観戦用のルームにhostとして入るときと一覧に載せるときに使う。ログに出さない。
+    /// 古いサーバーと鍵のないサーバーはチケットを出さないので`met_room`があっても`None`のことがある。
     met_ticket: Option<SeatTicket>,
-    /// 相手の名前（相手のコードに載っていたもの。一覧に載せる1P・2Pの名前に使う）。コードを読んだ後だけ。
+    /// 相手のコードに載っていた相手の名前。一覧に載せる1P・2Pの名前に使う。コードを読むまでは`None`。
     peer_name: Option<higanr_core::handshake::Name>,
-    /// ランダムマッチの待ち列の手順（待ち列にいる間だけ。ペアになったら割り当てのルームの`room`へ替わる）。
+    /// ランダムマッチの待ち列の接続。ペアになったら閉じて割り当てのルーム（`room`）に替わる。
     queue: Option<QueueConn>,
-    /// 待ち列に入った順。ランダムマッチの経路にいる間（待ち列からセッションの設定を登録した後まで）だけ持つ。
-    /// 待ち列にいる間とまだ順が届かない間は`Unknown`。
-    /// サイドの希望がぶつかったときに先に待ち列に入った側を優先するのに使う（`place`）。
+    /// ランダムマッチで待ち列に入った順。ランダムマッチの経路でなければ`None`、ペアになるまでは`Unknown`。
+    /// サイドを乱数で決めるときにどちらを「先にいた人」とするかに使う（`place`）。
     random_order: Option<Arrival>,
-    /// 前の待ち列の入り直しの時刻（`room_rejoin::should_requeue`の最短の間隔を見る。人が「ランダムマッチ」を選び直すと忘れる）。
+    /// 前に自動で待ち列へ入り直した時刻。最短の間隔を空けるために見る（`should_requeue`）。利用者がランダムマッチを選び直すと`None`に戻す。
     last_requeue: Option<Instant>,
-    /// 今の接続の相手とランダムマッチで会ったかどうか。ホストなら割り当てたルーム名から観戦用のルームの名を導いて観戦の一覧に載せる（`start_casting`）。
+    /// 今の相手とランダムマッチで会ったかどうか。ホストなら進行中のランダムマッチの一覧に載せる（`start_casting`）。
     random_met: bool,
-    /// 待ち列の鍵のビルド番号（製品は`update::wire_build()`。検査が替える）。
+    /// 待ち列と一覧の接続に使うビルド番号。製品では`update::wire_build()`。検査だけが替える。
     build: u32,
-    /// LANで、相手のコードを読み始めた時刻（`LAN_LINK_LIMIT`の起点）。
+    /// LANで相手のコードを読み始めた時刻。`LAN_LINK_LIMIT`をここから数える。
     lan_started: Option<Instant>,
-    /// 観戦用のルームで観戦者に断りを返すスレッド（`start_refusing`）。接続の後の定期処理を終えるときに手放して止める。
+    /// 観戦者に断りを返すスレッド（`start_refusing`）。接続が終わったら`serve_linked`が止める。
     refuser: Option<Refuser>,
-    /// ルーム名ごとの一覧で待機中の1件として載る接続（`Order::LobbyCreate`から相手と会うまで）。
+    /// ルーム名ごとの一覧に募集を載せている接続。`Order::LobbyCreate`から相手と会うまで持つ。
     lobby: Option<LobbyRun>,
-    /// `lobby`を作り直した回数（`lobby_tick`が古い接続のイベントを捨てるために見る）。
+    /// `lobby`を作り直すたびに増える番号。`lobby_tick`が古い接続のイベントを捨てるために見る。
     lobby_gen: u32,
-    /// `met_room`のルームがルーム名ごとの一覧の経路ならその材料（試合中の1件を載せる元）。
+    /// `met_room`がルーム名ごとの一覧から入ったルームのときだけ持つ。試合中として一覧に載せるのに使う。
     met_lobby: Option<LobbyMeet>,
-    /// ルーム名ごとの一覧へ試合中の1件を載せるスレッド（`start_lobby_post`）。接続の後の定期処理を終えるときに止める。
+    /// ルーム名ごとの一覧に試合中として載せるスレッド（`start_lobby_post`）。接続が終わったら`serve_linked`が止める。
     poster: Option<LobbyPoster>,
-    /// メニューへ渡している「自分が一覧へ作って待っているルーム」（`UiLink::set_own_lobby`に書いた最後の値。同じ値は書き直さない）。
+    /// 自分が募集して待っているルーム。メニューへ最後に渡した値。変わったときだけ渡すために持つ（`UiLink::set_own_lobby`）。
     own_lobby: Option<LobbyRoom>,
 }
 
 impl GameWatcher {
-    #[allow(clippy::too_many_arguments)] // 監視の処理の材料を1か所で受ける（束ねる型を足しても読み手は増えない）
+    #[allow(clippy::too_many_arguments)] // 引数をまとめる型を作っても使うのはここだけ
     pub(crate) fn new(
         s: &NetSettings,
         nonce: u64,
@@ -223,7 +228,7 @@ impl GameWatcher {
         mode: ModeCtx,
         ui: GameUi,
     ) -> GameWatcher {
-        // 状態の連番はメニューとのインターフェースに残っている値の続きから数える（再接続の2本目の監視の処理が前の監視の処理の連番と同じ数を書かない）。
+        // 連番は前の監視の処理が最後に書いた数の続きにする。再接続の後に同じ数を書くとメニューが変化に気付かない。
         let note = Note {
             seq: ui.link.note().map_or(0, |n| n.seq),
             ..Note::default()
@@ -281,13 +286,15 @@ impl GameWatcher {
         self.oneway = Some(oneway);
     }
 
-    /// 接続したときの処理。
-    /// マッチのホストで、その接続が対戦の「ルームマッチ」かランダムマッチで会った相手で、2人とも観戦を許可していれば（`LinkSlot::may_list`）観戦用のルームで観戦者を待つスレッドを作る（`spectate_offer`。ランダムマッチは一覧にも載せる）。
-    /// ルームマッチで許可がそろわなければ観戦用のルームで観戦者に断りを返すスレッドを作る（`spectate_refuse`）。
-    /// ランダムマッチは一覧に載らなければ観戦用のルームの名を知る人がいないので作らない。
-    /// 理由は本ログへ書く（ルーム名は書かない）。
-    /// 監視のスレッドで呼ぶ。
+    /// 接続したときに1回呼び、観戦を受け付けるか断るかを決める。監視のスレッドで呼ぶ。
+    /// 観戦用のルームで受け付けるのは対戦のホストだけ。観戦用のルームの名前は会ったルームの名前から導くので、ルームマッチかランダムマッチで会った相手のときに限る。
+    /// - 2人とも観戦を許可している: 観戦者を待つスレッドを作る（`spectate_offer`）。ランダムマッチなら進行中の一覧にも載せる
+    /// - 許可がそろわないルームマッチ: 観戦者に断りを返すスレッドを作る（`spectate_refuse`）
+    /// - 許可がそろわないランダムマッチ: 何も作らない。一覧に載らないので観戦用のルームの名前を知る人がいない
+    ///
+    /// 作らない理由は本ログに書く。ルーム名は書かない。
     pub(crate) fn start_casting(&mut self) {
+        // 観戦の材料（`self.spectate`）があるかどうかを見るので下で取り出す前に呼ぶ。
         self.start_lobby_post();
         let kit = self.spectate.take();
         let Some(room) = self.met_room else {
@@ -321,7 +328,7 @@ impl GameWatcher {
             }
             return;
         }
-        // 2人とも許可しているのに材料が無いのは用意に失敗したとき（理由はネットワークを開いた行にある）。
+        // 2人とも許可しているのに材料がないのは用意に失敗したとき。理由はネットワークを開いたときの行に書いてある。
         let Some(kit) = kit else {
             return;
         };
@@ -353,7 +360,7 @@ impl GameWatcher {
         }
     }
 
-    /// ルームマッチで2人のどちらかが観戦を許可していないときの処理。観戦用のルームで観戦者に断りを返す（観戦者が断りの文を見ないまま待ち続けないため）。
+    /// 観戦用のルームで観戦者に断りを返すスレッドを作る。返さないと観戦者は断られたことが分からないまま待ち続ける。
     fn start_refusing(&mut self, room: &RoomName) {
         let Some(opts) = self.ui.room.clone() else {
             self.log("このマッチは観戦を受け付けていません。ルームサーバーが無いので観戦拒否も返しません。");
@@ -374,9 +381,7 @@ impl GameWatcher {
         }
     }
 
-    /// 一覧に載せる材料。サイドの順（1P・2P）に並べた両者の名前・合意した同期方式と遅延・観戦者の上限。
-    /// 名前は載せられる文字に直す（`WatchName::lossy`）。
-    /// サイドが分からなければ自分を1Pとする。
+    /// 進行中のランダムマッチの一覧に載せる内容。`room`がサーバーの割り当てた形の名前でなければ`None`。
     fn listing_info(&self, room: &RoomName, ticket: SeatTicket) -> Option<ListingInfo> {
         let assigned = AssignedRoom::parse(room.as_str())?;
         let (p1, p2, mode, delay) = self.listing_shape();
@@ -394,7 +399,8 @@ impl GameWatcher {
         })
     }
 
-    /// 一覧に載せる1P・2Pの名前と合意した同期方式・遅延。
+    /// 一覧に載せる1Pの名前・2Pの名前・決まった同期方式・ディレイ。自分のサイドが分からなければ自分を1Pとする。
+    /// 一覧に載せられない文字は置き換える（`WatchName::lossy`）。
     fn listing_shape(&self) -> (WatchName, WatchName, Mode, u8) {
         let own = WatchName::lossy(&self.s.name);
         let peer = WatchName::lossy(
@@ -411,7 +417,7 @@ impl GameWatcher {
         (p1, p2, mode, delay)
     }
 
-    /// 行の頭の言葉。選んだ項目の名前（ランダムマッチ・ルームマッチ・LAN）。コードの項目とまだ選んでいない間は「接続コード」。
+    /// 本ログの行の頭に付ける経路の名前（ランダムマッチ・ルームマッチ・LAN）。コードの経路とまだ何も選んでいない間は「接続コード」。
     fn tag(&self) -> &'static str {
         match self.shared.facts_now().route {
             Some(r @ (Route::Random | Route::Room | Route::Lan)) => link_log::route_name(r),
@@ -423,14 +429,14 @@ impl GameWatcher {
         let secs = self.t0.elapsed().as_secs_f32();
         self.shared.count(s.kind, secs);
         let line = format!("{}（{secs:.1} 秒の時点）: {}", self.tag(), s.log);
-        // 断った・受けない（`Kind::Refused`）は簡潔なログにも残す。
+        // 相手のコードを断った文は簡潔なログにも残す。
         if matches!(s.kind, Kind::Refused(_)) {
             crate::main_log::push(line.clone());
         }
         self.shared.note(line);
     }
 
-    /// 失敗の文。「ネットワークの外」の行（詳細）に加えて簡潔なログにもその場で1行出す。
+    /// 失敗の文を詳細なログの「ネットワークの外」の行と簡潔なログの両方に残す。
     fn log_problem(&self, line: impl Into<String>) {
         let secs = self.t0.elapsed().as_secs_f32();
         let line = format!("{}（{secs:.1} 秒の時点）: {}", self.tag(), line.into());
@@ -447,7 +453,7 @@ impl GameWatcher {
         ));
     }
 
-    /// 失敗ではないが簡潔なログにも残すイベント（待ち列に入った・相手が決まった・観戦の配信側を開始したかどうか）。接続1本あたり数行。
+    /// 失敗ではないが簡潔なログにも残す文（待ち列に入った・相手が決まった・観戦の受付を始めたかどうかなど）。1回の接続で数行に収める。
     fn log_event(&self, line: impl Into<String>) {
         let secs = self.t0.elapsed().as_secs_f32();
         let line = format!("{}（{secs:.1} 秒の時点）: {}", self.tag(), line.into());
@@ -455,13 +461,13 @@ impl GameWatcher {
         self.shared.note(line);
     }
 
-    /// 接続ごとの1行（頭は`link_log`が付ける）。簡潔なログにも残す。
+    /// 接続ごとの1行を両方のログに残す。行の頭は`link_log`が付ける。
     fn log_link(&self, line: String) {
         crate::main_log::push(line.clone());
         self.shared.note(line);
     }
 
-    /// 選んだ項目を記録する（選んだ時刻から待った秒数を数える）。同じ項目を選び直して続けるときは呼ばない。
+    /// 選んだ項目とその時刻を記録する。待った秒数はこの時刻から数えるので同じ項目を続けている間は呼ばない。
     fn choose(&self, route: Route) {
         let secs = self.t0.elapsed().as_secs_f32();
         self.shared.update(|f| {
@@ -474,7 +480,7 @@ impl GameWatcher {
         });
     }
 
-    /// 接続できないまま待ちが終わったときの1行。項目を選んでいない実行（観戦だけの起動など）は書かない。
+    /// 接続できないまま待ちが終わったときに接続ごとの1行を残す。項目を選んでいなければ書かない（観戦だけの起動など）。
     fn log_unconnected(&self, what: &str) {
         let facts = self.shared.facts_now();
         if facts.route.is_some() {
@@ -490,23 +496,25 @@ impl GameWatcher {
         self.publish_event(e, true);
     }
 
-    /// 観戦コードのコピー（Ctrl+C）の結果。LANの務めは終わらせない（コピーできないのは試合の失敗ではなく、運び手はLANの観戦を受け続ける）。
+    /// 観戦コードのコピー（Ctrl+C）の結果を知らせる。失敗してもLANの運び手は止めない。対戦は続いていて、運び手はLANの観戦の申し込みも受け続けるため。
     fn copy_event(&mut self, e: Event) {
         self.publish_event(e, false);
     }
 
+    /// `ends_lan`: 失敗か取りやめのイベントのときにLANの運び手を止めるかどうか。
     fn publish_event(&mut self, e: Event, ends_lan: bool) {
         let mut e = e;
         if let Some(b) = self.ui.lan.clone() {
             e = lan_event(e);
-            // LANの待ちの状態は1つにまとめる（コード作成済み・返答済み・接続中）。
+            // LANでは待ちの状態を分けずに1つにまとめる。
             if matches!(
                 self.note.state,
                 CodeState::Offered | CodeState::Replied | CodeState::Linking
             ) {
                 self.note.state = CodeState::LanLinking;
             }
-            // 失敗と取りやめはLANの務めの終わり。待ちを終えて元のメニューへ戻し、運び手を止める（同期方式を替えたことの通知は失敗ではない）。
+            // 失敗か取りやめならLANの接続を終える。メニューを待つ前の状態に戻し、運び手を止める。
+            // `ShapeLate`（登録した後に同期方式かディレイを変えた）は失敗ではないので除く。
             if ends_lan && ((e.is_trouble() && e != Event::ShapeLate) || e == Event::LanCancelled) {
                 self.note.state = CodeState::Idle;
                 self.lan_started = None;
@@ -514,7 +522,7 @@ impl GameWatcher {
             }
         }
         self.note.event = e;
-        // LANのホストの運び手も同じ場所へ書く（待機へ戻ったとき）ので最後に書かれた数の続きから数える（同じ数だとメニューが変化を見落とす）。
+        // LANのホストが待機へ戻ると運び手も`Note`を書く。連番が同じだとメニューが変化に気付かないので最後に書かれた数の続きにする。
         let last = self.ui.link.note().map_or(self.note.seq, |n| n.seq);
         self.note.seq = last.wrapping_add(1);
         self.ui.link.publish(&self.note);
@@ -528,7 +536,7 @@ impl GameWatcher {
         self.note.since = now as u32;
     }
 
-    /// LANの運び手からの頼み（作成・入力・観戦コード）と運び手が決めた失敗を、監視の処理の1周ごとに受ける。
+    /// LANの運び手からの頼みと運び手が決めた失敗を処理する。1周ごとに呼ぶ。
     fn lan_tick(&mut self) {
         let Some(b) = self.ui.lan.clone() else {
             return;
@@ -539,9 +547,8 @@ impl GameWatcher {
         }
         while let Some(cmd) = b.take_cmd() {
             match cmd {
-                // 上限の時計は相手のコードを読んでから数える。
-                // ホストがコードを作ってから返答コードを待つ長さは運び手が決める。
-                // 返答が無ければ運び手が待機へ戻し、次の参加者のために作り直させる。
+                // `LAN_LINK_LIMIT`は相手のコードを読むときから数えるのでここでは数え始めない。
+                // 返答コードを待つ長さは運び手が決める。返答がなければ運び手が待機へ戻り、次の参加者のために作り直させる。
                 BridgeCmd::Create => {
                     self.refresh_player_name();
                     self.create();
@@ -563,14 +570,14 @@ impl GameWatcher {
         }
     }
 
-    /// LANの待ちを失敗として終える（登録したセッションは候補の無いものに替える）。
+    /// LANの接続を失敗として終える。登録したセッションの設定は接続できないものに替える。
     fn lan_fail(&mut self, ev: Event) {
         self.forget_code();
         self.event(ev);
     }
 
-    /// LANの観戦の申し込みに観戦コードを答える（対戦のホストなら作って答え、ほかは断る）。クリップボードには書かない。
-    /// `via`は運び手の受付用受信ソケットの番号で、答えに付けて返す。
+    /// LANの観戦の申し込みに答える。対戦のホストで観戦の許可がそろっていれば観戦コードを返し、ほかは断る。クリップボードには書かない。
+    /// `via`: 申し込みを受けた受付用受信ソケットの番号。返答に付けて返す
     fn lan_watch_code(&mut self, src: std::net::SocketAddrV4, id: u32, via: usize) {
         let Some(b) = self.ui.lan.clone() else {
             return;
@@ -607,25 +614,22 @@ impl GameWatcher {
             Order::LobbyCreate => self.lobby_create_start(),
             Order::LobbyJoin => self.lobby_join_start(),
             Order::Random => self.random_start(),
-            // 観戦者の入口。観戦者のネットワークを開くことと観戦用のルームへ入ることは、この監視の処理（対戦する側のネットワークの監視の処理）では行わない。
-            // メニューでの決定は`UiOut::spectate_open`として入力の入口が受ける（`script_win::request_spectate`。待っているだけの対戦する側のネットワークはそこで後始末してから開く）。
-            // 観戦者のルームのスレッド（`spectate_join`）が自分の指示のリングバッファの読み手になる。
-            // この指示が届くのは観戦者のネットワークを開く前の短い間だけなので、読み捨てる。
+            // 観戦者のネットワークはここでは開かない。メニューの決定は`UiOut::spectate_open`として入力の処理が受け、待っているだけの対戦側のネットワークを後始末してから開く（`script_win::request_spectate`）。
+            // 開いた後の指示は観戦者のスレッド（`spectate_join`）が読む。ここに届くのは開くまでの短い間だけなので読み捨てる。
             Order::Spectate | Order::SpectateCancel => {}
-            // 観戦コードは試合の役が決まってから配布する（接続した後の定期処理`serve_linked`が受ける）。
+            // 観戦コードを作れるのは対戦のホストだけ。どちらがホストになるかは接続するまで決まらない。接続した後は`serve_linked`が受ける。
             Order::SpectateCopy => {
                 self.log("観戦コードをコピーしません（接続前に頼まれました）。");
             }
         }
     }
 
-    /// 観戦コードをコピーする処理。2人とも観戦を許可している対戦のホストなら、いまから新しい期限の観戦コードをクリップボードへ書く。
-    /// 次のときは書かない: 自分が許可していない（画面には何も出さない）・相手が許可していない・ゲスト・役が分からない・観戦の用意が無い。
-    /// 配布できないコードで人のクリップボードの中身を替えないための決まり。
-    /// コードの文字は本ログへ書かない。監視のスレッドで呼ぶ。
+    /// 観戦コードを作って利用者のクリップボードへ書く（Ctrl+C）。期限は頼まれるたびに今から数え直す。監視のスレッドで呼ぶ。
+    /// 書くのは2人とも観戦を許可している対戦のホストで、観戦の用意があるときだけ。使えないコードで利用者のクリップボードの中身を消さないため。
+    /// コードの文字は本ログに書かない。
     fn copy_spectate_code(&mut self) {
         let allowed = self.slot.may_list() == Some(true);
-        // 自分が許可していなければ左上の案内と同じく画面には何も出さない。
+        // 自分が許可していなければ左上の案内も出していないので画面には何も出さない。
         if !self.slot.list_wish() {
             self.log("観戦コードを作成しません（自分が観戦を許可していません）。");
             return;
@@ -686,9 +690,8 @@ impl GameWatcher {
         }
     }
 
-    /// 観戦コードの書き先。LANの接続では`clip`がコードの運び先なので、人のクリップボード（`GameUi::spectate_clip`）へ書く。
-    /// これでLANの観戦のほかに、観戦コードを人に渡して観戦してもらえる。
-    /// LANで人のクリップボードを開けていなければNone。
+    /// 観戦コードを書く利用者のクリップボード。LANの接続では`clip`が運び手につながっているので`GameUi::spectate_clip`を使う。
+    /// LANで利用者のクリップボードを開けていなければ`None`。
     fn spectate_clip(&mut self) -> Option<&mut dyn Clipboard> {
         match (self.ui.spectate_clip.as_mut(), self.ui.lan.is_some()) {
             (Some(c), _) => Some(c.as_mut()),
@@ -697,9 +700,11 @@ impl GameWatcher {
         }
     }
 
-    /// 接続した後の定期処理。ネットワークが終わるか止められるまで観戦コードの頼みだけを受け、成立の後のルームの接続にpingを送る。
-    /// この間メニューは他の指示を出さない（接続している間は開かない）ので、他の指示は読み捨てて数を本ログに残す。
-    /// 終えるとき（タイトルへ戻る・ネットワークをやめる・相手との接続が終わる）はルームの接続を閉じ、ルーム名の使用中を解く。
+    /// 接続した後の定期処理。ネットワークが終わるか止められるまで戻らない。
+    /// - 観戦コードの頼みに答える。ほかの指示は読み捨てて数だけ本ログに残す（接続している間はメニューが開かないので来ない見込み）
+    /// - ルームの接続を保ち、pingを送って同じルーム名を使用中にする
+    ///
+    /// 終わるときにルームの接続を閉じ、観戦を断るスレッドと一覧に載せるスレッドを止める。
     fn serve_linked(&mut self) {
         let mut ignored = 0u32;
         loop {
@@ -732,10 +737,9 @@ impl GameWatcher {
         }
     }
 
-    /// メニューで名前が決定済みなら、以後に作る接続コード・ルームのHELLOはその名前で名乗る。
-    /// 名前は指示のリングバッファを通さず`UiLink`のコンテナに設定されるので、指示を1つ行う前にここで読み直す。
-    /// 決定済みでなければiniの名前のまま。
-    /// 名前を変えられるのは何も待っていない間だけなので、待ちの途中で名乗る名前が替わることは無い。
+    /// メニューで決めたプレイヤー名を、次に作る接続コードとHELLOで名乗る名前にする。決めていなければiniの名前のまま。
+    /// 名前は指示のリングバッファを通らないので指示を処理する前に毎回読む。
+    /// 名前を変えられるのは何も待っていない間だけなので待っている途中で替わることはない。
     fn refresh_player_name(&mut self) {
         if let Some(n) = self.ui.link.player_name()
             && self.s.name != n.as_str()
@@ -753,26 +757,14 @@ impl GameWatcher {
             Route::Create
         });
         let now = net_udp::now_unix();
-        let (secret, session) = match (net_udp::draw_secret(), draw_session()) {
-            (Ok(sec), Ok(ses)) => (sec, ses),
-            (Err(e), _) | (_, Err(e)) => {
-                self.say(&Say::new(e, "").kind(Kind::Refused(Refusal::Internal)));
-                self.event(Event::Internal);
-                return;
-            }
-        };
-        let sw = match self.offer_swapper(secret, session, now) {
-            Ok(sw) => sw,
-            Err(e) => {
-                self.say(&Say::new(e, "").kind(Kind::Refused(Refusal::Internal)));
-                self.event(Event::Internal);
-                return;
-            }
+        let Some((sw, session)) = self.new_offer(now) else {
+            return self.event(Event::Internal);
         };
         let text = sw.own_text().unwrap_or_default().to_string();
         match self.ui.clip.write(&text) {
             Ok(()) => {
-                // 新しい相手を待つので前の相手のネットワーク種別のフラグは忘れる。
+                // 新しい相手を待つので前の相手への接続とネットワーク種別のフラグを捨てる。
+                self.drop_link();
                 self.slot.set_peer_nat(None);
                 self.sw = Some(sw);
                 self.accepted = None;
@@ -794,7 +786,7 @@ impl GameWatcher {
         }
     }
 
-    /// 始める側の交換役（自分の候補と回線の型の印を載せたコードを作る）。
+    /// 始める側のコードを作る。自分の候補とネットワーク種別のフラグを載せる。
     fn offer_swapper(&self, secret: Secret, session: u32, now: u64) -> Result<Swapper, String> {
         Swapper::offer_with_nat(
             &self.s,
@@ -814,7 +806,7 @@ impl GameWatcher {
     fn paste(&mut self) {
         self.leave_room();
         self.started.get_or_insert_with(Instant::now);
-        // 自分のコードが無いまま貼るのは返す側の始まり。作ったコードへの返答を貼るときは作った項目のまま続ける。
+        // 自分のコードがなければ相手のコードに返答する側として始める。自分のコードへの返答を貼ったときは「対戦コード作成」を続けているので項目を記録し直さない。
         if self.sw.is_none() {
             let route = if self.ui.lan.is_some() {
                 Route::Lan
@@ -839,7 +831,7 @@ impl GameWatcher {
                 return;
             }
         };
-        // 前後の空白（改行）とメモ帳が付けるBOMは文字数に数えない（`code`が同じものを読み飛ばす）。
+        // 前後の空白（改行）とメモ帳が付けるBOMは文字数に数えない。`code`も読み飛ばす。
         let len = bare(&text).chars().count();
         self.note.paste_len = len as u32;
         if len < code::MIN_CODE_CHARS {
@@ -851,14 +843,14 @@ impl GameWatcher {
             return;
         }
         let now = net_udp::now_unix();
-        // 自分のコードがまだ無ければ返す側として読む（この貼り付けで返す側を作った。断ったら捨ててまだどちらでもない形へ戻す）。
+        // 側が決まっていなければ返す側として読む。断ったときは作った返す側を捨て、側が決まっていない状態に戻す。
         let created_answer = self.sw.is_none();
         let mut sw = self.sw.take().unwrap_or_else(|| self.answer_swapper());
-        // 断った文字をもう一度貼られたら黙らず同じ断りをもう一度言う（読めた文字だけ「もう読んでいます」にする）。
+        // 断ったコードをもう一度貼られたら同じ断りをもう一度出す。忘れずに渡すと`Step::Same`になり「もう読んでいます」と出てしまう。
         if self.accepted.as_deref() != Some(bare(&text)) {
             sw.forget_peer_seen();
         }
-        // `Swapper`は中身が同じ文字かをバイト列で見る。改行やBOMの違いで別の文字にならないよう除いた文字を渡す。
+        // `Swapper`は同じコードかどうかをバイト列で比べる。改行やBOMの違いで別のコードにならないように除いてから渡す。
         match sw.on_peer_file(Some(bare(&text).as_bytes()), now) {
             Step::Same => {
                 self.keep(sw);
@@ -867,13 +859,7 @@ impl GameWatcher {
             Step::Refused(say) => {
                 self.say(&say);
                 let ev = event_of(say.kind);
-                // バージョン違いはメニューの行に相手のビルド番号を出す（`Note::peer_ver`）。ビルド違いは相手のビルドを出す。
-                if let Kind::Refused(Refusal::OtherVersion { theirs }) = say.kind {
-                    self.note.peer_ver = theirs;
-                }
-                if let Kind::Refused(Refusal::OtherBuild { theirs }) = say.kind {
-                    self.note.peer_build = theirs;
-                }
+                self.note_refusal(say.kind);
                 if !created_answer {
                     self.keep(sw);
                 }
@@ -884,7 +870,7 @@ impl GameWatcher {
                 my_code: _,
                 note: _,
             } if self.ui.spent.contains(&link.handshake.session_id) => {
-                // 前の接続で使ったコード（sessionが同じ）。セッションの設定は登録しない。この貼り付けで作った返す側は捨てる。
+                // 前の接続で使ったコード。登録すると前の相手へ接続しに行ってしまう。
                 self.log(format!(
                     "前回の接続で使ったコード（session 0x{:08X}）が貼られたので読みません。",
                     link.handshake.session_id
@@ -932,7 +918,7 @@ impl GameWatcher {
     }
 
     fn place(&mut self, sw: &Swapper, link: link::Config) {
-        // 名乗る形はセッションの設定を登録する直前にここ（監視のスレッド）で決める。メニューで選んだ形はアトミック変数から読むだけ。
+        // 望む同期方式は登録する直前のメニューの値で決める。ここより後に変えてもこの接続では使わない。
         let pick = self.ui.link.shape();
         let wish = match self.mode.choose_pick(pick) {
             Some((choice, lines)) => {
@@ -943,16 +929,16 @@ impl GameWatcher {
             }
             None => None,
         };
-        // サイドの希望: メニューの「サイド」（変えていなければメニューの初めの値 = ini の`host_seat`。無ければおまかせ）と、始める側か返す側か。
-        // ルームの経路では先にルームに入った人が始める側になる。クリップボードの経路では「対戦コード作成」を選んだ人が始める側になる。
+        // サイドの希望とどちらが先にいたか。サイドを乱数で決めるときに使う（`seat_pick`）。
         let seat = SeatAsk {
             wish: self
                 .ui
                 .link
                 .seat()
                 .unwrap_or_else(|| crate::script_win::initial_seat(&self.s)),
-            // 監視の処理の交換役（`Swapper`）は始める側か返す側のどちらか。ほかの値は来ないが、来たら名乗らない（ホストを先と見る）。
-            // ランダムマッチは待ち列に先に入った側が先（ルームに先に着いた側ではない）。
+            // ランダムマッチでは待ち列に先に入った人が先。ルームに先に着いた人とは限らない。
+            // ほかの経路では始める側が先。ルームなら先に入った人、クリップボードなら「対戦コード作成」を選んだ人になる。
+            // `Spectate`と`Game`は来ない。来たら`Unknown`にする（ホストを先とみなす）。
             arrival: self
                 .random_order
                 .filter(|a| *a != Arrival::Unknown)
@@ -966,7 +952,7 @@ impl GameWatcher {
             "席の希望を名乗る: {:?}（{:?}。First = ルームに先にいた・コードを作った側）",
             seat.wish, seat.arrival
         ));
-        // 接続する前に決定済みの遅延（メニューかiniのauto）はセッションの設定の前に設定する（ゲームのスレッドが接続したtickに読む）。
+        // 対戦のホストになったときに使い始めるディレイ。メニューの値、なければiniの値。ゲームのスレッドが接続したtickに読む。
         let named = wish.map_or(Mode::Delay, |w| w.mode);
         let start = self.mode.start_delay(self.ui.link.start_delay(), named);
         self.slot.set_start(start);
@@ -974,14 +960,16 @@ impl GameWatcher {
         self.slot.set_peer_nat(sw.peer_nat());
         let side = sw.side();
         self.shared.update(|f| f.placed_side = Some(side));
-        // 観戦を許可するかをHELLOで名乗る（2人とも許可したときだけ観戦の受付を作る —— `start_casting`・`copy_spectate_code`・`lan_watch_code`）。
+        // 観戦を許可するかどうかはHELLOで相手に伝える。観戦を受け付けるのは2人とも許可したときだけ。
         self.slot.set_list_wish(self.s.spectate.is_some());
-        // ホストを穴あけしやすい上りの太い方にする（`higanr_core::host_pick`）。
-        // 役割の乱数をiniで決めた実行（LANの接続と台本の実行）はその乱数で役を決めるので、これは使わない。
+        // ホストは穴あけしやすく上りの速い方にする（`higanr_core::host_pick`）。
+        // iniで役割の乱数を決めた接続（LANと台本の実行）ではその乱数でホストが決まるので使わない。
         self.slot
             .set_host_pick(self.s.role_nonce.is_none().then_some(self.nat));
+        // ゲームのスレッドはこの登録を見てから上で設定した値を読む。登録は最後にする。
         self.slot.offer_with_seat(link, wish, Some(seat));
         self.placed_shape = Some((pick, self.ui.link.start_delay()));
+        // 相手の名前のうち画面の文字の表にない文字は「?」にする。
         let glyphs = &self.glyphs;
         let peer_name = sw
             .peer_name()
@@ -1023,16 +1011,20 @@ impl GameWatcher {
         }
     }
 
-    /// 待っているコード（作った・読んだ）を忘れる。
-    /// セッションをもう作ってあれば候補の無い設定で設定し直して接続できないセッションに替える（接続し始めたセッションは止められない）。
+    /// 作ったコードと読んだコードを忘れて待つ前に戻す。登録したセッションの設定も接続できないものに替える。
     fn forget_code(&mut self) {
-        let had_link = self.slot.generation() > 0;
         self.slot.set_peer_nat(None);
         self.sw = None;
         self.accepted = None;
         self.started = None;
         self.placed_shape = None;
-        if had_link {
+        self.drop_link();
+    }
+
+    /// 登録したセッションの設定を、相手の候補がなくて接続できない設定に替える。相手のない設定なら何もしない。
+    /// 接続し始めたセッションだけを止める方法はないので設定ごと替える。
+    fn drop_link(&mut self) {
+        if self.slot.has_peer() {
             let session = draw_session().unwrap_or(0);
             let secret = net_udp::draw_secret().unwrap_or(Secret([0; 16]));
             self.slot.offer_with_mode(
@@ -1040,7 +1032,7 @@ impl GameWatcher {
                     handshake: self.s.handshake_config(session, self.nonce),
                     secret,
                     peers: Candidates::EMPTY,
-                    // 候補の無いセッション（何も送らず何も受けない）なので種は使われない。それでも決まった値にしない。
+                    // 候補がないので何も送受信せず、この種は使われない。それでも推測できる決まった値にはしない。
                     key_seed: net_udp::draw_key_seed()
                         .unwrap_or(higanr_core::seal::KeySeed([0; 32])),
                 },
@@ -1050,21 +1042,26 @@ impl GameWatcher {
     }
 
     fn cancel(&mut self) {
+        let ev = match (self.note.state.is_room(), self.note.random) {
+            (true, true) => Event::RandomCancelled,
+            (true, false) => Event::RoomCancelled,
+            (false, _) => Event::Cancelled,
+        };
         self.leave_room();
         self.forget_code();
         self.note.state = CodeState::Idle;
         self.note.name = [0; NAME_UNITS];
         self.log("待ちを取りやめた");
         self.log_unconnected("待ちを取りやめました");
-        self.event(Event::Cancelled);
+        self.event(ev);
     }
 
     // ---- ルームの経路 ----
 
-    /// ルームの経路をやめる（作成・入力・取りやめるの始まり）。ルームの状態だったら`Idle`へ戻す（その後の操作が状態を決める）。
-    /// 登録したセッションの設定はそのまま（作成・入力が設定し直すか、取りやめるが接続できないセッションに替える）。
+    /// ルーム・一覧・待ち列をやめる。別の操作を始める前に呼ぶ。
+    /// 登録したセッションの設定は変えない。要るときは呼び手が登録し直すか`forget_code`を呼ぶ。
     fn leave_room(&mut self) {
-        // ルームで会った相手ではなくなる（作成・入力・取りやめる・別のルーム名）。観戦の配信側は元のルーム名とチケットを失う。
+        // 会った相手の情報も忘れる。観戦の受付はこのルーム名とチケットを使う。
         self.met_room = None;
         self.met_ticket = None;
         self.met_lobby = None;
@@ -1120,7 +1117,7 @@ impl GameWatcher {
         }
     }
 
-    /// 対戦の「ルームマッチ」の指示の材料（サーバーの設定・メニューで決めたルーム名）。足りなければ知らせて`None`。
+    /// ルームに入る指示に要るもの（サーバーの設定・iniに書き戻す名前・検証済みのルーム名）をそろえる。足りなければメニューに知らせて`None`を返す。
     fn room_order(&mut self) -> Option<(RoomOptions, RoomBuf, RoomName)> {
         let Some(opts) = self.ui.room.clone() else {
             self.log_problem(
@@ -1130,11 +1127,11 @@ impl GameWatcher {
             return None;
         };
         let Some(buf) = self.ui.link.room_name() else {
-            // メニューは名を設定してから指示を積む（`UiLink::send`）ので、来ない見込み。
+            // メニューは名前を設定してから指示を送る（`UiLink::send`）のでここには来ない見込み。
             self.room_name_bad(RoomNameWhy::Empty, "ルーム名が置かれていない");
             return None;
         };
-        // メニューも同じガード（`RoomName::parse`）で見て渡すが、ここでも見直す（断った理由は名を含まない）。
+        // メニューも`RoomName::parse`で調べているがここでも調べる。
         match buf.parse() {
             Ok(n) => Some((opts, buf, n)),
             // `RoomNameError`のDebugは位置と数だけで、名の文字を含まない。
@@ -1145,35 +1142,35 @@ impl GameWatcher {
         }
     }
 
-    /// 待ち始めの画面の材料（左上に出すルーム名と待った時間の起点）。
+    /// 待っている間に左上に出すもの（ルーム名と待ち始めた時刻）を設定する。
     fn begin_room_wait(&mut self, name: &RoomName) {
         let glyphs = &self.glyphs;
         self.note.room = sanitize_room(name.as_str(), |c| glyphs.binary_search(&c).is_ok());
-        // 待ち始めた時刻（左上の「待った時間」の起点。期限が切れて自動で入り直しても変えない）。
+        // 左上の「待った時間」の起点。期限が切れて自動で入り直しても変えない。
         self.note.since = net_udp::now_unix() as u32;
         self.last_rejoin = None;
         self.note.name = [0; NAME_UNITS];
         self.note.state = CodeState::RoomJoining;
     }
 
-    /// 対戦の「ルームマッチ」: メニューの入力で決めたルーム名でルームサーバーへ接続し始める（待たない）。
+    /// 「ルームマッチ」: メニューで決めたルーム名のルームへ接続し始める。接続が済むのは待たない。
     fn room_start(&mut self) {
         let Some((opts, buf, name)) = self.room_order() else {
             return;
         };
         if let Some(r) = self.room.as_ref().filter(|r| !r.placed) {
             if r.name == name && self.random_order.is_none() {
-                // 同じ名でもうルームで待っているときは読み捨てる（入り直すと先に入って待っている側の立場を手放す）。
+                // 同じルームでもう待っている。入り直すと先に入って待っている側でなくなるので何もしない。
                 self.log("もう同じルームで待っているので、ルームマッチの指示を読み捨てた");
                 return;
             }
             self.leave_room();
         }
         if self.queue.is_some() || self.random_order.is_some() || self.lobby.is_some() {
-            // ランダムマッチの待ち（待ち列・割り当てのルーム・設定した後）か一覧の待機から名前つきのルームへ移る。
+            // ランダムマッチ（待ち列・割り当てのルーム・登録した後のどれでも）か一覧の待機をやめて移る。
             self.leave_room();
         }
-        // コードの経路からルームの経路へ移る。作った・読んだコードを忘れ、登録したセッションがあれば接続できないセッションに替える。
+        // 前の経路で作ったコードと読んだコードを忘れ、登録したセッションの設定も接続できないものに替える。
         self.forget_code();
         let conn = match RoomConn::start(&opts, &name) {
             Ok(c) => c,
@@ -1183,10 +1180,17 @@ impl GameWatcher {
                 return;
             }
         };
-        // 名を覚えるのはサーバーへ接続し始められた後だけ。
-        // 接続し始められなかった名（打ち間違い・始められない設定の名）を次の入力の初めの値にしないため。
+        // ルーム名をiniに書くのは接続を始められた後。打ち間違いなどで始められなかった名前を次の入力の初めの値にしないため。
         self.remember_room(&buf);
         self.begin_room_wait(&name);
+        self.enter_room(conn, name, None);
+        self.choose(Route::Room);
+        self.log("ルームサーバーへの接続を開始しました（ルーム名は記録しません）。");
+        self.event(Event::RoomJoining);
+    }
+
+    /// 接続を始めたルームを今のルームにする。側や相手はまだ決まっていない。
+    fn enter_room(&mut self, conn: RoomConn, name: RoomName, lobby: Option<LobbyMeet>) {
         self.room_gen = self.room_gen.wrapping_add(1);
         self.room = Some(RoomRun {
             conn,
@@ -1195,42 +1199,28 @@ impl GameWatcher {
             peer_came: false,
             sw: None,
             placed: false,
-            lobby: None,
+            lobby,
             lobby_wait_until: None,
         });
-        self.choose(Route::Room);
-        self.log("ルームサーバーへの接続を開始しました（ルーム名は記録しません）。");
-        self.event(Event::RoomJoining);
     }
 
-    /// ルームの期限が切れたので同じルーム名で自動で入り直す（判断は`room_rejoin::should_rejoin`）。状態は「待っている」のまま。
-    /// 入り直しがすぐ失敗したら今までの失敗の扱いに任せる。
-    fn room_rejoin(&mut self) {
+    /// 今のルームの接続を閉じて同じルーム名で入り直す。画面は「待っている」のまま。入り直せなければ失敗として終える。
+    /// `timed_out`: ルームの期限が切れたための入り直しかどうか。trueなら時刻を記録し、次の入り直しまで間隔を空ける（`should_rejoin`）
+    fn reenter_room(&mut self, timed_out: bool, done: &str) {
         let Some(mut old) = self.room.take() else {
             return;
         };
         old.conn.cancel();
-        let name = old.name;
         let Some(opts) = self.ui.room.clone() else {
             return self.room_end(Event::Internal);
         };
-        match RoomConn::start(&opts, &name) {
+        match RoomConn::start(&opts, &old.name) {
             Ok(conn) => {
-                self.last_rejoin = Some(Instant::now());
-                self.room_gen = self.room_gen.wrapping_add(1);
-                self.room = Some(RoomRun {
-                    conn,
-                    name,
-                    side: None,
-                    peer_came: false,
-                    sw: None,
-                    placed: false,
-                    lobby: old.lobby,
-                    lobby_wait_until: None,
-                });
-                self.log(
-                    "ルームの期限が切れたので、同じルーム名で入り直した（ルーム名は記録しない）",
-                );
+                if timed_out {
+                    self.last_rejoin = Some(Instant::now());
+                }
+                self.enter_room(conn, old.name, old.lobby);
+                self.log(done);
             }
             Err(e) => {
                 self.log_problem(e);
@@ -1241,11 +1231,13 @@ impl GameWatcher {
 
     // ---- ルーム名ごとの一覧の経路 ----
     //
-    // 「対戦を募集する」は一覧へ`create`し、割り当てのルーム（`r.…`）で待つ。待つ間は一覧の接続を持ち続け、相手と会ったら閉じる。
-    // 待機中の行を選んだ側はその割り当てのルームへguestとして入る。あとは名前つきのルームと同じ手順。
-    // 割り当てのルーム名は画面にもログにも出さず、iniの`room`には打ったルーム名を書く。
+    // 募集する側と選んで入る側がいる。どちらも割り当てのルーム（`r.…`）に入り、その後の手順はルーム名で入ったルームと同じ。
+    // - 募集する側: 一覧に接続して`create`を送り、割り当てられたルームで待つ。一覧の接続は相手と会うまで持ち続ける
+    // - 選んで入る側: 一覧で待機中の行を選び、その行のルームへ入る
+    //
+    // 割り当てのルーム名は画面にもログにも出さない。iniの`room`に書くのは利用者が打ったルーム名。
 
-    /// 「対戦を募集する」: 打ったルーム名の一覧へ接続し始める（待たない）。最初の一覧が届いたら`create`する（`lobby_listed`）。
+    /// 「対戦を募集する」: 打ったルーム名の一覧へ接続し始める。接続が済むのは待たない。募集を載せるのは最初の一覧が届いたとき（`lobby_listed`）。
     fn lobby_create_start(&mut self) {
         let Some((opts, buf, name)) = self.room_order() else {
             return;
@@ -1256,7 +1248,7 @@ impl GameWatcher {
                 .as_ref()
                 .is_some_and(|r| !r.placed && r.lobby.is_some_and(|m| m.created && m.name == name));
         if waiting {
-            // 2件目を作ると同じ人の待機中の行が一覧に2つ並ぶ。
+            // 2件目を載せると同じ人の行が一覧に2つ並ぶ。
             self.log("もう同じルーム名の一覧で待っているので、対戦を募集する指示を読み捨てた");
             return;
         }
@@ -1287,13 +1279,13 @@ impl GameWatcher {
         Ok(())
     }
 
-    /// 一覧の待機中の行を選んだ: その割り当てのルームへguestとして入る（待たない）。
+    /// 一覧で待機中の行を選んだ: その行の割り当てのルームへ入り始める。接続が済むのは待たない。
     fn lobby_join_start(&mut self) {
         let Some((opts, buf, name)) = self.room_order() else {
             return;
         };
         let Some(room) = self.ui.link.lobby_pick() else {
-            // メニューは割り当てのルーム名を設定してから指示を積むので来ない見込み。
+            // メニューはルーム名を設定してから指示を送るのでここには来ない見込み。
             self.log_problem(
                 "一覧から選んだ行が置かれていないのに、一覧の行から入る指示が来ました。",
             );
@@ -1305,7 +1297,7 @@ impl GameWatcher {
             .as_ref()
             .is_some_and(|r| !r.placed && r.lobby.is_some_and(|m| m.created && m.room == room))
         {
-            // 自分が作って待っている行を選んだ（入ると自分の待ちを手放す）。
+            // 自分の募集の行を選んだ。入ると自分の待ちをやめることになる。
             self.log("自分が待っている一覧の行が選ばれたので、指示を読み捨てた");
             return;
         }
@@ -1321,39 +1313,30 @@ impl GameWatcher {
         };
         self.remember_room(&buf);
         self.begin_room_wait(&name);
-        self.room_gen = self.room_gen.wrapping_add(1);
-        self.room = Some(RoomRun {
-            conn,
-            name: room.name(),
-            side: None,
-            peer_came: false,
-            sw: None,
-            placed: false,
-            lobby: Some(LobbyMeet {
-                name,
-                room,
-                created: false,
-            }),
-            lobby_wait_until: None,
-        });
+        let meet = LobbyMeet {
+            name,
+            room,
+            created: false,
+        };
+        self.enter_room(conn, room.name(), Some(meet));
         self.choose(Route::Room);
         self.log("一覧から選んだ相手のルームへの接続を開始しました（ルーム名は記録しません）。");
         self.event(Event::RoomJoining);
     }
 
-    /// いまのルームが一覧の待機中の行から入ったもので、まだ相手のコードを読んでいないかどうか。
+    /// 一覧で相手を選んで入ったルームにいて、まだ相手のコードを読んでいないかどうか。
     fn lobby_joining(&self) -> bool {
         self.room
             .as_ref()
             .is_some_and(|r| !r.placed && r.lobby.is_some_and(|m| !m.created))
     }
 
-    /// 選んだ相手がもう待っていなかった。入室をやめてメニューを一覧へ戻させる（`Event::LobbyGone`）。
+    /// 選んだ相手がもう待っていなかった。入室をやめてメニューを一覧へ戻す（`Event::LobbyGone`）。
     fn lobby_gone(&mut self, why: &str) {
         if let Some(mut r) = self.room.take() {
             r.conn.cancel();
         }
-        // 同じポーリングで続く古いルームのイベント（失敗など）がこの知らせを上書きしないように捨てさせる。
+        // 同じポーリングで受けた残りのイベント（失敗など）がこの知らせを上書きしないように古いルームのものとして捨てさせる。
         self.room_gen = self.room_gen.wrapping_add(1);
         self.note.state = CodeState::Idle;
         self.log_event(format!("{why}ので、一覧へ戻します。"));
@@ -1372,7 +1355,7 @@ impl GameWatcher {
         }
         for e in evs {
             if self.lobby_gen != gen_now || self.lobby.is_none() {
-                // このポーリングの途中で一覧の接続を作り直した・閉じた。残りは古い接続のイベントなので捨てる。
+                // 途中で一覧の接続を作り直したか閉じた。残りは古い接続のイベントなので捨てる。
                 break;
             }
             match e {
@@ -1386,7 +1369,7 @@ impl GameWatcher {
         }
     }
 
-    /// 一覧が届いた。まだなら待機中の1件として載る（名前は一覧に載せられる文字に直す）。
+    /// 一覧が届いた。まだ載せていなければ自分の募集を載せる。
     fn lobby_listed(&mut self) {
         let own = WatchName::lossy(&self.s.name);
         let Some(l) = self.lobby.as_mut() else {
@@ -1402,7 +1385,7 @@ impl GameWatcher {
         }
     }
 
-    /// 待機中の1件として載った。割り当てのルームへ入って待つ（一覧の接続は持ち続ける）。
+    /// 自分の募集が一覧に載った。割り当てられたルームへ入って待つ。一覧の接続は閉じない。
     fn lobby_created(&mut self, room: LobbyRoom) {
         let Some(name) = self.lobby.as_ref().map(|l| l.name) else {
             return;
@@ -1412,21 +1395,12 @@ impl GameWatcher {
         };
         match RoomConn::start(&opts, &room.name()) {
             Ok(conn) => {
-                self.room_gen = self.room_gen.wrapping_add(1);
-                self.room = Some(RoomRun {
-                    conn,
-                    name: room.name(),
-                    side: None,
-                    peer_came: false,
-                    sw: None,
-                    placed: false,
-                    lobby: Some(LobbyMeet {
-                        name,
-                        room,
-                        created: true,
-                    }),
-                    lobby_wait_until: None,
-                });
+                let meet = LobbyMeet {
+                    name,
+                    room,
+                    created: true,
+                };
+                self.enter_room(conn, room.name(), Some(meet));
                 self.sync_own_lobby();
                 self.log_event(
                     "ルーム名ごとの一覧に載りました。割り当てのルームへ入って待ちます（ルーム名は記録しない）。",
@@ -1439,7 +1413,7 @@ impl GameWatcher {
         }
     }
 
-    /// 一覧へ作ってまだ相手と会っていない割り当てのルーム（待機中の行が一覧に載っている間）。
+    /// 自分が募集して待っているルーム。相手のコードを読んだ後は`None`。
     fn own_lobby_room(&self) -> Option<LobbyRoom> {
         self.room
             .as_ref()
@@ -1449,7 +1423,7 @@ impl GameWatcher {
             .map(|m| m.room)
     }
 
-    /// メニューへ渡す「自分の待機中のルーム」をいまの状態に合わせる。変わったときだけ書く。
+    /// メニューへ渡す「自分が募集して待っているルーム」を今の状態に合わせる。
     fn sync_own_lobby(&mut self) {
         self.publish_own_lobby(self.own_lobby_room());
     }
@@ -1465,7 +1439,7 @@ impl GameWatcher {
         }
     }
 
-    /// 一覧の接続が終わった。相手がもうルームに来ていれば対戦はそのまま続ける。
+    /// 一覧の接続が終わった。相手がもうルームに来ていれば対戦を続ける。
     fn lobby_failed(&mut self, f: Failure) {
         let room = self.room.as_ref().map(|r| (r.peer_came, r.placed));
         if room.is_some_and(|(came, placed)| came || placed) {
@@ -1488,7 +1462,7 @@ impl GameWatcher {
             self.note.retry_secs = u16::try_from(retry_after_secs).unwrap_or(u16::MAX);
         }
         self.log_problem(format!("ルーム名ごとの一覧で待てませんでした: {f:?}"));
-        // 件数の上限（`list_full`）と見る接続の上限（409）は別の文。ほかはルームの失敗と同じ文。
+        // 一覧の件数の上限（`list_full`）と一覧に接続できる数の上限（409）は一覧用の文にする。ほかはルームの失敗と同じ文。
         self.room_end(if matches!(f, Failure::ListFull | Failure::RoomFull) {
             Event::LobbyFull
         } else {
@@ -1496,39 +1470,7 @@ impl GameWatcher {
         });
     }
 
-    /// 一覧に作った側: 相手のコードを読む前に相手が抜けた。同じ割り当てのルームへ入り直して待ち続ける（一覧の接続は持ったまま）。
-    /// 期限切れの入り直しの間隔（`last_rejoin`）には数えない。
-    fn lobby_reenter(&mut self) {
-        let Some(mut old) = self.room.take() else {
-            return;
-        };
-        old.conn.cancel();
-        let Some(opts) = self.ui.room.clone() else {
-            return self.room_end(Event::Internal);
-        };
-        match RoomConn::start(&opts, &old.name) {
-            Ok(conn) => {
-                self.room_gen = self.room_gen.wrapping_add(1);
-                self.room = Some(RoomRun {
-                    conn,
-                    name: old.name,
-                    side: None,
-                    peer_came: false,
-                    sw: None,
-                    placed: false,
-                    lobby: old.lobby,
-                    lobby_wait_until: None,
-                });
-                self.log("相手が抜けたので、同じ割り当てのルームへ入り直して待つ（ルーム名は記録しない）");
-            }
-            Err(e) => {
-                self.log_problem(e);
-                self.room_end(Event::Internal);
-            }
-        }
-    }
-
-    /// 一覧の待機中の1件を作り直す（一覧の接続か割り当てのルームの期限切れ）。新しい割り当てのルーム名で待ち続ける。状態は待機中のまま。
+    /// 一覧の接続か割り当てのルームの期限が切れたので募集を載せ直す。割り当てのルーム名は新しくなる。画面は待機中のまま。
     fn lobby_recreate(&mut self, why: &str) {
         let name = self
             .lobby
@@ -1558,9 +1500,9 @@ impl GameWatcher {
         }
     }
 
-    /// 一覧の経路で会ったマッチのホストがルーム名ごとの一覧へ試合中の1件を載せる（観戦を許可していないペアも`watch:false`で載せる）。
-    /// 観戦を許可していても観戦の受付の材料が無ければ観戦不可で載せる。受付があればその観戦者の数を送る。
-    /// チケットが無い（古いサーバー）・ゲスト・役が分からないときは載せない。
+    /// ルーム名ごとの一覧で会ったマッチを試合中として一覧に載せるスレッドを作る。載せるのは対戦のホストだけ。
+    /// 観戦の許可がそろわないマッチも観戦不可（`watch: false`）で載せる。
+    /// ホストかどうか分からないときとチケットがないとき（古いサーバーなど）は載せない。
     fn start_lobby_post(&mut self) {
         let Some(lobby) = self.met_lobby else {
             return;
@@ -1577,7 +1519,7 @@ impl GameWatcher {
             );
             return;
         };
-        // 観戦の受付の材料が無い（`[spectate]`なし・用意できなかった）ペアは観戦者を受けられないので観戦不可で載せる。
+        // 許可がそろっていても受付の材料がなければ（用意に失敗したときなど）観戦者を受けられないので観戦不可にする。
         let watch = self.slot.may_list() == Some(true) && self.spectate.is_some();
         let watchers = if watch {
             self.spectate.as_ref().map(|k| Arc::clone(k.shared()))
@@ -1610,10 +1552,10 @@ impl GameWatcher {
 
     // ---- ランダムマッチの経路 ----
     //
-    // 待ち列（`room_queue`）に入り、ペアになったら割り当てられたルームへ入り直す。あとは名前つきのルームと同じ手順（offer / answerの受け渡し → セッションの設定）。
-    // 割り当てられたルーム名は画面にもログにも出さず、iniの`room`にも書かず、観戦用のルームの名の元にもしない。
+    // 待ち列（`room_queue`）に入り、ペアになったら割り当てられたルームへ入る。その後の手順はルーム名で入ったルームと同じ。
+    // 割り当てのルーム名は画面・ログ・iniの`room`のどれにも出さない。
 
-    /// 「ランダムマッチ」: 待ち列へ接続し始める（待たない）。
+    /// 「ランダムマッチ」: 待ち列へ接続し始める。接続が済むのは待たない。
     fn random_start(&mut self) {
         let Some(opts) = self.ui.room.clone() else {
             self.log_problem(
@@ -1625,11 +1567,10 @@ impl GameWatcher {
         if self.random_order.is_some()
             && (self.queue.is_some() || self.room.as_ref().is_some_and(|r| !r.placed))
         {
-            // もう待っているときは読み捨てる（入り直すと先に待ち列に入った順を手放す）。
+            // もう待っている。入り直すと待ち列の順番が後ろになるので何もしない。
             self.log("もうランダムマッチで待っているので、ランダムマッチの指示を読み捨てた");
             return;
         }
-        // 名前つきのルームや前のコードの経路から移る。
         self.leave_room();
         self.forget_code();
         let queue = match QueueConn::start_queue(&opts, self.build) {
@@ -1647,7 +1588,7 @@ impl GameWatcher {
         self.note.random = true;
         self.note.room = [0; ROOM_UNITS];
         self.note.name = [0; NAME_UNITS];
-        // 待ち始めた時刻（左上の「待った時間」の起点。待ち列の期限が切れて自動で入り直しても変えない）。
+        // 左上の「待った時間」の起点。待ち列の期限が切れて自動で入り直しても変えない。
         self.note.since = net_udp::now_unix() as u32;
         self.note.state = CodeState::RoomJoining;
         self.room_gen = self.room_gen.wrapping_add(1);
@@ -1657,7 +1598,7 @@ impl GameWatcher {
         self.event(Event::RoomJoining);
     }
 
-    /// ランダムマッチの待ちを失敗として終える（待ち列の接続も後始末する）。
+    /// ランダムマッチの待ちを失敗として終える。
     fn random_end(&mut self, ev: Event) {
         if let Some(mut q) = self.queue.take() {
             q.cancel();
@@ -1665,7 +1606,7 @@ impl GameWatcher {
         self.room_end(ev);
     }
 
-    /// 待ち列へ入り直す（待ち列の期限切れ・割り当てのルームで相手が揃わなかった）。待機は続くので状態は変えない。
+    /// 待ち列へ入り直す。待ち列の期限が切れたときと割り当てのルームで相手が揃わなかったときに呼ぶ。画面は待機中のまま。
     fn random_requeue(&mut self, why: &str) {
         if let Some(mut r) = self.room.take() {
             r.conn.cancel();
@@ -1710,7 +1651,7 @@ impl GameWatcher {
         }
         for e in evs {
             if self.room_gen != gen_now {
-                // このポーリングの途中で経路が入れ替わった（入り直し・ペアになった）。残りは古い待ち列のイベントなので捨てる。
+                // 途中で待ち列へ入り直したかペアになった。残りは古い待ち列のイベントなので捨てる。
                 break;
             }
             match e {
@@ -1727,7 +1668,7 @@ impl GameWatcher {
     fn queue_joined(&mut self, expires_at: u64) {
         let now = net_udp::now_unix();
         let ttl = higanr_core::room_queue::RANDOM_QUEUE_TTL_MS / 1000;
-        // 時計のずれで残りが0以下か期限より長く見えたら期限で代える（表示の目安。切るのはサーバーとcore）。
+        // 本ログに出す目安。時計のずれで残りが0以下か期限より長く見えたら期限の長さを出す。期限を切るのはサーバーとcore。
         let left = expires_at
             .checked_sub(now)
             .filter(|l| *l > 0 && *l <= ttl)
@@ -1752,17 +1693,7 @@ impl GameWatcher {
                 } else {
                     Arrival::Second
                 });
-                self.room_gen = self.room_gen.wrapping_add(1);
-                self.room = Some(RoomRun {
-                    conn,
-                    name,
-                    side: None,
-                    peer_came: false,
-                    sw: None,
-                    placed: false,
-                    lobby: None,
-                    lobby_wait_until: None,
-                });
+                self.enter_room(conn, name, None);
                 let secs = self.t0.elapsed().as_secs_f32();
                 self.shared.update(|f| {
                     f.paired_at = Some(secs);
@@ -1813,12 +1744,11 @@ impl GameWatcher {
         }
     }
 
-    /// 1回のポーリングで届いたイベントを順に処理する。
     fn on_room_events(&mut self, evs: Vec<room::Event>) {
         let gen_now = self.room_gen;
         for e in evs {
             if self.room_gen != gen_now {
-                // このポーリングの途中でルームの経路が入れ替わった（入り直した・一覧へ戻った）。残りは古いルームのイベントなので捨てる。
+                // 途中で別のルームへ入り直したか一覧へ戻った。残りは古いルームのイベントなので捨てる。
                 break;
             }
             self.on_room_event(e);
@@ -1846,7 +1776,7 @@ impl GameWatcher {
     }
 
     fn room_joined(&mut self, role: Role, expires_at: u64) {
-        // 一覧の待機中の行から入ったのにhostになった。作った人がまだ割り当てのルームへ入っていないだけかもしれないので少し待つ。
+        // 一覧で選んだ相手より先に入った。相手がこれから入ってくることがあるので少し待つ。
         if role == Role::Offer && self.lobby_joining() {
             if let Some(r) = self.room.as_mut() {
                 r.lobby_wait_until = Some(Instant::now() + LOBBY_HOST_GRACE);
@@ -1855,9 +1785,8 @@ impl GameWatcher {
         }
         let now = net_udp::now_unix();
         let ttl = room::ROOM_TTL_MS / 1000;
-        // サーバーの期限（UNIX秒）をこちらの時計の期限に換算する。
-        // 時計のずれで残りが0以下かルームの期限より長く見えたら、ルームの期限で代える。
-        // coreの`room`の予備の期限と同じ考え方。表示の目安で、切るのはサーバーとcore。
+        // 本ログに出す目安。`expires_at`はサーバーの時計のUNIX秒なので時計のずれで残りが0以下かルームの期限より長く見えることがある。そのときは期限の長さを出す。
+        // 期限を切るのはサーバーとcore。
         let left = expires_at
             .checked_sub(now)
             .filter(|l| *l > 0 && *l <= ttl)
@@ -1877,21 +1806,33 @@ impl GameWatcher {
         }
     }
 
-    /// 始める側: 自分のコードを作ってルームへ渡す（クリップボードへはコピーしない）。
-    fn room_offer(&mut self, now: u64) {
-        let (secret, session) = match (net_udp::draw_secret(), draw_session()) {
-            (Ok(sec), Ok(ses)) => (sec, ses),
-            (Err(e), _) | (_, Err(e)) => {
-                self.say(&Say::new(e, "").kind(Kind::Refused(Refusal::Internal)));
-                return self.room_end(Event::Internal);
-            }
-        };
-        let sw = match self.offer_swapper(secret, session, now) {
-            Ok(sw) => sw,
+    /// 始める側の新しいコードを作る。戻り値はコードとsession。作れなければ理由をログに書いて`None`を返す。
+    fn new_offer(&mut self, now: u64) -> Option<(Swapper, u32)> {
+        let made = net_udp::draw_secret()
+            .and_then(|secret| Ok((secret, draw_session()?)))
+            .and_then(|(secret, session)| Ok((self.offer_swapper(secret, session, now)?, session)));
+        match made {
+            Ok(offer) => Some(offer),
             Err(e) => {
                 self.say(&Say::new(e, "").kind(Kind::Refused(Refusal::Internal)));
-                return self.room_end(Event::Internal);
+                None
             }
+        }
+    }
+
+    /// 相手とバージョンかビルドが違ったら画面に出すために相手の番号を記録する。
+    fn note_refusal(&mut self, kind: Kind) {
+        match kind {
+            Kind::Refused(Refusal::OtherVersion { theirs }) => self.note.peer_ver = theirs,
+            Kind::Refused(Refusal::OtherBuild { theirs }) => self.note.peer_build = theirs,
+            _ => {}
+        }
+    }
+
+    /// 始める側: 自分のコードを作ってルームへ渡す。クリップボードには書かない。
+    fn room_offer(&mut self, now: u64) {
+        let Some((sw, session)) = self.new_offer(now) else {
+            return self.room_end(Event::Internal);
         };
         let text = sw.own_text().unwrap_or_default().to_string();
         let Some(r) = self.room.as_mut() else {
@@ -1905,7 +1846,7 @@ impl GameWatcher {
                     text.chars().count()
                 ));
             }
-            // 送れなかったときの失敗のイベントは次のポーリングで届く（そこで終える）。
+            // 失敗のイベントが次のポーリングで届くので終えるのはそのとき。
             Err(SubmitRefused::NotSent) => {
                 self.log_problem("自分（始める側）のコードをルームサーバーへ送れませんでした。")
             }
@@ -1922,10 +1863,11 @@ impl GameWatcher {
         }
     }
 
-    /// ルームで相手のコードを受けたときの処理。
-    /// 始める側は返答コードとして読んでセッションの設定を登録する。
-    /// 返す側は読んで返答コードをルームへ渡し、渡せた時点でセッションの設定を登録する。
-    /// サーバーの1000の前に切れても始める側にはコードが届いているかもしれないので、接続するかはP2Pの側の時間切れに任せる。
+    /// ルームで相手のコードを受けた。
+    /// - 始める側: 受けたのは返答コード。読んでセッションの設定を登録する
+    /// - 返す側: 読んで返答コードを作り、ルームへ送れたらセッションの設定を登録する
+    ///
+    /// 返す側は正常に閉じる（1000）のを待たない。その前に切れても返答コードは始める側に届いているかもしれない。接続できるかどうかはP2Pの側の時間切れに任せる。
     fn room_peer_code(&mut self, text: &str) {
         let now = net_udp::now_unix();
         let Some(r) = self.room.as_mut() else {
@@ -1958,7 +1900,7 @@ impl GameWatcher {
                             reply.chars().count()
                         )),
                         Err(SubmitRefused::NotSent) => {
-                            // 渡せていないのでセッションの設定は登録しない（相手は返答コードを受けない）。失敗は次のポーリングで届く。
+                            // 相手に返答コードが届かないので登録しない。失敗のイベントは次のポーリングで届く。
                             self.log_problem(
                                 "自分（返す側）のコードをルームサーバーへ送れませんでした（セッションの設定は適用しない）。",
                             );
@@ -1980,12 +1922,7 @@ impl GameWatcher {
                     )
                     .kind(say.kind),
                 );
-                if let Kind::Refused(Refusal::OtherVersion { theirs }) = say.kind {
-                    self.note.peer_ver = theirs;
-                }
-                if let Kind::Refused(Refusal::OtherBuild { theirs }) = say.kind {
-                    self.note.peer_build = theirs;
-                }
+                self.note_refusal(say.kind);
                 self.room_end(room_refusal_event(say.kind));
             }
             Step::Same => {
@@ -2002,13 +1939,13 @@ impl GameWatcher {
             r.placed = true;
             r.side
         });
-        // 観戦用のルームの名の元（ルームの経路を終えた後も接続したときに使う）。ランダムマッチは割り当てのルーム名（画面・ログ・iniには出さない）。
+        // 観戦用のルームの名前の元。接続したときに使うのでルームの経路が終わった後も残しておく。ランダムマッチでは割り当てのルーム名になる。
         self.random_met = self.random_order.is_some();
         self.met_room = self.room.as_ref().map(|r| r.name);
-        // チケットは始める側にはmatched、返す側にはpeerで届き、ここ（相手のコードを読んだ後）までに受けている。
+        // チケットは始める側には`matched`、返す側には`peer`で届く。どちらの側もここまでに受けている。
         self.met_ticket = self.room.as_ref().and_then(|r| r.conn.ticket());
         self.met_lobby = self.room.as_ref().and_then(|r| r.lobby);
-        // 相手と会ったので一覧の待機中の1件を外す（以後はマッチのホストが試合中の1件として載せる）。
+        // 相手と会ったので一覧から募集を外す。この後は対戦のホストが試合中として載せる。
         if let Some(mut l) = self.lobby.take() {
             l.conn.cancel();
             self.log("相手と会ったので、ルーム名ごとの一覧の待機中の1件を外した");
@@ -2027,7 +1964,8 @@ impl GameWatcher {
         self.event(Event::RoomPeer);
     }
 
-    /// ルームの手順が終わらなかった。セッションの設定を登録した後なら画面には出さない（P2Pの側に任せる）。
+    /// ルームの手順が失敗した。入り直すか、一覧へ戻すか、失敗として終えるかを決める。
+    /// セッションの設定を登録した後なら画面には何も出さない。接続できるかどうかはP2Pの側で決まる。
     fn room_failed(&mut self, f: Failure) {
         if self.room.as_ref().is_some_and(|r| r.placed) {
             self.log(format!(
@@ -2035,14 +1973,14 @@ impl GameWatcher {
             ));
             return;
         }
-        // ランダムマッチは割り当てのルームで相手が揃わなかった（期限切れ・相手が抜けた）ら待ち列へ入り直す。
+        // ランダムマッチで相手が揃わなかった（期限切れ・相手が抜けた）なら待ち列へ入り直す。
         if self.random_order.is_some() {
             let since = self.last_requeue.map(|t| t.elapsed().as_secs());
             if should_requeue(f, false, since) {
                 return self.random_requeue("割り当てのルームで相手が揃わなかった");
             }
-        // 始める側で相手がまだ来ていないルームの期限切れは同じルーム名で自動で入り直す。
-        // それ以外の失敗は下で知らせて終える（自動で繰り返さない）。
+        // 始める側で相手がまだ来ていないうちに期限が切れたら自動で入り直す。
+        // 入り直しも一覧へ戻しもしない失敗は下で知らせて終える。
         } else if let Some(r) = self.room.as_ref() {
             let s = Situation {
                 first_in: r.side == Some(CodeSide::Offer),
@@ -2051,14 +1989,20 @@ impl GameWatcher {
                 since_last_rejoin_secs: self.last_rejoin.map(|t| t.elapsed().as_secs()),
             };
             let lobby = r.lobby;
-            // 一覧の待機中の行から入ったが先に別の人が入っていた。
+            // 一覧で選んだ相手のルームに先に別の人が入っていた。
             if f == Failure::RoomInUse && lobby.is_some_and(|m| !m.created) {
                 return self.lobby_gone("選んだ相手には先に別の人が入っていた");
             }
-            // 相手のコードを読む前に相手が抜けた。作った側は同じ割り当てのルームで待ち続け、入った側は一覧へ戻る。
+            // 相手のコードを読む前に相手が抜けた。募集した側は待ち続け、選んで入った側は一覧へ戻る。
             if f == Failure::PeerLeft {
                 match lobby {
-                    Some(m) if m.created => return self.lobby_reenter(),
+                    // 一覧の接続は残っているので同じ割り当てのルームで待てる。
+                    Some(m) if m.created => {
+                        return self.reenter_room(
+                            false,
+                            "相手が抜けたので、同じ割り当てのルームへ入り直して待つ（ルーム名は記録しない）",
+                        );
+                    }
                     Some(_) => {
                         return self.lobby_gone("選んだ相手が待機をやめていた");
                     }
@@ -2066,10 +2010,13 @@ impl GameWatcher {
                 }
             }
             if should_rejoin(f, &s) {
-                // 一覧へ作った待機中の1件は新しい割り当てのルーム名で作り直す。
+                // 募集した側は一覧に載せ直して新しい割り当てのルームで待つ。
                 return match lobby {
                     Some(m) if m.created => self.lobby_recreate("ルームの期限が切れた"),
-                    _ => self.room_rejoin(),
+                    _ => self.reenter_room(
+                        true,
+                        "ルームの期限が切れたので、同じルーム名で入り直した（ルーム名は記録しない）",
+                    ),
                 };
             }
         }
@@ -2080,6 +2027,7 @@ impl GameWatcher {
         self.room_end(room_failure_event(f));
     }
 
+    /// 登録した後にメニューの同期方式かディレイが変えられたらこの接続では変わらないことを知らせる。
     fn check_shape_late(&mut self) {
         let Some(placed) = self.placed_shape else {
             return;
@@ -2094,9 +2042,9 @@ impl GameWatcher {
         }
     }
 
-    /// 使えるコードが`window`の間に届かなかったら待ちをやめる（ネットワークは終えない。メニューからやり直せる）。
+    /// 使えるコードが`timing.window`の間に届かなかったら待ちをやめる。ネットワークは閉じないのでメニューからやり直せる。
     fn check_window(&mut self) {
-        // ルームマッチで待つ間はルームの期限（10分。サーバーが4408で切り、coreが予備の期限を持つ）に任せる。LANは`lan_tick`が自分の上限で見る。
+        // ルームと待ち列はサーバーの期限に任せる（ルームは10分。サーバーが4408で切り、coreも予備の期限を持つ）。LANは`lan_tick`が上限を見る。
         if self.room.is_some()
             || self.queue.is_some()
             || self.lobby.is_some()
@@ -2107,7 +2055,7 @@ impl GameWatcher {
         let Some(t) = self.started else {
             return;
         };
-        if self.slot.generation() != 0 || t.elapsed() < self.timing.window {
+        if t.elapsed() < self.timing.window || self.slot.has_peer() {
             return;
         }
         let secs = self.timing.window.as_secs();
@@ -2133,7 +2081,7 @@ impl GameWatcher {
         }
         loop {
             if self.shared.stop.load(std::sync::atomic::Ordering::Relaxed) {
-                self.log("見張りを止めた");
+                self.log("監視を止めた");
                 return;
             }
             if self.slot.is_connected() {
@@ -2152,9 +2100,8 @@ impl GameWatcher {
                     self.log_link(format!("接続: {}", link_log::pick_line(&p, host)));
                 }
                 self.log(decided_shape_log(shape));
-                // 観戦の配信側は通知（音は鳴り終わるまで待つ）より先に開始する（観戦者を待たせない）。
+                // 次の通知は音が鳴り終わるまで戻らない。観戦者を待たせないように観戦の受付を先に始める。
                 self.start_casting();
-                // 本ログへ知らせの結果を残す（音は鳴り終わるまで待つが、待つのはこのスレッドだけ）。
                 let n = (self.notify)();
                 self.log(n);
                 self.serve_linked();
@@ -2172,7 +2119,7 @@ impl GameWatcher {
             while let Some(o) = self.ui.link.take_order() {
                 self.handle(o);
             }
-            // ルームの処理（受信は別のスレッドが積む。ここは取り出して手順を進めるだけなので止まらない）。
+            // どれもほかのスレッドが貯めた頼みやイベントを取り出して進めるだけ。通信が届くのは待たない。
             self.lan_tick();
             self.lobby_tick();
             self.queue_tick();
@@ -2185,7 +2132,7 @@ impl GameWatcher {
     }
 }
 
-/// 前後の空白（改行）とBOMを除いた文字（同じコードを改行の有無やBOMの違いで別のコードと取り違えない）。
+/// 前後の空白（改行）とBOMを除く。同じコードを別のコードと取り違えないため。
 fn bare(text: &str) -> &str {
     text.trim_start_matches('\u{FEFF}').trim()
 }
@@ -2198,24 +2145,23 @@ fn side_text(side: CodeSide) -> &'static str {
     }
 }
 
-/// ルームの手順の失敗を、メニューのイベントに変換する。
+/// ルームの手順の失敗をメニューのイベントに変換する。
 fn room_failure_event(f: Failure) -> Event {
     match f {
         Failure::Unresponsive(_) => Event::RoomUnresponsive,
         Failure::RateLimited { .. } => Event::RoomBusy,
-        // 古いサーバーは対戦のルームの3人目にroom_fullを返す。どちらも同じルーム名を2人が使っている。
+        // 古いサーバーは対戦のルームの3人目に`room_full`を返す。どれもそのルーム名がもう使われている。
         Failure::RoomFull | Failure::ListFull | Failure::RoomInUse => Event::RoomInUse,
         Failure::BadRoomName => Event::RoomRefused,
         Failure::Expired => Event::RoomExpired,
         Failure::PeerLeft => Event::RoomPeerLeft,
-        // 対戦のルームでは来ない（4403は観戦用のルームの観戦者に、bad_ticketはチケットを付けた接続にだけ返す）。
+        // 対戦のルームでは来ない。`Refused`（4403）は観戦者に、`BadTicket`はチケットを付けた接続にだけ返る。
         Failure::Refused | Failure::BadTicket => Event::RoomUnresponsive,
     }
 }
 
-/// ルームで受けた相手のコードの断りを、メニューのイベントに変換する。
-/// バージョン違い・範囲の外・作りの誤りは今までの文にする。
-/// ほか（文字の誤り・期限切れ・取り違え）は「ルームの相手から届いたコードを読めませんでした」にする（人がコピーしたものではないので「写し直して」とは言わない）。
+/// ルームで受けた相手のコードを断った理由をメニューのイベントに変換する。
+/// コードが読めない・期限切れ・取り違えは`RoomBadCode`にまとめる。利用者がコピーしたコードではないのでコピーし直すようには案内しない。
 fn room_refusal_event(kind: Kind) -> Event {
     match kind {
         Kind::Refused(Refusal::OtherVersion { .. }) => Event::OtherVersion,
@@ -2246,10 +2192,13 @@ fn event_of(kind: Kind) -> Event {
     }
 }
 
-/// 監視の処理を開始する（開くスレッドから。`script_win::open_game_net`）。
-/// 自分の候補（受信ソケットと、iniの`stun`があれば見えたアドレス）を決め、監視のスレッドを作る。
-/// 戻りの文は本ログの「ネットワーク: 開いた」の行に足す。
-// 検査が個別に差し替える部品を引数で受ける入口。
+/// ゲーム内メニューの監視の処理を始める。STUNなどの問い合わせを待つのでネットワークを開くスレッドから呼ぶ（`script_win::open_game_net`）。
+/// 1. 自分の候補を決める（受信ソケットのアドレスと、STUN・UPnP・IPv6で分かったアドレス）
+/// 2. 観戦の受付の材料を用意する
+/// 3. 監視のスレッドを作る
+///
+/// 戻り値の文は本ログの「ネットワーク: 開いた」の行に足す。`Parts`は観戦者への送信に使う部品（観戦を使わなければ`None`）。
+// 検査が部品を個別に差し替えるので引数が多い。
 #[allow(clippy::too_many_arguments)]
 pub fn start_game(
     s: &NetSettings,
@@ -2263,18 +2212,18 @@ pub fn start_game(
 ) -> Result<(Watch, String, Option<Parts>), String> {
     let mut note = String::new();
     let local = net.local_addr().ok_or("受信ソケットが不明")?;
-    // UPnPはSTUNと並行に走らせ、結果は`nat_settle`で待つ（上限つき。出なければ使えないものとして進む）。
+    // UPnPの問い合わせはSTUNと並行に進める。結果は下の`nat_settle`で待つ。上限までに出なければUPnPは使えないものとして進む。
     net_udp::upnp_begin(s, net, &mut note);
     let (mapped, stun) = net_udp::stun_state(s, net, &mut note);
-    // IPv6の経路。開けなければIPv4だけで続ける（理由はnoteに足される）。
+    // IPv6で開けなければIPv4だけで続ける。理由は`note`に入る。
     let v6 = net_udp::open_ipv6(s, net, &mut note);
     let nat = net_udp::nat_settle(s, net, mapped, &mut note);
     let own_cands = s
         .candidates_for_upnp(local, mapped, v6, nat.upnp_port)
         .map_err(|e| format!("{e}{note}"))?;
     net.note_own_candidates(own_cands.as_slice());
-    // 観戦の配信側（`[spectate] enable = 1`）。観戦用のコードの候補は自分の受信ソケットとSTUNで見えたアドレス（観戦コードはUPnPのポートも）。
-    // ルームサーバーが無くても観戦コードの経路のために用意する。用意できなくても対戦は開く（理由はnoteに足す）。
+    // 観戦の受付の材料を用意する（`[spectate] enable = 1`のとき）。観戦コードの候補にはUPnPで開けたポートも入れる。
+    // ルームサーバーがなくても観戦コードで観戦できるので用意する。用意に失敗しても対戦はできる。理由は`note`に入る。
     let (armed, spectate_note) =
         spectate_offer::arm(s, local, mapped, v6, nat.upnp_port, ui.room.clone(), &slot);
     note.push_str(&spectate_note);
@@ -2312,53 +2261,54 @@ pub fn start_game(
             format!("「{}」「{}」", T_CREATE.ja, T_PASTE.ja)
         };
         w.log(format!(
-            "ゲーム内のメニューの見張りを起こした（{items}の指示を待つ。ファイルは使わない）"
+            "ゲーム内のメニューの監視を開始した（{items}の指示を待つ。ファイルは使わない）"
         ));
     }
     let join = std::thread::Builder::new()
         .name("higanr-code".into())
         .spawn(move || {
             let lan = w.ui.lan.clone();
-            // パニックは受けて外へ出さない。受けたら監視の処理をやめる（ネットワークは相手の沈黙か時間切れで終わる）。
+            // パニックしたら監視の処理だけをやめる。ネットワークは相手から届かなくなるか時間切れで終わる。
             let _ = catch_unwind(AssertUnwindSafe(|| w.run()));
-            // 監視の処理が終わった（LANの運び手はこれを見て務めを終える）。
+            // LANの運び手に監視の処理が終わったことを知らせる。運び手も終わる。
             if let Some(b) = lan {
                 b.close();
             }
-            // パニックで抜けても待っていないメニューに自分の待機中の行が残らないようにする。
+            // パニックで抜けると自分の募集がメニューに残るのでここで消す。もう待っていない。
             w.clear_own_lobby();
         })
-        .map_err(|e| format!("接続コードの見張りのスレッドの作成不能: {e}"))?;
+        .map_err(|e| format!("接続コードの監視の開始不能: {e}"))?;
     Ok((Watch::from_parts(shared, join), note, parts))
 }
 
-// ---- ネットワーク一式の開け閉め（再接続）----
+// ---- ネットワークの一式を開く・閉じる（再接続）----
 //
-// 1回の接続に1つの一式を使う。中身は受信ソケットと受信スレッド（`net_udp`）・監視のスレッドと接続のセッションの受け渡し（`LinkSlot`）・ネットワークのセッション（`NetPlay`）。
-// 接続が終わってマッチの外へ戻ったら、ゲームのスレッドはネットワークのセッションを手放すだけにする。
-// 重い仕事（スレッドを止めて待つ・受信ソケットを閉じる）はワーカースレッドが`close_parts`で行う。
-// 次の「対戦コード作成」「対戦コード入力」「ルームマッチ」で`open_set`が新しい一式を作る。
-// 受信ソケットも作り直す（使い回さない）。自分のコードは開いた後の受信ソケットとSTUNの答えから作るので、ポートを取り直してもコードと受信ソケットは食い違わない。
-// 使い回すと、前の相手の再送・受信スレッドのPONGの設定・リングの数が次の接続へ持ち越される。
-// 秘密の乱数・sessionは「対戦コード作成」のたびに、役割の乱数（nonce）は開くたびに生成し直す。前の接続のコードは貼られても読まない（`GameUi::spent`）。
+// 1回の接続に1つの一式を使う。中身は受信ソケットと受信スレッド（`net_udp`）・監視のスレッド・セッションの設定の受け渡し（`LinkSlot`）・ネットワークのセッション（`NetPlay`）。
+// 1. 接続が終わってマッチの外へ戻ったらゲームのスレッドがネットワークのセッションを手放す
+// 2. ワーカースレッドが`close_parts`で残りを後始末する。スレッドを止めて待つなど時間がかかるのでゲームのスレッドではしない
+// 3. メニューで次の接続の項目（対戦コード作成・対戦コード入力・ルームマッチなど）を選ぶと`open_set`が新しい一式を作る
+//
+// 受信ソケットも使い回さない。前の相手の再送・PONGの設定・リングの数が次の接続へ持ち越されるため。
+// 自分のコードは開いた後の受信ソケットとSTUNの答えから作るのでポートが変わってもコードと食い違わない。
+// 役割の乱数（nonce）は開くたびに、秘密の乱数とsessionは始める側のコードを作るたびに生成し直す。前の接続のコードは貼られても読まない（`GameUi::spent`）。
 
-/// 開いたネットワークの一式（`open_set`の戻り）。ネットワークのセッション（`np`・`net`）はゲームのスレッドへ渡し、監視の処理と受信スレッドのハンドルはワーカーが持つ。
+/// 開いたネットワークの一式。`np`と`net`はゲームのスレッドへ渡し、`watch`と`recv`はワーカースレッドが持つ。
 pub struct Opened {
     pub np: NetPlay,
     pub net: GameNet,
     pub watch: Watch,
     pub recv: RecvThread,
-    /// 開いた受信ソケット（分からなければNone）と高分解能の待機タイマーで待てるかどうか（本ログ）。
+    /// 本ログに出す値。`local`は開いた受信ソケットのアドレス（分からなければ`None`）、`timer`は高分解能の待機タイマーで待てるかどうか。
     pub local: Option<std::net::SocketAddr>,
     pub timer: bool,
-    /// 本ログの「ネットワーク: 開いた」の行に足す文（受信ソケットの決め方・STUN・監視の処理）。
+    /// 本ログの「ネットワーク: 開いた」の行に足す文（受信ソケットの決め方・STUN・監視の処理など）。
     pub note: String,
 }
 
-/// ネットワークの一式を開く（開くスレッドかワーカースレッド。ゲームのスレッドでは呼ばない —— 受信ソケット・STUNの問い合わせは待つ）。
-/// `cfg`はマッチのパスの設定（`script_win::play_config`）。`nonce`は役割を決める乱数。
-/// `ui`のクリップボード・ルームの設定・前の接続のsessionは呼び出し側が決める（製品は本物のクリップボード、検査は偽物）。
-#[allow(clippy::too_many_arguments)] // `start_game`と同じ材料を1か所で受ける（検査が部品を差し替える入口）
+/// ネットワークの一式を開く。受信ソケットやSTUNの問い合わせを待つのでゲームのスレッドでは呼ばない（開くスレッドかワーカースレッドで呼ぶ）。
+/// `cfg`: マッチの設定（`script_win::play_config`） / `nonce`: 役割を決める乱数
+/// `ui`: クリップボード・ルームの設定・前の接続のsession。検査は偽のクリップボードを渡す
+#[allow(clippy::too_many_arguments)] // 検査が部品を個別に差し替えるので引数が多い
 pub fn open_set(
     s: &NetSettings,
     cfg: crate::netplay::Config,
@@ -2373,7 +2323,7 @@ pub fn open_set(
     let local = net.local_addr();
     let timer = net.high_resolution_wait();
     let slot = Arc::new(LinkSlot::new());
-    // 監視の処理を開始できなければ、ここで`net`と`recv`が破棄されて受信ソケットが閉じる（次の「対戦コード作成」でやり直せる）。
+    // 失敗して抜けると`net`と`recv`が破棄されて受信ソケットが閉じる。次に接続の項目を選べばやり直せる。
     let (watch, mut note, parts) = start_game(
         s,
         &mut net,
@@ -2385,9 +2335,9 @@ pub fn open_set(
         ui,
     )?;
     let mut np = NetPlay::with_code_slot(slot, cfg, &mut net);
-    // 観戦のリングバッファと、観戦者へ送る送信側（開くたびに新しいペア）。
-    // 送信側を受信スレッドが取れたときだけリングバッファをセッションに設定する（読み手のいないリングバッファへ書かない）。
-    // リングバッファはマッチのホストのときだけ書く（`NetPlay::set_spectate_for_host`）。
+    // 観戦者へ送る入力の列のリングバッファとそれを読んで送る送信側。
+    // 受信スレッドが送信側を受け取れたときだけリングバッファをセッションに設定する。受け取れなければ読む側がいない。
+    // 書くのは対戦のホストになったときだけ（`NetPlay::set_spectate_for_host`）。
     if let Some(p) = parts {
         if recv.install_spectate(p.sender) {
             np.set_spectate_for_host(p.ring);
@@ -2406,10 +2356,13 @@ pub fn open_set(
     })
 }
 
-/// ネットワークの一式を後始末する（ワーカースレッド。ゲームのスレッドがネットワークのセッションを手放した後）。
-/// 順序は ネットワークのセッション → 監視の処理（止めて待つ）→ 受信スレッド（止めて待つ。最後のハンドルが破棄されて受信ソケットが閉じる）→ メニューとのインターフェースの前の監視の処理の残り。
-/// 監視の処理のハンドルは止めるだけで残す（文と数は試験のまとめ・本ログが読む）。
-/// 戻りは受信スレッドの最後の数と、観戦のホストの最後の集計（本ログ）。
+/// ネットワークの一式を後始末する。ゲームのスレッドがネットワークのセッションを手放した後にワーカースレッドで呼ぶ。後始末の順序:
+/// 1. ネットワークのセッションを破棄する
+/// 2. 監視の処理を止めて待つ。`watch`は破棄しない（文と数を試験のまとめと本ログが後で読む）
+/// 3. 受信スレッドを止めて待つ。最後のハンドルが破棄されて受信ソケットが閉じる
+/// 4. 前の監視の処理が読み残した指示を捨て、メニューの状態を初めに戻す。`mark`より後に送られた指示は次の監視の処理のために残す
+///
+/// 戻り値は受信スレッドの最後の数と観戦のホストの最後の集計。どちらも本ログに書く。
 pub fn close_parts(
     np: NetPlay,
     net: GameNet,
@@ -2428,8 +2381,8 @@ pub fn close_parts(
 
 #[cfg(test)]
 mod tests {
-    //! 偽のクリップボードとスレッドを作らない`handle`の直接の呼び出しで、メニューからの指示への答えを見る。
-    //! 接続コード・秘密の乱数・名前・アドレスは合成の値だけ。
+    //! 監視のスレッドを作らずに`handle`を直接呼び、偽のクリップボードでメニューの指示への答えを見る。
+    //! 接続コード・秘密の乱数・名前・アドレスは合成の値だけを使う。
     use super::*;
     use std::net::SocketAddr;
 
@@ -2503,12 +2456,12 @@ mod tests {
         }
     }
 
-    /// LANの接続の監視の処理（コードの受け渡し先が運び手との受け渡し`LanBridge`）。
+    /// LANの接続の監視の処理。コードは`LanBridge`で受け渡す。
     struct LanSide {
         w: GameWatcher,
         bridge: Arc<LanBridge>,
         link: Arc<UiLink>,
-        /// 人のクリップボード（観戦コードの書き先）。
+        /// 利用者のクリップボード。観戦コードはこちらへ書く。
         human: FakeClipboard,
     }
 
@@ -2611,7 +2564,7 @@ mod tests {
         a.w.lan_tick();
         let _ = a.bridge.take_outgoing();
         a.bridge.fail(Event::LanNoLink);
-        // 失敗と同じ周に届いた頼みは動かさない（失敗の画面を作り直さない）。
+        // 失敗と同じ周に届いた頼みは処理しない。処理すると失敗の画面が消える。
         a.bridge.post_cmd(BridgeCmd::Create);
         a.w.lan_tick();
         assert_eq!(lan_note(&a), (CodeState::Idle, Event::LanNoLink));
@@ -2647,7 +2600,7 @@ mod tests {
         let mut a = lan_side("alice", 41_208, 0xF000);
         a.bridge.post_cmd(BridgeCmd::Create);
         a.w.lan_tick();
-        // コードを作っただけでは数えない（返答コードを待つ長さは運び手が決め、返らなければ待機へ戻して作り直させる）。
+        // コードを作っただけでは数え始めない。返答コードを待つ長さは運び手が決める。
         assert!(
             a.w.lan_started.is_none(),
             "コードを作っただけで時計を始めた"
@@ -2662,7 +2615,7 @@ mod tests {
         b.w.lan_started = Some(Instant::now() - Duration::from_secs(5));
         b.w.lan_tick();
         assert_eq!(lan_note(&b).0, CodeState::LanLinking, "上限の前は待つ");
-        // コードの待ちの上限（30分）はLANには使わない（「待機をやめました（30 分たちました）」が出ない）。
+        // 接続コードを待つ上限（30分）はLANでは使わない。
         b.w.started = Some(Instant::now() - Duration::from_secs(3_600));
         b.w.check_window();
         assert_eq!(lan_note(&b), (CodeState::LanLinking, Event::LanPeer));
@@ -2967,7 +2920,7 @@ mod tests {
             Some(mark_b),
             "始める側は返すコードの印を読んだ"
         );
-        // 取りやめたり新しく作ったりしたら忘れる（次の相手に前の相手のネットワーク種別のフラグで文を選ばない）。
+        // 取りやめたときと新しく作ったときは忘れる。残すと次の相手に出す文を前の相手のフラグで選んでしまう。
         a.w.handle(Order::Create);
         assert_eq!(
             a.slot.peer_nat(),
@@ -3058,7 +3011,7 @@ mod tests {
     #[test]
     fn refusals_name_the_reason_and_keep_the_state() {
         let (mut a, mut b) = pair();
-        // 本物のコードの真ん中の1文字を替えた（コピー違い。検算が合わない）→ Broken。返す側として作りかけたものは捨てる。
+        // 本物のコードの真ん中の1文字を替えたので検算が合わない → Broken。作りかけた返す側は捨てる。
         a.w.handle(Order::Create);
         let offer = a.clip.text().unwrap();
         let mut damaged: Vec<char> = offer.chars().collect();
@@ -3094,12 +3047,24 @@ mod tests {
         e.w.handle(Order::Paste);
         assert_eq!(last_event(&e), Event::BothAnswer);
         assert!(e.w.sw.is_none());
-        // 前の回の自分のコードへの返答（別のsession）→ WrongSession。
+        // 前に作った自分のコードへの返答（sessionが違う）→ WrongSession。
         c.w.handle(Order::Create);
         c.clip.set(&d_reply);
         c.w.handle(Order::Paste);
         assert_eq!(last_event(&c), Event::WrongSession);
         assert_eq!(c.slot.generation(), 0);
+    }
+
+    #[test]
+    fn a_version_or_build_refusal_keeps_the_peers_number_for_the_menu() {
+        let (mut a, _b) = pair();
+        let seen = |s: &Side| (s.w.note.peer_ver, s.w.note.peer_build);
+        a.w.note_refusal(Kind::Refused(Refusal::OtherVersion { theirs: 7 }));
+        assert_eq!(seen(&a), (7, 0));
+        a.w.note_refusal(Kind::Refused(Refusal::OtherBuild { theirs: 456 }));
+        assert_eq!(seen(&a), (7, 456));
+        a.w.note_refusal(Kind::Refused(Refusal::Internal));
+        assert_eq!(seen(&a), (7, 456), "ほかの断りは番号を変えない");
     }
 
     #[test]
@@ -3127,6 +3092,34 @@ mod tests {
         assert_eq!(a.slot.generation(), 2, "繋がらないセッションに置き直した");
         assert_eq!(last_event(&a), Event::Cancelled);
         assert_eq!(a.link.note().unwrap().state, CodeState::Idle);
+    }
+
+    #[test]
+    fn making_a_new_code_stops_the_link_to_the_previous_peer() {
+        let (mut a, mut b) = pair();
+        a.w.handle(Order::Create);
+        assert_eq!(a.slot.generation(), 0);
+        b.clip.set(&a.clip.text().unwrap());
+        b.w.handle(Order::Paste);
+        assert!(b.slot.has_peer());
+        b.w.handle(Order::Create);
+        assert!(!b.slot.has_peer(), "前の相手への接続が続く");
+        assert_eq!(b.link.note().unwrap().state, CodeState::Offered);
+    }
+
+    #[test]
+    fn a_code_made_after_cancelling_a_link_still_expires() {
+        let (mut a, mut b) = pair();
+        a.w.handle(Order::Create);
+        b.clip.set(&a.clip.text().unwrap());
+        b.w.handle(Order::Paste);
+        b.w.timing.window = Duration::ZERO;
+        b.w.check_window();
+        assert_ne!(last_event(&b), Event::GaveUp, "相手へ接続しに行く間");
+        b.w.handle(Order::Cancel);
+        b.w.handle(Order::Create);
+        b.w.check_window();
+        assert_eq!(last_event(&b), Event::GaveUp);
     }
 
     #[test]
@@ -3161,7 +3154,6 @@ mod tests {
     }
 
     #[test]
-    // `initial_seat`を常におまかせにすると検査が失敗する。
     fn an_untouched_menu_names_the_host_seat_from_the_ini() {
         use higanr_core::seat_pick::SeatAsk;
         use higanr_core::wire::{Arrival, SeatWish};
@@ -3317,9 +3309,8 @@ mod tests {
 
     // ---- ルームの経路 ----
     //
-    // 部品の検査（毎回の回）: ルーム名の断り・失敗のコピー・項目の出し分け。
-    // 接続する検査はloopbackの偽サーバー（`net_room::fake`）と本物のWinHTTP・実時間で走るので`#[ignore]`を付ける（全件の回が`--ignored`で走らせる）。
-    // 外へは接続しない（`127.0.0.1`と`Proxy::Direct`）。ルーム名は合成の文字だけ。
+    // 接続する検査はloopbackの偽サーバー（`net_room::fake`）と本物のWinHTTPを使って実時間で走る。遅いので`#[ignore]`を付け、`--ignored`のときだけ走らせる。
+    // 外へは接続しない（`127.0.0.1`と`Proxy::Direct`）。ルーム名は合成の文字だけを使う。
 
     use crate::net_room::fake::FakeServer;
     use crate::net_room::{Base, RoomOptions};
@@ -3349,7 +3340,7 @@ mod tests {
             .join("\n")
     }
 
-    /// `room_tick`と`check_window`を（監視の処理の本体と同じ順で）`stop`が真になるまで回す。上限を越えたら状態を出して失敗する。
+    /// 監視の処理の本体と同じ順で各tickを呼び、`stop`がtrueを返すまで繰り返す。`secs`秒を越えたら状態を出して失敗する。
     fn pump(sides: &mut [&mut Side], secs: u64, stop: impl Fn(&[&mut Side]) -> bool) {
         let t0 = Instant::now();
         loop {
@@ -3377,7 +3368,7 @@ mod tests {
         }
     }
 
-    /// メニューの入力で決めたルーム名を監視の処理へ渡す（`UiLink::send` ＋ 指示の取り出し。本物の経路と同じ）。空の名は決まりの外。
+    /// メニューで決めたルーム名を本物と同じ経路（`UiLink::send`と指示の取り出し）で監視の処理へ渡す。使えない名前は空にして渡す。
     fn choose(s: &mut Side, name: &str) {
         s.link
             .send(Cmd::Room(RoomBuf::from_name(name).unwrap_or_default()));
@@ -3388,7 +3379,7 @@ mod tests {
 
     #[test]
     fn room_names_are_refused_before_connecting_and_never_logged() {
-        // 接続する先は使われない（断るので）。万一接続してもloopbackの閉じた番号。
+        // 断るので接続しない。万一接続してもloopbackの閉じたポートに向かう。
         let opts = || Some(room_opts("ws://127.0.0.1:9"));
         let mut a = side_with(
             "alice",
@@ -3422,7 +3413,7 @@ mod tests {
         let log = log_of(&a);
         assert!(!log.contains("synth"), "本ログにルーム名: {log}");
         assert!(log.contains("ルーム名を断った"), "{log}");
-        // iniの`room`は初めの値にすぎず、見張りは読まない。
+        // iniの`room`はメニューの入力の初めの値になるだけで監視の処理は読まない。
         let mut b = side_with(
             "bob",
             41_122,
@@ -3512,7 +3503,7 @@ mod tests {
     fn two_watchers_meet_in_a_room_without_touching_the_clipboard() {
         let srv = FakeServer::start();
         let base = srv.base();
-        // 始める側（先に入る）は期間を短くして、ルームマッチで待つ間に30分の諦めが効かないことも見る。
+        // 先に入る始める側は`window`を短くし、ルームで待つ間は`window`を過ぎても諦めないことも見る。
         let short = Timing {
             poll: Duration::from_millis(10),
             window: Duration::from_millis(30),
@@ -3533,8 +3524,7 @@ mod tests {
             &format!("room_server = {base}\n"),
             Some(room_opts(&base)),
         );
-        let last_dir =
-            std::env::temp_dir().join(format!("higanr_room_meet_{}", std::process::id()));
+        let last_dir = crate::test_dir::temp_dir("room_meet");
         a.w.ui.ini_path = Some(ini_in(&last_dir));
         let b_clip = "  unrelated clipboard text\r\n";
         b.clip.set(b_clip);
@@ -3573,7 +3563,7 @@ mod tests {
         assert_eq!(a.link.note().unwrap().state, CodeState::RoomWaiting);
         // 後から入る側（大小だけ違う名。サーバーが揃えて同じルームにする）。
         choose(&mut b, "synth-room-7");
-        // 設定した瞬間の（ルームの状態, 側）。ルームはその後のポーリングで保持中の状態（Holding）へ移るので、後からは読み取れない。
+        // 登録した瞬間の（ルームの状態, 側）。次のポーリングで`Holding`に変わるので後からは読めない。
         type AtPlace = Option<(RoomState, Option<CodeSide>)>;
         let mut b_state_at_place: Option<AtPlace> = None;
         let t0 = Instant::now();
@@ -3668,8 +3658,7 @@ mod tests {
             "{}",
             log_of(&a)
         );
-        // 返す側はサーバーに閉じられても対戦（セッションの設定・メニューのイベント）には何もしない。
-        // 返す側のイベントは、接続した後の定期処理（`serve_linked`）が読む。
+        // 返す側ではサーバーに閉じられてもセッションの設定とメニューのイベントは変わらない。
         let b_shared = Arc::clone(&b.w.shared);
         std::thread::scope(|sc| {
             let linked = sc.spawn(|| b.w.serve_linked());
@@ -3686,7 +3675,7 @@ mod tests {
                 }
                 std::thread::sleep(Duration::from_millis(5));
             };
-            // 破棄する前に止める（監視のスレッドを残したまま破棄すると、scopeが待ち続ける）。
+            // 失敗で抜ける前に監視のスレッドを止める。残すと`scope`が待ち続ける。
             b_shared
                 .stop
                 .store(true, std::sync::atomic::Ordering::Release);
@@ -3710,7 +3699,7 @@ mod tests {
         ] {
             assert!(!lb.contains(bad), "{bad}: {lb}");
         }
-        // 2人が抜けた部屋は空き、次の人は先に入った側（始める側）になる。
+        // 2人が抜けたルームは空くので次に入った人は始める側になる。
         let mut next =
             RoomConn::start(&room_opts(&base), &RoomName::parse("synth-room-7").unwrap()).unwrap();
         let t0 = Instant::now();
@@ -3810,7 +3799,7 @@ mod tests {
         let mut s = watcher("", &dead);
         let (_, l0) = ends(&mut s, Event::RoomUnresponsive);
         assert_eq!(l0, "サーバーが応答しません。");
-        // 再接続の検査。ルームの失敗の後も同じ監視の処理のまま、接続コードの経路で接続できる。
+        // ルームで失敗した後も同じ監視の処理のまま接続コードで接続できる。
         s.w.handle(Order::Create);
         let n = s.link.note().unwrap();
         assert_eq!((n.event, n.state), (Event::Made, CodeState::Offered));
@@ -3866,9 +3855,9 @@ mod tests {
         assert_eq!((n.event, n.state), (Event::RoomPeerLeft, CodeState::Idle));
         assert_eq!(s.slot.generation(), 0);
         drop(guest);
-        // 4408（始める側で相手がまだ来ていないルームの期限）: ルームの期限を短くする。
-        // 1回目の期限切れは同じルーム名で自動で入り直す（サーバーに届いたofferが2通 = 2回入った）。
-        // 入り直したルームがすぐ（60秒より前に）期限切れになった2回目は入り直さず、「期限が切れました」で終える。
+        // 4408（ルームの期限切れ）。始める側で相手がまだ来ていない場合。
+        // 1回目は自動で入り直すのでサーバーに`offer`が2通届く。
+        // 入り直してから60秒経たないうちに切れた2回目は入り直さず、「期限が切れました」で終える。
         let offers = || srv.texts_matching(|t| t.starts_with(r#"{"t":"offer""#));
         let offers_before = offers();
         srv.knobs
@@ -3885,8 +3874,8 @@ mod tests {
         let log = log_of(&s);
         assert_eq!(log.matches("同じルーム名で入り直した").count(), 1, "{log}");
         assert!(!log.contains("synth"), "{log}");
-        // 返す側の期限（相手が来た後の期限切れ）は入り直さない。ルームの期限は元へ戻し、相手のコードに返答する期限を短くする。
-        // 始める側が待っているところへ（生の）返す側が来て、コードを受けたまま返答しない。
+        // 相手が来た後の期限切れでは入り直さない。ルームの期限は戻し、返答コードを待つ期限を短くする。
+        // 返す側は`RoomConn`で直接入り、コードを受けたまま返答しない。
         srv.knobs
             .room_ttl_ms
             .store(0, std::sync::atomic::Ordering::Release);
@@ -3939,8 +3928,7 @@ mod tests {
             &format!("room_server = {base}\n"),
             Some(room_opts(&base)),
         );
-        let last_dir =
-            std::env::temp_dir().join(format!("higanr_room_rename_{}", std::process::id()));
+        let last_dir = crate::test_dir::temp_dir("room_rename");
         a.w.ui.ini_path = Some(ini_in(&last_dir));
         choose(&mut a, "name-x");
         pump(&mut [&mut a], 5, |_| offers() == 1);
@@ -3986,11 +3974,11 @@ mod tests {
                 Some(room_opts(&base)),
             )
         };
-        // 入り直したルームは期限の1.5秒の間に相手が来られる長さ（ルームの期限はルームを作るときの値）。
+        // 入り直したルームで相手が来るまで期限が切れない長さにする。期限はルームを作ったときの値で決まる。
         srv.knobs
             .room_ttl_ms
             .store(1_500, std::sync::atomic::Ordering::Release);
-        // 待ち続ける間は状態が「待っている」のまま（入り直す瞬間に「つないでいます」へ戻らない）。
+        // 入り直す瞬間も画面は「待っている」のまま。
         let mut a = mk(41_151, 0xF000);
         choose(&mut a, "synth-rejoin");
         let since = a.link.note().unwrap().since;
@@ -4037,7 +4025,7 @@ mod tests {
             );
             std::thread::sleep(Duration::from_millis(2));
         }
-        // 取りやめるか別の接続方法を選んだときは入り直さない（ルームの状態を手放しているので期限が来ても何も起きない）。
+        // 取りやめたか別の経路を選んだ後は期限が来ても入り直さない。
         for (i, stop) in [Order::Cancel, Order::Create].into_iter().enumerate() {
             let mut c = mk(41_153, 0xF000);
             srv.knobs
@@ -4045,14 +4033,16 @@ mod tests {
                 .store(300, std::sync::atomic::Ordering::Release);
             let base = offers();
             choose(&mut c, &format!("synth-stop-{i}"));
-            // 「待っている」になった時点では始める側のコードがまだ偽サーバーへ送信中でありうる。
-            // 止める前の1通が届いてから数え始める。
+            // 「待っている」になってもコードはまだ偽サーバーへ送っている途中のことがある。届いてから数え始める。
             pump(&mut [&mut c], 5, |x| {
                 x[0].link.note().unwrap().state == CodeState::RoomWaiting && offers() > base
             });
             let before = offers();
             c.w.handle(stop);
             assert!(c.w.room.is_none(), "{stop:?} の後もルームを持っている");
+            if stop == Order::Cancel {
+                assert_eq!(last_event(&c), Event::RoomCancelled);
+            }
             let t = Instant::now();
             while t.elapsed() < Duration::from_millis(1200) {
                 c.w.room_tick();
@@ -4080,7 +4070,7 @@ mod tests {
         s
     }
 
-    /// メニューの指示を監視の処理へ渡す（`UiLink::send` ＋ 指示の取り出し。本物の経路と同じ）。
+    /// メニューの指示を本物と同じ経路（`UiLink::send`と指示の取り出し）で監視の処理へ渡す。
     fn order(s: &mut Side, c: Cmd) {
         s.link.send(c);
         while let Some(o) = s.link.take_order() {
@@ -4092,7 +4082,7 @@ mod tests {
         RoomBuf::from_name(name).unwrap()
     }
 
-    /// 一覧へ作って割り当てのルームで待つところまで進め、割り当てのルーム名を返す。
+    /// 一覧に募集を載せて割り当てのルームで待つところまで進め、そのルーム名を返す。
     fn lobby_wait(srv: &FakeServer, a: &mut Side, name: &str) -> LobbyRoom {
         let key = name.to_lowercase();
         order(a, Cmd::LobbyCreate(typed(name)));
@@ -4285,7 +4275,7 @@ mod tests {
             room,
             created: true,
         };
-        // 一覧の経路でない・ゲスト・チケットが無い: 載せない（接続もしない）。
+        // 一覧の経路でない・ゲスト・チケットがない: 載せない（接続もしない）。
         let s = no_spectate_side();
         let mut s = s;
         mark_listing(&s, Some(Role::Host), true);
@@ -4311,7 +4301,7 @@ mod tests {
     fn the_lobby_host_posts_the_match_with_or_without_watching() {
         use higanr_core::lockstep::Role;
         let srv = FakeServer::start();
-        // （2人とも観戦を許可・観戦の受付の材料がある）→ 観戦可で載るか。
+        // （2人とも観戦を許可, 受付の材料がある, 観戦可で載る）。
         for (i, (may_list, kit, watch)) in [
             (false, false, false),
             (true, false, false),
@@ -4350,7 +4340,7 @@ mod tests {
                 // 観戦の受付のスレッドは作らず、載せる接続だけを見る（観戦者の数は受付の集計から送る）。
                 s.w.start_lobby_post();
             } else {
-                // 観戦の受付の材料が無くても一覧には載る。
+                // 観戦の受付の材料がなくても一覧には載る。
                 s.w.start_casting();
             }
             assert!(s.w.poster.is_some(), "{}", log_of(&s));
@@ -4381,7 +4371,7 @@ mod tests {
         }
     }
 
-    /// 一覧へ`create`だけして割り当てのルームにはまだ入っていない作った人（一覧の接続と割り当てのルーム名）。
+    /// 一覧に募集を載せただけで割り当てのルームにはまだ入っていない人を作る。戻り値は一覧の接続と割り当てのルーム名。
     fn created_only(srv: &FakeServer, name: &str) -> (LobbyConn, LobbyRoom) {
         let mut c = LobbyConn::start_lobby(
             &room_opts(&srv.base()),
@@ -4579,6 +4569,25 @@ mod tests {
     }
 
     #[test]
+    fn only_a_timed_out_room_counts_toward_the_rejoin_interval() {
+        let mut s = no_spectate_side();
+        let room = LobbyRoom::parse("r.0000000000000000000000000000ef").unwrap();
+        s.w.room = Some(lobby_room_run(room, true));
+        s.w.room_failed(Failure::PeerLeft);
+        assert!(s.w.room.is_some() && s.w.last_rejoin.is_none());
+        s.w.room = Some(RoomRun {
+            side: Some(CodeSide::Offer),
+            lobby: None,
+            ..lobby_room_run(room, true)
+        });
+        s.w.room_failed(Failure::Expired);
+        assert!(s.w.room.is_some() && s.w.last_rejoin.is_some());
+        let log = log_of(&s);
+        assert_eq!(log.matches("相手が抜けたので").count(), 1, "{log}");
+        assert_eq!(log.matches("同じルーム名で入り直した").count(), 1, "{log}");
+    }
+
+    #[test]
     fn the_menu_is_told_the_room_i_wait_in_until_the_wait_ends() {
         let mut s = no_spectate_side();
         let room = LobbyRoom::parse("r.0000000000000000000000000000cd").unwrap();
@@ -4607,7 +4616,7 @@ mod tests {
             }
             assert_eq!(s.link.own_lobby(), None, "終わり方 {end} で残った");
         }
-        // 割り当てのルームを入れ替えたら新しい方（作り直し）。
+        // 募集を載せ直したら新しいルームになる。
         let next = LobbyRoom::parse("r.0000000000000000000000000000ce").unwrap();
         s.w.room = Some(lobby_room_run(room, true));
         s.w.sync_own_lobby();
@@ -4616,7 +4625,7 @@ mod tests {
         assert_eq!(s.link.own_lobby(), Some(next));
     }
 
-    /// 配線の検査（文の中身はここでは作れない）。
+    /// 一覧に載った直後・1周ごと・監視の処理の終わりに呼んでいるかどうかをソースの文字で見る。
     #[test]
     fn the_watch_loop_and_the_thread_end_keep_the_own_lobby_in_sync() {
         let src = include_str!("net_code_game.rs");
@@ -4640,7 +4649,7 @@ mod tests {
         );
     }
 
-    /// 配線の検査（文の中身はここでは作れない）。
+    /// 本ログに出しているかどうかをソースの文字で見る。
     #[test]
     fn room_and_code_failures_are_pushed_to_the_main_log() {
         let src = include_str!("net_code_game.rs");
@@ -4656,8 +4665,39 @@ mod tests {
                 ),
             "log_problem が本ログへ流していない"
         );
-        // ルームサーバーへの接続・コードの送受・観戦の配信側・クリップボード・内部の誤りの失敗を通している。
+        // ルームサーバーへの接続・コードの送受信・観戦の受付・クリップボード・内部の誤りのどれでも呼んでいるはず。
         assert!(body.matches("self.log_problem(").count() >= 14);
+    }
+
+    /// 対戦のホストの決め方。実測に任せると処理の重さで上りの値に差が出てホストが入れ替わることがある。
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum HostBy {
+        /// 両者の上りを同じ値に見せる。nonceの大きいAがホスト。
+        NonceA,
+        /// Bの上りを速く見せる。nonceの小さいBがホスト。
+        UplinkB,
+        /// 上りを実測する。どちらがホストになるかは決まらない。
+        Measured,
+    }
+
+    /// AとBそれぞれの`netplay::Config::host_pick`。`fake_up`は相手の上りの見積もりなのでBを速く見せる値はAに渡す。
+    fn uplinks(by: HostBy) -> [Option<higanr_core::host_pick::Setup>; 2] {
+        let see = |up| {
+            Some(higanr_core::host_pick::Setup {
+                nat: higanr_core::nat::NatMark::UNKNOWN,
+                fake_up: Some(up),
+            })
+        };
+        match by {
+            HostBy::NonceA => [see(1_000_000), see(1_000_000)],
+            HostBy::UplinkB => [see(2_000_000), see(1_000_000)],
+            HostBy::Measured => [None, None],
+        }
+    }
+
+    /// 両者の上りを同じ値に見せるホストの決め方。ホストはnonceの大きい側に決まる。
+    fn even_uplinks() -> Option<higanr_core::host_pick::Setup> {
+        uplinks(HostBy::NonceA)[0]
     }
 
     /// `play_two_games`の結果: 両者の本ログ・AとBが名乗ったサイドの希望・進行中のランダムマッチの一覧に載った件。
@@ -4668,16 +4708,16 @@ mod tests {
         Vec<crate::net_room::fake::ListedItem>,
     );
 
-    /// 2台の監視の処理（偽サーバー経由）が`cmd_a`・`cmd_b`で相手を見つけてセッションの設定を登録し接続する。
-    /// 偽のゲームのマッチを60フレーム回して、両者の列が同じ（同期ズレ0）かどうかを見る。
-    /// Aが先に待つ。戻りは両者の本ログの文（検査ごとに名が出ていないかを見る）。
+    /// 2台の監視の処理が`cmd_a`・`cmd_b`で偽サーバーを通して会い、接続して偽のゲームのマッチを60フレーム進める。Aが先に待つ。
+    /// 両者の入力の列が同じかどうかはここで見る。戻り値の本ログにルーム名が出ていないかどうかは呼び手が見る。
     fn play_two_games(srv: &FakeServer, extra: &str, cmd_a: Cmd, cmd_b: Cmd) -> TwoGames {
-        play_two_games_with(srv, extra, extra, cmd_a, cmd_b)
+        play_two_games_with(srv, HostBy::NonceA, extra, extra, cmd_a, cmd_b)
     }
 
-    /// `play_two_games`の、AとBのiniに足す内容を分けて渡せる形。
+    /// `play_two_games`と同じ。ホストの決め方と、AとBのiniに足す行を別々に渡せる。
     fn play_two_games_with(
         srv: &FakeServer,
+        by: HostBy,
         extra_a: &str,
         extra_b: &str,
         cmd_a: Cmd,
@@ -4746,13 +4786,14 @@ mod tests {
             std::thread::sleep(Duration::from_millis(5));
         }
         link_b.send(cmd_b);
-        let cfg = netplay::Config {
+        let [cfg_a, cfg_b] = uplinks(by).map(|host_pick| netplay::Config {
             check: CheckSource::InputDigest,
             wait_budget_us: WAIT_BUDGET_US,
+            host_pick,
             ..netplay::Config::default()
-        };
-        let mut npa = NetPlay::with_code_slot(Arc::clone(&slot_a), cfg, &mut na);
-        let mut npb = NetPlay::with_code_slot(Arc::clone(&slot_b), cfg, &mut nb);
+        });
+        let mut npa = NetPlay::with_code_slot(Arc::clone(&slot_a), cfg_a, &mut na);
+        let mut npb = NetPlay::with_code_slot(Arc::clone(&slot_b), cfg_b, &mut nb);
         const FRAMES: u32 = 60;
         let mut ga = FakeGame::new(0xA, FRAMES, 1, 1);
         let mut gb = FakeGame::new(0xB, FRAMES, 1, 1);
@@ -4813,6 +4854,7 @@ mod tests {
             connected,
             "ルームで受けたコードのセッションで繋がらなかった"
         );
+        assert_host(by, &slot_a, &slot_b);
         assert_eq!(ga.recs.len(), FRAMES as usize);
         assert_eq!(ga.recs, gb.recs, "両者の試合の列が違う");
         assert_eq!(
@@ -4828,6 +4870,49 @@ mod tests {
         let lower = logs.to_lowercase();
         assert!(!lower.contains("alice") && !lower.contains("bob"), "{logs}");
         (logs, slot_a.offered_seat(), slot_b.offered_seat(), listed)
+    }
+
+    /// ホストが`by`のとおりに1人に決まり、両者が同じ材料を持っているかどうかを見る。
+    fn assert_host(by: HostBy, slot_a: &LinkSlot, slot_b: &LinkSlot) {
+        use higanr_core::host_pick::Basis;
+        let hosts = (slot_a.is_host(), slot_b.is_host());
+        let (a, b) = (
+            slot_a.pick_note().expect("Aのホストの材料"),
+            slot_b.pick_note().expect("Bのホストの材料"),
+        );
+        let (a_host, b_host) = (Some(true), Some(false));
+        match by {
+            HostBy::NonceA => assert_eq!(
+                (hosts, a.basis),
+                ((a_host, b_host), Basis::Nonce),
+                "{a:?} / {b:?}"
+            ),
+            HostBy::UplinkB => assert_eq!(
+                (hosts, a.basis),
+                ((b_host, a_host), Basis::Uplink),
+                "{a:?} / {b:?}"
+            ),
+            HostBy::Measured => {
+                assert!(
+                    hosts == (a_host, b_host) || hosts == (b_host, a_host),
+                    "ホストが1人でない: {hosts:?}"
+                );
+                assert!(a.active && a.own_up > 0 && a.peer_up > 0, "{a:?}");
+            }
+        }
+        assert_eq!(
+            (a.own_up, a.peer_up, a.basis),
+            (b.peer_up, b.own_up, b.basis),
+            "両者の材料が違う"
+        );
+    }
+
+    /// 値を見せずに本物のUDPで測った上りからホストが決まる。
+    #[test]
+    #[ignore = "見張りのスレッド・偽サーバー・本物の UDP（loopback）で実時間に回す（数秒）。全件の回（build.bat）で --ignored で走る"]
+    fn a_random_match_picks_one_host_from_the_measured_uplinks() {
+        let srv = FakeServer::start();
+        play_two_games_with(&srv, HostBy::Measured, "", "", Cmd::Random, Cmd::Random);
     }
 
     #[test]
@@ -4872,7 +4957,7 @@ mod tests {
                 .all(|p| !p.starts_with("/v0/watch/")),
             "ルームマッチが一覧のエンドポイントへ触った"
         );
-        // 2人とも観戦を許可していないので、ホストは観戦用のルームで断りを返す（観戦用のコードは登録しない）。
+        // 2人とも観戦を許可していないのでホストは観戦者に断りを返す。
         assert!(logs.contains("観戦者には観戦拒否を返します"), "{logs}");
         assert!(
             srv.texts_matching(|t| t == higanr_core::room::REFUSE_TEXT) >= 1,
@@ -4883,12 +4968,24 @@ mod tests {
     #[test]
     #[ignore = "見張りのスレッド・偽サーバー・本物の UDP（loopback）で実時間に回す（数秒）。全件の回（build.bat）で --ignored で走る"]
     fn two_games_meet_by_random_match_and_play_over_loopback() {
+        random_match(HostBy::NonceA);
+    }
+
+    /// 待ち列に後から入ったnonceの小さい側がホストになる。
+    #[test]
+    #[ignore = "見張りのスレッド・偽サーバー・本物の UDP（loopback）で実時間に回す（数秒）。全件の回（build.bat）で --ignored で走る"]
+    fn two_games_meet_by_random_match_with_the_later_one_as_the_host() {
+        random_match(HostBy::UplinkB);
+    }
+
+    fn random_match(by: HostBy) {
         use higanr_core::seat_pick::SeatAsk;
         use higanr_core::wire::SeatWish;
         let srv = FakeServer::start();
         // 観戦を有効にするとランダムマッチのホストだけが観戦用のルームへ入り、進行中のランダムマッチの一覧に載る。
+        const ON: &str = "[spectate]\nenable = 1\n";
         let (logs, seat_a, seat_b, listed) =
-            play_two_games(&srv, "[spectate]\nenable = 1\n", Cmd::Random, Cmd::Random);
+            play_two_games_with(&srv, by, ON, ON, Cmd::Random, Cmd::Random);
         let assigned = lock_assigned(&srv);
         assert_eq!(assigned.len(), 1, "組は 1 つ: {assigned:?}");
         assert!(
@@ -4998,7 +5095,7 @@ mod tests {
         srv.seen.assigned.lock().unwrap().clone()
     }
 
-    // ---- ランダムマッチ（見張りの手順）----
+    // ---- ランダムマッチの手順 ----
 
     fn pick_random(s: &mut Side) {
         s.link.send(Cmd::Random);
@@ -5075,7 +5172,7 @@ mod tests {
         // 接続する先は閉じたloopbackの番号（接続し始めの状態だけ見る）。
         let base = "ws://127.0.0.1:9";
         let mut a = random_side("alice", 41_142, 0xF000, base, 7);
-        let dir = std::env::temp_dir().join(format!("higanr_random_last_{}", std::process::id()));
+        let dir = crate::test_dir::temp_dir("random_last");
         a.w.ui.ini_path = Some(ini_in(&dir));
         pick_random(&mut a);
         let n = a.link.note().unwrap();
@@ -5113,7 +5210,10 @@ mod tests {
         // 取りやめる。
         a.w.handle(Order::Cancel);
         let n = a.link.note().unwrap();
-        assert_eq!((n.event, n.state), (Event::Cancelled, CodeState::Idle));
+        assert_eq!(
+            (n.event, n.state),
+            (Event::RandomCancelled, CodeState::Idle)
+        );
         assert!(!n.random && a.w.queue.is_none() && a.w.random_order.is_none());
         // 作成・入力でも経路を忘れる。
         for o in [Order::Create, Order::Paste] {
@@ -5140,7 +5240,7 @@ mod tests {
     fn a_random_match_host_starts_the_offer_thread_only_for_an_assigned_room_and_never_as_a_guest()
     {
         use higanr_core::lockstep::Role;
-        // 割り当ての形でない名（人が打つ名の経路の残り）: ランダムマッチの印があっても配信側を開始しない。
+        // 割り当ての形でないルーム名ではランダムマッチで会ったことになっていても観戦の受付を始めない。
         let typed = RoomName::parse("synth-meet-room").unwrap();
         let (mut s, a) = spectate_side(0xF000);
         let shared = Arc::clone(a.kit.shared());
@@ -5157,7 +5257,7 @@ mod tests {
         let log = log_of(&s);
         assert!(log.contains("割り当てのルーム名を読めない"), "{log}");
         assert!(!log.to_lowercase().contains("synth-meet-room"), "{log}");
-        // ホストで割り当てのルーム名なら起きる。ログに名は出ない。
+        // 割り当てのルーム名なら始める。ログに名前は出ない。
         let q = RoomName::parse_server_rules(ASSIGNED_Q).unwrap();
         let (mut s, a) = spectate_side(0xF000);
         let shared = Arc::clone(a.kit.shared());
@@ -5247,8 +5347,8 @@ mod tests {
         )
     }
 
-    /// 4つの入口とも観戦の受付を作るのは2人とも観戦を許可しているときだけ（`may_list`は接続の手順で`自分 && 相手`に決まる）。
-    /// ルームマッチで許可がそろわなければ、ホストは観戦用のルームで観戦者に断りを返す。
+    /// どの経路でも観戦を受け付けるのは2人とも許可しているときだけ。`may_list`は接続の手順で`自分 && 相手`に決まる。
+    /// 許可がそろわないルームマッチではホストが観戦者に断りを返す。
     #[test]
     fn every_route_opens_watching_only_when_both_players_allow_it() {
         use higanr_core::lockstep::Role;
@@ -5347,7 +5447,7 @@ mod tests {
                 assert_eq!(answer, Err(higanr_core::lan_proto::Why::WatchOff), "{tag}");
             }
         }
-        // 許可がまだ分からない（接続の印より前）ホストも観戦コードを書かない。
+        // 許可がそろったかどうかまだ分からない（接続する前の）ホストも観戦コードを書かない。
         let (mut s, a) = spectate_side(0xF000);
         s.w.set_oneway(a.oneway);
         s.slot.mark_role(Role::Host);
@@ -5407,7 +5507,7 @@ mod tests {
         let base = srv.base();
         let mut a = random_side("alice", 41_151, 0xF000, &base, 7);
         let mut b = random_side("bob", 41_152, 0x0F00, &base, 7);
-        let dir = std::env::temp_dir().join(format!("higanr_random_seats_{}", std::process::id()));
+        let dir = crate::test_dir::temp_dir("random_seats");
         let ini = ini_in(&dir);
         a.w.ui.ini_path = Some(ini.clone());
         b.w.ui.ini_path = Some(ini.clone());
@@ -5535,7 +5635,10 @@ mod tests {
         // 3人目が抜ける: 4人目は3人目とペアにならず待つ。
         c.w.handle(Order::Cancel);
         let n = c.link.note().unwrap();
-        assert_eq!((n.event, n.state), (Event::Cancelled, CodeState::Idle));
+        assert_eq!(
+            (n.event, n.state),
+            (Event::RandomCancelled, CodeState::Idle)
+        );
         let t0 = Instant::now();
         while srv.seen.client_closes.lock().unwrap().is_empty() {
             assert!(
@@ -5647,6 +5750,7 @@ mod tests {
                 check: crate::netplay::CheckSource::InputDigest,
                 wait_budget_us: crate::netplay::WAIT_BUDGET_US,
                 match_gate: true,
+                host_pick: even_uplinks(),
                 ..crate::netplay::Config::default()
             };
             let o = open_set(
@@ -5674,7 +5778,7 @@ mod tests {
             self.set.as_ref().and_then(|o| o.local).unwrap().port()
         }
 
-        /// 後始末する（`script_win::relink_teardown` → ワーカーの`relink_tick`と同じ順序。使ったsessionを記録し、`close_parts`）。
+        /// 製品（`script_win::relink_teardown`の後にワーカースレッドの`relink_tick`）と同じ順で後始末する。
         fn close(&mut self) {
             let Opened {
                 np,
@@ -5714,8 +5818,12 @@ mod tests {
         .unwrap()
     }
 
-    /// 1回の接続の流れ: Aが作り、Bが貼って返答し、Aが貼る → 両者が選ぶ（READY）→ 偽のゲームのマッチ`frames`フレーム → Bが終えてBYE → Aは相手のBYEで終わる → 両者がマッチの外で後始末してよくなるまで回す。
-    /// 戻りは（Aの列、Bの列、Aのコードのsession）。
+    /// 1回の接続を始めてから両者が後始末できるようになるまで進める。
+    /// 1. Aがコードを作り、Bが返答し、Aが返答を読む
+    /// 2. 両者がREADYを出し、偽のゲームのマッチを`frames`フレーム進める
+    /// 3. Bが終えてBYEを送り、AはそのBYEで終わる
+    ///
+    /// 戻り値は（Aの入力の列, Bの入力の列, Aのコードのsession）。
     fn relink_round(
         a: &mut Relinker,
         b: &mut Relinker,
@@ -5793,10 +5901,9 @@ mod tests {
         (ga.recs, gb.recs, session)
     }
 
-    /// LANの運び手（`lan_link`）が申し込みを運び、監視の処理がコードを受け渡して、2台がloopbackで接続して最後まで遊べる。
-    /// 成立した後は観戦の申し込みにホストの監視の処理が観戦コードを返す。返したコードは観戦コードとして読める。
-    /// ネットワークの設定（範囲lanで開く・STUNなし）とコードの運び先（運び手へ運び、人のクリップボードへは観戦コードだけ）は、この検査では自分で組んで渡している。
-    /// 製品の組み立て（`lan_net_settings`・`code_clips`）は`script_win::lan_tests`が見る。
+    /// LANの運び手（`lan_link`）が申し込みとコードを運び、2台がloopbackで接続して最後まで遊べる。
+    /// 成立した後の観戦の申し込みにはホストの監視の処理が観戦コードを返す。
+    /// ネットワークの設定とクリップボードはこの検査が組んで渡す。製品の組み立て（`lan_net_settings`・`code_clips`）は`script_win::lan_tests`が見る。
     #[test]
     #[ignore = "運び手・見張りのスレッドと本物の UDP（loopback）で実時間に回す（数秒）。全件の回（build.bat）で --ignored で走る"]
     fn two_games_meet_through_the_lan_carrier_and_play_over_loopback() {
@@ -5859,13 +5966,16 @@ mod tests {
                         match_gate: true,
                         ..crate::netplay::Config::default()
                     };
-                    // ホストの役割の乱数は大きい（いつも試合のホスト）。
+                    // LANのホストの役割の乱数を大きくし、いつも対戦のホストになるようにする。
                     let nonce = match role {
                         LanRole::Host => (1u64 << 63) | 0xF000,
                         LanRole::Client => 0x0F00,
                     };
+                    // 製品の`lan_net_settings`と同じく役割の乱数を設定に入れる。入れると上りの実測ではホストを決めない。
+                    let mut s = settings(name);
+                    s.role_nonce = Some(nonce);
                     let o = open_set(
-                        &settings(name),
+                        &s,
                         cfg,
                         nonce,
                         T,
@@ -5920,7 +6030,7 @@ mod tests {
         ga.menu_before_decide = 20;
         gb.menu_before_decide = 20;
         let mut closed_b = false;
-        // 成立してから数えるフレーム（監視の処理が成立を運び手へ知らせるのはセッションの次の周回）。`None`はまだ成立していない。
+        // 成立してからのフレーム数。成立するまでは`None`。監視の処理が成立を運び手へ知らせるのは次の周になる。
         let mut linked_frames: Option<u32> = None;
         let mut asked = false;
         let mut next = Instant::now();
@@ -5963,7 +6073,7 @@ mod tests {
                     0,
                     99,
                 );
-                // 成立の印が運び手に届くまでの短い間は「まだ」と断られる。届いたら観戦コードが返る。
+                // 運び手が成立を知るまでの短い間は断られるので観戦コードが返るまで申し込み直す。
                 let until = Instant::now() + Duration::from_secs(3);
                 let end = loop {
                     let end = run_watch(&w, addr);
@@ -6064,6 +6174,7 @@ mod tests {
 
     // ---- 観戦の配信側 ----
 
+    use crate::spectate_join::Stat;
     use crate::spectate_offer::{Armed, arm_with};
     use higanr_core::net_menu::sanitize_room;
 
@@ -6106,8 +6217,8 @@ mod tests {
         s.slot.mark_connected(Seat::P1, Mode::Delay, 2);
     }
 
-    /// 「観戦コードをコピー」: ホストだけが書き、書くたびに新しい期限のコードになる。
-    /// ゲスト・役が分からない・接続する前・観戦の用意が無い・クリップボードへ書けない場合は、それぞれのイベントで答えてクリップボードを替えない。
+    /// 観戦コードを書くのはホストだけ。書くたびに期限が新しくなる。
+    /// 書けない場合（ゲスト・役が分からない・観戦の用意がない・クリップボードへ書けない）はそれぞれのイベントで答え、クリップボードを変えない。接続する前の頼みは読み捨てる。
     #[test]
     fn only_the_host_copies_a_fresh_watch_code() {
         use higanr_core::lockstep::Role;
@@ -6166,7 +6277,7 @@ mod tests {
         assert!(h.clip.writes().is_empty());
     }
 
-    /// 観戦コードの候補は観戦用のルームへ登録するコードの候補にUPnPで開けたポートを足したもの（IPv6のソケットが無ければIPv6は載せない）。
+    /// 観戦コードの候補には観戦用のルームに登録するコードの候補のほかにUPnPで開けたポートが入る。IPv6のソケットがなければIPv6は入らない。
     #[test]
     fn the_watch_code_carries_the_upnp_port_and_no_ipv6_without_a_v6_socket() {
         use higanr_core::lockstep::Role;
@@ -6232,7 +6343,7 @@ mod tests {
         s.w.start_casting();
         assert!(log_of(&s).contains("役が分からない"), "{}", log_of(&s));
         assert!(!shared.get().offer.running);
-        // チケットを受けていない成立（古いサーバー・鍵の無いサーバー）では観戦用のルームへ入らず、理由を1行だけ出す。
+        // チケットを受けていない成立（古いサーバー・鍵のないサーバー）では観戦用のルームへ入らず、理由を1行だけ出す。
         let (mut s, a) = spectate_side(0xF000);
         let shared = Arc::clone(a.kit.shared());
         s.w.set_spectate(a.kit);
@@ -6340,6 +6451,7 @@ mod tests {
         let cfg = netplay::Config {
             check: CheckSource::InputDigest,
             wait_budget_us: WAIT_BUDGET_US,
+            host_pick: even_uplinks(),
             ..netplay::Config::default()
         };
         let (link_a, link_b) = (Arc::new(UiLink::new()), Arc::new(UiLink::new()));
@@ -6557,12 +6669,10 @@ mod tests {
         drop(viewer);
     }
 
-    // ---- 観戦者の組み上がり ----
+    // ---- 観戦者を入れた3台の検査 ----
 
-    /// 観戦者を含む3台の組み上がりの共通の部分: 偽のルームサーバー ＋ 対戦する2台（Aがホスト。ルームで会う。`[spectate] enable = 1`）
-    /// ＋ 観戦者（偽のゲームW ＋ 本物の`WatchPlay` ＋ 観戦者のルームのスレッド`spectate_join`）。
-    /// `viewer_first`なら観戦者のルームのスレッドを対戦する側より先に開始する（配信側がまだいない → 役host → 閉じて12秒後に入り直し）。
-    /// 戻りは観戦者の状態の変わり目と各台の結果。
+    /// 対戦する2台と観戦者1台を動かした結果。`seen`は観戦者の状態の変わり目。
+    /// 観戦者は偽のゲームに本物の`WatchPlay`とルームのスレッド（`spectate_join`）を付けたもの。
     struct Watched3 {
         ga: crate::netplay::fake::FakeGame,
         gb: crate::netplay::fake::FakeGame,
@@ -6573,21 +6683,28 @@ mod tests {
         counts: crate::spectate_join::JoinCounts,
         logs: String,
         offer: crate::spectate_offer::OfferCounts,
-        /// 対戦のホストの名前（観戦者の左上の行の材料になる。ランダムマッチではどちらがホストかはペアごとに決まる）。
+        /// 対戦のホストの名前（観戦者の左上の行の材料になる）。
         host_name: String,
-        /// ランダムマッチの一覧から選ぶ組み上がりだけ: 観戦者が選んだ行・載った観戦者の数の最大・割り当てたルーム名。
+        /// 下の3つはランダムマッチの一覧から選んだときだけ使う: 観戦者が選んだ行・一覧に載った観戦者の数の最大・割り当てのルーム名。
         picked: Option<higanr_core::watch_list::WatchRow>,
         max_listed_watchers: u8,
         assigned: Vec<String>,
     }
 
     fn watch_through_rooms(viewer_first: bool, frames: u32, limit_secs: u64) -> Watched3 {
-        watch_through(viewer_first, false, frames, limit_secs)
+        watch_through(viewer_first, false, HostBy::NonceA, frames, limit_secs)
     }
 
-    /// `random`のとき、対戦する2台はランダムマッチで会い、観戦者は進行中のランダムマッチの一覧（偽サーバー）から行を選んで入る。
-    /// そうでなければ対戦する側はルームで会い、観戦者はルーム名から観戦用のルームを導く。
-    fn watch_through(viewer_first: bool, random: bool, frames: u32, limit_secs: u64) -> Watched3 {
+    /// 偽のルームサーバーで2台を会わせ、観戦者を入れて`frames`フレーム進める。2台とも`[spectate] enable = 1`にする。
+    /// `viewer_first`: 観戦者を先に始めるかどうか。先だと観戦者がhostとして入ってしまい、閉じて12秒後に入り直す
+    /// `random`: trueなら2台はランダムマッチで会い、観戦者は進行中の一覧から選んで入る。falseなら2台はルームで会い、観戦者はルーム名から観戦用のルームの名前を導く
+    fn watch_through(
+        viewer_first: bool,
+        random: bool,
+        by: HostBy,
+        frames: u32,
+        limit_secs: u64,
+    ) -> Watched3 {
         use crate::netplay::fake::{FRAME_US, FakeGame};
         assert!(
             !(random && viewer_first),
@@ -6616,17 +6733,18 @@ mod tests {
             mk("bob", "[spectate]\nenable = 1\n"),
         );
         let sv = mk("viewer", "");
-        let cfg = netplay::Config {
+        let [cfg_a, cfg_b] = uplinks(by).map(|host_pick| netplay::Config {
             check: CheckSource::InputDigest,
             wait_budget_us: WAIT_BUDGET_US,
+            host_pick,
             ..netplay::Config::default()
-        };
+        });
         let (link_a, link_b, link_w) = (
             Arc::new(UiLink::new()),
             Arc::new(UiLink::new()),
             Arc::new(UiLink::new()),
         );
-        let open = |s: &NetSettings, nonce: u64, link: &Arc<UiLink>| {
+        let open = |s: &NetSettings, cfg: netplay::Config, nonce: u64, link: &Arc<UiLink>| {
             open_set(
                 s,
                 cfg,
@@ -6646,8 +6764,8 @@ mod tests {
             )
             .expect("ネットワークの組を開けない")
         };
-        let mut oa = open(&sa, 0xF000, &link_a);
-        let mut ob = open(&sb, 0x0F00, &link_b);
+        let mut oa = open(&sa, cfg_a, 0xF000, &link_a);
+        let mut ob = open(&sb, cfg_b, 0x0F00, &link_b);
         let shared_a = oa.recv.spectate_shared().expect("ホストの観戦の共有");
         let shared_b = ob.recv.spectate_shared().expect("相手の観戦の共有");
         let base_view = base.clone();
@@ -6757,7 +6875,7 @@ mod tests {
             let offered = shared_a.get().offer.offered + shared_b.get().offer.offered;
             if join_shared.is_none() && offered >= 1 {
                 if random {
-                    // メニューの一覧で行を選んだことにする（`Cmd::SpectateListed` → 観戦者のネットワークを開く仕事が`spectate_pick`から観戦用のルーム名を戻す）。
+                    // メニューの一覧で行を選んだのと同じことをする（`Cmd::SpectateListed`）。観戦者のネットワークを開く処理が`spectate_pick`から観戦用のルーム名を作る。
                     if let Some(row) = list_rows.first().copied() {
                         link_w.send(Cmd::SpectateListed(row));
                         let pick = link_w.spectate_pick().expect("選んだ行が入れ物にない");
@@ -6816,8 +6934,9 @@ mod tests {
             }
         }
         let counts = join_shared.as_ref().unwrap().counts();
-        // ホスト（配信側が観戦用のルームへ入った方）。ルームで会う組み上がりはA、ランダムマッチはペアごと。
+        // ホスト（配信側が観戦用のルームへ入った方）。
         let b_is_host = shared_b.get().offer.entered > shared_a.get().offer.entered;
+        assert_eq!(b_is_host, by == HostBy::UplinkB, "決めた側がホストでない");
         let host_name = if b_is_host { "bob" } else { "alice" };
         let offer = if b_is_host { &ob.recv } else { &oa.recv }
             .spectate_snapshot()
@@ -6834,7 +6953,7 @@ mod tests {
         crate::spectate_join::stop_and_join();
         drop(wnet);
         let _ = wrecv.stop();
-        // 配信側のスレッドを両方止める（ランダムマッチはどちらがホストか分からない。止めないと後も一覧と観戦用のルームへ入り直し続ける）。
+        // 配信側のスレッドを両方止める（止めないと後も一覧と観戦用のルームへ入り直し続ける）。
         shared_a.stop_offer();
         shared_b.stop_offer();
         drop(view);
@@ -6866,7 +6985,7 @@ mod tests {
         }
     }
 
-    /// 3台の組み上がりの共通の合格: 観戦者の列がホスト（と対戦する側）の列と全行一致・状態の変わり目の順・対戦する側の名前・本ログにルーム名が出ない。
+    /// 3台の検査に共通の合格の条件: 観戦者の入力の列が対戦した2台と全部同じ・状態の変わり目の順・対戦した2人の名前・本ログにルーム名が出ない。
     fn assert_watched3(w: &Watched3, frames: u32) {
         assert_eq!(
             w.ga.recs.len(),
@@ -6905,12 +7024,20 @@ mod tests {
         );
         let c = w.counts;
         assert_eq!(
-            (c.codes_received, c.replies_sent, c.linked, c.ended),
+            (
+                c[Stat::CodesReceived],
+                c[Stat::RepliesSent],
+                c[Stat::Linked],
+                c[Stat::Ended]
+            ),
             (1, 1, 1, 1),
             "{c:?}"
         );
         assert_eq!(
-            c.code_unreadable + c.reply_failed + c.link_timeout + c.cancelled,
+            c[Stat::CodeUnreadable]
+                + c[Stat::ReplyFailed]
+                + c[Stat::LinkTimeout]
+                + c[Stat::Cancelled],
             0,
             "{c:?}"
         );
@@ -6933,7 +7060,11 @@ mod tests {
     fn a_menu_spectator_follows_the_room_hosts_match_through_the_spectate_room() {
         let w = watch_through_rooms(false, 420, 40);
         assert_watched3(&w, 420);
-        assert_eq!(w.counts.wrong_role, 0, "配る側が先にいたのに役が逆になった");
+        assert_eq!(
+            w.counts[Stat::WrongRole],
+            0,
+            "配る側が先にいたのに役が逆になった"
+        );
     }
 
     #[test]
@@ -6942,7 +7073,7 @@ mod tests {
         let w = watch_through_rooms(true, 1500, 70);
         assert_watched3(&w, 1500);
         assert_eq!(
-            (w.counts.wrong_role, w.counts.fail_full),
+            (w.counts[Stat::WrongRole], w.counts[Stat::FailFull]),
             (0, 1),
             "配る側がいない観戦用のルームは host の役でなく 409 で断る: {:?}",
             w.counts
@@ -6958,10 +7089,24 @@ mod tests {
     #[test]
     #[ignore = "見張りのスレッド・偽サーバー・本物の UDP（loopback）で実時間に回す（数秒）。全件の回（build.bat）で --ignored で走る"]
     fn a_spectator_picks_a_random_match_from_the_list_and_follows_the_hosts_match() {
-        let w = watch_through(false, true, 420, 40);
-        // 観戦者の列がホスト（と対戦する側）の列と全行一致・状態の変わり目の順・ホストの名前が観戦者の左上の行の材料になる。
+        spectate_a_listed_match(HostBy::NonceA);
+    }
+
+    /// 待ち列に後から入ったnonceの小さい側がホストになる。
+    #[test]
+    #[ignore = "見張りのスレッド・偽サーバー・本物の UDP（loopback）で実時間に回す（数秒）。全件の回（build.bat）で --ignored で走る"]
+    fn a_spectator_follows_a_listed_match_whose_host_joined_the_queue_later() {
+        spectate_a_listed_match(HostBy::UplinkB);
+    }
+
+    fn spectate_a_listed_match(by: HostBy) {
+        let w = watch_through(false, true, by, 420, 40);
         assert_watched3(&w, 420);
-        assert_eq!(w.counts.wrong_role, 0, "配る側が先にいたのに役が逆になった");
+        assert_eq!(
+            w.counts[Stat::WrongRole],
+            0,
+            "配る側が先にいたのに役が逆になった"
+        );
         let row = w.picked.expect("一覧から行を選んでいない");
         let mut names = [row.p1.as_str(), row.p2.as_str()];
         names.sort_unstable();
@@ -6987,9 +7132,9 @@ mod tests {
         assert!(!low.contains(q.spectate_of().as_str()), "{}", w.logs);
     }
 
-    /// 観戦コードの組み上がり: ルームサーバーの無い設定（オフラインのLANの会場）で、対戦する2台が接続コード（コード作成・コード入力）で接続する。
-    /// 接続した後に両者が「観戦コードをコピー」を頼む。ホストだけがクリップボードへ観戦コードを書く。
-    /// 観戦者（偽のゲーム ＋ 本物の`WatchPlay` ＋ 観戦者のスレッドの観戦コードの経路）はそのコードだけでホストへ接続し、最初のキャラ選択から最後まで対戦する側と同じ列を受ける。
+    /// ルームサーバーのない設定（オフラインのLANの会場など）でも、接続コードで対戦する2台を観戦コードだけで観戦できる。
+    /// 接続した後に両者が観戦コードのコピーを頼み、ホストだけが書く。
+    /// 観戦者（偽のゲームと本物の`WatchPlay`）はそのコードでホストへ接続し、最初のキャラ選択から最後まで対戦した2台と同じ入力の列を受ける。
     #[test]
     #[ignore = "見張りのスレッド・本物の UDP（loopback）で実時間に回す（数秒）。全件の回（build.bat）で --ignored で走る"]
     fn a_spectator_follows_a_code_match_with_only_the_hosts_watch_code() {
@@ -7018,6 +7163,7 @@ mod tests {
         let cfg = netplay::Config {
             check: CheckSource::InputDigest,
             wait_budget_us: WAIT_BUDGET_US,
+            host_pick: even_uplinks(),
             ..netplay::Config::default()
         };
         let (link_a, link_b, link_w) = (
@@ -7116,7 +7262,12 @@ mod tests {
                 ob.np.close(ByeReason::Finished);
                 closed_b = true;
             }
-            if !asked && oa.np.connected().is_some() && ob.np.connected().is_some() {
+            // 監視のスレッドはゲーム側より遅れて接続を知り、それより前の頼みは断って捨てる。
+            if !asked
+                && [&oa.watch, &ob.watch]
+                    .iter()
+                    .all(|w| w.notes().iter().any(|n| n.contains("接続しました")))
+            {
                 link_a.send(Cmd::CopySpectateCode);
                 link_b.send(Cmd::CopySpectateCode);
                 asked = true;
@@ -7239,12 +7390,12 @@ mod tests {
         assert_eq!(name_when_linking, "alice");
         assert_eq!(
             (
-                counts.by_code,
-                counts.codes_received,
-                counts.replies_sent,
-                counts.entered,
-                counts.linked,
-                counts.ended
+                counts[Stat::ByCode],
+                counts[Stat::CodesReceived],
+                counts[Stat::RepliesSent],
+                counts[Stat::Entered],
+                counts[Stat::Linked],
+                counts[Stat::Ended]
             ),
             (1, 1, 0, 0, 1, 1),
             "{counts:?}"
@@ -7319,15 +7470,16 @@ mod tests {
     #[ignore = "見張りのスレッド・偽サーバー・本物の UDP（loopback）で実時間に回す（数秒）。全件の回（build.bat）で --ignored で走る"]
     fn a_random_match_host_does_not_list_when_only_the_guest_disables_spectate() {
         let srv = FakeServer::start();
-        // A（nonceの大きい側 = ホスト）だけが`[spectate] enable = 1`。ゲストのHELLOの印でホストは載せず、配信側も開始しない。
+        // ホストのAだけが観戦を許可する。ゲストが許可していないことはHELLOで伝わるのでホストは一覧に載せず受付も始めない。
         let (logs, _, _, listed) = play_two_games_with(
             &srv,
+            HostBy::NonceA,
             "[spectate]\nenable = 1\n",
             "[spectate]\nenable = 0\n",
             Cmd::Random,
             Cmd::Random,
         );
-        // ホストが決める所を通った（通らずに載らなかったのではない）。
+        // 載らなかった理由がホストの判断かどうかを見る。判断まで進まずに載らなかったのなら検査にならない。
         assert!(
             logs.contains("このマッチは観戦を受け付けていません"),
             "{logs}"

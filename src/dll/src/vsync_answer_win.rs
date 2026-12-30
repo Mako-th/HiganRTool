@@ -1,11 +1,14 @@
-//! `[pacing] vsync`: ゲームがcustom.exeの「垂直同期を取らない」を読む2か所を自前の入口へ向け、答えをiniの値で差し替える（`higanr_core::pacing::Vsync::vsync_off`）。
-//! 対象の呼び出しは`call 0x42ed50`で、起動の設定の読み込み`0x42FB4D`と起動時の計測の終わりの判定`0x42F2AD`にある。
-//! 保存されている値`[0x4B3550]`には書かない。そのため`th09.cfg`の書き出しはcustom.exeの値のまま。
-//! アドレスと期待バイト列は`th09_addr.rs`の「フルスクリーンの垂直同期」の節。
+//! フルスクリーンで垂直同期を取るかどうかをiniの`[pacing] vsync`で決める。
+//! ゲームは「垂直同期を取らない」の設定を次の2か所で関数`0x42ED50`から読む。この`call`を自前の入口へ向け、iniから決めた答え（`Vsync::vsync_off`）を返す:
+//! - `0x42FB4D`: 起動時の設定の読み込み
+//! - `0x42F2AD`: 起動時の計測の終わりの判定
 //!
-//! 書き込みはDllMainの中で行う（`win::on_process_attach`。主スレッドは設定の読み込みまで走っていない）。
-//! ローダーロックの下なのでiniはここで読まない。入口が最初に呼ばれたとき（`0x42FB4D`。起動の途中の主スレッド）に1回だけ読む。
-//! 2行のどちらかが合わなければ1バイトも書かない。
+//! 設定そのもの（`[0x4B3550]`）には書かない。ゲームが`th09.cfg`に書き出す値はcustom.exeで選んだまま変わらない。
+//! アドレスと期待バイト列は`th09_addr.rs`の「フルスクリーンの垂直同期」にある。2か所のどちらかが違えば1バイトも書かない。
+//!
+//! 呼ばれる順:
+//! 1. `install`: DllMainの中で`call`を書き換える（`win::on_process_attach`）。主スレッドはまだ設定の読み込みに来ていない
+//! 2. `vsync_answer_entry`: 起動の途中で主スレッドが`0x42FB4D`から最初に呼ぶ。iniはこのとき1回だけ読む。DllMainの中はローダーロックの下なので読まない
 
 #[cfg(not(target_arch = "x86"))]
 compile_error!(
@@ -13,7 +16,6 @@ compile_error!(
 );
 
 use std::panic::{AssertUnwindSafe, catch_unwind};
-use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -21,18 +23,17 @@ use higanr_core::pacing::{self as pace, Vsync};
 use higanr_core::patch;
 use windows_sys::Win32::Foundation::HMODULE;
 
-use crate::hook::{HookEnv, WriteDone};
 use crate::hook_win::RealHook;
 use crate::script_win::RealScriptHost;
 use crate::session::ScriptHost;
 use crate::sites::SiteDef;
+use crate::startup_patch::{self, CodeMem, Fail};
 use crate::th09_addr::{
     D3D8_DEVICE_PTR, VSYNC_ANSWER_CALL_AT, VSYNC_ANSWER_SITES, VSYNC_FLAG_FN, VSYNC_OFF_BIT,
 };
-use crate::win::module_path;
 
 static MODULE: AtomicUsize = AtomicUsize::new(0);
-/// iniの`[pacing] vsync`（初めて呼ばれたときに1回だけ読む）。
+/// iniの`[pacing] vsync`。入口が最初に呼ばれたときに1回だけ読む。
 static SETTING: OnceLock<Vsync> = OnceLock::new();
 
 #[cfg(test)]
@@ -58,94 +59,55 @@ fn emit(line: String, detail_only: bool) {
     }
 }
 
-/// 2か所の`call 0x42ed50`を自前の入口へ向ける。**DllMainから呼ぶ**。失敗してもロードは止めない（custom.exeの設定のまま）。
+/// 2か所の`call 0x42ed50`を自前の入口へ向ける。**DllMainから呼ぶ**。失敗してもDLLの読み込みは続け、custom.exeの設定のまま動かす。
 pub fn install(module: HMODULE) {
     MODULE.store(module as usize, Ordering::Relaxed);
     let r = catch_unwind(AssertUnwindSafe(|| {
-        // 他のスレッドを止めずに書く。そのため主スレッドが起動の設定の読み込みへ来る前（デバイスがまだ無い間）でなければ書かない。
-        // 計測の終わりの判定`0x42F2AD`はプロセスの中でデバイスを作り直すたびにまた走る。
+        // ほかのスレッドを止めずに書くので主スレッドがここを走る前でなければ書かない。デバイスがまだないことで見分ける。
+        // `0x42F2AD`は起動時だけでなくデバイスを作り直すたびに走る。
         let mut env = RealHook::new();
-        let mut cell = [0u8; 4];
-        if !env.read_code(D3D8_DEVICE_PTR, &mut cell) {
-            return Err(format!("{D3D8_DEVICE_PTR:#010X} が読み取り不能"));
-        }
-        if u32::from_le_bytes(cell) != 0 {
-            return Err("デバイスが既に存在（ゲームの実行後の注入）".to_string());
-        }
+        startup_patch::require_no_device(&mut env, D3D8_DEVICE_PTR)?;
         install_at(&mut env, VSYNC_ANSWER_SITES, entry_address())
     }));
-    match r {
-        Ok(Ok(s)) => emit(format!("設置: {s}"), true),
-        Ok(Err(why)) => emit(
-            format!("設置: 非差し替え（[pacing] vsync は効かず custom.exe の設定のまま）: {why}"),
-            false,
-        ),
-        Err(_) => emit(
-            "設置: パニックを受けました（書いたかどうかは分からない）。".to_string(),
-            false,
-        ),
-    }
+    let kept = "[pacing] vsync は効かず custom.exe の設定のまま";
+    let (ok, line) = startup_patch::report(r, kept);
+    emit(line, ok);
 }
 
 fn entry_address() -> u32 {
     vsync_answer_entry as *const () as usize as u32
 }
 
-/// 照合と書き込みに使うコードの読み書き（本物は`RealHook`。検査は2行が収まる大きさの偽物）。
-trait CodeMem {
-    fn read(&mut self, addr: u32, buf: &mut [u8]) -> bool;
-    fn write(&mut self, addr: u32, bytes: &[u8]) -> Result<WriteDone, u32>;
-}
-
-impl<T: HookEnv> CodeMem for T {
-    fn read(&mut self, addr: u32, buf: &mut [u8]) -> bool {
-        self.read_code(addr, buf)
-    }
-    fn write(&mut self, addr: u32, bytes: &[u8]) -> Result<WriteDone, u32> {
-        self.write_code(addr, bytes)
-    }
-}
-
-/// 全部の行を読んで照合し、全部合ったときだけ各行の`call`の5バイトを書く。書いた後に読み直して検証する。
-fn install_at(env: &mut dyn CodeMem, sites: &[SiteDef], entry: u32) -> Result<String, String> {
+/// 全部の行を照合し、全部合ったときだけ各行の`call`の5バイトを書く。書いた後に読み直して検証する。
+fn install_at(
+    env: &mut dyn CodeMem,
+    sites: &[SiteDef],
+    entry: u32,
+) -> Result<String, startup_patch::Fail> {
     for s in sites {
-        let mut seen = vec![0u8; s.expected.len()];
-        if !env.read(s.addr, &mut seen) {
-            return Err(format!(
-                "{:#010X} から {} バイトの読み取り不能（th09.exe のないプロセスの可能性）",
-                s.addr,
-                seen.len()
-            ));
-        }
-        patch::verify(&seen, s.expected).map_err(|e| {
-            format!(
-                "{:#010X} の命令が期待と不一致（{e:?}）。別のバージョンの th09.exe か、このフック地点を書き換えるツールがあります",
-                s.addr
-            )
-        })?;
+        startup_patch::verify_site(env, s, startup_patch::OTHER_TOOL)?;
     }
     let mut done_all = true;
     for (i, &at) in VSYNC_ANSWER_CALL_AT[..sites.len()].iter().enumerate() {
-        let new = patch::call_rel32(at, entry);
-        let mut back = [0u8; 5];
-        let failed = match env.write(at, &new) {
-            Err(code) => Some(format!(
-                "{at:#010X} へ書き込み不能（GetLastError = {code}）"
-            )),
+        let failed = match startup_patch::write_checked(env, at, &patch::call_rel32(at, entry)) {
             Ok(done) => {
                 done_all &= done.protect_restored && done.flushed;
-                (!env.read(at, &mut back) || back != new)
-                    .then(|| format!("{at:#010X} へ書いた後の読み直しが不一致: {back:02X?}"))
+                None
             }
+            Err(why) => Some(why),
         };
         if let Some(why) = failed {
-            // 前の行に書いたcallを元のバイト列へ戻す（片方だけ替わった形を残さない）。
+            // 片方だけ書き換わった状態を残さないよう前の行を元のバイト列に戻す。
             let mut undone = true;
             for (p, &pat) in sites[..i].iter().zip(&VSYNC_ANSWER_CALL_AT) {
                 let off = (pat - p.addr) as usize;
                 undone &= env.write(pat, &p.expected[off..off + 5]).is_ok();
             }
-            return Err(format!("{why}（前の行は元に戻しました: {undone}）"));
+            let text = |w: &str| format!("{w}（前の行は元に戻しました: {undone}）");
+            return Err(match &why {
+                Fail::NotWritten(w) if undone => Fail::NotWritten(text(w)),
+                Fail::NotWritten(w) | Fail::Unverified(w) => Fail::Unverified(text(w)),
+            });
         }
     }
     Ok(format!(
@@ -168,39 +130,29 @@ fn setting() -> Vsync {
 
 fn load_setting() -> Vsync {
     let module = MODULE.load(Ordering::Relaxed) as HMODULE;
-    let parent = |p: Option<PathBuf>| p.as_deref().and_then(Path::parent).map(Path::to_path_buf);
-    let mut host = RealScriptHost {
-        dll_dir: parent(module_path(module)),
-        run_path: None,
-        exe_dir: parent(module_path(core::ptr::null_mut())),
+    let mut host = RealScriptHost::at_startup(module);
+    setting_of(host.read_net_ini())
+}
+
+/// `read`はiniを読んだ結果。読めないときと値が正しくないときは既定の値で動かして本ログに書く。iniがないときは何も書かない。
+fn setting_of(read: Result<Option<String>, String>) -> Vsync {
+    let fallback = |why: String| {
+        let f = pace::DEFAULT_VSYNC;
+        emit(format!("{why}。既定の {} で動かします。", f.name()), false);
+        f
     };
-    let text = match host.read_net_ini() {
+    let text = match read {
         Ok(Some(t)) => t,
         Ok(None) => return pace::DEFAULT_VSYNC,
-        Err(why) => {
-            emit(
-                format!("ini 読み込み不能（{why}）。custom.exe の設定のままです。"),
-                false,
-            );
-            return pace::DEFAULT_VSYNC;
-        }
+        Err(why) => return fallback(format!("ini 読み込み不能（{why}）")),
     };
-    // `read_net_ini`は読めない行を捨てた本文を返す（捨てた行の注はペースの側が本ログに出す）。
+    // `text`は読めない行を除いた本文。除いた行のことはペースの側が本ログに書く。
     match higanr_core::ini::parse(&text).map_err(|e| e.to_string()) {
         Ok(ini) => match pace::mode_from_ini(&ini) {
             Ok(c) => c.vsync,
-            Err(e) => {
-                emit(format!("{e}。custom.exe の設定のままです。"), false);
-                pace::DEFAULT_VSYNC
-            }
+            Err(e) => fallback(e),
         },
-        Err(e) => {
-            emit(
-                format!("ini の書き方が違います（{e}）。custom.exe の設定のままです。"),
-                false,
-            );
-            pace::DEFAULT_VSYNC
-        }
+        Err(e) => fallback(format!("ini の書き方が違います（{e}）")),
     }
 }
 
@@ -215,7 +167,7 @@ fn saved_word_addr() -> u32 {
     }
 }
 
-/// 答えの行（1起動に1回。保存値と違う答えのときは簡潔にも出す）。
+/// 答えを本ログに書いたかどうか。1回の起動で1回だけ書く。custom.exeの設定と同じ答えなら詳細なログにだけ書く。
 static LOGGED: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
 
 fn note_answer(f: Vsync, saved: bool, answer: bool) {
@@ -234,9 +186,10 @@ fn note_answer(f: Vsync, saved: bool, answer: bool) {
     );
 }
 
-/// 差し替えた呼び出しの入口（cdecl・引数なし）。元の`0x42ED50`はecxにSupervisorのthisを受け取る。その値はどちらの地点でも`0x4B3100`。
-/// 0か1を返す。ebx・esi・edi・ebpはcdeclの約束で保たれる。ecx・edxは呼んだ後に読まれない。FPUには触らない。
-/// iniの読み込みとログは最初の1回だけ。パニックは受けて保存値のままの答えを返す。
+/// `0x42ED50`の代わりに呼ばれる入口（cdecl、引数なし）。戻り値: 1 = 垂直同期を取らない、0 = 取る
+/// 元の関数はecxでSupervisorのthisを受け取る。どちらの呼び出し元でも`0x4B3100`なのでecxは使わずに決まったアドレスを読む。
+/// レジスタ: ebx・esi・edi・ebpはcdeclの約束で保たれる。ecxとedxは呼び出し元が後で読まない。FPUには触らない。
+/// iniの読み込みとログは最初の1回だけ。パニックしたらcustom.exeの設定のまま答える。
 extern "C" fn vsync_answer_entry() -> u32 {
     // SAFETY: `[0x4B3550]`はSupervisorの中の4バイト（.data。読み取り可能）。元の関数も同じワードを読む。
     let word = unsafe { core::ptr::read_volatile(saved_word_addr() as usize as *const u32) };
@@ -253,6 +206,7 @@ extern "C" fn vsync_answer_entry() -> u32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::hook::WriteDone;
     use crate::stub::testkit::{
         AFTER, PRE_ESP, REAL_HOOK_TESTS, REG_EBP, REG_EBX, REG_EDI, call_with_regs, fake_this_addr,
         load,
@@ -308,6 +262,31 @@ mod tests {
             "{l:?}"
         );
         TEST_SETTING.with(|s| s.set(None));
+    }
+
+    #[test]
+    fn a_setting_that_cannot_be_used_says_the_default_it_runs_with() {
+        let clear = || TEST_LINES.with(|l| l.borrow_mut().clear());
+        clear();
+        assert_eq!(setting_of(Ok(None)), pace::DEFAULT_VSYNC);
+        let on = "[pacing]\nvsync = on\n".to_string();
+        assert_eq!(setting_of(Ok(Some(on))), Vsync::On);
+        assert!(lines().is_empty(), "{:?}", lines());
+        let want = format!("。既定の {} で動かします。", pace::DEFAULT_VSYNC.name());
+        for read in [
+            Err("合成の失敗".to_string()),
+            Ok(Some("[pacing]\nvsync = 1\n".to_string())),
+            Ok(Some("[pacing\n".to_string())),
+        ] {
+            clear();
+            assert_eq!(setting_of(read.clone()), pace::DEFAULT_VSYNC, "{read:?}");
+            let l = lines();
+            assert_eq!(l.len(), 1, "{l:?}");
+            assert!(
+                l[0].ends_with(&want) && !l[0].contains("custom.exe"),
+                "{l:?}"
+            );
+        }
     }
 
     #[test]
@@ -400,12 +379,15 @@ mod tests {
                 .any(|c| (*c + 1..*c + 5).contains(a))),
             "call の rel32 の外を書いた: {changed:X?}"
         );
-        // 2か所目の書き込みが失敗したら1か所目も元のバイト列に戻っている（片方だけ替わった形を残さない）。
+        // 2か所目の書き込みが失敗したら1か所目も元のバイト列に戻す。
         let mut f = fresh();
         f.fail_at = Some(VSYNC_ANSWER_CALL_AT[1]);
         let before = f.mem.clone();
         let e = install_at(&mut f, VSYNC_ANSWER_SITES, entry).unwrap_err();
-        assert!(e.contains("前の行は元に戻しました: true"), "{e}");
+        assert!(
+            matches!(&e, Fail::NotWritten(w) if w.contains("前の行は元に戻しました: true")),
+            "{e:?}"
+        );
         assert_eq!(f.mem, before);
     }
 }

@@ -1,16 +1,12 @@
-//! 自分のPCにだけゲーム自身のスクリーンショットを撮らせる仕組みのWin32の層（unsafeはこの中だけ）。押した瞬間の取り方と持ち越しの規則は`shot_key.rs`。
+//! P・Homeで自分のPCだけにスクリーンショットを撮らせる仕組みのうち、キーとゲームのメモリに触る所。決まりは`shot_key.rs`の先頭にある。
+//! 1. 毎tick（`on_tick`）: P・Homeを`GetAsyncKeyState`で読んで押した瞬間を覚える。ゲームのウィンドウが前面で文字の入力中でないときだけ読む。台本のある実行では読まない
+//! 2. 画面の差し替え（Present）のラッパ`0x0042DB50`を呼ぶ直前（`shot_present_begin`）: 覚えた押下があれば`SHOT_WORD`の`SHOT_BIT`を立てる
+//! 3. ゲームがラッパの中の`0x0042DBAA`でビットを見て自分の`snapshot\`にBMPを書く
+//! 4. ラッパから戻った直後（`shot_present_end`）: 立てたビットだけを落とす
 //!
-//! - 毎tick（`script_win::tick_inner`の終わり。ツールが入力を占有したtickかどうかを渡される）に次を行う。
-//!   ゲームのウィンドウが前面で文字の入力中でないときだけP・Homeを`GetAsyncKeyState`で読んで押した瞬間を覚える（読むだけ。OSへの入力の注入も前面の操作もしない）。
-//!   台本の付いた実行では読まない。
-//! - Presentのラッパ`0x0042DB50`を呼ぶ間（`pacing_win::present_entry`が`shot_present_begin` / `shot_present_end`で挟む）に次を行う。
-//!   覚えた押下があれば`SHOT_WORD`（合成のInputManagerの押した瞬間のワード）の`SHOT_BIT`を立て、戻ったらそのビットだけを落とす。
-//!   ゲームがラッパの中の`0x0042DBAA`でビットを見て、自分の`snapshot\`にBMPを書く。
-//!   DLLはファイルを書かず、ゲームのコードも書き換えない（データの1ワードを一時的に書くだけ）。
-//!
-//! 遅延の増分は、毎tickに旗の直読み1回・前面の問い合わせ3回・`GetAsyncKeyState`最大2回（前面のときだけ）。
-//! 押したフレームだけ、ゲーム自身のBMPの書き込み（約0.9 MB。ミリ秒は測っていない）がPresentのラッパの中で走る。
-//! ゲームのスレッドで走るが、確保しない・待たない。
+//! DLLはファイルを書かず、ゲームのコードも書き換えない。書くのは2と4の1ワードだけ。OSへの入力の注入も前面の操作もしない。
+//! 押したフレームはゲームがBMP（約0.9 MB）を書く分だけ長くなる（何ミリ秒かは測っていない）。
+//! ゲームのスレッドで走るので確保も待ちもしない。
 
 use core::sync::atomic::{AtomicU32, Ordering};
 use std::panic::{AssertUnwindSafe, catch_unwind};
@@ -19,18 +15,18 @@ use crate::digit_keys::may_read;
 use crate::pacing_win::PRESENT_ORIGINAL;
 use crate::shot_key::{self, ShotKeys};
 
-/// 仮想キーP（文字キーの仮想キーコードは大文字のASCII）とHome（`VK_HOME`）。ゲームは両方を同じ`0x0800`に割り当てている。
+/// 仮想キーのPとHome（`VK_HOME`）。ゲームはどちらも`0x0800`に割り当てている。
 const VK_P: u16 = 0x50;
 const VK_HOME: u16 = 0x24;
 
-/// `ShotKeys`の2ビットの形。書き手も読み手もゲームのスレッドだけ（パニックの受けも同じスレッド）。
+/// `ShotKeys`を2ビットにしたもの。読み書きするのはゲームのスレッドだけ。
 static STATE: AtomicU32 = AtomicU32::new(ShotKeys::new().to_bits());
-/// Presentのラッパの間に`SHOT_BIT`を立てている（戻ったら落とす）。
+/// `SHOT_BIT`を立てている間かどうか。1 = 立てた（ラッパから戻ったら落とす）。
 static RAISED: AtomicU32 = AtomicU32::new(0);
 
 #[cfg(test)]
 static TEST_ON: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
-/// 検査の偽の読み: `-1`は読んではいけない間、`0` / `1`はP・Homeが押されていない / いる。
+/// 検査で使う偽のキー。-1 = 読んではいけない間、0 = 押していない、1 = 押している
 #[cfg(test)]
 static TEST_DOWN: core::sync::atomic::AtomicI32 = core::sync::atomic::AtomicI32::new(-1);
 #[cfg(test)]
@@ -38,8 +34,8 @@ static TEST_WORD: core::sync::atomic::AtomicU16 = core::sync::atomic::AtomicU16:
 #[cfg(test)]
 static TEST_ADDR: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
 
-/// 毎tickの読みとPresentの挟みを動かしてよいかどうか。Presentのラッパの差し替え口を設置できた実行だけ動かす（できなかった実行は撮れない・何も書かない）。
-/// 検査では他の検査が`PRESENT_ORIGINAL`を触るのでこの旗を立てた検査だけが動かす。
+/// この仕組みを動かすかどうか。Presentのcallを差し替えられた実行だけtrue。差し替えられなかった実行では撮れないので何も書かない。
+/// 検査では`TEST_ON`を立てた検査だけが動かす。ほかの検査も`PRESENT_ORIGINAL`を書き換えるため。
 pub fn armed() -> bool {
     #[cfg(test)]
     if !TEST_ON.load(Ordering::SeqCst) {
@@ -48,14 +44,14 @@ pub fn armed() -> bool {
     PRESENT_ORIGINAL.load(Ordering::Acquire) != 0
 }
 
-/// 状態を最初に戻す（入口でパニックを受けたとき）。
+/// 状態を最初に戻す。パニックしたときに呼ぶ。
 pub fn clear() {
     STATE.store(ShotKeys::new().to_bits(), Ordering::Relaxed);
 }
 
-/// P・Homeの今の押下を読んでよい間だけ読む。`active`はゲームの前面の旗`APP_ACTIVE`（読めなければ`None`）。
-/// ほかのアプリが前面のときと、ルーム名などの文字の入力中は読まない（打ったPでスクリーンショットを撮らない）。
-/// ゲートの式は数字キーの読みと同じ`may_read`。
+/// P・Homeが今押されているかどうか。読んではいけない間は`None`。
+/// ルーム名などを入力している間も読まない。打ったPで撮らないようにするため。前面かどうかの判断は数字キーと同じ`may_read`。
+/// `active`: ゲームが持つ前面のフラグ`APP_ACTIVE`（読めなければ`None`）
 fn read_down_with(
     active: impl FnOnce() -> Option<u32>,
     foreground: impl FnOnce() -> bool,
@@ -72,7 +68,7 @@ fn read_down_with(
 #[cfg(not(test))]
 fn read_down() -> Option<bool> {
     read_down_with(
-        // 旗はth09.exeの .dataにあり、起動から終わりまで読める（直に読む）。
+        // フラグはth09.exeの .dataにあり、起動から終わりまで読めるので直に読む。
         || crate::rollback_play_win::read_fast(crate::th09_addr::APP_ACTIVE),
         crate::digit_keys_win::foreground_is_game,
         crate::text_input_win::gate_open,
@@ -88,10 +84,8 @@ fn read_down() -> Option<bool> {
     }
 }
 
-/// 1 tickに1回呼ぶ。
-/// `held`はこのtickでツールが入力を占有したか（入力の入口の戻り値が0でない）。
-/// `scripted`は台本の付いた実行か（台本の実行では本物のキーを読まない）。
-/// パニックは受けて状態を最初に戻す。
+/// 1 tickに1回呼ぶ。中でパニックしたら状態を最初に戻す。
+/// `held`: このtickでツールが入力を占有したかどうか（入力の入口の戻り値が0以外） / `scripted`: 台本のある実行かどうか
 pub fn on_tick(held: bool, scripted: bool) {
     on_tick_with(held, scripted, read_down);
 }
@@ -108,8 +102,7 @@ fn on_tick_with(held: bool, scripted: bool, read: impl FnOnce() -> Option<bool>)
     }
 }
 
-/// 検査だけ。`script_win`の検査が入力の入口の戻り値と台本の有無から押下を取れているかを見るための入口。
-/// `on`で毎tickの読みを動かす（状態は最初に戻す）。
+/// 検査用。`on`でこの仕組みを動かす。状態は最初に戻す。`script_win`の検査も使う。
 #[cfg(test)]
 pub(crate) fn test_enable(on: bool) {
     TEST_ON.store(on, Ordering::SeqCst);
@@ -117,19 +110,19 @@ pub(crate) fn test_enable(on: bool) {
     STATE.store(ShotKeys::new().to_bits(), Ordering::SeqCst);
 }
 
-/// 検査だけ: 偽のキーの読み（`None`は読んではいけない間）。
+/// 検査用。偽のキーを設定する。`None`は読んではいけない間。
 #[cfg(test)]
 pub(crate) fn test_set_down(down: Option<bool>) {
     TEST_DOWN.store(down.map_or(-1, i32::from), Ordering::SeqCst);
 }
 
-/// 検査だけ: 持ち越した押下があるかどうか。
+/// 検査用。残している押下があるかどうか。
 #[cfg(test)]
 pub(crate) fn test_pending() -> bool {
     ShotKeys::from_bits(STATE.load(Ordering::SeqCst)).pending()
 }
 
-/// ゲームのワードの場所。製品では`SHOT_WORD`固定。検査では検査用の1ワードを指す（未設定なら`None`で何もしない）。
+/// `SHOT_BIT`を立てるワードのアドレス。検査では検査用のワード（設定していなければ`None`で何もしない）。
 #[cfg(not(test))]
 fn word_addr() -> Option<usize> {
     Some(crate::th09_addr::SHOT_WORD as usize)
@@ -141,18 +134,19 @@ fn word_addr() -> Option<usize> {
 }
 
 fn read_word(addr: usize) -> u16 {
-    // SAFETY: 製品の`addr`は`SHOT_WORD`（th09.exeの .dataの中。起動から終わりまでコミット済みで読み書きできる頁。偶数でu16の整列）。ここへ来るのは、
-    // Presentのラッパの差し替え口を設置できた実行で、ゲームのスレッド（書き手のfeed / pollと同じスレッド）が持ち越しの押下を持っているときだけ。検査では検査用の1語。
+    // SAFETY: 製品の`addr`は`SHOT_WORD`。th09.exeの .dataの中で起動から終わりまでコミット済みで読み書きできる。偶数なのでu16の整列に合う。
+    // ここへ来るのはPresentのcallを差し替えた実行のゲームのスレッドが押下を残しているときだけ。このワードを書くfeedとpollも同じスレッドで走る。
+    // 検査では検査用のワード。
     unsafe { (addr as *const u16).read_volatile() }
 }
 
 fn write_word(addr: usize, v: u16) {
-    // SAFETY: `read_word`と同じアドレス。書くのは2バイトだけで、ラッパの間の一時的な書き込み（呼び手が戻る前に`lower`で戻す）。
+    // SAFETY: `read_word`と同じアドレス。書くのは2バイトだけ。ラッパの間だけの書き込みで、呼び手が戻る前に`lower`で戻す。
     unsafe { (addr as *mut u16).write_volatile(v) }
 }
 
-/// Presentのラッパを呼ぶ直前（`present_entry`が`pace_present_begin`の後に呼ぶ）。持ち越した押下があれば消してワードに`SHOT_BIT`を立てる。
-/// 押下が無いframeはアトミック変数を1回読んで戻る。
+/// Presentのラッパを呼ぶ直前に`present_entry`が呼ぶ（`pace_present_begin`の後）。残している押下があれば消して`SHOT_BIT`を立てる。
+/// 押下がないフレームはアトミック変数を1回読んで戻る。
 pub extern "C" fn shot_present_begin() {
     let _ = catch_unwind(begin);
 }
@@ -170,12 +164,12 @@ fn begin() {
     let Some(raised) = shot_key::raise(read_word(addr)) else {
         return;
     };
-    // 先にフラグを立ててから書く（書いた後に戻せなくなる順を作らない）。
+    // フラグを先に立てる。逆の順だとワードを書いた後にフラグを立て損ねたときに戻せなくなる。
     RAISED.store(1, Ordering::Relaxed);
     write_word(addr, raised);
 }
 
-/// Presentのラッパから戻った直後（`present_entry`が`pace_present_end`の前に呼ぶ）。立てたならそのビットだけを落とす。
+/// Presentのラッパから戻った直後に`present_entry`が呼ぶ（`pace_present_end`の前）。立てたビットだけを落とす。
 pub extern "C" fn shot_present_end() {
     let _ = catch_unwind(end);
 }
@@ -204,7 +198,7 @@ mod tests {
     static WRAPPER_OR: AtomicU32 = AtomicU32::new(0);
     static WRAPPER_CALLS: AtomicU32 = AtomicU32::new(0);
 
-    /// ゲームのラッパの代わり。呼ばれた間のワードを覚えて`WRAPPER_OR`のビットをワードに足す（立てている間に別のビットが変わる場合）。
+    /// ゲームのラッパの代わり。呼ばれたときのワードを覚え、`WRAPPER_OR`のビットを足す。ラッパの間にほかのビットが変わった場合を作るため。
     extern "C" fn fake_present() {
         WRAPPER_CALLS.fetch_add(1, Ordering::SeqCst);
         SEEN_WORD.store(
@@ -214,7 +208,7 @@ mod tests {
         TEST_WORD.fetch_or(WRAPPER_OR.load(Ordering::SeqCst) as u16, Ordering::SeqCst);
     }
 
-    /// 検査の用意（呼び手が`lock()`を持つ）。ワードを`word`に、押下の持ち越しを`pending`にしてPresentの差し替え口を偽のラッパへ向ける。
+    /// 検査の用意。呼び手が`lock()`を持っていること。`pending`は残している押下があるかどうか。
     fn setup(word: u16, pending: bool) {
         PACE_RING.reset();
         set_after_present(None);
@@ -375,7 +369,7 @@ mod tests {
         on_tick_with(true, true, read);
         assert_eq!(asked.get(), 0, "台本の実行で本物のキーを読んだ");
         assert_eq!(present(), (0x0002, 0x0002));
-        // 台本の無い実行は読む（対照）。
+        // 台本のない実行は読む（対照）。
         on_tick_with(true, false, || {
             asked.set(asked.get() + 1);
             Some(false)
@@ -408,7 +402,7 @@ mod tests {
             }
         };
         let some = |v: u32| move || Some(v);
-        // 旗が読めない・0・前面が別のアプリ・文字の入力中: キーを聞かない。
+        // フラグが読めない・フラグが0・別のアプリが前面・文字の入力中のどれでもキーを読まない。
         assert_eq!(
             read_down_with(|| None, || true, || false, key(&[VK_P])),
             None
@@ -426,7 +420,7 @@ mod tests {
             None
         );
         assert_eq!(q.get(), 0, "読んではいけない間にキーを聞いた");
-        // 旗が0なら前面の問い合わせも呼ばない（`may_read`の短絡）。
+        // フラグが0なら前面のウィンドウも調べない。
         assert_eq!(
             read_down_with(some(0), || panic!("前面を聞いた"), || false, key(&[])),
             None

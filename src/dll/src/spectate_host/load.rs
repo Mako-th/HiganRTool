@@ -1,5 +1,9 @@
-//! 観戦者の数と受信スレッドの負荷の実測（実時間。`#[ignore]`）。観戦者を0・4・10人にして次を比べる。
-//! 同じ受信スレッドへ対戦の相手のパケット（100 Hz）が届く遅れ・受信スレッドが観戦に使った時間・ホストが観戦者へ送る量・観戦者の遅れ。
+//! 観戦者の数で受信スレッドの負荷がどう変わるかの実測（実時間で動くので`#[ignore]`）。観戦者がいないときと4人・10人のときを比べる。
+//! 測るもの:
+//! - 同じ受信スレッドに届く対戦の相手のパケット（100 Hz）の遅れ
+//! - 受信スレッドが観戦に使った時間
+//! - ホストが観戦者へ送った量
+//! - 観戦者の遅れ
 use super::*;
 use crate::net_udp;
 use crate::netplay::Net;
@@ -9,8 +13,9 @@ use std::time::{Duration, Instant};
 
 use super::tests::{MATCH_SESSION, match_ping};
 const FRAME: Duration = Duration::from_nanos(16_666_667);
-/// 受信スレッドが観戦に使う1周のp99の上限（µs）。対戦の相手のパケットの間隔（`PEER_GAP` 10 ms）の1割。
+/// 受信スレッドが観戦に使う1周の時間のp99の上限（µs）。対戦の相手のパケットの間隔（`PEER_GAP`）の1割。
 const ROUND_P99_LIMIT_US: f64 = 1_000.0;
+/// 対戦の相手のパケットの間隔。
 const PEER_GAP: Duration = Duration::from_millis(10);
 
 fn lo() -> SocketAddr {
@@ -37,7 +42,7 @@ fn pct(v: &mut [u64], p: f64) -> u64 {
     v.get(i).copied().unwrap_or(0)
 }
 
-/// µsの列の「n / 平均 / p50 / p95 / p99 / 最大」。
+/// 「n / 平均 / p50 / p95 / p99 / 最大」の文にする。
 fn summary(v: &[u64]) -> String {
     let mut s = v.to_vec();
     let mean = s.iter().sum::<u64>() as f64 / s.len().max(1) as f64;
@@ -52,32 +57,33 @@ fn summary(v: &[u64]) -> String {
     )
 }
 
+/// 1回の測定の結果。
 struct Report {
-    /// 相手のパケットが受信スレッドの`recv_from`を抜けてリングバッファの印を付けられるまでの遅れ（µs。送ってから）。
+    /// 対戦の相手がパケットを送ってから受信スレッドが読んで時刻を付けるまで（µs）。
     stamp_us: Vec<u64>,
-    /// 相手のパケットをゲームのスレッドがリングバッファから取り出すまでの遅れ（µs。送ってから）。
+    /// 対戦の相手がパケットを送ってからゲームのスレッドの側が取り出すまで（µs）。
     game_us: Vec<u64>,
-    /// 観戦の仕事の1周の長さ（µs）とそのうち観戦者のパケットの処理の分（µs）。
+    /// 受信スレッドが1周で観戦に使った時間と、そのうち観戦者のパケットの処理の分（µs）。
     round_us: Vec<u64>,
     dgram_us: Vec<u64>,
-    /// 全観戦者が受けた量の合計（バイト）とその秒数（観戦者が終わりまで受けた時点まで）。
+    /// 全観戦者が受けたバイト数の合計と、かかった秒数（全員が終わりまで受けるまで）。
     bytes: u64,
     secs: f64,
-    /// 観戦者が記録を使えるまでの遅れ（µs。ホストのリングバッファへ積んでから。Frameの記録だけ）。
+    /// 記録をリングバッファに書いてから観戦者が使えるまで（µs。`Record::Frame`だけ）。
     watch_us: Vec<u64>,
-    /// 受信スレッドの観戦の仕事の割合（観戦の周の合計 ÷ 実時間）。
+    /// 実時間のうち受信スレッドが観戦に使った割合。
     duty: f64,
-    /// ゲームのスレッドがリングバッファへ1記録書くのにかかる時間（ns）。
+    /// ゲームのスレッドの側がリングバッファへ記録を1つ書く時間（ns）。
     push_ns: Vec<u64>,
-    /// 一様に着くパケットが観戦の仕事に当たって待つ時間の期待値（µs）= Σ(周の長さ²) ÷ 2 ÷ 実時間。
+    /// 対戦の相手のパケットが観戦の処理の終わりを待つ時間の期待値（µs）。いつ届くかが一様だとして Σ(1周の時間²) ÷ 2 ÷ 実時間 で計算する。
     expected_wait_us: f64,
     sent: usize,
     received: usize,
     snap: Snapshot,
 }
 
-/// `late`が0でなければ観戦者が入る前に試合の頭からの記録を`late`個積んでおく。
-/// 遅れて入った観戦者が全員そろって追いつきを始める形。
+/// `n`人の観戦者で`secs`秒測る。
+/// `late`: 観戦者が入る前に積んでおく記録の数。0でなければ全員が途中から入って試合の頭から追いつく場合になる
 fn run(n: usize, secs: u64, late: u32) -> Report {
     let peer = UdpSocket::bind(lo()).unwrap();
     let peer_addr = peer.local_addr().unwrap();
@@ -103,8 +109,8 @@ fn run(n: usize, secs: u64, late: u32) -> Report {
     };
     assert!(ring.push(Record::Seg { seg: 0 }));
     if late > 0 {
-        // ゲームのリングバッファ（4,096。溢れると次の`Seg`まで受けない）を溢れさせないよう2,000ずつ積む。
-        // 積んだ後は受信スレッドがホストへ移し終えるのを待つ。
+        // 溢れるとリングバッファは次の`Seg`まで受けないので容量（4,096）より少ない2,000ずつ積む。
+        // 積むたびに受信スレッドがホストへ移し終えるのを待つ。
         let deadline = Instant::now() + Duration::from_secs(10);
         let mut k = 0;
         while k < late {
@@ -140,7 +146,7 @@ fn run(n: usize, secs: u64, late: u32) -> Report {
 
     let total_sends = (secs * 1000 / PEER_GAP.as_millis() as u64) as usize;
     let packets: Vec<Vec<u8>> = (0..total_sends as u32).map(match_ping).collect();
-    // 時刻の対応: 受信スレッドの印（`now_us`）とこの検査の`Instant`。
+    // 受信スレッドの時刻（`now_us`）とこの検査の`Instant`を合わせるための基準。
     let base = Instant::now();
     let base_us = net.now_us();
     let start = base + Duration::from_millis(50);
@@ -162,7 +168,7 @@ fn run(n: usize, secs: u64, late: u32) -> Report {
     let mut buf = [0u8; MAX_DATAGRAM];
     let mut next_frame = start;
     let t_end = start + Duration::from_secs(secs) + Duration::from_millis(500);
-    // 遅れて入る観戦者は測りの1秒目に全員そろって入る（対戦の相手のパケットが届いている間に追いつきの送信が重なる）。
+    // 途中から入る観戦者は測定の1秒目にそろって入る。対戦の相手のパケットが届いている間に追いつきの送信を重ねるため。
     let join_at = start + Duration::from_secs(1);
     let mut k = 0u32;
     while Instant::now() < t_end {
@@ -188,8 +194,8 @@ fn run(n: usize, secs: u64, late: u32) -> Report {
     let sent = sender.join().unwrap();
     assert!(ring.push(Record::End(ByeReason::Finished)));
     let elapsed = base.elapsed();
-    // 終わりまで受けるのを待つ長さ: 全員の記録を全体の上限（観戦者は既定の早送り）で送り切る見込みの1.5倍 ＋ 10秒。
-    // 見込みは測りの間に送った分も含む多めの値。
+    // 全員が終わりまで受けるのを待つ時間。全体の上限の速さで全部の記録を送る時間の1.5倍に10秒を足す。
+    // 測定の間に送った分も入れた多めの値。
     let records = 3 + u64::from(late) + u64::from(frames);
     let cap = higanr_core::spectate_rate::total_cap_bps(std::iter::repeat_n(
         higanr_core::spectate_pace::FF_UPDATES_DEFAULT as u8,
@@ -203,7 +209,7 @@ fn run(n: usize, secs: u64, late: u32) -> Report {
     for o in &observers {
         assert!(o.wait_end(wait), "観戦者が {wait:?} で終わりまで受けない");
     }
-    // 送った量の秒数は観戦者が終わりまで受けた時点まで（遅れて入った観戦者は測りの終わりの後も追いつきを受けている）。
+    // 途中から入った観戦者は測定が終わった後も受け続けるので秒数は全員が受け終わるまでで数える。
     let xfer = base.elapsed();
     let seen: Vec<_> = observers.into_iter().map(Observer::finish).collect();
     let snap = rx.spectate_snapshot().expect("集計");
@@ -217,7 +223,7 @@ fn run(n: usize, secs: u64, late: u32) -> Report {
         .map(|i| game_at[i].duration_since(sent[i]).as_micros() as u64)
         .collect();
 
-    // 観戦者が受けた列が全員同じで書いた列と一致する（同期）。
+    // 全員が、書いた記録と同じものを同じ順に受けた。
     let want_len = 2 + late as usize + frames as usize;
     let mut watch_us = Vec::new();
     for sn in &seen {
@@ -253,7 +259,7 @@ fn run(n: usize, secs: u64, late: u32) -> Report {
     let round_us = log(&shared.busy.round);
     let dgram_us = log(&shared.busy.dgram);
     if n > 0 {
-        // 観戦者のパケットのうち重いのはJOIN（鍵の計算）。入った人数ぶんの上位がそれ。
+        // 観戦者のパケットで重いのはJOIN（鍵を計算する）。重い方から人数分がJOINにあたる。
         let mut top = dgram_us.clone();
         top.sort_unstable_by(|a, b| b.cmp(a));
         top.truncate(n);
@@ -305,7 +311,7 @@ fn show(n: usize, round: usize, r: &Report) {
     );
 }
 
-/// 1回の実行の要約: 平均・p50・p95・p99・最大（µs）。
+/// 平均・p50・p95・p99・最大（µs）。
 fn five(v: &[u64]) -> [u64; 5] {
     let mut s = v.to_vec();
     let mean = s.iter().sum::<u64>() / s.len().max(1) as u64;
@@ -330,10 +336,10 @@ fn env(k: &str, d: u64) -> u64 {
         .unwrap_or(d)
 }
 
-/// 条件（観戦者の数, 先に積む記録の数）を交互に`passes`回ずつ回す。実行ごとの要約の中央値を標準エラーに出す。
-/// 戻りは条件ごとの（相手のパケットが受信スレッドの印を受けるまでの遅れの平均の中央値, 観戦の1周の最大の中央値, 観戦の1周のp99の中央値）（µs）。
+/// 条件`cases`（観戦者の数, 先に積む記録の数）を順に測るのを`passes`回くり返し、条件ごとの中央値を標準エラーに出す。
+/// 戻り値は条件ごとの3つの中央値（µs）: 対戦の相手のパケットの遅れ（`stamp_us`）の平均 / 観戦の1周の最大 / 観戦の1周のp99
 fn compare(cases: &[(usize, u32)], secs: u64, passes: u64) -> Vec<(f64, f64, f64)> {
-    // 条件ごとの実行の要約: 印までの遅れ・ゲームが取るまでの遅れ・観戦の1周・観戦者が使えるまでの遅れ・リングバッファへ書く所要。
+    // 条件ごと・回ごとの値。中の5つは順に`stamp_us`・`game_us`・`round_us`・`watch_us`・`push_ns`。
     let mut runs: Vec<Vec<[[u64; 5]; 5]>> = vec![vec![]; cases.len()];
     let mut duty: Vec<Vec<f64>> = vec![vec![]; cases.len()];
     let mut expect: Vec<Vec<f64>> = vec![vec![]; cases.len()];
@@ -399,10 +405,14 @@ fn compare(cases: &[(usize, u32)], secs: u64, passes: u64) -> Vec<(f64, f64, f64
     out
 }
 
-/// 観戦者の数が0・4・10のとき同じ受信スレッドで対戦の相手のパケットが届く遅れがどう変わるかを実測する。値は標準エラーに出す。
-/// 条件を交互に何回も回し、実行ごとの要約の中央値で比べる（このPCは他の仕事で揺れるのでサンプルを合わせず実行ごとに見る）。
-/// 観戦者のACKはSTREAMごとに返る（coreの`Watcher`）ので、受信スレッドの1周はACK 1通ごと。
-/// 落ちる条件: 相手のパケットが欠ける・観戦者の列が書いた列と違う・観戦者10人で相手のパケットの遅れ（受信スレッドの印まで）の平均の中央値が0人より0.5 msを越えて増える・観戦の1周のp99の中央値が`ROUND_P99_LIMIT_US`を越える。
+/// 観戦者が0人・4人・10人のときに対戦の相手のパケットの遅れがどう変わるかを測る。
+/// PCのほかの処理で値が揺れるので条件を交互に何回も測り、回ごとの値の中央値で比べる。
+/// 観戦者はSTREAMを受けるたびにACKを返すので受信スレッドはACK 1通ごとに1周する。
+///
+/// 次のどれかで失敗する:
+/// - 対戦の相手のパケットが欠けたか、観戦者の記録が書いたものと違う
+/// - 観戦者10人のときの遅れの平均（中央値）が0人のときより0.5 msを越えて長い
+/// - 観戦者10人のときの観戦の1周のp99（中央値）が`ROUND_P99_LIMIT_US`を越えた
 #[test]
 #[ignore = "手で走らせる測り（既定は 1 回 10 秒 × 9 回）。値を標準エラーに出す。HIGANR_LOAD_SECS / HIGANR_LOAD_PASSES で変える"]
 fn measure_receive_thread_load_with_0_4_and_10_spectators() {
@@ -419,9 +429,11 @@ fn measure_receive_thread_load_with_0_4_and_10_spectators() {
     );
 }
 
-/// 試合の頭から135秒ぶん（8,100記録）遅れて入った観戦者10人が測りの1秒目にそろって追いつきを始める場合を測る。
-/// 同じ受信スレッドで対戦の相手のパケットが届く遅れと観戦の1周の最悪を観戦者0人の場合と比べる。値は標準エラーに出す。観戦者のACKはSTREAMごと。
-/// 落ちる条件: 相手のパケットが欠ける・観戦者の列が書いた列と違う（全員が先に積んだ記録から最後まで受ける）・観戦の1周のp99の中央値が`ROUND_P99_LIMIT_US`を越える。
+/// 観戦者10人が試合の途中（135秒分 = 8,100記録の後）からそろって入り、追いつきの送信が重なる場合を測る。観戦者0人の場合と比べる。
+///
+/// 次のどちらかで失敗する:
+/// - 対戦の相手のパケットが欠けたか、観戦者の記録が書いたものと違う（全員が最初の記録から最後まで受ける）
+/// - 観戦の1周のp99（中央値）が`ROUND_P99_LIMIT_US`を越えた
 #[test]
 #[ignore = "手で走らせる測り（既定は 1 回 10 秒 × 6 回）。値を標準エラーに出す。HIGANR_LOAD_SECS / HIGANR_LOAD_PASSES で変える"]
 fn measure_receive_thread_load_with_ten_late_spectators() {

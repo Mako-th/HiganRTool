@@ -1,14 +1,16 @@
-// 進行中のランダム対戦の一覧 = Durable Object（ビルド番号ごとに1つ。idFromName("b<番号>")）。エンドポイントは2つ。
+// 進行中のランダム対戦の一覧。ビルド番号ごとにDurable Objectを1つ使う（idFromName("b<番号>")）。
 //
-// - post（載せるエンドポイント）: 対戦のホストが接続を持ち続ける。最初の1通`post`で次を送る。
-//   割り当てのルーム名q.…・1P・2Pの名前・同期方式・観戦者の数と上限・そのルームで受けた席のチケット。
-//   サーバーはq.… の形をチェックし、観戦用のルーム名w.… を自分で導く。任意のw.… は載せられず、ルーム対戦の観戦用のルームを一覧に載せない。
-//   チケットがそのw.… について正しく期限内でなければ断る（対戦なしの投稿で枠を埋めさせない）。
-//   q.… は保持せず一覧にも出さない。切れたら一覧から消す。1 IP（IPv6は /64）から2件まで・全体で100件まで。
-// - view（見るエンドポイント）: 観戦者が一覧を開いている間だけ接続を持つ。開いたときと変わるたびに一覧の全体を送る（変化は1秒に1回にまとめる）。
-//   全体で500本・同じ鍵から3本まで（4本目は同じ鍵の一番古いものを閉じる）・作ってから10分でexpiredで閉じる（クライアントは入り直す）。
+// 接続は2種類:
+// - post（載せる接続）: 対戦のホストが持ち続ける。最初の1通`post`で対戦の情報とチケットを送る。切れたら一覧から消す
+// - view（見る接続）: 観戦者が一覧を開いている間だけ持つ。開いたときと一覧が変わるたびに一覧の全体を送る。期限（WATCH_VIEW_TTL_MS）が来たら閉じ、クライアントが接続し直す
 //
-// 状態はWebSocketのattachmentにだけ保存する（Hibernationから復帰しても一覧を作り直せる）。ログ（console）には何も書かない。
+// 載せるときの制限:
+// - 送ってもらうのは割り当てのルーム名q.…。観戦用のルーム名w.…はサーバーが計算する。ルーム対戦の観戦用のルームを勝手に載せられないようにするため
+// - そのw.…の正しいチケットがなければ断る。対戦していない人に一覧の枠を埋めさせないため
+// - q.…は保存せず一覧にも出さない
+// - 載せる接続も見る接続も、同じIP（IPv6は /64）の数と全体の数に上限がある（rules.tsのWATCH_…）
+//
+// 状態はWebSocketのattachmentにだけ持つ。Durable Objectが眠って変数が消えても一覧を作り直せる。ログ（console）には何も書かない。
 
 import { DurableObject } from "cloudflare:workers";
 import {
@@ -37,16 +39,17 @@ import { OPEN, closeWith, parseObject, send, sweepDeadline } from "./ws_util";
 
 interface PostAtt {
   kind: "post";
-  /** 回数を数える鍵と同じ鍵（IPv4 / IPv6の /64）。1 IPあたりの件数に使う。 */
+  /** IPから作った鍵（connectLimitKey。IPv6は /64）。同じIPから載せた件数を数える。 */
   key: string;
   created: number;
-  /** 最後に文が届いた時刻。 */
+  /** 最後にメッセージが届いた時刻（ms）。 */
   at: number;
-  /** 載せた順（生きている接続の最大 + 1）。 */
+  /** 一覧に並べる順。載せたときに、開いている接続の最大 + 1にする。 */
   seq: number;
+  /** 一覧に載せた対戦。まだ載せていなければnull。 */
   item: WatchItem | null;
   done: boolean;
-  /** countを数える期間の始まりとその期間に受けた数。 */
+  /** countを数える期間の始まり（ms）と、その期間に受けた数。 */
   cw?: number;
   cn?: number;
 }
@@ -54,7 +57,7 @@ interface PostAtt {
 interface ViewAtt {
   kind: "view";
   done: boolean;
-  /** 同じ鍵（IPv4 / IPv6の /64）の本数を数えるのと期限（createdから）の判定に使う。古いattachmentでは未定義。 */
+  /** IPから作った鍵。同じIPの接続の数を数える。期限はcreatedから数える。古いattachmentにはどちらもない。 */
   key?: string;
   created?: number;
 }
@@ -62,14 +65,14 @@ interface ViewAtt {
 type Att = PostAtt | ViewAtt;
 
 export class WatchList extends DurableObject<Env> {
-  /** 最後に観戦者へ全体を送った時刻（復帰し直したら0から。すぐ送る側に倒れる）。 */
+  /** 最後に観戦者へ一覧を送った時刻。眠りから戻ると0になり、次の変化をすぐ送る。 */
   private lastSent = 0;
   /**
-   * まとめて送る変化が残っているかどうかのフラグ。ストレージには書かない（書き込みの枠を荒らしに使わせない）。
-   * 追い出されて失っても復帰し直した最初のアラームで必ず全体を送る（alarm）ので、観戦者の表示が古いままになることはない。
+   * まだ送っていない変化があるかどうか。ストレージには書かない。変化を連打されると書き込みの枠を使い切られるため。
+   * 眠って値が消えても、戻って最初のアラームで必ず全体を送る（alarm）ので観戦者の表示が古いままにはならない。
    */
   private flushPending = false;
-  /** 掛けてあるアラームの時刻。undefinedは未確認（復帰し直した直後）。nullは無い。 */
+  /** 設定してあるアラームの時刻。null = 設定していない、undefined = 分からない（眠りから戻った直後か、設定に失敗した後）。 */
   private alarmAt: number | null | undefined;
 
   constructor(ctx: DurableObjectState, env: Env) {
@@ -86,7 +89,7 @@ export class WatchList extends DurableObject<Env> {
       const views = this.liveViews();
       const mine = views.filter((w) => (att(w) as ViewAtt).key === key);
       if (mine.length >= WATCH_VIEW_MAX_PER_KEY) {
-        // 同じ鍵の一番古い接続を閉じて受け入れる（他の鍵の接続は閉じない。閉じた分で全体は増えない）。
+        // 同じIPの一番古い接続を閉じて入れ替える。ほかのIPの接続は閉じない。1本減って1本増えるので全体の上限は見ない。
         const oldest = mine.reduce((o, w) => ((att(w) as ViewAtt).created ?? 0) < ((att(o) as ViewAtt).created ?? 0) ? w : o);
         closeWith(oldest, Close.Done, false);
       } else if (views.length >= WATCH_VIEW_MAX_TOTAL) {
@@ -114,7 +117,7 @@ export class WatchList extends DurableObject<Env> {
     const a = att(ws);
     if (a.done) return;
     if (a.kind === "view") {
-      // viewエンドポイントはping（自動応答）以外を送らない。
+      // 見る接続が送ってよいのはpingだけ。pingには自動で応答するのでここには来ない。
       closeWith(ws, Close.BadMessage, true);
       return;
     }
@@ -131,9 +134,9 @@ export class WatchList extends DurableObject<Env> {
         closeWith(ws, Close.BadMessage, true);
         return;
       }
-      // awaitは数える前に済ませる。数えてから書くまでの間に別の文が割り込まないようにする。
+      // awaitは件数を数える前に済ませる。数えてから書くまでの間にawaitがあると別のメッセージが割り込む。
       const room = await spectateRoomName(p.room);
-      // その割り当ての名で本当に対戦が成立した証拠（席のチケット）が無ければ載せない。SEAT_KEYが無いときは全部断る。
+      // 正しいチケットは、そのルーム名で本当に対戦が成立した証拠になる。SEAT_KEYがないときは全部断る。
       const ticket = await judgeTicket(await seatKey(this.env.SEAT_KEY), room, p.ticket, Math.floor(now / 1000));
       if (ticket.kind !== "valid") {
         closeWith(ws, Close.BadMessage, true);
@@ -141,7 +144,7 @@ export class WatchList extends DurableObject<Env> {
       }
       const live = this.livePosts().filter((w) => w !== ws);
       const same = live.find((w) => (att(w) as PostAtt).item?.room === room);
-      // 同じIPからの載せ直し（前の接続が切れたのをまだ知らない）は置き換える。別のIPの同じ部屋は断る。
+      // 同じIPからなら載せ直しとみなして前のものと入れ替える。前の接続が切れたことをサーバーがまだ知らないときに起きる。別のIPからなら断る。
       if (same !== undefined && (att(same) as PostAtt).key !== a.key) {
         closeWith(ws, Close.BadMessage, true);
         return;
@@ -211,7 +214,7 @@ export class WatchList extends DurableObject<Env> {
     for (const w of this.liveViews()) {
       if (now >= viewDeadline(att(w) as ViewAtt)) closeWith(w, Close.Expired, true);
     }
-    // lastSentが0なら復帰し直した後なので、残っていたかもしれないフラグを失っている。念のため全体を送る。
+    // lastSentが0なら眠りから戻った後で、flushPendingが消えているかもしれない。念のため全体を送る。
     const flush = this.flushPending || this.lastSent === 0;
     this.flushPending = false;
     this.alarmAt = null;
@@ -236,7 +239,7 @@ export class WatchList extends DurableObject<Env> {
     return { t: "list", items };
   }
 
-  /** 載せた人が切れる・断られる。一覧に載っていたなら観戦者へ知らせる。 */
+  /** 接続が切れたときの後始末。一覧に載っていたなら観戦者へ知らせる。 */
   private async gone(ws: WebSocket): Promise<void> {
     const a = att(ws);
     if (a.done) return;
@@ -244,12 +247,12 @@ export class WatchList extends DurableObject<Env> {
     try {
       ws.serializeAttachment(a);
     } catch {
-      // 閉じたWebSocketには書き込めないことがある。livePostsのreadyStateで除いても例外が出る。
+      // 閉じたWebSocketには書き込めないことがある。
     }
     try {
       ws.close(1000, "bye");
     } catch {
-      // 閉じた後の二重のclose。
+      // すでに閉じている。
     }
     await this.changedIfListed(a);
   }
@@ -259,7 +262,7 @@ export class WatchList extends DurableObject<Env> {
     else await this.scheduleAlarm();
   }
 
-  /** 一覧が変わった。前の送信から最短の間隔が空いていればすぐ送る。空いていなければアラームでまとめて送る。 */
+  /** 一覧が変わったときに呼ぶ。前に送ってからWATCH_BROADCAST_MIN_MSが過ぎていればすぐ送る。まだならアラームで後からまとめて送る。 */
   private async changed(now: number): Promise<void> {
     if (now - this.lastSent >= WATCH_BROADCAST_MIN_MS) {
       this.broadcast(now);
@@ -275,6 +278,7 @@ export class WatchList extends DurableObject<Env> {
     for (const v of this.liveViews()) send(v, m);
   }
 
+  /** 載せる接続を閉じる時刻。pingはDurable Objectを起動せずに自動で応答するので最後のpingの時刻は自動応答の記録から取る。 */
   private deadline(ws: WebSocket, a: PostAtt): number {
     if (a.item === null) return a.created + WATCH_UNPOSTED_MS;
     let last = a.at;
@@ -282,14 +286,15 @@ export class WatchList extends DurableObject<Env> {
       const auto = this.ctx.getWebSocketAutoResponseTimestamp(ws);
       if (auto !== null) last = Math.max(last, auto.getTime());
     } catch {
-      // 取得できなければ最後の文の時刻だけで数える。
+      // 取れなければ最後に届いたメッセージの時刻だけで決める。
     }
     return last + WATCH_STALE_MS;
   }
 
   /**
-   * アラームは今の予定より早めるときだけ掛ける（setAlarmは書き込みに数えられる）。
-   * 予定が早すぎても鳴ったときにalarmが掛け直す。書き込めなくても入室・載せる操作は失敗にしない（期限の掃除は次の操作かアラームで遅れて済む）。
+   * 一番早い期限にアラームを設定する。setAlarmは書き込みに数えられるので今の予定より早めるときだけ設定し直す。
+   * 予定が早すぎても、鳴ったときにalarmが設定し直す。
+   * 設定に失敗しても、接続や載せる操作は失敗にしない。期限切れの掃除が次の操作かアラームまで遅れるだけで済む。
    */
   private async scheduleAlarm(): Promise<void> {
     try {
@@ -315,7 +320,7 @@ export class WatchList extends DurableObject<Env> {
   }
 }
 
-/** 作ってからWATCH_VIEW_TTL_MS後を掃除の間隔に切り上げた時刻。createdが無い古いattachmentは次のアラームで閉じる。 */
+/** 見る接続を閉じる時刻。createdがない古いattachmentは次のアラームで閉じる。 */
 function viewDeadline(a: ViewAtt): number {
   return sweepDeadline(a.created ?? 0, WATCH_VIEW_TTL_MS);
 }

@@ -1,11 +1,15 @@
-//! キーボード2台を分ける入力の受け取り（Win32の層。判断はcoreの`split_kb`）。
+//! キーボード2台を分けるためにどの台のキーが押されたかをRaw Inputで読む（Win32の層）。どの台が誰のものかはcoreの`split_kb`が決める。
+//! 読んだキーは台ごとの押下の表（`TABLE`）に書く。
 //!
-//! DirectInput経路（`[0x4B3110]`が0でない）: DirectInputが自分のウィンドウへRaw Inputを登録し、前面の出入りで付け外しする（推定）。
-//! ここで登録を置き換えるとゲームのキーボードが止まるので、登録は変えない。
-//! ポーリングの処理が500 msごとに登録の一覧を読む。同じプロセスのウィンドウに登録があればそのウィンドウの手続きを差し替えて`WM_INPUT`を読む（必ず元の手続きへ渡す。送り先が替われば差し替え直す）。
-//! GetKeyboardState経路（`[0x4B3110]`が0）: ゲームのウィンドウへ自分で登録する（`RIDEV_INPUTSINK`・`RIDEV_NOLEGACY`は付けない）。読むのは`text_input_win`の差し替えた手続き。
-//! 読んだキーは台ごとの押下の表（`TABLE`）へ書く。送り先がNULL・別のプロセス・差し替え不能ならこの起動では無効にする。
-//! ゲームのスレッドは最初の1回だけ判断する。一覧は読まない。台本の実行は登録せず、台本の命令（`kbd=`）が表を書く。
+//! 受け方はゲーム自身のキーボードの読み方（`[0x4B3110]`）で分ける:
+//! - 0以外（DirectInput経路）: DirectInputが自分のウィンドウへRaw Inputを登録し、前面の出入りで付け外しする（推定）。
+//!   登録を置き換えるとゲームのキーボードが止まるので変えない。送り先のウィンドウの手続きを差し替えて`WM_INPUT`を読み、必ず元の手続きへ渡す。
+//!   登録が出たり送り先が替わったりするのでポーリングの処理が500 msごとに登録の一覧を読む
+//! - 0（GetKeyboardState経路）: ゲームのウィンドウへ自分で登録する。`WM_INPUT`は`text_input_win`が差し替えた手続きから受け取る
+//!
+//! 登録の送り先がNULLか別のプロセスのとき、または手続きを差し替えられないときはこの起動では分割を無効にする。
+//! ゲームのスレッドは最初に1回受け方を決めるだけ。ポーリングはしない。
+//! 台本の実行では登録しない。台本の命令（`kbd=`）が表を書く。
 
 use core::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
 use std::panic::catch_unwind;
@@ -24,17 +28,17 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     SetWindowLongPtrW, WM_ACTIVATEAPP, WM_INPUT, WNDPROC,
 };
 
-/// 台ごとの押下の表。書くのは`WM_INPUT`の受け取りと台本の命令。読むのは`NetUi::split_step`。
+/// 台ごとの押下の表。書くのは`WM_INPUT`を受けたスレッドと台本の命令。読むのはゲームのスレッド（`NetUi::split_step`）。
 pub static TABLE: DeviceTable = DeviceTable::new();
 
-/// 受け方の状態（`REG`）。値の意味は次のとおり。
-/// - 0 = 未試行（ウィンドウが無い間も0で、次に探し直す）
-/// - 1 = ゲームのウィンドウへ自分で登録済み
-/// - 2 = 登録を断られた
-/// - 3 = 無効（送り先がNULL・別のプロセス・差し替え不能・一覧を読めない。この起動では分割は働かない）
-/// - 4 = 別のウィンドウ宛ての登録を、そのウィンドウの手続きを差し替えて読んでいる
-/// - 5 = DirectInput経路で登録がまだ出ていない（ポーリングの処理が待っている）
-/// - 6 = ゲームのウィンドウ宛ての登録を読んでいる（登録したのは他者。登録は変えず、ゲームのウィンドウ側で読む）
+// 受け方の状態（`REG`）の値。
+// - 0 = まだ決めていない。ゲームのウィンドウが見つからない間も0で、後でまた探す
+// - 1 = ゲームのウィンドウへ自分で登録した
+// - 2 = 登録を断られた
+// - 3 = 無効。この起動では分割は働かない。理由は`Why`
+// - 4 = ほかが登録した別のウィンドウで手続きを差し替えて読んでいる
+// - 5 = DirectInput経路で登録がまだ出ていない。ポーリングの処理が待っている
+// - 6 = ほかが登録した送り先がゲームのウィンドウだった。登録は変えずにゲームのウィンドウで読んでいる
 const REG_NOT_TRIED: u32 = 0;
 const REG_OK: u32 = 1;
 const REG_FAILED: u32 = 2;
@@ -42,37 +46,39 @@ const REG_FOREIGN: u32 = 3;
 const REG_HOOKED: u32 = 4;
 const REG_WAITING: u32 = 5;
 const REG_ON_GAME: u32 = 6;
-/// ポーリングの処理が一覧の変化を見た回数（本ログに書いた数ではなく要約に出す数）。
+/// 登録の一覧が変わった回数。本ログに書くのをやめた後も数え、要約に出す。
 static CHANGES: AtomicU32 = AtomicU32::new(0);
-/// ポーリングの処理（`refresh`が待ちを解く相手）。
+/// ポーリングのスレッド。`refresh`が待ちを解くために使う。
 static WATCHER: std::sync::OnceLock<std::thread::Thread> = std::sync::OnceLock::new();
-/// ポーリングの間隔（ミリ秒）。前面の出入りで登録が付いたり外れたりするのを人の操作の速さ（0.5秒）で追える長さ。
-const WATCH_MS: u64 = 500;
-/// 本ログに書く一覧の変化の上限。前面の出入り1回で2件（付く・外れる）の変化が出るので20回ぶん。1行は約150バイト（推定）なので40行で6 KB以内。
+/// ポーリングの間隔（ミリ秒）。前面の出入りで登録が付いたり外れたりするのに人の操作の速さで追いつける長さ。
+/// 検査では`refresh`で待ちが解けたことを見分けられるように長くする。
+const WATCH_MS: u64 = if cfg!(test) { 60_000 } else { 500 };
+/// 本ログに書く一覧の変化の上限。前面の出入り1回で2回（付く・外れる）変わるので20回分。ログは6 KB以内に収まる（推定）。
 const MAX_CHANGE_LOGS: u32 = 40;
 static REG: AtomicU32 = AtomicU32::new(REG_NOT_TRIED);
-/// 差し替えて読んでいる送り先のウィンドウ（`REG_HOOKED`のとき）。
+/// 手続きを差し替えて読んでいる送り先のウィンドウ。`REG_HOOKED`でなければ0。
 static HOOK_CUR: AtomicUsize = AtomicUsize::new(0);
-/// 受け取って表へ書き込んだイベントの数（要約に出す。受け取れているかを見るため）。
+/// 受け取ったキーのイベントの数。受け取れているかを見られるように要約に出す。
 static EVENTS: AtomicU32 = AtomicU32::new(0);
-/// 登録を試すtickの間引き（ウィンドウが見つからない間はウィンドウの探索を毎tick走らせない）。
+/// 受け方を決めようとしたtickの数。ウィンドウが見つからない間に毎tick探さないように`RETRY_EVERY` tickに1回だけ試す。
 static TRIES: AtomicU32 = AtomicU32::new(0);
 const RETRY_EVERY: u32 = 64;
 
-/// HIDの使用ページ・使用: キーボードはusage page 1（汎用デスクトップ）・usage 6。
+/// HIDの使用ページと使用。ページ1（汎用デスクトップ）の使用6がキーボード。
 const PAGE_GENERIC: u16 = 1;
 const USAGE_KEYBOARD: u16 = 6;
 
-/// プロセスのRaw Inputの登録の一覧の1件（`RAWINPUTDEVICE`の要点）。
+/// Raw Inputの登録1件。`RAWINPUTDEVICE`と同じ中身。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct RegEntry {
     pub(crate) page: u16,
     pub(crate) usage: u16,
     pub(crate) flags: u32,
+    /// 送り先のウィンドウ。0 = 指定なし（キーボードフォーカスに従う）
     pub(crate) target: usize,
 }
 
-/// 一覧を読むバッファの大きさ（件）。足りなければ「取得不能」として扱う。
+/// 一覧を読むバッファの大きさ（件）。登録がこれより多ければ一覧を読めなかったものとして扱う。
 pub(crate) const LIST_MAX: usize = 16;
 
 const EMPTY_ENTRY: RegEntry = RegEntry {
@@ -82,7 +88,7 @@ const EMPTY_ENTRY: RegEntry = RegEntry {
     target: 0,
 };
 
-/// このプロセスのRaw Inputの登録の一覧（`GetRegisteredRawInputDevices`）。読めなければ`None`。
+/// このプロセスのRaw Inputの登録の一覧を`list`に読む。戻り値は件数。読めなければ`None`。
 pub(crate) fn registered(list: &mut [RegEntry; LIST_MAX]) -> Option<usize> {
     let mut raw = [RAWINPUTDEVICE::default(); LIST_MAX];
     let mut n = LIST_MAX as u32;
@@ -115,7 +121,7 @@ fn target_text(target: usize, game: usize) -> &'static str {
     }
 }
 
-/// 本ログの1行ぶん: 件数と、各件の使用ページ/使用・フラグ・送り先のウィンドウ（ゲームのウィンドウか別か）。
+/// 登録の一覧を本ログの文にする。件数と、1件ごとの使用ページ/使用・フラグ・送り先。
 fn describe(list: &[RegEntry], game: usize) -> String {
     let items: Vec<String> = list
         .iter()
@@ -132,12 +138,12 @@ fn describe(list: &[RegEntry], game: usize) -> String {
     format!("{}件 [{}]", list.len(), items.join(", "))
 }
 
-/// キーボードを受ける方法を使えない理由。
+/// 分割を無効にした理由。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Why {
-    /// 送り先がNULL（キーボードフォーカスに従う登録）。
+    /// 送り先がNULL（キーボードフォーカスに従う登録）。手続きを差し替えるウィンドウが決まらない。
     NullTarget,
-    /// 送り先が自分のプロセスのウィンドウでない。
+    /// 送り先が自分のプロセスの生きているウィンドウでない。
     OtherProcess,
     /// 登録の一覧を読めない。
     Unreadable,
@@ -160,19 +166,19 @@ fn disabled_text(why: Why) -> String {
     format!("キーボードの分割: この起動では無効です（{reason}）。")
 }
 
-/// 登録の一覧から決める受け方。
+/// 登録の一覧から決めた受け方。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Plan {
-    /// キーボードの登録が無い。
+    /// キーボードの登録がない。
     Absent,
-    /// ゲームのウィンドウ宛てに登録済み。
+    /// 送り先がゲームのウィンドウ。
     OnGame,
-    /// 同じプロセスの別のウィンドウに登録済み。登録は変えず、そのウィンドウの手続きを差し替えて読む。
+    /// 送り先が同じプロセスの別のウィンドウ。登録は変えず、そのウィンドウの手続きを差し替えて読む。
     Hook(usize),
     Disabled(Why),
 }
 
-/// 一覧・ゲームのウィンドウ・`own_window`（自分のプロセスの生きているウィンドウかどうか）から受け方を決める。
+/// 登録の一覧から受け方を決める。`own_window`は自分のプロセスの生きているウィンドウかどうかを返す関数。
 fn plan(list: &[RegEntry], game: usize, own_window: impl Fn(usize) -> bool) -> Plan {
     let Some(e) = list
         .iter()
@@ -203,7 +209,7 @@ fn is_own_window(h: usize) -> bool {
     }
 }
 
-/// 送り先のウィンドウの説明（クラス名・表示中かどうか・作成元のスレッドがゲームと同じかどうか）。
+/// 送り先のウィンドウを本ログの文にする。クラス名・表示中かどうか・ゲームのウィンドウと同じスレッドが作ったかどうか。
 fn window_text(target: HWND, game: HWND) -> String {
     let mut buf = [0u16; 64];
     // SAFETY: `buf`は書き込み可能な64単位の配列。長さを渡す。消えたウィンドウは0が返るだけ。
@@ -229,7 +235,7 @@ fn window_text(target: HWND, game: HWND) -> String {
     )
 }
 
-// 検査では本ログの待ち行列を汚さずこのスレッドに記録する（検査が読む。ペアは（詳細だけか, 行））。
+// 検査では本ログの待ち行列に入れず、このスレッドの一覧に残して検査が読む。中身は（詳細なログだけの行かどうか, 行）。
 #[cfg(test)]
 thread_local! {
     static TEST_LINES: std::cell::RefCell<Vec<(bool, String)>> = const { std::cell::RefCell::new(Vec::new()) };
@@ -251,19 +257,20 @@ fn log_detail(line: impl Into<String>) {
     crate::main_log::push_detail(line);
 }
 
-/// 人間 対 人間の分け方のイベントを詳細のログに1行書く。
-/// イベントは1回の選び方で数回しか起きない（tickごとではない）。そのためゲームのスレッドから呼んでよい。
+/// 人間 対 人間の分け方が変わったことを詳細なログに1行書く。
+/// 人間 対 人間を1回選ぶ間に数回しか起きないのでゲームのスレッドから呼んでよい。
 pub fn log_event(ev: higanr_core::split_kb::Event) {
     log_detail(higanr_core::split_kb::event_line(ev, &TABLE));
 }
 
-/// 検査用: このスレッドに書かれたログの行を取る（取ったら消える）。ペアは（詳細だけか, 行）。
+/// 検査用。このスレッドで書いた行を取り出して一覧を空にする。中身は（詳細なログだけの行かどうか, 行）。
 #[cfg(test)]
 pub(crate) fn test_take_lines() -> Vec<(bool, String)> {
     TEST_LINES.with(|l| std::mem::take(&mut *l.borrow_mut()))
 }
 
-/// 受け方を決める最初の1回（ゲームのスレッドから、台を分ける設定が有効なtickに呼ぶ。済んでいればアトミック変数1つを読むだけ）。
+/// まだ決めていなければ受け方を決める。台を分ける設定が有効な間ゲームのスレッドから毎tick呼ぶ。
+/// 決めた後はアトミック変数を1つ読むだけ。
 pub fn ensure_registered() {
     if REG.load(Ordering::Acquire) != REG_NOT_TRIED {
         return;
@@ -274,7 +281,7 @@ pub fn ensure_registered() {
     {
         return;
     }
-    // 検査のプロセスにあるほかの検査のウィンドウを、ゲームのウィンドウと取り違えて差し替えない。
+    // 検査のプロセスにはほかの検査のウィンドウもある。ゲームのウィンドウと取り違えて差し替えないように何もしない。
     if cfg!(test) {
         return;
     }
@@ -286,14 +293,17 @@ pub fn ensure_registered() {
     begin(hwnd, device, true);
 }
 
-/// ゲームのキーボードのDirectInputデバイスの値。読めなければ`None`。
+/// ゲームのキーボードのDirectInputデバイスへのポインタ。0 = ゲームはGetKeyboardStateで読む。読めなければ`None`
 fn keyboard_device() -> Option<u32> {
-    use crate::menu::MemRead;
-    crate::menu_win::OwnProcess.u32_at(crate::th09_addr::KEYBOARD_DEVICE)
+    use crate::menu_watch::MemRead;
+    crate::menu_watch_win::OwnProcess.u32_at(crate::th09_addr::KEYBOARD_DEVICE)
 }
 
-/// デバイスの値で経路を分ける。自分で登録するのは0（GetKeyboardState経路）のときだけ。ほかに登録する者がいないので、登録を調べてから登録する。
-/// 0でない・読めない（DirectInput経路）ときは自分では一切登録しない。登録が出るのを待つのはポーリングの処理（`spawn`時に開始）。
+/// ゲームのキーボードの読み方（`device` = `keyboard_device`の値）で受け方を分ける。
+/// - 0（GetKeyboardState経路）: ほかに登録するものがないので登録を調べてから自分で登録する
+/// - 0以外か読めない（DirectInput経路として扱う）: 自分では登録しない。登録が出るのはポーリングの処理が待つ
+///
+/// `spawn`: ポーリングのスレッドを作るかどうか。falseは検査で使う
 fn begin(game: HWND, device: Option<u32>, spawn: bool) {
     if device == Some(0) {
         establish(game);
@@ -319,7 +329,7 @@ fn begin(game: HWND, device: Option<u32>, spawn: bool) {
     }
 }
 
-/// ポーリングの処理を続けるべきかどうか（待っている・差し替えて読んでいる・ゲームのウィンドウ宛ての登録を読んでいる間）。
+/// ポーリングを続けるかどうか。無効になったときと自分で登録したときは続けない。
 fn watching() -> bool {
     matches!(
         REG.load(Ordering::Acquire),
@@ -327,9 +337,9 @@ fn watching() -> bool {
     )
 }
 
-/// ポーリングの処理（`WATCH_MS`ごとまたは`refresh`に待ちを解かれたときに一覧を1回読む）。無効になったら終わる。
+/// ポーリングのスレッドの中身。`WATCH_MS`ごとと`refresh`が呼ばれたときに一覧を1回読む。無効になったら終わる。
 fn watcher(game: usize) {
-    /// 動いているポーリングの処理の数（検査が終わりを待つ）。
+    /// 動いている間だけ`WATCHERS`を1増やす。
     struct Running;
     impl Running {
         fn new() -> Running {
@@ -360,10 +370,11 @@ fn watcher(game: usize) {
     }
 }
 
-/// 動いているポーリングの処理の数。
+/// 動いているポーリングのスレッドの数。検査がスレッドの終わりを待つために見る。
 static WATCHERS: AtomicU32 = AtomicU32::new(0);
 
-/// 聞き始める前に呼ぶ（人間 対 人間が決定済みになったtickの1回）。ポーリングの処理の待ちを解くだけ。ゲームのスレッドは登録の一覧を読まない。
+/// ポーリングの処理の待ちを解いて一覧をすぐに読ませる。人間 対 人間を決定したtickに、どちらの台かを聞き始める前に1回呼ぶ。
+/// DirectInputが送り先のウィンドウを替えていることがあるため（推定）。ゲームのスレッドでは一覧を読まない。
 pub fn refresh() {
     if !watching() {
         return;
@@ -373,7 +384,7 @@ pub fn refresh() {
     }
 }
 
-/// ポーリング1回ごとの記憶（前回の一覧と本ログに書いた変化の数）。
+/// ポーリングで次の回へ持ち越すもの。`last`は前回の一覧、`logged`は本ログに書いた変化の数。
 struct Watch {
     last: Option<Vec<RegEntry>>,
     logged: u32,
@@ -387,8 +398,8 @@ impl Watch {
         }
     }
 
-    /// 一覧を読んで前回と変わっていれば本ログの文を返す（`MAX_CHANGE_LOGS`回まで）。
-    /// 受け方は変わっていなくても毎回決め直す。一覧を読めなければ何もしない。
+    /// 一覧を1回読んで受け方を決め直す。一覧が前回と違えば本ログの文を返す（`MAX_CHANGE_LOGS`回まで）。
+    /// 一覧が前回と同じでも決め直す。一覧を読めなければ何もしない。
     fn step(&mut self, game: HWND) -> Option<String> {
         let g = game as usize;
         let mut list = [EMPTY_ENTRY; LIST_MAX];
@@ -412,8 +423,7 @@ impl Watch {
             self.last = Some(cur.to_vec());
         }
         match plan(cur, g, is_own_window) {
-            // 登録が無い間は待つか前に差し替えたウィンドウを読み続ける。
-            // 前面の出入りで外れてもまた付くので手続きはそのままにしておく。
+            // 登録は前面の出入りで外れてもまた付く。待っていた場合はそのまま待ち、差し替えていた場合は手続きを戻さずに読み続ける。
             Plan::Absent => {}
             Plan::OnGame => {
                 if REG.load(Ordering::Acquire) != REG_ON_GAME {
@@ -437,7 +447,7 @@ impl Watch {
     }
 }
 
-/// GetKeyboardState経路で登録を調べて受け方を決め、実行する（最初の1回）。
+/// GetKeyboardState経路の受け方を決めて実行する。最初の1回だけ呼ぶ。登録の前後の一覧を本ログに残す。
 pub(crate) fn establish(game: HWND) {
     let g = game as usize;
     let mut list = [EMPTY_ENTRY; LIST_MAX];
@@ -482,7 +492,7 @@ pub(crate) fn establish(game: HWND) {
     }
 }
 
-/// 送り先の手続きの差し替えの結果を受け方に反映する。本ログの「登録の後」の注を返す。
+/// 手続きの差し替えの結果を受け方に反映する。戻り値は本ログの「登録の後」の一覧に付ける注。
 fn hook_outcome(game: HWND, target: usize, result: Result<(), u32>) -> &'static str {
     match result {
         Ok(()) => {
@@ -507,7 +517,7 @@ fn disable(why: Why) {
     log(disabled_text(why));
 }
 
-/// ゲームのキーボードのDirectInputデバイスの値の行（0なら入力の関数はGetKeyboardState経路で読む）。
+/// ゲームのキーボードの読み方を示す本ログの行。
 fn keyboard_device_text(device: Option<u32>) -> String {
     use crate::th09_addr::KEYBOARD_DEVICE;
     match device {
@@ -521,7 +531,9 @@ fn keyboard_device_text(device: Option<u32>) -> String {
     }
 }
 
-/// `hwnd`（ゲームのウィンドウ）へキーボードのRaw Inputを登録し、結果を覚える。登録できたらtrue。
+/// ゲームのウィンドウ`hwnd`へキーボードのRaw Inputを登録し、結果を`REG`に書く。
+/// `RIDEV_INPUTSINK`と`RIDEV_NOLEGACY`は付けない。前面のときだけ受け取り、ゲーム自身のキーの読みを変えないため（Win32の仕様からの推定）。
+/// 戻り値: 登録できたかどうか
 pub(crate) fn register_on(hwnd: HWND) -> bool {
     let dev = RAWINPUTDEVICE {
         usUsagePage: PAGE_GENERIC,
@@ -537,7 +549,8 @@ pub(crate) fn register_on(hwnd: HWND) -> bool {
 
 // ---- 別のウィンドウの手続きの差し替え ----
 
-/// 差し替えたウィンドウとそのウィンドウの元の手続き（ウィンドウごとに持つ。壊れたウィンドウの手続きを別のウィンドウに呼ばない）。
+// 手続きを差し替えたウィンドウ（`HOOK_WND`）と元の手続き（`HOOK_PREV`）の表。
+// 元の手続きはウィンドウごとに持つ。壊れたウィンドウの手続きを別のウィンドウに使わないため。
 const HOOK_SLOTS: usize = 4;
 static HOOK_WND: [AtomicUsize; HOOK_SLOTS] = [const { AtomicUsize::new(0) }; HOOK_SLOTS];
 static HOOK_PREV: [AtomicUsize; HOOK_SLOTS] = [const { AtomicUsize::new(0) }; HOOK_SLOTS];
@@ -551,7 +564,7 @@ fn prev_of(hwnd: usize) -> usize {
     0
 }
 
-/// `hwnd`の表の枠: すでに入っている枠・空き・壊れたウィンドウの枠の順。
+/// `hwnd`に使う表の枠を選ぶ。すでに入っている枠・空き・壊れたウィンドウの枠の順に探す。
 fn claim_slot(hwnd: usize) -> Option<usize> {
     let find =
         |ok: &dyn Fn(usize) -> bool| HOOK_WND.iter().position(|w| ok(w.load(Ordering::Acquire)));
@@ -561,8 +574,8 @@ fn claim_slot(hwnd: usize) -> Option<usize> {
         .or_else(|| find(&|w| unsafe { IsWindow(w as HWND) } == 0))
 }
 
-/// 別のウィンドウ（同じプロセス。別のスレッドのものでもよい）の手続きを差し替える。
-/// 元の手続きは先に表へ書き込んでから差し替える（差し替えた直後にそのウィンドウのスレッドが手続きを呼んでも渡し先が決まっている）。
+/// 同じプロセスの別のウィンドウの手続きを`foreign_proc`に差し替える。別のスレッドが作ったウィンドウでもよい。
+/// 元の手続きは差し替える前に表へ書く。差し替えた直後にそのウィンドウのスレッドが`foreign_proc`を呼んでも渡し先が決まっているようにするため。
 fn install_hook(hwnd: HWND) -> Result<(), u32> {
     let h = hwnd as usize;
     let me = foreign_proc as *const () as usize;
@@ -590,6 +603,7 @@ fn install_hook(hwnd: HWND) -> Result<(), u32> {
             wnd.store(0, Ordering::Release);
             return Err(e);
         }
+        // 上で読んでから差し替えるまでに手続きが替わっていた。差し替えで返った方が本当の元の手続き。
         if old != cur {
             prev.store(old, Ordering::Release);
         }
@@ -597,7 +611,7 @@ fn install_hook(hwnd: HWND) -> Result<(), u32> {
     Ok(())
 }
 
-/// 差し替えた別のウィンドウの手続き。`WM_INPUT`を読むだけ。全部のメッセージは元の手続きへ渡す（消費しない: DirectInputが同じ通知を読めるように）。
+/// 差し替えた別のウィンドウの手続き。`WM_INPUT`を読むだけ。DirectInputも同じ通知を読めるように全部のメッセージを元の手続きへ渡す。
 ///
 /// # Safety
 /// Windowsがウィンドウの手続きとして呼ぶ（引数はWindowsが渡した値）。
@@ -613,7 +627,7 @@ unsafe extern "system" fn foreign_proc(
     }
     let prev = prev_of(hwnd as usize);
     if prev == 0 {
-        // 差し替えの記録が無いのに呼ばれた（来ない見込み）。
+        // 差し替えた記録がない。ここには来ない見込み。
         // SAFETY: 引数はこの手続きにWindowsが渡した引数そのもの。
         return unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) };
     }
@@ -647,9 +661,9 @@ pub fn status_text() -> String {
     )
 }
 
-/// ゲームのウィンドウの差し替えた手続きから、全部のメッセージが渡される。
-/// 自分で登録しているときだけ`WM_INPUT`を読む。
-/// 受け方が有効なら前面を失ったときに押下を全部消す（離した通知が来ないため）。
+/// ゲームのウィンドウに届いた全部のメッセージを受け取る。`text_input_win`が差し替えた手続きから呼ぶ。
+/// - `WM_INPUT`: 登録の送り先がゲームのウィンドウのときだけ読む
+/// - 前面でなくなった通知: 押下を全部消す。この後に離したキーの通知は来ないため
 pub fn on_message(msg: u32, wparam: WPARAM, lparam: LPARAM) {
     let reg = REG.load(Ordering::Acquire);
     if matches!(reg, REG_NOT_TRIED | REG_FAILED | REG_FOREIGN) {
@@ -678,11 +692,11 @@ fn on_wm_input(lparam: LPARAM) {
     }
 }
 
-/// 検査用: `WM_INPUT`で読めたことにするキー（本物の入力ハンドルは検査では作れない）。
+/// 検査用。`WM_INPUT`から読めたことにするキー。検査では本物の入力ハンドルを作れないため。
 #[cfg(test)]
 static TEST_KEY: std::sync::Mutex<Option<RawKey>> = std::sync::Mutex::new(None);
 
-/// ハンドルの入力を読む。読むだけ。入力は消費しない（`RID_INPUT`）。キーボード以外のとき、または読めなければ`None`。
+/// `WM_INPUT`の入力ハンドルからキーを読む。入力は消費しない（`RID_INPUT`）。キーボード以外の入力か読めなければ`None`。
 fn read_raw(lparam: LPARAM) -> Option<RawKey> {
     #[cfg(test)]
     if let Some(k) = *TEST_KEY.lock().unwrap_or_else(|e| e.into_inner()) {
@@ -713,8 +727,8 @@ fn read_raw(lparam: LPARAM) -> Option<RawKey> {
     })
 }
 
-/// キー1つのイベントを台の表へ書き込む。VKが0と0xFFのものはOSが作るマーカー（エスケープシーケンスなど）でキーではない。
-/// 押したときのVKはスキャンコードごとに覚え、離すときはそれを消す。
+/// キー1つのイベントを台の表に書く。VKが0と0xFFのものはOSが作る印（エスケープシーケンスなど）でキーではないので捨てる。
+/// 離したときはスキャンコードごとに覚えておいた「押したときのVK」を消す。テンキーはShiftやNumLockの状態で、押したときと離したときのVKが違うことがあるため。
 pub fn apply_key(handle: usize, vk: u16, make_code: u16, flags: u16) {
     apply_key_to(&TABLE, handle, vk, make_code, flags);
 }
@@ -734,14 +748,14 @@ fn apply_key_to(table: &DeviceTable, handle: usize, vk: u16, make_code: u16, fla
     }
 }
 
-/// 台本の命令（`kbd=`）を台の表へ書き込む。
+/// 台本の命令（`kbd=`）の押下を台の表に書く。
 pub fn inject(raw: &RawKeys) {
     for b in raw.boards() {
         TABLE.set_keys(usize::from(b.dev), b.vks());
     }
 }
 
-/// 検査用: 登録したことにする・しないことにする。
+/// 検査用。受け方の状態を、`on`なら登録済み、そうでなければまだ決めていない状態にする。
 #[cfg(test)]
 pub(crate) fn test_set_registered(on: bool) {
     REG.store(if on { REG_OK } else { REG_NOT_TRIED }, Ordering::Release);
@@ -749,7 +763,7 @@ pub(crate) fn test_set_registered(on: bool) {
     TRIES.store(0, Ordering::Release);
 }
 
-/// 検査用: プロセスのキーボードのRaw Inputの登録を消す。
+/// 検査用。このプロセスのキーボードのRaw Inputの登録を消す。
 #[cfg(test)]
 pub(crate) fn test_unregister() {
     use windows_sys::Win32::UI::Input::RIDEV_REMOVE;
@@ -763,7 +777,7 @@ pub(crate) fn test_unregister() {
     unsafe { RegisterRawInputDevices(&dev, 1, size_of::<RAWINPUTDEVICE>() as u32) };
 }
 
-/// 検査用: 受け方の状態と差し替えて読んでいる送り先。
+/// 検査用。受け方の状態と、差し替えて読んでいる送り先。
 #[cfg(test)]
 pub(crate) fn test_mode() -> (u32, usize) {
     (
@@ -806,7 +820,7 @@ mod tests {
     fn numlock_on_numpad_with_shift_leaves_no_stuck_key_and_keeps_the_real_shift() {
         let t = DeviceTable::new();
         let d = 0xA0;
-        // Shift（0x2A）を押したまま、NumLockがONのテンキー4（スキャンコード0x4B・E0無し）を押す。
+        // Shift（0x2A）を押したまま、NumLockがONのテンキー4（スキャンコード0x4B・E0なし）を押す。
         // OSは偽のShift解放（E0付き0x2A）を挟む。VKは方向キーの左になる。
         apply_key_to(&t, d, u16::from(vk::SHIFT), 0x2A, 0);
         apply_key_to(&t, d, u16::from(vk::SHIFT), 0x2A, E0 | BREAK);
@@ -940,8 +954,8 @@ mod tests {
         CreateWindowExW, DestroyWindow, RegisterClassExW, WNDCLASSEXW,
     };
 
-    /// 検査のウィンドウの元の手続きが受け取った`WM_INPUT`の数（差し替えたウィンドウが元の手続きへ渡したかどうか）。
-    /// 種類A（ゲームのウィンドウ側と登録の作り直し後）と種類B（別のスレッドのウィンドウ）で元の手続きを分けて、渡し先がウィンドウごとに正しいかを見分ける。
+    /// 検査のウィンドウの元の手続きが受け取った`WM_INPUT`の数。差し替えた手続きが元の手続きへ渡したかを見る。
+    /// `_B`は別のスレッドが作ったウィンドウの分。元の手続きを分けてあるのでウィンドウごとに正しい方へ渡したかが分かる。
     static PASSED_INPUT: AtomicU32 = AtomicU32::new(0);
     static PASSED_INPUT_B: AtomicU32 = AtomicU32::new(0);
 
@@ -979,7 +993,7 @@ mod tests {
 
     fn make_window(name: &str, proc: Proc) -> HWND {
         let class = wide(name);
-        // SAFETY: 引数の無い問い合わせ（自分のモジュールのハンドル）。
+        // SAFETY: 引数のない問い合わせ（自分のモジュールのハンドル）。
         let inst = unsafe { GetModuleHandleW(core::ptr::null()) };
         let wc = WNDCLASSEXW {
             cbSize: size_of::<WNDCLASSEXW>() as u32,
@@ -1208,7 +1222,7 @@ mod tests {
         let _c = Clean;
         clean();
         let game = test_window();
-        // SAFETY相当: 送り先がNULLの登録（有効なRAWINPUTDEVICE）。
+        // 送り先がNULLの登録。
         assert_ne!(register_kb(0, 0), 0);
         let before = list_now();
         begin(game, Some(0), false);
@@ -1220,7 +1234,7 @@ mod tests {
         test_set_registered(false);
         assert_eq!(hook_outcome(game, 0x10, Err(5)), "無効");
         assert_eq!(test_mode(), (REG_FOREIGN, 0));
-        // 無効のときは聞き始める前にポーリングの待ちを解いても何もしない。
+        // 無効なら`refresh`を呼んでも何も起きない。
         refresh();
         assert_eq!(test_mode().0, REG_FOREIGN);
         assert!(!watching());
@@ -1359,16 +1373,20 @@ mod tests {
         let win = OtherThreadWindow::new();
         begin(game, Some(1), true);
         assert_eq!(test_mode().0, REG_WAITING);
-        // ポーリングの処理が最初の読みを済ませて待ちに入るのを待つ。
+        let wait_for = |done: &dyn Fn() -> bool| {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+            while !done() && std::time::Instant::now() < deadline {
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+        };
+        wait_for(&|| WATCHERS.load(Ordering::Acquire) == 1);
+        assert_eq!(WATCHERS.load(Ordering::Acquire), 1, "始まらない");
+        // 最初の読みを済ませて待ちに入る間を置く。
         std::thread::sleep(std::time::Duration::from_millis(100));
-        assert_eq!(WATCHERS.load(Ordering::Acquire), 1);
-        // 間隔（500 ms）より早く差し替わるのは`refresh`が待ちを解いたとき。
+        // 検査の間隔（`WATCH_MS`）は長いので差し替わるのは`refresh`が待ちを解いたとき。
         assert_ne!(register_kb(win.hwnd, 0x200), 0);
         refresh();
-        let deadline = std::time::Instant::now() + std::time::Duration::from_millis(300);
-        while test_mode().0 != REG_HOOKED && std::time::Instant::now() < deadline {
-            std::thread::sleep(std::time::Duration::from_millis(5));
-        }
+        wait_for(&|| test_mode().0 == REG_HOOKED);
         assert_eq!(
             test_mode(),
             (REG_HOOKED, win.hwnd),
@@ -1377,10 +1395,7 @@ mod tests {
         // NULLの送り先の登録で無効になり、ポーリングの処理は終わる。
         assert_ne!(register_kb(0, 0), 0);
         refresh();
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
-        while WATCHERS.load(Ordering::Acquire) != 0 && std::time::Instant::now() < deadline {
-            std::thread::sleep(std::time::Duration::from_millis(5));
-        }
+        wait_for(&|| WATCHERS.load(Ordering::Acquire) == 0);
         assert_eq!(test_mode().0, REG_FOREIGN);
         assert_eq!(
             WATCHERS.load(Ordering::Acquire),

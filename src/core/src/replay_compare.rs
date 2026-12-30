@@ -1,31 +1,30 @@
-//! リプレイから取り出した入力列（`replay_decode`）をCSVに書く。
-//! それをdllの`_net_frames.csv`（ネットワークでの実行で使ったフレームの列）と突き合わせる。
-//! 文字列を受けて文字列と数を返すだけの純粋な処理（ファイルはツール`replay_inputs`が読み書きする）。
+//! リプレイの入力列（`replay_decode`）と、ネット対戦で使った入力の記録（DLLの`_net_frames.csv`）が同じかを比べる。
+//! リプレイの入力列をCSVにする処理もここ。ファイルの読み書きはツール`replay_inputs`がする。
 //!
-//! `_net_frames.csv`のヘッダの原本はここの`NET_FRAMES_HEADER`。
-//! `src/peer_sim/src/compare.rs`の`parse_dll_csv`は別のクレートでcoreから使えない。
-//! そのため先頭の5列だけここで読み直し、ヘッダは同じ定数で断る。
+//! 行の対応は「リプレイのフレーム = csvのframe + `offset`」。
+//! リプレイの記録はネット対戦のframe 0の1 tick前から始まるので`offset`は1になる（`replay_inputs`の既定）。
+//! 合わないときは`scan_offsets`で近い`offset`ごとの一致数を調べ、手がかりにする。
 //!
-//! 合わせ方は`offset`（`replay_frame = csv_frame + offset`）。
-//! リプレイの記録はネットワークのframe 0の1 tick前から始まるので、実測した全マッチでoffset 1で全行一致した。
-//! `compare`はoffsetを引数で受けるだけ。既定はツール`replay_inputs`が持つ。
-//! 合わないときの手がかりに、近いoffsetの一致数を数える（`scan_offsets`）。
+//! 一時停止の間はcsvにだけ行が増える。`compare`はその区間を見つけて飛ばす。
+//! csvは先頭の4列だけを読む。全部の列は`peer_sim`の`parse_dll_csv`が読む。
 
 use std::fmt::Write as _;
 
 use crate::replay_decode::{ReplayInputs, StageInputs};
 
-/// dllの`_net_frames.csv`のヘッダ（dllの書き手`net_watch::NET_FRAMES_HEADER`と`peer_sim::compare`はこれを参照する）。
-/// ここで使うのは先頭の4列だけ。
+/// `_net_frames.csv`のヘッダ。DLLの書き手（`net_watch::NET_FRAMES_HEADER`）と`peer_sim::compare`もこの定数を使う。
 pub const NET_FRAMES_HEADER: &str = "seg,frame,p1,p2,delay,margin_us,wait_us,head_wait_us";
-/// `head_wait_us`を足す前のヘッダ（7列。過去のログも読む）。
+/// `head_wait_us`の列がない古いヘッダ（7列）。過去のログも読めるように残す。
 pub const NET_FRAMES_HEADER_V1: &str = "seg,frame,p1,p2,delay,margin_us,wait_us";
-/// このモジュールが書くCSVのヘッダ。先頭の4列は`_net_frames.csv`と同じ入力ワードの書き方（16進4桁）。
+/// 観戦者の入力ワードのCSVのヘッダ（dllの観戦者と`peer_sim --watch`が書き、`peer_sim --compare-spectate`が読む）。
+pub const WATCH_FRAMES_CSV_HEADER: &str = "seg,frame,p1,p2";
+/// リプレイの入力列のCSVのヘッダ。入力ワードは`_net_frames.csv`と同じ16進4桁で書く。
 pub const INPUTS_HEADER: &str = "slot,frame,p1,p2,p3";
 
-/// `_net_frames.csv`の1行（比べに使う先頭の4列だけ）。
+/// `_net_frames.csv`の1行（先頭の4列）。`p1`・`p2`は1P・2Pの入力ワード。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct NetRow {
+    /// マッチの番号。
     pub seg: u16,
     pub frame: u32,
     pub p1: u16,
@@ -43,14 +42,23 @@ pub enum CsvError {
     },
 }
 
-/// `_net_frames.csv`を読む。ヘッダが違えば断る（古い列の並びを黙って読み違えないように）。
+/// `_net_frames.csv`のヘッダから列の数を決める。新旧どちらのヘッダでもなければ`None`。
+pub fn net_frames_columns(header: &str) -> Option<usize> {
+    match header.trim() {
+        NET_FRAMES_HEADER => Some(8),
+        NET_FRAMES_HEADER_V1 => Some(7),
+        _ => None,
+    }
+}
+
+/// `_net_frames.csv`を読む。知らないヘッダは断る。列の並びが違うcsvを読み違えないため。
 pub fn parse_net_frames(text: &str) -> Result<Vec<NetRow>, CsvError> {
     let mut lines = text.lines().enumerate();
     let cols = match lines.next() {
         None => return Err(CsvError::Empty),
-        Some((_, h)) if h.trim() == NET_FRAMES_HEADER => 8,
-        Some((_, h)) if h.trim() == NET_FRAMES_HEADER_V1 => 7,
-        Some((_, h)) => return Err(CsvError::BadHeader(h.trim().to_string())),
+        Some((_, h)) => {
+            net_frames_columns(h).ok_or_else(|| CsvError::BadHeader(h.trim().to_string()))?
+        }
     };
     let mut out = Vec::new();
     for (i, l) in lines {
@@ -128,39 +136,38 @@ pub struct Comparison {
     pub out_of_range: usize,
     /// 食い違った行の数（`p1_diff`と`p2_diff`は両方違う行を2回数えるので、行としてはこちら）。
     pub mismatched: usize,
-    /// 一時停止の押下の行: csvのワードがリプレイのワードに0x0008のビットだけを足した形。食い違いに数えない。
+    /// 一時停止のキーを押した行。csvのワードにだけ0x0008のビットがある。食い違いに数えない。
     /// 止まっていた間の行（`paused_rows`）に入った分は数えない。
     pub pause_press: usize,
     pub pauses: usize,
-    /// 止まっていた間のcsvの行（リプレイに対応するフレームが無いので比べない）。
+    /// 止まっていた間のcsvの行。リプレイに対応するフレームがないので比べない。
     pub paused_rows: usize,
-    /// csvの終わりの、リプレイの終わりより後の行（比べない。食い違いに数えない）。
+    /// リプレイが終わった後のcsvの行。比べない。食い違いにも数えない。
     pub after_end: usize,
     pub first_diff: Option<Diff>,
 }
 
 impl Comparison {
-    /// 全部一致かどうか（0行は「比べられていない」ので一致と言わない）。
+    /// 全部一致したかどうか。0行なら何も比べていないのでfalse。
     pub fn all_match(&self) -> bool {
         self.csv_rows > 0 && self.mismatched == 0
     }
 }
 
-/// 一時停止のキー（入力ワードの0x0008。csvでは1P・2Pのどちらのワードにも出る）。
-/// 押下の行はcsvのワードが0x0008だけでリプレイのワードは0（実測）。
-/// 止まっている間のフレームがリプレイに入らないことの原本は一時停止のフラグ`0x004A7ECC`。
+/// 一時停止のキーのビット。csvでは1P・2Pのどちらのワードにも出る。リプレイのワードには残らない（実測）。
+/// 止まっている間のフレームもリプレイに入らない（ゲームの一時停止のフラグは`0x004A7ECC`の下位1バイト）。
 const PAUSE_BIT: u16 = 0x0008;
-/// 止まっていた区間の後、リプレイと続けて合うことを検証する行数。短いと0が続く所で偽の一致を拾う。
+/// 再開した行を決めるときにリプレイと続けて合うことを調べる行数。短いと入力が0の続く所で偽の一致が出る。
 const RESUME_WINDOW: usize = 120;
-/// 再開のウィンドウで先頭の`RESUME_MIN_WINDOW`行より後に違ってよい行数（実物では0で足りた）。
+/// そのうち違ってよい行数。先頭の`RESUME_MIN_WINDOW`行は1行も違ってはいけない。
 const RESUME_TOLERANCE: usize = 5;
-/// これより少ない行しか残っていなければ、再開を検証できないので一時停止とは見なさない。
+/// 調べられる行がこれより少なければ再開を検証できないので一時停止とみなさない。
 const RESUME_MIN_WINDOW: usize = 30;
-/// リプレイが終わった後のcsvの行（食い違いに数えない）の上限。
-/// リプレイはマッチの終わりで切れるが、ネットワークの列はその後の数秒の入力も持つ（実測119〜176行）。
-/// 10秒 = 600行を超えるならoffsetの誤りやリプレイの欠けを疑って食い違いに数える。
+/// リプレイが終わった後のcsvの行を食い違いに数えない上限（600行 = 10秒）。
+/// リプレイはマッチの終わりで切れるが、csvにはその後の数秒の入力も入る。
+/// 上限を超えたら`offset`の誤りかリプレイの欠けを疑い、食い違いに数える。
 const MAX_TAIL_ROWS: usize = 600;
-/// 止まっていた区間の長さの上限（行）。実物は849・1,017行（約14〜17秒）。1時間分で打ち切る。
+/// 1回の一時停止とみなす長さの上限（行）。1時間分。
 const MAX_PAUSE_ROWS: usize = 216_000;
 
 fn replay_word(st: &StageInputs, frame: u32, offset: i64) -> Option<(u16, u16)> {
@@ -174,7 +181,7 @@ enum RowClass {
     Match,
     PausePress,
     Paused,
-    /// csvの終わりの、リプレイの終わりより後の行（`MAX_TAIL_ROWS`まで）。
+    /// リプレイが終わった後の行（`MAX_TAIL_ROWS`まで）。
     AfterEnd,
     OutOfRange,
     Diff {
@@ -192,7 +199,7 @@ fn classify(r: &NetRow, w: Option<(u16, u16)>, mask: u16) -> RowClass {
     if !p1_bad && !p2_bad {
         return RowClass::Match;
     }
-    // 押下: 違う側は「0x0008だけがcsvに多い」形に限る（他のビットも違えば、押下ではなく食い違い）。
+    // 押下とみなすのは違う側が「csvにだけ0x0008がある」形のときだけ。ほかのビットも違えば食い違い。
     let is_press = |bad: bool, c: u16, rp: u16| {
         !bad || (((c ^ rp) & mask) == (PAUSE_BIT & mask) && (c & PAUSE_BIT & mask) != 0)
     };
@@ -203,12 +210,15 @@ fn classify(r: &NetRow, w: Option<(u16, u16)>, mask: u16) -> RowClass {
     }
 }
 
-/// 一時停止の後の再開を探す。
-/// 押下の最初の行`press_start`以降の行`p`で止まり、行`a`（`> mismatch_row`）で再開したと仮定する。
-/// 行`p`に当たるリプレイの位置`r`から`RESUME_WINDOW`行が行`a`から先のcsvと合えば採る。
-/// 0が続くと止まった行は決まらないので`p`・`a`の小さい方から採る。
-/// `base`は「csvのframe → リプレイの位置」の差（offset ＋ これまでに止まった分）。
-/// 返すのは`(p, a, 再開後の base)`。行は連続したframeという前提。
+/// 一時停止の後に再開した行を探す。戻り値は(止まった行, 再開した行, 再開した後の`base`)。
+/// - `base`: リプレイの位置 − csvのframe（`offset`からこれまでに止まった行の数を引いた値）
+/// - `press_start`: 押下の最初の行
+/// - `mismatch_row`: 押下の後で最初に食い違った行
+///
+/// 止まった行`p`と再開した行`a`の組み合わせを小さい方から試す。
+/// `p`に当たるリプレイの位置から先が`a`から先のcsvと`RESUME_WINDOW`行合えば採用する。
+/// 入力が0の行が続くと止まった行は1つに決まらない。そのときは小さい方になる。
+/// 行のframeが連続していることが前提。
 fn find_resume(
     rows: &[NetRow],
     st: &StageInputs,
@@ -224,13 +234,13 @@ fn find_resume(
         let Ok(ru) = usize::try_from(r) else { continue };
         let a_hi = p.saturating_add(MAX_PAUSE_ROWS).min(n);
         for a in (mismatch_row + 1)..a_hi {
-            // ウィンドウはcsvの残りとリプレイの残りの短い方まで（再開の後にマッチが終わる所まで）。
+            // 比べる行数はcsvの残りとリプレイの残りの短い方まで。再開の後すぐにマッチが終わることがあるため。
             let win = RESUME_WINDOW.min(n - a).min(rep_n.saturating_sub(ru));
             if win < RESUME_MIN_WINDOW {
                 break;
             }
-            // 再開の直後に1行でも本当の食い違いがあると止まり全体が見つからず、その先が全部食い違いになる。
-            // そのため先頭の`RESUME_MIN_WINDOW`行は1行も違わず、残りは`RESUME_TOLERANCE`行まで違ってよいとする。
+            // 先頭の`RESUME_MIN_WINDOW`行は1行も違ってはいけない。残りは`RESUME_TOLERANCE`行まで違ってよい。
+            // 残りでも許さないと再開の後に本当の食い違いが1行あるだけで一時停止が見つからず、その先が全部食い違いになる。
             let bad = |q: usize| {
                 (st.p1_inputs[ru + q] & mask) != (rows[a + q].p1 & mask)
                     || (st.p2_inputs[ru + q] & mask) != (rows[a + q].p2 & mask)
@@ -292,7 +302,7 @@ fn tally(
     c
 }
 
-/// 本体。`pause_aware`が偽なら一時停止を考えない（押下の行も食い違い。`scan_offsets`が使う）。
+/// `compare`の本体。`pause_aware`は一時停止を考えるかどうか。falseなら押下の行も食い違いに数える（`scan_offsets`用）。
 fn compare_inner(
     rows: &[NetRow],
     st: &StageInputs,
@@ -322,7 +332,7 @@ fn compare_inner(
             press_start = Some(i);
         }
         if let (RowClass::Diff { .. }, Some(ps)) = (k, press_start) {
-            // 押下の後の最初の食い違い。止まっていたなら再開の行まで飛ばす。見つからなければ次の押下まで探さない。
+            // 押下の後の最初の食い違い。止まっていたなら再開した行まで飛ばす。見つからなければ次の押下まで探さない。
             press_start = None;
             if let Some((p, a, new_base)) = find_resume(rows, st, base, mask, ps, i) {
                 for c in class.iter_mut().skip(p) {
@@ -356,15 +366,14 @@ fn compare_inner(
     c
 }
 
-/// `rows`（1つのマッチの行）をリプレイの1つの枠と比べる。`mask`は両側に掛けてから比べる。
-/// 一時停止（押下の後にリプレイのフレームが進まない区間）は飛ばす。
-/// 止まっていた区間とその前の押下の行は食い違いに数えない。
+/// 1つのマッチの行`rows`をリプレイの1つの枠と比べる。比べるのは`mask`のビットだけ。
+/// 一時停止の区間は飛ばす。押下の行と止まっていた間の行は食い違いに数えない。
 pub fn compare(rows: &[NetRow], st: &StageInputs, offset: i64, mask: u16) -> Comparison {
     compare_inner(rows, st, offset, mask, true)
 }
 
-/// `-range..=range`のoffsetごとの一致数を多い順（同数ならoffsetの絶対値が小さい順）に返す。
-/// 一時停止は考えない（601通りで再開を探すと重いため）。
+/// `-range`〜`range`の`offset`ごとに一致した行数を数え、多い順に返す。同じ数なら0に近い`offset`が先。
+/// 一時停止は考えない。`offset`ごとに再開した行を探すと重いため。
 pub fn scan_offsets(rows: &[NetRow], st: &StageInputs, mask: u16, range: i64) -> Vec<(i64, usize)> {
     let mut v: Vec<(i64, usize)> = (-range..=range)
         .map(|o| (o, compare_inner(rows, st, o, mask, false).matched))

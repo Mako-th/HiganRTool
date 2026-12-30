@@ -1,11 +1,10 @@
-//! `HiganRTool.ini`の読み書き（ファイルの出し入れ。行の編集そのものは`ini_edit`）。
+//! `HiganRTool.ini`のファイルを読み書きする。行の書き換え方は`ini_edit.rs`。
 //!
-//! - 設定の原本はini 1つ。メニューで決めた値は決まった時点で該当の1行を書き換える（`update`）。
-//! - 書くのは一時ファイル（`<ini>.tmp`）へ書いてから置き換える（途中で落ちてもiniが壊れない）。iniが無いときは作らない。
-//! - 読み書きは1本のロックの中で行う。
-//!   名前・ルーム名・同期方式・言語・ゲームのパスは別々のスレッドが更新を要求する。
-//!   読んで書く間に別の要求が割り込んで片方の書き換えが消えることを防ぐ。
-//! - 以前のバージョンが別ファイルに覚えていた値（`game_path.txt`など）は`migrate`がiniへ移す。
+//! - 設定を保存する場所はこのiniだけ。メニューで決めた値は決まった時点でその行を書き換える（`update`）
+//! - 一時ファイル（`<ini>.tmp`）に書いてから置き換える。途中で落ちてもiniは壊れない
+//! - iniがないときは作らない。作るのは元にする中身（`initial`）を渡されたときだけ
+//! - 読んでから書き終わるまで1本のロックを持つ。名前・ルーム名・同期方式・言語・ゲームのパスは別々のスレッドが保存するのでロックがないと片方の書き換えが消える
+//! - 以前のバージョンが別のファイル（`game_path.txt`など）に保存した値は`migrate`がiniへ移す
 #![forbid(unsafe_code)]
 
 use std::io::Read;
@@ -17,23 +16,23 @@ use encoding_rs::SHIFT_JIS;
 use crate::ini::{self, Ini};
 use crate::ini_edit::{self, Edit};
 
-/// iniを読む大きさの上限（B）。配布用のiniは3 KBほど。
+/// 読むiniの大きさの上限（B）。
 const INI_MAX: u64 = 1 << 20;
-/// 引き継ぐファイルを読む大きさの上限（B）。中身は名前かパスの1行。
+/// 以前のバージョンのファイルを読む大きさの上限（B）。中身は名前かパスの1行。
 const LEGACY_MAX: u64 = 4096;
 
 static LOCK: Mutex<()> = Mutex::new(());
 
-/// 配布用のiniの原本（zipに入るものと同じファイル。コピーは作らない）。
+/// 配布用のiniの中身。zipに入るものと同じファイルから取り込む。
 const DIST_INI: &str = include_str!("../../../scripts/dist/HiganRTool.ini");
 
-/// 配布用のiniを書き出すときの中身。`tools/make_dist.py`がzipに追加するときと同じ改行（CRLF。古いメモ帳で1行に潰れないように）。
+/// 配布用のiniを書き出すときの中身。zipに入るiniと同じくCRLFにする（LFだと古いメモ帳で1行につながる）。
 pub fn dist_ini_text() -> String {
     DIST_INI.replace("\r\n", "\n").replace('\n', "\r\n")
 }
 
 fn lock() -> std::sync::MutexGuard<'static, ()> {
-    // ロックを持つ側が落ちても中身はファイルなので次の書き込みでやり直せる。
+    // ロックを持ったスレッドがパニックしていても続ける。守っているのはファイルなので次の書き込みでやり直せる。
     LOCK.lock().unwrap_or_else(|e| e.into_inner())
 }
 
@@ -48,7 +47,7 @@ fn read_capped(path: &Path, max: u64) -> Result<Vec<u8>, std::io::Error> {
     Ok(bytes)
 }
 
-/// UTF-8でなければShift_JISとして読む（dllがiniを読むのと同じ順）。どちらでもなければ`None`。
+/// UTF-8でなければShift_JIS（CP932）として読む。どちらでもなければ`None`。dllのiniの読み込みもこれを使う。
 pub fn decode(bytes: &[u8]) -> Option<String> {
     match std::str::from_utf8(bytes) {
         Ok(s) => Some(s.to_string()),
@@ -58,7 +57,7 @@ pub fn decode(bytes: &[u8]) -> Option<String> {
     }
 }
 
-/// iniが無いときは`initial`（あれば）を元の中身にする。
+/// iniを読む。iniがなくて`initial`があれば`initial`を中身とみなす。
 fn read_or_initial(path: &Path, initial: Option<&str>) -> Result<Vec<u8>, String> {
     match (read_capped(path, INI_MAX), initial) {
         (Err(e), Some(text)) if e.kind() == std::io::ErrorKind::NotFound => {
@@ -68,13 +67,13 @@ fn read_or_initial(path: &Path, initial: Option<&str>) -> Result<Vec<u8>, String
     }
 }
 
-/// 読める行だけを読んだini。無い・読めないなら`None`。
+/// 誤りの行を除いて読んだini。ファイルがないか読めなければ`None`。
 pub fn read(path: &Path) -> Option<Ini> {
     let text = decode(&read_capped(path, INI_MAX).ok()?)?;
     Some(ini::parse_lenient(&text).ini)
 }
 
-/// `[section] key`の値。無い・iniが読めない・空なら`None`。
+/// `[section] key`の値。ない・iniが読めない・空なら`None`。
 pub fn get(path: &Path, section: &str, key: &str) -> Option<String> {
     read(path)?
         .get(section, key)
@@ -103,23 +102,22 @@ fn update_locked(path: &Path, initial: Option<&str>, edits: &[Edit<'_>]) -> Resu
     Ok(true)
 }
 
-/// `edits`をiniに当てる。変えたら`Ok(true)`。中身が同じなら書かず`Ok(false)`。iniが無い・断られたときは何も書かない。
-/// 誤りの文は値を含めない（名前・ルーム名・ゲームのパスをログに残さない）。
+/// `edits`をiniに当てる。iniがないときと断られたときは何も書かない。
+/// 戻り値: 中身が変わって書いたかどうか。誤りの文に値は含めない（名前・ルーム名・ゲームのパスをログに残さない）。
 pub fn update(path: &Path, edits: &[Edit<'_>]) -> Result<bool, String> {
     let _g = lock();
     update_locked(path, None, edits)
 }
 
-/// `update`に加えてiniが無ければ`initial`を元に作る。
-/// ローダーがDLLによる既定のiniの書き出しより前に書くときに使う。
-/// 設定の一部だけのiniを作るとDLLが既定を書き出さなくなるので配布バージョンでは`dist_ini_text()`を渡す。
+/// `update`と同じ。ただしiniがなければ`initial`を元に作る。DLLが既定のiniを書き出すより前にローダーが書くときに使う。
+/// 配布するバージョンでは`initial`に`dist_ini_text()`を渡す。設定の一部だけのiniを作るとDLLが既定を書き出さなくなる。
 pub fn update_creating(path: &Path, initial: &str, edits: &[Edit<'_>]) -> Result<bool, String> {
     let _g = lock();
     update_locked(path, Some(initial), edits)
 }
 
-/// `is_latest`が真のときだけ書く。検証するのはロックの中なので検証した後に別の要求が割り込んで古い値で上書きする隙間が無い。
-/// 偽なら何も書かず`Ok(false)`（もっと新しい要求がある）。
+/// `is_latest`がtrueのときだけ`update`する。falseはもっと新しい要求があるという意味で何も書かず`Ok(false)`を返す。
+/// ロックの中で調べる。外で調べると書くまでの間に新しい要求が割り込み、その値を古い値で上書きしうる。
 pub fn update_if(
     path: &Path,
     edits: &[Edit<'_>],
@@ -132,10 +130,9 @@ pub fn update_if(
     update_locked(path, None, edits)
 }
 
-/// iniの全文を作り直す。
-/// `make`に今の中身（UTF-8に直したもの）を渡す。`Some(新しい中身)`が返って中身が変わるときだけ一時ファイル経由で置き換える。
-/// 書くのはUTF-8（Shift_JISのiniもUTF-8になる）。iniが無い・読めないときは何も書かない。
-/// 誤りの文は中身を含めない。返すのは書いたかどうか。
+/// iniの全文を作り直す。iniがないときと読めないときは何も書かない。
+/// `make`: 今の中身（UTF-8）を受け取って新しい中身を返す。`None`なら書かない。書くのはUTF-8。Shift_JISのiniもUTF-8になる
+/// 戻り値: 中身が変わって書いたかどうか。誤りの文に中身は含めない。
 pub fn rewrite(path: &Path, make: impl FnOnce(&str) -> Option<String>) -> Result<bool, String> {
     let _g = lock();
     let old =
@@ -152,21 +149,23 @@ pub fn rewrite(path: &Path, make: impl FnOnce(&str) -> Option<String>) -> Result
     Ok(true)
 }
 
-/// 以前のバージョンが別ファイルに覚えていた値1つ。
+/// 以前のバージョンが別のファイルに保存した値1つ。
 pub struct Legacy<'a> {
     pub file: PathBuf,
     pub section: &'a str,
     pub key: &'a str,
     /// ファイルの中身からiniに書く値を取り出す。使えなければ`None`。
     pub parse: fn(&str) -> Option<String>,
-    /// iniに今ある値が「まだ利用者が決めていない既定のまま」かどうか（そうならファイルの値を移す）。
+    /// iniの今の値が既定のまま（利用者がまだ決めていない）かどうか。trueならファイルの値を移す。
     pub is_default: fn(&str) -> bool,
 }
 
-/// `items`のファイルがあれば中身をiniへ移す。移せたら（iniに既に値があって移さないときも）ファイルを消す。
-/// iniに空でない値が既にあればiniを優先する（`is_default`の値は未設定と同じ）。
-/// 移せなければ（中身が使えない・iniが無い・書けない）ファイルを残す。返すのは本ログ用の文（値は含めない）。
-/// iniが無いとき`initial`があればそれを元にiniを作って移す。
+/// `items`のファイルがあれば中身をiniへ移し、ファイルを消す。
+/// - iniに値があればiniを優先し、ファイルを消すだけにする。空の値と`is_default`の値は未設定とみなす
+/// - 移せなければ（中身が使えない・iniがない・書けない）ファイルを残す
+/// - iniがなくても`initial`があればそれを元にiniを作って移す
+///
+/// 戻り値: 本ログに出す文（値は含めない）。
 pub fn migrate(ini_path: &Path, initial: Option<&str>, items: &[Legacy<'_>]) -> Vec<String> {
     let mut logs = Vec::new();
     let present: Vec<&Legacy<'_>> = items

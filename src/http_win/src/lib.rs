@@ -1,11 +1,15 @@
-//! WinHTTPでGETを1回行う（更新のマニフェストとファイルを取得する）。ローダー（起動前の更新）とDLL（遊んでいる間の新バージョンの通知）が使う。
-//! 判断は呼び出し側が行う（`higanr_core::update`とローダーの`update.rs`・DLLの`update_check.rs`）。OSのTLS・プロキシ設定をそのまま使う。
-//! 302はWinHTTPがリダイレクトを追う（httpsからhttpへの転送は断る）。本文は`max`バイトまで（ネットから来る長さを信じない）。
-//! `Content-Length`と受けた長さが違えば`Truncated`（WinHTTPは閉じられた接続を「読み終わり」と返すことがある）。
-//! 待ち時間の上限は`Timeouts`の4つ（操作ごと）。全体の上限は呼び出し側が決める。
+//! WinHTTPでGETを1回行う。ローダー（起動前の更新）とDLL（遊んでいる間の新しいバージョンの通知）が更新の目録とファイルを取るのに使う。
+//! いつ取るかと受け取った中身の判断は呼び出し側がする（ローダーの`update.rs`・DLLの`update_check.rs`・`higanr_core::update`）。
+//!
+//! - TLSとプロキシ: OSの設定に従う
+//! - リダイレクト: WinHTTPが追う。httpsからhttpへの転送は断る
+//! - 本文の長さ: `max`バイトまで。サーバーが伝える長さは信じない
+//! - 途中で切れた応答: `Content-Length`と受けた長さが違えば`Truncated`にする。WinHTTPは閉じられた接続を「読み終わり」と返すことがあるため
+//! - 待ち時間: `Timeouts`は操作ごとの上限。全体の上限は呼び出し側が決める
 
 use core::ffi::c_void;
 
+use higanr_core::by_lang;
 use higanr_core::lang::Lang;
 use higanr_core::update::Endpoint;
 use windows_sys::Win32::Foundation::GetLastError;
@@ -16,22 +20,12 @@ use windows_sys::Win32::Networking::WinHttp::{
     WinHttpReadData, WinHttpReceiveResponse, WinHttpSendRequest, WinHttpSetTimeouts,
 };
 
-/// 2つの書式のうち言語に合う方で`format!`する。
-macro_rules! by_lang {
-    ($lang:expr, ja: $ja:literal, en: $en:literal $(, $($arg:tt)*)?) => {
-        match $lang {
-            Lang::Ja => format!($ja $(, $($arg)*)?),
-            Lang::En => format!($en $(, $($arg)*)?),
-        }
-    };
-}
-
 const USER_AGENT: &str = "HiganRTool-updater";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Proxy {
     Automatic,
-    /// 検査（loopback）用。自動の探索で外へ出ないように（製品は常にOSの設定に従う）。
+    /// プロキシを使わない。検査（loopback）用。プロキシの自動検出で外へ通信しないため。製品はいつも`Automatic`。
     Direct,
 }
 
@@ -52,7 +46,7 @@ pub enum HttpError {
 }
 
 impl HttpError {
-    /// 更新のウィンドウや黒いウィンドウに出す文。
+    /// 更新のウィンドウとコンソールに出す文。
     pub fn describe(&self, lang: Lang) -> String {
         match self {
             HttpError::Transport { step, code } => by_lang!(
@@ -100,7 +94,7 @@ impl Drop for Handle {
 }
 
 fn last_error() -> u32 {
-    // SAFETY: 引数の無い呼び出し。直前のWin32の呼び出しと同じスレッドで読む。
+    // SAFETY: 引数のない呼び出し。直前のWin32の呼び出しと同じスレッドで読む。
     unsafe { GetLastError() }
 }
 
@@ -108,7 +102,7 @@ fn wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(Some(0)).collect()
 }
 
-/// ヘッダが無いか読み取れなければNone。
+/// 応答のヘッダを数として読む。ヘッダがないか数として読めなければ`None`。
 fn query_number(request: &Handle, which: u32) -> Option<u32> {
     let mut value: u32 = 0;
     let mut len: u32 = core::mem::size_of::<u32>() as u32;
@@ -126,7 +120,8 @@ fn query_number(request: &Handle, which: u32) -> Option<u32> {
     (ok != 0).then_some(value)
 }
 
-/// `progress`には本文を読み進めるたびにそこまでに受け取ったバイト数を渡す（呼ぶのはこのスレッド）。
+/// `ep`からGETして本文を返す。状態コードが200でなければ`HttpError::Status`。
+/// `progress`は本文を読み進めるたびにこのスレッドで呼ぶ。渡すのはそこまでに受け取ったバイト数。
 pub fn get(
     ep: &Endpoint,
     proxy: Proxy,
@@ -193,7 +188,7 @@ pub fn get(
         },
         "WinHttpOpenRequest",
     )?;
-    // SAFETY: 追加するヘッダーも本文も無い要求を送る（null・長さ0）。
+    // SAFETY: 追加するヘッダーも本文もない要求を送る（null・長さ0）。
     let ok =
         unsafe { WinHttpSendRequest(request.0, core::ptr::null(), 0, core::ptr::null(), 0, 0, 0) };
     if ok == 0 {
@@ -236,7 +231,7 @@ pub fn get(
             )
         };
         if ok == 0 {
-            // 途中で切られた接続はここで失敗として返ることがある（読み終わりと区別して「切れた」として扱う）。
+            // 途中で切られた接続は読み取りの失敗として返ることもある。長さが分かっていれば「途中で切れた」とする。
             return match declared {
                 Some(want) => Err(HttpError::Truncated {
                     got: body.len(),

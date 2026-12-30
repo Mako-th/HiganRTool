@@ -1,10 +1,13 @@
-//! ゲームのメニューから保存するリプレイの入口と印を足すスレッドのWin32の層（unsafeはここに閉じ込める。1つずつ`// SAFETY:`）。
+//! ゲームのメニューからのリプレイの保存に割り込む入口と、印を足すスレッド（Win32の層）。印を足すかどうかの判断は`menu_save.rs`。
 //!
-//! 保存関数`0x00420C60`を呼ぶゲームの2か所（保存の画面`0x004297F1`・内蔵のネット対戦の自動保存`0x00429BF6`）のrel32を`DllMain`の中（ゲームの主スレッドがまだ走っていない）で自前の入口`menu_save_entry`へ向ける。
-//! 入口は次をする。
-//! (1) 見積もりのループが読む場所へ本当の印を書くトランポリン`replay_save_win::save_call`経由で保存関数を呼ぶ（長い試合で確保を越えて書く不具合の避け方）。
-//! (2) 戻った後にパス・始めの時刻・game_modeを`SaveSignal`に書く。
-//! ファイルを触るのは別のスレッド。判断は`menu_save.rs`にある。ゲームのスレッドの入口は確保・ファイルI/O・ログの書き出し・待ちをしない。
+//! 保存関数`0x00420C60`を呼ぶゲームの2か所（保存の画面`0x004297F1`・内蔵のネット対戦の自動保存`0x00429BF6`）の`call`を入口`menu_save_entry`へ向ける。
+//! 書き換えるのは`DllMain`の中。ゲームの主スレッドがまだ走っていない。
+//!
+//! 1. 入口（ゲームのスレッド）: トランポリン`replay_save_win::save_call`を通して保存関数を呼ぶ。試合が長いと保存関数が確保した領域を越えて書く不具合を避けるため
+//! 2. 入口: 保存関数が戻った後にパス・保存を始めた時刻・`game_mode`を`SaveSignal`に書く
+//! 3. 印を足すスレッド: 通知を受け取り、保存されたファイルに印を足す
+//!
+//! 入口では確保・ファイルI/O・ログの書き出し・待ちをしない。
 
 #[cfg(not(target_arch = "x86"))]
 compile_error!(
@@ -27,7 +30,7 @@ use crate::main_log;
 use crate::menu_save::{
     LOG_LABEL, MarkFile, MarkIo, PATH_MAX, STEP_MS, SaveDiag, SaveSignal, step,
 };
-use crate::menu_win::OwnProcess;
+use crate::menu_watch_win::OwnProcess;
 use crate::pad_extra::install_as;
 use crate::replay_save::{STAGES, need_bound};
 use crate::replay_save_win::{count_chunks, same_file_ansi, save_call};
@@ -37,22 +40,22 @@ use crate::th09_addr::{
 };
 use crate::win::{debug_out, read_own_into, read_own_memory};
 
-/// 印に書くHiganRToolのバージョン名（ワークスペースの`version`）。
+/// 印に書くHiganRToolのバージョン（ワークスペースの`version`）。
 pub(crate) const TOOL_VERSION: &str = env!("CARGO_PKG_VERSION");
 
-/// ゲームのスレッドが書き、印を足すスレッドが拾う通知。
+/// 入口から印を足すスレッドへの通知。
 static SIGNAL: SaveSignal = SaveSignal::new();
 
 /// 保存関数の型。MSVCの`__fastcall`（ecx = this、edx = パス、スタックに名前の1ワード、呼ばれた側が`ret 4`）はRustの`extern "fastcall"`と同じ約束。
 type SaveFn = unsafe extern "fastcall" fn(u32, u32, u32) -> u32;
 
-/// ゲームから呼ばれる入口。2か所の呼び出しのrel32がここへ向く。引数は元の保存関数と同じ。
+/// ゲームの2か所の`call`の飛び先。引数は元の保存関数と同じ。
 pub extern "fastcall" fn menu_save_entry(this: u32, path: u32, name: u32) -> u32 {
     entry_with(&SIGNAL, REPLAY_SAVE_FN, GAME_MODE, this, path, name)
 }
 
-/// 入口の本体。`save_fn`は保存関数、`mode_addr`は`game_mode`のワード（検査では自前の変数）。ゲームのスレッドで走る。
-/// 読めない・パニックしたときもゲームの保存は必ず呼ぶ（保存が起きないことは避ける）。
+/// 入口の本体。`save_fn`: 保存関数のアドレス / `mode_addr`: `game_mode`のアドレス（検査では自前の変数）
+/// ゲームのメモリが読めなくてもパニックしてもゲームの保存は必ず呼ぶ。呼ばないとプレイヤーのリプレイが残らない。
 pub(crate) fn entry_with(
     signal: &SaveSignal,
     save_fn: u32,
@@ -67,7 +70,7 @@ pub(crate) fn entry_with(
         // SAFETY: `save_fn`は`on_attach`の照合を通した保存関数（検査では偽物）。引数はゲームから受けた値をそのまま渡す。
         return unsafe { call_plain(save_fn, this, path, name) };
     };
-    // 再生の側（`+0x114`が0でない）は記録した保存ではないので見積もりの直しだけして印を足す通知は立てない。
+    // 再生中のReplayManager（`+0x114`が0でない）の保存は今遊んだ試合の記録ではない。見積もりは直すが、印を足す通知は出さない。
     let recording =
         catch_unwind(|| read_u32(this.wrapping_add(REPLAY_MODE)) == Some(0)).unwrap_or(false);
     // SAFETY: `save_fn`は照合を通した保存関数。`this`は0でなく、ヘッダのポインタ`[this+8]`が0でなく`flags`を読めたReplayManager。
@@ -92,7 +95,7 @@ fn read_u32(addr: u32) -> Option<u32> {
     read_own_into(addr, &mut b).then_some(u32::from_le_bytes(b))
 }
 
-/// ヘッダ（`[this+8]`）の`+0x20`の10ワード（面ごとの印）。ヒープを使わない。
+/// ヘッダ（`[this+8]`）の`+0x20`にある10ワード。面ごとに使ったかどうかの印（0 = 使っていない）。ヒープを使わない。
 fn read_flags(this: u32) -> Option<[u32; STAGES]> {
     if this == 0 {
         return None;
@@ -112,7 +115,8 @@ fn read_flags(this: u32) -> Option<[u32; STAGES]> {
     Some(out)
 }
 
-/// NULまでのパスを1バイトずつ読む（ページの端で止まっても例外を出さない）。NULが見つからないまま`buf`が埋まれば`buf.len()`。読めなければ`None`。
+/// NULまでのパスを読む。1バイトずつ読むのでページの端で読めなくなっても例外を出さない。
+/// 戻り値: NULの手前までの長さ。NULがないまま`buf`が埋まれば`buf.len()`。読めなければ`None`。
 fn read_cstr(addr: u32, buf: &mut [u8; PATH_MAX + 1]) -> Option<usize> {
     for (i, slot) in buf.iter_mut().enumerate() {
         let mut b = [0u8; 1];
@@ -129,13 +133,12 @@ fn read_cstr(addr: u32, buf: &mut [u8; PATH_MAX + 1]) -> Option<usize> {
 
 fn note_saved(signal: &SaveSignal, path: u32, started: u64, mode_addr: u32, diag: SaveDiag) {
     let mut buf = [0u8; PATH_MAX + 1];
-    // 読めないパスは空にする（印を足す側が「形が違う」として断る）。
+    // 読めないパスは空にする。印を足す側が決まった形でないとして断る。
     let n = read_cstr(path, &mut buf).unwrap_or(0);
     let mode = read_u32(mode_addr).unwrap_or(u32::MAX);
     signal.record(&buf[..n], started, mode, diag);
 }
 
-/// 0でないワードの数。
 fn nonzero(words: &[u32; STAGES]) -> u32 {
     words.iter().filter(|&&w| w != 0).count() as u32
 }
@@ -149,9 +152,9 @@ unsafe fn call_plain(save_fn: u32, this: u32, path: u32, name: u32) -> u32 {
     unsafe { f(this, path, name) }
 }
 
-/// 本当の印`flags`を見積もりのループが読む場所に書いてから保存関数を呼ぶ（`save_call`。`need`は0なので呼ばない守りは使わない）。
-/// 見積もりには面ごとのチャンクの数（`count_chunks`）を渡す。
-/// 戻り値は元の保存関数と同じ0と、トランポリンが返した書く前・読み戻し・見積もりから作る`SaveDiag`のペア（本ログ用。確保しない）。
+/// 使った面の印`flags`を保存関数の見積もりのループが読む場所に書いてから保存関数を呼ぶ（`save_call`）。
+/// `save_call`には見積もりが足りないときに呼ばない機能があるが、`need`を0にして使わない。ゲームの保存は必ず呼ぶ。
+/// 戻り値: 元の保存関数と同じ0と、本ログに書く`SaveDiag`。確保しない。
 ///
 /// # Safety
 /// `save_fn`はReplayManager::saveのアドレスで、先頭が`th09_addr::REPLAY_SAVE_SIG`と一致するもの。`this`・`path`・`name`は保存関数が受ける値。
@@ -164,7 +167,7 @@ unsafe fn call_with_flags(
 ) -> (u32, SaveDiag) {
     let mut before = [0u32; STAGES];
     let mut after = [0u32; STAGES];
-    // 読めない・長すぎる連鎖はチャンク0として見積もる（ゲームの保存は必ず呼ぶ）。本ログには「読めなかった」と出す。
+    // チャンクのリストが読めないか長すぎるときはチャンク0個として見積もって続ける。本ログには「読めなかった」と出す。
     let counted = count_chunks(&mut OwnProcess, this);
     let chunks = counted.unwrap_or([0; STAGES]);
     let mut est = 0u32;
@@ -204,8 +207,9 @@ unsafe fn call_with_flags(
 
 // ---- 印を足すスレッドのファイル ----
 
-/// 足すファイルを開く本物。`exe_dir` / `base`は検査が差し替える。
-/// 本物は`None`で、ゲームのexeのフォルダを`0x4ACD08`から読み、相対パスは作業フォルダ基準のまま開く（ゲームの保存と同じ開き方）。
+/// 印を足すファイルを開く。製品ではどちらも`None`で、検査だけが差し替える。
+/// `exe_dir`: exeのフォルダ。`None`ならゲームのメモリ（`0x4ACD08`）から読む
+/// `base`: 相対パスの基準。`None`なら作業フォルダ。ゲームの保存と同じ開き方になる
 pub struct RealMarkIo {
     exe_dir: Option<Vec<u8>>,
     base: Option<PathBuf>,
@@ -220,7 +224,7 @@ impl RealMarkIo {
     }
 }
 
-/// ゲームが持つexeのフォルダ（ANSIのバイト列。最後は`/`）。
+/// ゲームが持つexeのフォルダ（ANSIのバイト列）。最後が区切りでなければ`/`を足す。
 fn game_exe_dir() -> Option<Vec<u8>> {
     let raw = read_own_memory(EXE_DIR, EXE_DIR_LEN as usize)?;
     let n = raw.iter().position(|&b| b == 0)?;
@@ -284,7 +288,7 @@ impl MarkFile for RealMarkFile {
         Ok(v)
     }
     fn append(&mut self, bytes: &[u8]) -> Result<(), String> {
-        // 追記の権利だけで開いてあるので書く位置は常に末尾。
+        // 追記の権利で開いてあるので書く位置はいつも末尾。
         self.file.write_all(bytes).map_err(|e| e.to_string())?;
         self.file.flush().map_err(|e| e.to_string())
     }
@@ -292,9 +296,8 @@ impl MarkFile for RealMarkFile {
 
 // ---- DllMainからの設置 ----
 
-/// `DllMain`（`DLL_PROCESS_ATTACH`）から呼ぶ。4行を照合して2つの呼び出しを入口へ向け、印を足すスレッドを作る。
-/// 照合が1行でも合わなければ1バイトも書かず、今までどおりゲームの保存になる。
-/// パニックは受けて、書いた分だけを残す。
+/// `DllMain`（`DLL_PROCESS_ATTACH`）から呼ぶ。`MENU_SAVE_SITES`の4行を照合し、2つの`call`を入口へ向けて、印を足すスレッドを作る。
+/// 1行でも合わなければ何も書かず、保存は素の花映塚と同じになる。途中でパニックしたらそこまでに書いた分だけが働く。
 pub fn on_attach(module: HMODULE) {
     let r = catch_unwind(AssertUnwindSafe(|| attach_inner(module)));
     if r.is_err() {
@@ -313,11 +316,11 @@ fn attach_inner(module: HMODULE) {
         entry_fn as usize as u32,
         LOG_LABEL,
     );
-    // 全部書けたときは詳細だけ。書けなかったものがあれば簡潔にも残す。
+    // 全部書けたら詳細なログだけに書く。書けないものがあれば簡潔なログにも残す。
     for l in &report.lines {
         main_log::push_when(!report.complete(), l.clone());
     }
-    // 1つも書けなければ入口は呼ばれないので、印を足すスレッドは要らない。
+    // 1つも書けなければ入口は呼ばれないのでスレッドは作らない。
     if report.written > 0 {
         start_thread(module);
     }
@@ -387,7 +390,7 @@ mod tests {
         MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_EXECUTE_READWRITE, VirtualAlloc, VirtualFree,
     };
 
-    /// 偽の保存関数と静的変数は1セットしか無いので1本ずつ走らせる。
+    /// 偽の保存関数と静的変数は1セットしかないので1本ずつ走らせる。
     static SERIAL: Mutex<()> = Mutex::new(());
 
     static HITS: AtomicU32 = AtomicU32::new(0);
@@ -458,10 +461,10 @@ mod tests {
     const PATTERN: u32 = 0x5151_5151;
 
     /// ゲームと同じ形の呼び出し元。
-    /// 呼ぶ前に保存関数のループが読む場所（`E − 0x200`からの10ワード）へパターンを書く（呼び手のスタックの残り）。
-    /// その後 ecx = this・edx = パス・`push`名前で`call`する。
-    /// 呼んだ後でスタックの高さが元かどうかを検証し、ずれていればeaxに印を入れて戻す。
-    /// 戻り値はeax（高さが合えば0）。`call`の`E8`の位置を返す。
+    /// 機械語の呼び出し元を作る。ecx = this、edx = パスにし、名前を`push`して`call`する。
+    /// 呼ぶ前に、見積もりのループが読む場所（名前を積んだ直後のespをEとして`E − 0x200`からの10ワード）へパターンを書く。スタックに残った古い値の代わり。
+    /// 機械語の戻り値（eax）は呼んだ後のスタックの高さが元と同じなら0、ずれていれば`0x0BAD0000`。
+    /// この関数の戻り値: 機械語と、`call`の`E8`の位置。
     fn caller(this: u32, path: u32, name: u32, target: u32, at: u32) -> (Vec<u8>, u32) {
         let mut c: Vec<u8> = vec![
             0x53, // push ebx
@@ -594,7 +597,7 @@ mod tests {
     const PATH: &[u8] = b"replay/th9_05.rpy\0";
     const NAME: [u8; 12] = *b"12:34:56\0\0\0\0";
 
-    /// 前に拾った番号を覚えたまま検査の通知を拾う（拾い済みのものは`None`）。
+    /// 検査の通知を受け取る。受け取った番号は`T_LAST`に覚え、受け取り済みなら`None`。
     fn drain_signal() -> Option<crate::menu_save::Taken> {
         let mut last = T_LAST.load(Ordering::SeqCst);
         let t = T_SIGNAL.take(&mut last);
@@ -602,7 +605,7 @@ mod tests {
         t
     }
 
-    /// 検査ごとに拾い済みでない通知を読み捨て、偽の保存関数の記録を空にする。
+    /// 検査ごとに残っている通知を捨てて偽の保存関数の記録を空にする。
     fn reset() {
         let _ = drain_signal();
         HITS.store(0, Ordering::SeqCst);
@@ -628,7 +631,7 @@ mod tests {
         reset();
         T_MODE.store(2, Ordering::SeqCst);
         let mut w = world(real_flags(), 0);
-        // 印のある面2にチャンクを2つ足す。印の無い面1のチャンクは見積もりに入らない。
+        // 印のある面2にチャンクを2つ足す。印のない面1のチャンクは見積もりに入らない。
         w.chain(2, 2);
         w.chain(1, 1);
         let before = now_ms();
@@ -712,7 +715,7 @@ mod tests {
 
     #[test]
     fn without_the_entry_the_game_loop_reads_the_callers_leftover() {
-        // 前提のチェック（変異が効く土台）: 入口を通さないとループが読むのは呼び手のスタックの残り（ここではパターン）。
+        // 入口を通さないときループが読むのは呼び手のスタックの残り（ここではパターン）。この前提が崩れるとほかの検査は直しが効いたことを示せない。
         let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
         reset();
         let w = world(real_flags(), 0);
@@ -791,7 +794,7 @@ mod tests {
     #[test]
     fn an_unreadable_manager_or_header_calls_the_original_untouched() {
         let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
-        // 次のどれでも、保存関数は呼ばれ、何も書かず、通知も無い: this = 0・ヘッダのポインタが0・ヘッダが読み取れない（確保されていないアドレス）。
+        // 次のどれでも、保存関数は呼ばれ、何も書かず、通知もない: this = 0・ヘッダのポインタが0・ヘッダが読み取れない（確保されていないアドレス）。
         let mut zero_header = world(real_flags(), 0);
         zero_header.manager[REPLAY_HEADER_PTR as usize / 4] = 0;
         let mut bad_header = world(real_flags(), 0);
@@ -822,7 +825,7 @@ mod tests {
         reset();
         call_through_entry(w.this(), 0x0000_2000);
         assert_eq!(drain_signal().expect("合図").path, b"");
-        // NULが`PATH_MAX`以内に無いパス。
+        // NULが`PATH_MAX`以内にないパス。
         let long = vec![b'a'; PATH_MAX + 10];
         let mut long_z = long.clone();
         long_z.push(0);
@@ -926,8 +929,7 @@ mod tests {
     // ---- 本物のファイル（一時フォルダ。ゲームのフォルダは使わない）----
 
     fn temp_dir(tag: &str) -> PathBuf {
-        let d = std::env::temp_dir().join(format!("menu_save_{tag}_{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&d);
+        let d = crate::test_dir::temp_dir(tag);
         std::fs::create_dir_all(d.join("replay")).unwrap();
         d
     }
@@ -996,7 +998,7 @@ mod tests {
         assert_eq!(std::fs::read(&theirs).unwrap(), orig);
         assert_eq!(std::fs::read(d.join("replay/th9_06.rpy")).unwrap(), orig);
 
-        // exeのフォルダ側に対応するファイルが無い: 検証できないので足さない。
+        // exeのフォルダ側に対応するファイルがない: 検証できないので足さない。
         std::fs::write(other.join("replay/th9_07.rpy"), &orig).unwrap();
         let o = handle(
             &taken(b"replay/th9_07.rpy", now_ms()),
@@ -1010,7 +1012,7 @@ mod tests {
             orig
         );
 
-        // 開けない（ファイルが無い）。
+        // 開けない（ファイルがない）。
         let o = handle(
             &taken(b"replay/th9_08.rpy", now_ms()),
             9,

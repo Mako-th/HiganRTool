@@ -1,34 +1,39 @@
-//! ホストの決め方。接続の手順の中で穴あけしやすく上りの太い方をホストにする（ホストは観戦の記録を作り、サイド・ディレイ・Dを決める側）。
+//! 2人のどちらをホストにするかを接続の手順の中で決める。
+//! ホストは観戦の記録を作り、サイドとディレイを決める側。穴あけしやすく上りの速い方にする。
 //!
-//! 相手のHELLOを受けたらその送り元へだけPROBEを`PROBE_COUNT`通続けて送る。PROBEを受けた側は届いた列（`Train`）の幅から相手の上りの太さを見積もる。
-//! 取りまとめ役（role_nonceの大きい方。AGREEを送る）が両者の値から`decide`で決め、決めた値（`Pick`）をAGREEに載せる。相手は同じ式で検証する。
-//! 決める順: NATの種類（片方だけが相手から届かない型ならもう片方）→ 上りの太さ（`RATIO_NUM / RATIO_DEN`倍以上の差）→ role_nonce。
+//! 1. 相手のHELLOを受けたらその送り元へだけPROBEを`PROBE_COUNT`通続けて送る
+//! 2. PROBEを受けた側は届いた列の幅から相手の上りの速さを見積もる（`Train`）。ゲストは結果を取りまとめ役へ送る
+//! 3. 取りまとめ役（role_nonceの大きい方。AGREEを送る）が`decide`で決め、使った値と一緒にAGREEに載せる（`Pick`）。相手は同じ式で検証する
+//!
+//! 決める順。前の条件で決まらなければ次を見る:
+//! 1. NATの種類: 片方だけが相手から届かない型ならもう片方をホストにする
+//! 2. 上りの速さ: `RATIO_NUM / RATIO_DEN`倍以上の差があれば速い方をホストにする
+//! 3. role_nonce: 大きい方（取りまとめ役）をホストにする
 
 use crate::nat::NatMark;
 use crate::wire::MAX_DATAGRAM;
 
 /// 1回の接続で送るPROBEの数（間隔を空けずに続けて送る列）。
 pub const PROBE_COUNT: u8 = 10;
-/// 1つの`Link`の一生で送るPROBEの列の上限。
-/// 鍵の替え直しのHELLOを偽の送り元から重ねて送られても、1通112 Bで12 KBの列が送り元へ向かい続けないようにする。
-/// 越えたら列を送らず、ホストは測らずに決まる（`REPORT_WAIT_MS`後）。
+/// 1つの`Link`の一生で送るPROBEの列の上限。越えたら送らず、ホストは上りを測らずに決まる（`REPORT_WAIT_MS`後）。
+/// 公開鍵を替えたHELLO（1通112 B）を偽の送り元から何度も送られても12 KBの列がその送り元へ向かい続けないようにする。
 pub const MAX_PROBE_TRAINS: u32 = 4;
-/// PROBE 1通の長さ（B。HMACのタグ込み）。経路MTUを割らない上限いっぱいにして列の幅を太さに比べて大きくする。
+/// PROBE 1通の長さ（B。HMACのタグ込み）。経路MTUを越えない上限いっぱいにする。長いほど列の幅が広がり、速さを測りやすい。
 pub const PROBE_LEN: usize = MAX_DATAGRAM;
-/// 受け手が列を待つ上限（最初の1通が届いてからms）。0.4 Mbpsでも10通は約240 msで届き切る（計算）。
+/// 列を待つ上限（ms）。最初の1通が届いてから数える。0.4 Mbpsの回線でも10通は約240 msで届き切る（計算）。
 pub const PROBE_WINDOW_MS: u32 = 300;
 /// 取りまとめ役が相手のHELLOを受けてからゲストの値（PROBE_RESULT）を待つ上限（ms）。来なければ測れない扱いで決める。
 pub const REPORT_WAIT_MS: u32 = 500;
 /// ゲストがPROBE_RESULTを送り直す間隔（ms。AGREEが届くまで）。
 pub const REPORT_INTERVAL_MS: u32 = 20;
-/// 列の幅の下限（µs）。これより短い（全部が同じmsに届いた）列は、この幅で届いたとして割る。
-/// 受信のスレッドが遅れて溜まったパケットをまとめて読むと幅が潰れ、そのまま割ると太さがいくらでも大きく出るため。
+/// 列の幅の下限（µs）。幅がこれより短い列はこの幅で届いたとして割る。
+/// 受信のスレッドが遅れて溜まったパケットをまとめて読むと幅がほぼ0になって速さがいくらでも大きく出るため。
 pub const MIN_WIDTH_US: u64 = 1_000;
-/// 見積もりの上限（B/s）。10通の列（番号の差9）が`MIN_WIDTH_US`で届いた太さ（10.8 MB/s。約86 Mbps）。
-/// これより太い同士は差が出ず、role_nonceで決まる。太いと細いのペアは太い方になる。
+/// 見積もりの上限（B/s）。10通の列（番号の差9）が`MIN_WIDTH_US`で届いたときの値（10.8 MB/s。約86 Mbps）。
+/// 両者ともこれより速いと差が出ず、role_nonceで決まる。
 pub const UP_CAP: u32 =
     ((PROBE_COUNT as u64 - 1) * PROBE_LEN as u64 * 1_000_000 / MIN_WIDTH_US) as u32;
-/// 太い方が細い方の5/4（1.25）倍以上なら太い方をホストにする。
+/// 速い方が遅い方の5/4（1.25）倍以上なら速い方をホストにする。
 pub const RATIO_NUM: u64 = 5;
 pub const RATIO_DEN: u64 = 4;
 
@@ -37,7 +42,7 @@ pub const RATIO_DEN: u64 = 4;
 pub struct Setup {
     /// 自分のネットワーク種別のフラグ（HELLOに載せる）。
     pub nat: NatMark,
-    /// 検査用: 相手の列が2通以上届いたら見積もりの代わりにこの値（B/s）を使う。loopbackでは両者の太さが同じなので片方を太く見せる。
+    /// 検査用: 相手の列が2通以上届いたら見積もりの代わりにこの値（B/s）を使う。loopbackでは両者の速さが同じなので片方を速く見せる。
     pub fake_up: Option<u32>,
 }
 
@@ -47,13 +52,13 @@ impl Setup {
     }
 }
 
-/// 相手から届いたPROBEの列。通し番号のいちばん小さい便といちばん大きい便の到着の差（幅）と番号の差から太さを見積もる。
-/// 途中の便が落ちても番号の差で割るので細く出ない。
+/// 相手から届いたPROBEの列。一番小さい番号のパケットから一番大きい番号のパケットまでの、番号の差（送られた量）と到着の差（幅）から上りの速さを見積もる。
+/// 途中のパケットが失われても番号の差で計算するので遅く出ない。
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct Train {
-    /// 届いた通し番号（ビットi = 番号i）。重なった便は数えない。
+    /// 届いた通し番号（ビットi = 番号i）。重なったパケットは数えない。
     seen: u16,
-    /// 最初に届いた便の時刻（µs。待つ上限の起点）。
+    /// 最初に届いたパケットの時刻（µs。待つ上限の起点）。
     first_us: Option<u64>,
     /// （通し番号, 到着のµs）のいちばん小さい番号といちばん大きい番号。
     lo: Option<(u8, u64)>,
@@ -61,7 +66,8 @@ pub struct Train {
 }
 
 impl Train {
-    /// 1通を受ける。待つ上限を過ぎた便・番号の外・重なった便は使わない（使ったらtrue）。
+    /// 1通を列に足す。待つ上限を過ぎたパケット・範囲の外の番号・重なったパケットは使わない。
+    /// 戻り値: 使ったかどうか
     pub fn on_probe(&mut self, seq: u8, at_us: u64) -> bool {
         if seq >= PROBE_COUNT || self.seen & (1 << seq) != 0 {
             return false;
@@ -87,18 +93,17 @@ impl Train {
         self.seen.count_ones()
     }
 
-    /// 列を締めてよいかどうか（最後の番号が届いた・最初の1通から待つ上限が過ぎた）。1通も届いていなければ締めない。
+    /// 列を締めてよいかどうか。10通が全部届いたか、最初の1通から待つ上限が過ぎたらtrue。1通も届いていなければfalse。
     pub fn closed(&self, now_us: u64) -> bool {
         let Some(f) = self.first_us else {
             return false;
         };
-        // 最後の番号が先に届いてもほかの便が後から届きうるので締めない。
+        // 最後の番号が先に届いてもほかのパケットが後から届きうるので締めない。
         self.count() == u32::from(PROBE_COUNT)
             || now_us.saturating_sub(f) >= u64::from(PROBE_WINDOW_MS) * 1_000
     }
 
-    /// 相手の上りの見積もり（B/s）。届いたのが1通以下・番号と到着の順が逆なら0（測れない）。
-    /// 幅は`MIN_WIDTH_US`を下限にして割るので、全部の番号がそろった列の上限は`UP_CAP`。
+    /// 相手の上りの見積もり（B/s）。0 = 測れない（届いたのが1通以下か、番号と到着の順が逆）。
     pub fn estimate(&self) -> u32 {
         let (Some((ls, lt)), Some((hs, ht))) = (self.lo, self.hi) else {
             return 0;
@@ -111,7 +116,7 @@ impl Train {
         (bytes * 1_000_000 / width).clamp(1, u64::from(UP_CAP)) as u32
     }
 
-    /// `estimate`に検査用の値を当てたもの（`Setup::fake_up`。2通以上届いたときだけ）。
+    /// `estimate`と同じ。ただし`fake`（`Setup::fake_up`）があって2通以上届いていれば`fake`を返す。
     pub fn estimate_with(&self, fake: Option<u32>) -> u32 {
         match fake {
             Some(v) if self.count() >= 2 => v,
@@ -125,7 +130,7 @@ impl Train {
 pub enum Basis {
     /// 片方だけが相手から届かない型（シンメトリックNATでUPnPなし）だった。
     Nat,
-    /// 上りの太さに`RATIO_NUM / RATIO_DEN`倍以上の差があった。
+    /// 上りの速さに`RATIO_NUM / RATIO_DEN`倍以上の差があった。
     Uplink,
     /// どちらでも決まらず、role_nonceの大きい方（取りまとめ役）。
     Nonce,
@@ -138,7 +143,8 @@ pub struct Facts {
     pub nat: NatMark,
 }
 
-/// 取りまとめ役`lead`と相手`other`の値からホストが取りまとめ役かどうか（と決め手）を返す。両者が同じ値から同じ答えを出す（ゲストはAGREEの検証に使う）。
+/// 取りまとめ役`lead`と相手`other`の値からホストを決める。ゲストもAGREEの検証に使うので値だけから決める。
+/// 戻り値: 取りまとめ役がホストかどうかと決め手
 pub fn decide(lead: Facts, other: Facts) -> (bool, Basis) {
     // 型が分からない側があればNATでは決めない。
     match (lead.nat.reachable(), other.nat.reachable()) {
@@ -158,7 +164,8 @@ pub fn decide(lead: Facts, other: Facts) -> (bool, Basis) {
     (true, Basis::Nonce)
 }
 
-/// AGREEに載せる、どちらがホストかと決めるのに使った値（送り手 = 取りまとめ役、受け手 = ゲスト）。ホストの決め方を使わない接続は`NONE`。
+/// ホストを決めた結果と決めるのに使った値。AGREEに載せる。決め方を使わない接続では`NONE`。
+/// 送り手 = 取りまとめ役、受け手 = その相手
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Pick {
     /// ホストがAGREEの送り手（取りまとめ役）かどうか。
@@ -215,7 +222,8 @@ impl Pick {
         decide(s, r).1
     }
 
-    /// 自分から見た形（`i_sent`は自分がAGREEの送り手かどうか、`active`は両者が決め方を使ったかどうか）。
+    /// 自分から見た形に直す。
+    /// `i_sent`: 自分がAGREEの送り手かどうか / `active`: 両者が決め方を使ったかどうか
     pub fn note(&self, i_sent: bool, active: bool) -> PickNote {
         let (own, peer) = if i_sent {
             self.facts()
@@ -234,10 +242,10 @@ impl Pick {
     }
 }
 
-/// 接続したときにどちらがホストに決まったかの材料（`Established::pick`。本ログの1行）。
+/// ホストを決めるのに使った値を自分から見た形にしたもの（`Established::pick`。本ログの1行）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PickNote {
-    /// 両者が決め方を使った（PROBEを交わした）。偽ならホストはrole_nonceの大きい方で、値は使っていない。
+    /// 両者が決め方を使ったかどうか（PROBEを交わしたかどうか）。falseならホストはrole_nonceの大きい方で、下の値は使っていない。
     pub active: bool,
     pub basis: Basis,
     /// 自分の上り（相手が測った値。B/s。0 = 測れない）。

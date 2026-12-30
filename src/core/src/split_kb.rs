@@ -1,8 +1,16 @@
-//! ローカルのMatch（人間 対 人間）でキーボード2台を1P・2Pに分ける判断（pure。unsafe無し）。
+//! ローカルのMatchの「人間 対 人間」でキーボード2台を1P・2Pに分ける。
+//! 台ごとのキーはRaw Inputで読む（`split_kb_win.rs`）。このファイルは台ごとの押下の表とどの台が誰のものかの判断を持つ。
 //!
-//! - `DeviceTable`: Raw Inputが知らせるキーボードごとの押下の表（VKの256ビット）。書くのはWM_INPUTを受けるウィンドウのスレッド（ゲームのものとは限らない）。読むのはゲームのスレッド。
-//! - `vk_word`: VKの集合 → ゲームの入力語（`0x0042B88F`のGetKeyboardStateを使う経路での添字）。
-//! - `Machine`: 人間 対 人間を選ぶたびに1P・2Pそれぞれに7つのキーを順に押してもらい、届いた台を全部その人の台にするステートマシン。ゲームのスレッドで1 tickに1回`step`を呼ぶ。確保しない・パニックしない。
+//! 流れ（[`Machine::step`]。ゲームのスレッドで1 tickに1回呼ぶ）:
+//! 1. 人間 対 人間を選ぶたびに聞き始める（`Phase::Ask`）。起動してからキーが押された台が2台以上あるときだけ
+//! 2. 1P・2Pの順に7つのキー（`ASK_KEYS`）を押してもらい、押した台を全部その人の台にする
+//! 3. 割り当てに使ったキーが離れるのを待つ（`Phase::Release`）
+//! 4. 割り当てた台のキーだけをその人の入力にする（`Phase::Active`）。人間 対 人間を抜けたら割り当てを解く
+//!
+//! 聞いている間にEscかパッドのボタンが押されたら今回は分けない（`Phase::Drain` → `Phase::Skipped`）。
+//!
+//! 押下の表（[`DeviceTable`]）を書くのは`WM_INPUT`を受けるウィンドウのスレッド。ゲームのスレッドとは限らない。読むのはゲームのスレッド。
+//! `Machine`は確保もパニックもしない。
 #![forbid(unsafe_code)]
 
 use core::sync::atomic::{AtomicU8, AtomicU32, AtomicUsize, Ordering};
@@ -14,10 +22,10 @@ use crate::ui_entry::SCREEN_MATCH_MODE;
 
 pub const DEVICES: usize = 8;
 const VK_WORDS: usize = 8;
-/// スキャンコード（MakeCodeの下位7ビット ＋ E0のフラグを最上位ビット）の数。
+/// スキャンコードの数。添字は下位7ビットがMakeCode、最上位ビットがE0のフラグ。
 const SCAN_CODES: usize = 256;
 
-/// `hDevice`が0の入力を表に記録するときの代わりの値（0は表の空きを表すので別の値にする）。実在のハンドルがこの値になることは無い。
+/// `hDevice`が0の入力を表に記録するときの値。表では0が空きを表すので別の値にする。実在のハンドルがこの値になることはない。
 const NULL_DEVICE: usize = usize::MAX;
 
 /// VKの256ビット（添字`vk >> 5`のワードのbit `vk & 31`）。
@@ -49,7 +57,8 @@ pub mod vk {
     pub const RCONTROL: u8 = 0xA3;
 }
 
-/// キー → 入力語のビット。P / Home（`keys::SHOT`）は`shot_key_win`が別に扱うので含めない。斜めのテンキー（7・9・1・3）は逆アセンブルで照合していないので含めない。
+/// キーと入力ワードのビットの対応。ゲームが`GetKeyboardState`で読む経路（`0x0042B88F`）と同じにする。
+/// P / Home（`keys::SHOT`）は`shot_key_win`が別に扱うので含めない。斜めのテンキー（7・9・1・3）は逆アセンブルで照合していないので含めない。
 const KEY_WORDS: [(u8, u16); 22] = [
     (vk::Z, keys::Z),
     (vk::X, keys::X),
@@ -80,7 +89,7 @@ fn bit_of(vks: &Vks, vk: u8) -> bool {
         .is_some_and(|w| w >> (vk & 31) & 1 != 0)
 }
 
-/// VKの集合 → 入力語。
+/// VKの集合 → 入力ワード。
 pub fn vk_word(down: &Vks) -> u16 {
     KEY_WORDS
         .iter()
@@ -88,7 +97,7 @@ pub fn vk_word(down: &Vks) -> u16 {
         .fold(0, |w, &(_, bit)| w | bit)
 }
 
-/// 1つのVKが立てる入力語のビット（無ければ0）。
+/// 1つのVKが立てる入力ワードのビット（なければ0）。
 fn word_of_vk(vk: u8) -> u16 {
     KEY_WORDS
         .iter()
@@ -96,30 +105,28 @@ fn word_of_vk(vk: u8) -> u16 {
         .fold(0, |w, &(_, bit)| w | bit)
 }
 
-/// ゲームのスレッドが1 tickに1回取る台ごとの表のコピー。
+/// 台ごとの押下の表のコピー。ゲームのスレッドが1 tickに1回取る。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct Snap {
-    /// 台ごとの今押されているキーの入力語。
+    /// 台ごとの今押されているキーの入力ワード。
     pub words: [u16; DEVICES],
-    /// 前のコピーから後に押されたキー（押した瞬間。押し続けのリピートは数えない）の入力語。短く押して離したキーも残る。
+    /// 前のコピーの後に押されたキーの入力ワード。押し続けのリピートは数えない。短く押して離したキーも残る。
     pub pressed: [u16; DEVICES],
-    /// 何かのキー（入力語に無いキーも含む）が押されている台の集合（bit `i` = 台`i`）。
+    /// 何かのキー（入力ワードにないキーも含む）が押されている台の集合（bit `i` = 台`i`）。
     pub down: u8,
     /// 起動してからキーが押された台の集合。
     pub seen: u8,
 }
 
-/// Raw Inputのキーボードごとの押下の表。静的な1つの表をWM_INPUTの受け取りと台本の命令が書き込み、tickが読む。
+/// 台ごとの押下の表。`WM_INPUT`の受け取りと台本の命令が書き、tickが読む。
 pub struct DeviceTable {
     /// 台の`hDevice`（0 = 未使用）。8台まで覚え、9台目以降は数えない。
     handles: [AtomicUsize; DEVICES],
     down: [[AtomicU32; VK_WORDS]; DEVICES],
-    /// 前のコピーから後に押された入力語。
+    /// 前のコピーの後に押されたキーの入力ワード。
     latched: [AtomicU32; DEVICES],
-    /// 押したときのVKをスキャンコードごとに覚える（0 = 押されていない）。
-    /// 離したときの通知のVKが押したときと違っても、押したときのVKを消すために使う。
-    /// NumLockがONのテンキーはShiftが押されている間だけVKが方向キーになる。
-    /// Shiftを先に離すと離したときの通知のVKが変わる。
+    /// スキャンコードごとに覚えた押したときのVK（0 = 押されていない）。離したときは通知のVKでなくこのVKを消す。
+    /// NumLockがONのテンキーはShiftが押されている間だけVKが方向キーになる。Shiftを先に離すと離したときの通知のVKが押したときと変わる。
     made: [[AtomicU8; SCAN_CODES]; DEVICES],
     seen: AtomicU32,
 }
@@ -156,7 +163,7 @@ impl DeviceTable {
             .is_some_and(|h| h.load(Ordering::Acquire) == NULL_DEVICE)
     }
 
-    /// 台`dev`のキー`vk`を押した・離した。押した瞬間（離れていたキーが立つ）だけ`pressed`に残す。
+    /// 台`dev`のキー`vk`を押したか離したかを書き込む。離れていたキーが押されたときだけ`pressed`に残す。
     pub fn set_key(&self, dev: usize, vk: u8, down: bool) {
         let Some(word) = self.down.get(dev).and_then(|d| d.get(usize::from(vk >> 5))) else {
             return;
@@ -174,7 +181,7 @@ impl DeviceTable {
         }
     }
 
-    /// Raw Inputのキー1つのイベント。`scan`はスキャンコードの添字（`scan_index`）。押したVKを覚え、離すときは覚えたVKを消す。
+    /// Raw Inputのキーのイベント1つを書き込む。`scan`は`scan_index`の値。離すときは`vk`でなく押したときに覚えたVKを消す（`made`）。
     pub fn key_event(&self, dev: usize, vk: u8, scan: Option<u8>, down: bool) {
         let slot = scan.and_then(|s| self.made.get(dev).and_then(|d| d.get(usize::from(s))));
         if down {
@@ -191,7 +198,7 @@ impl DeviceTable {
         }
     }
 
-    /// 台`dev`の押下を`vks`だけにする（台本の命令。新しく立ったキーは押した瞬間になる）。
+    /// 台`dev`の押下を`vks`だけにする（台本の命令）。新しく押されたキーは`pressed`にも残る。
     pub fn set_keys(&self, dev: usize, vks: &[u8]) {
         if dev >= DEVICES {
             return;
@@ -223,7 +230,7 @@ impl DeviceTable {
         }
     }
 
-    /// 表をコピーして押した瞬間の記録を空にする。`full`がfalseなら押下のワードは読まず（0）、記録の掃除と台の集合だけを行う。
+    /// 表をコピーし、押した瞬間の記録を空にする。`full`がfalseなら押された台の集合（`seen`）だけをコピーし、ほかは0のまま。
     pub fn snap(&self, full: bool) -> Snap {
         let mut s = Snap::default();
         for dev in 0..DEVICES {
@@ -269,13 +276,14 @@ impl DeviceTable {
     }
 }
 
-/// Raw Inputの`MakeCode`とE0のフラグから押したときのVKを覚える添字。`MakeCode`が0のもの（OSが作ったイベント）は覚えない。
+/// 押したときのVKを覚える添字。Raw Inputの`MakeCode`とE0のフラグから作る。`MakeCode`が0のもの（OSが作ったイベント）は覚えないので`None`。
 pub fn scan_index(make_code: u16, e0: bool) -> Option<u8> {
     let code = (make_code & 0x7F) as u8;
     (code != 0).then_some(code | if e0 { 0x80 } else { 0 })
 }
 
-/// NumLockがONのとき、テンキーやInsert・Delete・矢印はOSが偽のShift（E0付きの0x2A・0x36）を前後に挟む。本物のShiftの押下を消すので捨てる。
+/// OSが作った偽のShiftかどうか。NumLockがONのとき、テンキーやInsert・Delete・矢印の前後にOSがE0付きのShift（0x2A・0x36）を挟む。
+/// そのまま書き込むと本物のShiftの押下を消してしまうので捨てる。
 pub fn is_fake_shift(make_code: u16, e0: bool) -> bool {
     e0 && matches!(make_code, 0x2A | 0x36)
 }
@@ -294,7 +302,9 @@ pub enum Scene {
     /// 読み込みなど。状態を動かさない。
     #[default]
     Other,
-    /// メニューの場面。`select_kind`は`[0x4A7EA4]`（0 = 人間 対 人間のキャラ選択）。`accepting`は画面が押下を読む状態かどうか（`menu_model::reads_presses`）。
+    /// メニューの場面。
+    /// `select_kind`: `[0x4A7EA4]`の値（0 = 人間 対 人間のキャラ選択）
+    /// `accepting`: 画面が押下を読む状態かどうか（`menu_model::reads_presses`）
     Menu {
         screen: u32,
         select_kind: u32,
@@ -304,7 +314,7 @@ pub enum Scene {
     Match,
 }
 
-/// 1P・2Pそれぞれに押してもらうキー（入力語のビット）の順。
+/// 1P・2Pそれぞれに押してもらうキー（入力ワードのビット）の順。
 pub const ASK_KEYS: [u16; 7] = [
     keys::Z,
     keys::X,
@@ -314,10 +324,10 @@ pub const ASK_KEYS: [u16; 7] = [
     keys::LEFT,
     keys::RIGHT,
 ];
-/// 1人ぶんのステップ数。
+/// 1人に押してもらうキーの数。
 pub const ASK_STEPS: u8 = ASK_KEYS.len() as u8;
 
-/// 聞いている間に画面へ出す案内。数は`ASK_KEYS`の添字（0始まり）。
+/// 聞いている間に画面へ出す案内。数は`ASK_KEYS`の添字。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Prompt {
     P1(u8),
@@ -330,13 +340,13 @@ pub enum Prompt {
 pub enum Phase {
     #[default]
     Idle,
-    /// `stage` 0..7が1Pのステップ、7..14が2Pのステップ。`p1`・`p2`は今までに受けた台の集合（bit `i` = 台`i`）。
+    /// 1P・2Pにキーを聞いている。`stage`は0〜6が1P、7〜13が2P。`p1`・`p2`は今までに押した台の集合（bit `i` = 台`i`）。
     Ask {
         stage: u8,
         p1: u8,
         p2: u8,
     },
-    /// 割り当てに使ったキーが離れるまでゲームには0を渡す。`p1`・`p2`は台の集合。
+    /// 割り当てに使ったキーが離れるのを待つ。その間ゲームには0を渡す。`p1`・`p2`は割り当てた台の集合（`Active`も同じ）。
     Release {
         p1: u8,
         p2: u8,
@@ -345,11 +355,12 @@ pub enum Phase {
         p1: u8,
         p2: u8,
     },
-    /// 今回は使わないことが決定済み（Escかパッド）。押しているEscや決定がゲームへ渡らないよう、ゲームの入力と表が空になるまで0を渡す。
+    /// 今回は使わないことが決定済み（Escかパッド）。押しているEscや決定がゲームへ渡らないようキーとボタンが離れるまで0を渡す。
+    /// `ticks`は待ったtick数。上限は`DRAIN_MAX_TICKS`。
     Drain {
         ticks: u8,
     },
-    /// 今回は使わない。人間 対 人間の画面を出るまでゲームのいつもの入力。
+    /// 今回は使わない。人間 対 人間の画面を出るまでゲームのいつもの入力を使う。
     Skipped,
 }
 
@@ -362,13 +373,13 @@ pub enum Event {
     Assigned { p1: u8, p2: u8 },
     /// Escで今回は分けないことになった。
     SkippedByEsc,
-    /// パッドの決定で今回は分けないことになった（表にキーが無いのにゲームの入力が続いた）。
+    /// パッドの決定で今回は分けないことになった（表にキーがないのにゲームの入力が続いた）。
     SkippedByPad,
-    /// 割り当てた後に人間 対 人間を抜けた（受け付ける画面が人間 対 人間の選択の外にある）。割り当てを解いた。
+    /// 割り当てを解いた。割り当てた後に人間 対 人間の選択の外の画面が押下を受け付けた・ネット対戦やリプレイの再生が始まったなど。
     Released,
 }
 
-/// イベントの詳細のログの1行。台の番号は表の番号（台本の`kbd=`と同じ）。hDevice 0の台には印を付ける。
+/// イベントを詳細のログの1行にする。台の番号は表の番号（台本の`kbd=`と同じ）。`hDevice`が0の台には印を付ける。
 pub fn event_line(ev: Event, table: &DeviceTable) -> String {
     let dev = |d: u8| {
         if table.is_null_device(usize::from(d)) {
@@ -403,54 +414,57 @@ pub fn event_line(ev: Event, table: &DeviceTable) -> String {
         }
         Event::SkippedByEsc => format!("{head} Esc が押されたので、今回は分けません。"),
         Event::SkippedByPad => format!("{head} パッドが押されたので、今回は分けません。"),
-        Event::Released => format!("{head} 人間 対 人間を抜けたので、割り当てを解きました。"),
+        Event::Released => format!(
+            "{head} 割り当てを解きました（人間 対 人間を抜けたか、ネット対戦かリプレイの再生が始まったため）。"
+        ),
     }
 }
 
-/// 割り当てを持つ状態から離れるときのイベント（割り当てを持たない状態からは出ない）。
+/// 割り当てを持つ状態から離れるときに出すイベント。割り当てを持たない状態なら`None`。
 fn released(phase: Phase) -> Option<Event> {
     matches!(phase, Phase::Active { .. } | Phase::Release { .. }).then_some(Event::Released)
 }
 
-/// 1 tickに呼び手が渡す事実。
+/// 呼び手が1 tickに1回渡す今の状態。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct Facts {
     /// iniの`[input] split_keyboards`。
     pub enabled: bool,
-    /// ネットのセッションがある・開こうとしている。
+    /// ネット対戦のセッションがあるか、開こうとしているかどうか。
     pub net: bool,
     pub scene: Scene,
     pub snap: Snap,
-    /// キーを読んでよい間（ゲームが前面。台本の実行は常にtrue）。`Active`のときだけ呼び手が作る。
+    /// キーを読んでよいかどうか（ゲームが前面。台本の実行は常にtrue）。`Active`のときだけ呼び手が作る。
     pub gate: bool,
-    /// ゲーム自身の入力関数を読んだ入力語（3サイドのOR）。パッドの判定に使う。`Machine::polls`がtrueの間だけ呼び手が作る（ほかは0）。
+    /// ゲーム自身の入力関数を読んだ入力ワード（1P・2P・両方の3つのOR）。パッドの判定に使う。`Machine::polls`がtrueの間だけ呼び手が作る。ほかは0。
     pub game_word: u16,
-    /// リプレイの再生中（`[0x4A7EC4]`のbit3）。分けている間の試合の場面でだけ呼び手が作る。
+    /// リプレイの再生中かどうか（`[0x4A7EC4]`のbit3）。分けている間の試合の場面でだけ呼び手が作る。
     pub replay: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Act {
-    /// 何もしない。元の入力（poll_all）へ。
+    /// 何もしない。ゲームのいつもの入力（poll_all）を使う。
     Pass,
-    /// 3本とも0をfeedする。案内があれば画面へ出す。
+    /// 3つのInputManagerに0をfeedする。案内があれば画面へ出す。
     Hold(Option<Prompt>),
-    /// `[0]`=1P・`[1]`=2P・`[2]`=1P|2Pをfeedする。
+    /// InputManagerの`[0]`に1P、`[1]`に2P、`[2]`に両方のORをfeedする。
     Feed { w1: u16, w2: u16 },
 }
 
 /// パッドの判定に使うビット（P / Homeはキーボードの表に出るので数えない）。
 const PAD_MASK: u16 = 0x7FFF & !keys::SHOT;
-/// 聞いている間、表にキーが無いのにゲームの入力がこのtick数続いたらパッドの押下とみなす。
-/// キーを離した直後に表とゲームの読みが1 tickずれるのを許す。
+/// 聞いている間、表にキーがないのにゲームの入力がこのtick数続いたらパッドの押下とみなす。
+/// キーを離した直後は表とゲームの読みが1 tickずれるのですぐにはパッドとみなさない。
 const PAD_TICKS: u8 = 3;
-/// 使わないことが決定済みの間、押しているキーとボタンが離れるのを待つ上限のtick数。押しっぱなしのボタンや傾いたスティックで画面を止め続けないようにする（2秒）。
+/// `Drain`で待つ上限のtick数（2秒）。押しっぱなしのボタンや傾いたスティックで画面を止め続けないようにする。
 const DRAIN_MAX_TICKS: u8 = 120;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct Machine {
     phase: Phase,
-    /// メニューの場面で最後に見た画面とその前に見た別の画面。画面6の間は`step`が呼ばれない（メニューが入力を占有する）ので毎tick呼ぶ`observe`が記録する。
+    /// メニューの場面で最後に見た画面と、その前に見た別の画面。
+    /// 画面6の間はメニューが入力を占有して`step`が呼ばれないので毎tick呼ぶ`observe`が記録する。
     screen: Option<u32>,
     from: Option<u32>,
     pad_ticks: u8,
@@ -478,9 +492,9 @@ impl Machine {
         self.phase
     }
 
-    /// ゲーム自身の入力関数を読む必要があるかどうか（呼び手が`Facts::game_word`を作る）。
-    /// 1P・2Pを聞いている間と、使わないことが決定済みで離すのを待つ間のパッドの判定だけに使う。
-    /// 分けている間は割り当てた2台の入力語だけを使うので読まない。
+    /// 呼び手がゲーム自身の入力関数を読んで`Facts::game_word`を作る必要があるかどうか。
+    /// パッドの判定にだけ使う。trueになるのは、1P・2Pを聞いている間と、使わないことが決定済みで離すのを待つ間。
+    /// 分けている間は割り当てた台の入力ワードだけを使うので読まない。
     pub fn polls(&self) -> bool {
         matches!(self.phase, Phase::Ask { .. } | Phase::Drain { .. })
     }
@@ -489,17 +503,18 @@ impl Machine {
         matches!(self.phase, Phase::Active { .. })
     }
 
-    /// 分けている最中（案内・離すのを待つ・分けた入力）。試合の場面でリプレイかを見る必要がある。
+    /// 聞いている間・離すのを待つ間・分けている間のどれかかどうか。このときは試合の場面でリプレイの再生中かを見る必要がある。
     pub fn is_engaged(&self) -> bool {
         !matches!(self.phase, Phase::Idle | Phase::Skipped)
     }
 
-    /// 表の押下のワードまで読む必要があるかどうか。メニューの間は人間 対 人間の始まりを監視するために読む。
+    /// 表の押下のワードまで読む必要があるかどうか（`snap`の`full`）。メニューの間は人間 対 人間の始まりを監視するために読む。
     pub fn wants_full(&self, scene: Scene) -> bool {
         self.is_engaged() || matches!(scene, Scene::Menu { .. })
     }
 
-    /// 人間 対 人間を選んで画面が6から7へ移ったtick（聞き始めるtick）かどうか（`observe`の後`step`の前に呼ぶ）。呼び手は聞き始める前にRaw Inputの登録の送信先を調べ直す。
+    /// 人間 対 人間を選んで画面が6から7へ移ったtick（聞き始めるtick）かどうか。`observe`の後`step`の前に呼ぶ。
+    /// 呼び手は聞き始める前にRaw Inputの登録の送信先を調べ直す。
     pub fn arming(&self, scene: Scene) -> bool {
         matches!(
             scene,
@@ -509,10 +524,9 @@ impl Machine {
             && self.phase == Phase::Idle
     }
 
-    /// 場面を記録する（ゲームのスレッドで毎tick。`step`を呼ばないtickも）。
-    /// メニューの場面で人間 対 人間の選択の画面の外が押下を受け付けたら、今回の分け方は終わる。
-    /// 難易度でキャンセルして人間 対 人間を選び直したらまた聞く。
-    /// 受け付けない間の通り抜けの画面（試合の後）では割り当てを残す。
+    /// 場面を記録する。`step`を呼ばないtickも含めてゲームのスレッドで毎tick呼ぶ。
+    /// 人間 対 人間の選択の外の画面が押下を受け付けたら割り当てを解いてIdleに戻す。人間 対 人間を選び直したらまた聞く。
+    /// 試合の後は押下を受け付けない画面を通り抜けてキャラ選択へ戻るのでそこでは割り当てを残す。
     pub fn observe(&mut self, scene: Scene) {
         if let Scene::Menu {
             screen,
@@ -534,7 +548,7 @@ impl Machine {
         *self = Machine::new();
     }
 
-    /// 分けるのを終えてIdleへ戻す。割り当てを解く（Active・Release）ときだけイベントを残す。
+    /// 分けるのを終えてIdleへ戻す。割り当てを持っていたとき（Active・Release）だけイベントを残す。
     fn leave(&mut self) {
         if let Some(ev) = released(self.phase) {
             self.event = Some(ev);
@@ -542,7 +556,7 @@ impl Machine {
         self.phase = Phase::Idle;
     }
 
-    /// 表にキーが無いのにゲームの入力があるのが`limit` tick続いたかどうか。
+    /// 表にキーがないのにゲームの入力がある状態が`limit` tick続いたかどうか。
     fn stalled(&mut self, f: &Facts, limit: u8) -> bool {
         if f.game_word & PAD_MASK != 0 && f.snap.down == 0 {
             self.pad_ticks = self.pad_ticks.saturating_add(1);
@@ -552,7 +566,7 @@ impl Machine {
         self.pad_ticks >= limit
     }
 
-    /// 押した瞬間に`bit`を持つ台の集合（`not`の台を除く）。
+    /// このtickに`bit`のキーが押された台の集合。`not`の台は除く。
     fn pressed_set(f: &Facts, bit: u16, not: u8) -> u8 {
         f.snap
             .pressed
@@ -562,7 +576,7 @@ impl Machine {
             .fold(0, |m, (i, _)| m | 1 << i)
     }
 
-    /// 台の集合の今押されているキーの入力語のOR。
+    /// `set`の台で今押されているキーの入力ワードのOR。
     fn word_of(f: &Facts, set: u8) -> u16 {
         f.snap
             .words
@@ -572,8 +586,9 @@ impl Machine {
             .fold(0, |w, (_, &x)| w | x)
     }
 
+    /// 1 tick進めてゲームに渡す入力を決める。
     pub fn step(&mut self, f: &Facts) -> Act {
-        // イベントは今回の`step`のぶんだけ。前のtickの取り忘れを残さない。
+        // 呼び手が前のtickで取らなかったイベントは捨てる。
         self.event = None;
         if !f.enabled || f.net {
             let was = self.phase;
@@ -630,7 +645,7 @@ impl Machine {
                 }
                 Act::Hold(Some(Prompt::Release))
             }
-            // 割り当てた2台の入力語だけを使う。ほかの台とパッドは読まないので割り当てが外れても戻さない（Idleへ戻るのは場面の終わりだけ）。
+            // 割り当てた台の入力ワードだけを使い、ほかの台とパッドは読まない。台が抜かれてもゲームのいつもの入力には戻さない。
             Phase::Active { p1, p2 } => {
                 if f.gate {
                     Act::Feed {
@@ -644,7 +659,7 @@ impl Machine {
         }
     }
 
-    /// 今回は分けないことにする。押しているEsc・決定がゲームへ渡らないよう空の入力を渡す（`Drain`）。
+    /// 今回は分けないことにする。押しているEscや決定がゲームへ渡らないよう離れるまで0を渡す（`Drain`）。
     fn skip(&mut self, why: Event) -> Act {
         self.phase = Phase::Drain { ticks: 0 };
         self.event = Some(why);
@@ -652,7 +667,7 @@ impl Machine {
     }
 
     fn ask(&mut self, f: &Facts) -> Act {
-        // Escは表で押した瞬間に見る。パッドは表にキーが無いのにゲームの入力が続いたことで見る。
+        // Escは表の押した瞬間で見る。パッドは表に出ないので表にキーがないのにゲームの入力が続くことで見分ける。
         if f.snap.pressed.iter().any(|&p| p & keys::ESC != 0) {
             return self.skip(Event::SkippedByEsc);
         }
@@ -695,7 +710,8 @@ impl Machine {
 pub const SECTION: &str = "input";
 pub const KEY: &str = "split_keyboards";
 
-/// `[input] split_keyboards`を読む。カテゴリかキーが無ければ有効。知らないキー・`0`と`1`以外の値は断る（綴りの誤りで切ったつもりが有効のままにならないように）。
+/// `[input] split_keyboards`を読む。カテゴリかキーがなければ有効。
+/// 知らないキーと`0`・`1`以外の値は断る。綴りの誤りで無効にしたつもりが有効のままになるのを防ぐ。
 pub fn from_ini(ini: &Ini) -> Result<bool, String> {
     for (k, line) in ini.keys(SECTION) {
         if k != KEY {
@@ -890,7 +906,7 @@ mod tests {
         t.key_event(d, vk::NUMPAD4, sc, false);
         let s = t.snap(true);
         assert_eq!((s.words[d], s.down), (0, 0), "離した VK が違うと残る");
-        // 同じスキャンコードでVKが替わって押された（Shiftを離してからテンキーを押し直したのでなく、押したまま替わった）ときは前のVKを離す。
+        // 離さないまま同じスキャンコードが別のVKで来たら前のVKを離して新しいVKを押したことにする。
         t.key_event(d, vk::LEFT, sc, true);
         t.key_event(d, vk::NUMPAD4, sc, true);
         assert_eq!(t.snap(true).words[d], keys::LEFT);
@@ -1190,7 +1206,7 @@ mod tests {
     #[test]
     fn only_a_new_press_counts_in_a_stage() {
         let mut m = asking();
-        // 押したままのキー（押した瞬間の記録が無い）ではどのステップも進まない。
+        // 押したままのキー（押した瞬間の記録がない）ではどのステップも進まない。
         for _ in 0..2 {
             for &word in &ASK_KEYS {
                 let held = Snap {
@@ -1332,7 +1348,7 @@ mod tests {
     #[test]
     fn after_the_last_stage_zero_is_held_until_the_assigned_words_are_released() {
         let mut m = answered(1, 0);
-        // 2台のどちらかの入力語のキーが押されている間は0のまま、離すように案内する。
+        // 2台のどちらかの入力ワードのキーが押されている間は0のままで離すように案内する。
         for dev in [0, 1] {
             let mut still = two_devices();
             still.words[dev] = keys::LEFT;
@@ -1344,7 +1360,7 @@ mod tests {
             );
             assert!(matches!(m.phase(), Phase::Release { .. }));
         }
-        // 入力語に無いキー（P / Homeなど）や関係の無い3台目の押下は待たない。
+        // 入力ワードにないキー（P / Homeなど）や関係のない3台目の押下は待たない。
         let other = Snap {
             down: 0b111,
             ..two_devices()
@@ -1498,7 +1514,7 @@ mod tests {
         let mut net = facts(Scene::Match, two_devices());
         net.net = true;
         assert_eq!(step_event(&mut m, &net), Some(Event::Released));
-        // 割り当てが無い（Idle）のまま抜けても出さない。
+        // 割り当てがない（Idle）のまま抜けても出さない。
         let mut m = Machine::new();
         assert_eq!(step_event(&mut m, &net), None);
     }
@@ -1624,7 +1640,7 @@ mod tests {
         // 5秒（60 fpsで300 tick）ずつ。割り当てた2台は何も押していない。
         const LONG: usize = 300;
         let mut m = active(0, 1);
-        // パッドの入力語（ゲームの入力）。表にキーが無い。
+        // パッドの入力ワード（ゲームの入力）。表にキーがない。
         for _ in 0..LONG {
             assert_eq!(
                 m.step(&game_only(DIFFICULTY, keys::Z | keys::LEFT)),
@@ -1643,7 +1659,7 @@ mod tests {
             assert_eq!(m.step(&third), Act::Feed { w1: 0, w2: 0 }, "3 台目で戻った");
         }
         assert!(m.is_active());
-        // 割り当てた2台の入力語だけをfeedする（3台目の入力語は混ざらない）。
+        // 割り当てた2台の入力ワードだけをfeedする（3台目の入力ワードは混ざらない）。
         let mut snap = two_devices();
         snap.words = [keys::Z, keys::X, keys::UP, 0, 0, 0, 0, 0];
         snap.down = 0b111;
@@ -1723,7 +1739,7 @@ mod tests {
         // 割り当てに使ったキーが離れるまでの間は出ない。
         assert_eq!(step_event(&mut m, &facts(DIFFICULTY, two_devices())), None);
         assert!(m.is_active());
-        // 台が1台以下なら聞かないのでイベントも無い。
+        // 台が1台以下なら聞かないのでイベントもない。
         let one = Snap {
             seen: 0b1,
             ..Snap::default()
@@ -1800,7 +1816,7 @@ mod tests {
         );
         assert_eq!(
             event_line(Event::Released, &t),
-            "キーボードの分割: 人間 対 人間を抜けたので、割り当てを解きました。"
+            "キーボードの分割: 割り当てを解きました（人間 対 人間を抜けたか、ネット対戦かリプレイの再生が始まったため）。"
         );
         assert_eq!(
             event_line(Event::SkippedByEsc, &t),

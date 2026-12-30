@@ -1,9 +1,11 @@
-//! 更新して起動し直した初回だけの仕事。iniを配布iniの形に合わせ、変更点を出してEnterを待つ。
+//! 更新して起動し直した最初の1回だけの処理。
+//! 1. iniを新しい配布iniの形に合わせる。今の設定の値は引き継ぐ（`higanr_core::ini_upgrade`）
+//! 2. 変更点を画面に出し、Enterが押されるまで待つ
 //!
-//! - 呼ぶのは配布バージョンで人が起動した初回（`update::start_with`）だけ。
-//!   台本・開発用の引数の起動と、ツールがゲームのフォルダの中にあるときの起動では呼ばない。
-//! - iniの値は引き継ぐ（`higanr_core::ini_upgrade`）。読めない行があるなど安全に合わせられないときはiniに触らない。
-//! - Enterを待つのは標準入力も出力もコンソールのときだけ（`Host::interactive`）。パイプや検査のツールからの起動では待たない。
+//! 配布バージョンを人が起動したときだけ呼ばれる（`update::start_with`）。
+//! 台本や開発用の引数での起動と、ツールがゲームのフォルダの中にあるときは呼ばれない。
+//! iniに読めない行があるなど安全に合わせられないときはiniを書き換えない。
+//! Enterを待つのは標準入力も出力もコンソールのときだけ（`Host::interactive`）。パイプや検査のツールからの起動を止めないため。
 
 use std::path::Path;
 
@@ -11,7 +13,7 @@ use higanr_core::ini_store;
 use higanr_core::ini_upgrade::{self, Upgraded};
 use higanr_core::lang::{Lang, Tx};
 
-use crate::code_relay::INI_FILE;
+use crate::paths::INI_FILE;
 use crate::ui_lang::by_lang;
 use crate::update::Host;
 
@@ -26,13 +28,13 @@ pub const ENTER_TEXT: Tx = Tx {
     en: "Press Enter to start Touhou 9.",
 };
 
-/// 名前を並べる数の上限（長い一覧で画面が流れないように）。
+/// 設定の名前や行番号を画面に並べる数の上限。長い一覧で画面が流れないようにする。
 const LIST_MAX: usize = 8;
 
 pub struct Plan<'a> {
     /// iniとexeがあるフォルダ。
     pub dir: &'a Path,
-    /// 土台にする配布iniの全文。
+    /// 合わせる先の配布iniの全文。
     pub ini_template: &'a str,
     pub notes: &'a str,
     pub lang: Lang,
@@ -43,7 +45,7 @@ pub fn run(host: &mut dyn Host, p: &Plan<'_>) {
     show_notes(host, p.notes, p.lang);
 }
 
-/// `dir`のiniを`template`の形に合わせる。iniが無ければ何もしない（無いときの書き出しはDLLの仕事）。
+/// `dir`のiniを`template`の形に合わせる。iniがなければ何もしない。新しく作るのはDLLの仕事。
 pub fn upgrade_ini(host: &mut dyn Host, dir: &Path, template: &str, lang: Lang) {
     let path = dir.join(INI_FILE);
     if !path.is_file() {
@@ -58,7 +60,7 @@ pub fn upgrade_ini(host: &mut dyn Host, dir: &Path, template: &str, lang: Lang) 
     });
     match (wrote, report) {
         (Err(why), _) => {
-            // 理由の文は日本語のログ用なので英語の画面には出さない（ログには残す）。
+            // `why`はログ用の日本語なので英語の画面には出さない。ログには残す。
             crate::crash_log::stage(&format!("ini を新しい形に合わせられなかった: {why}"));
             host.say(&match lang {
                 Lang::Ja => format!(
@@ -91,6 +93,14 @@ pub fn upgrade_ini(host: &mut dyn Host, dir: &Path, template: &str, lang: Lang) 
                     lang,
                     ja: "前のバージョンの既定値のままだった設定{d}個は、新しい既定値にしました。",
                     en: "{d} settings that were still at the previous version's defaults now use the new defaults."
+                ));
+            }
+            if !up.superseded.is_empty() {
+                let list = names(&up.superseded);
+                host.say(&by_lang!(
+                    lang,
+                    ja: "古い名前と新しい名前の両方で書かれていた設定は、新しい名前の値を使います。使わなかった設定: {list}",
+                    en: "Some settings were written under both the old and the new name. The new name is used; not used: {list}"
                 ));
             }
             if !up.carried.is_empty() {
@@ -143,7 +153,7 @@ fn names(keys: &[ini_upgrade::KeyRef]) -> String {
     list
 }
 
-/// 変更点を出す。コンソールが人のときだけEnterを待つ。文が空なら何も出さず待たない。
+/// 変更点を出し、人がコンソールで見ているときだけEnterを待つ。文が空なら何も出さず待たない。
 pub fn show_notes(host: &mut dyn Host, notes: &str, lang: Lang) {
     let notes = notes.trim();
     if notes.is_empty() {
@@ -159,6 +169,7 @@ pub fn show_notes(host: &mut dyn Host, notes: &str, lang: Lang) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_dir::temp_dir;
     use higanr_core::lang::has_japanese;
     use std::ffi::OsString;
 
@@ -197,16 +208,6 @@ mod tests {
     }
 
     const TEMPLATE: &str = "; 説明\r\n[netplay]\r\nenable = 1\r\nname = HiganRTool\r\n; room =\r\n\r\n[ui]\r\nlang = auto\r\n";
-
-    fn temp_dir(tag: &str) -> std::path::PathBuf {
-        let dir = std::env::temp_dir().join(format!(
-            "HiganRTool_loader_post_update_{}_{tag}",
-            std::process::id()
-        ));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).expect("一時フォルダ");
-        dir
-    }
 
     #[test]
     fn the_ini_is_rewritten_in_the_new_layout_keeping_the_users_values() {

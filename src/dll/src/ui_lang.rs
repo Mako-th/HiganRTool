@@ -1,11 +1,10 @@
-//! 画面の言語（日本語・英語）の今の値の保持と、メニューで選んだ値をiniへ書き戻す処理（unsafe無し）。
+//! 画面の言語（日本語か英語）の今の値を持ち、メニューで選んだ言語をiniに書く。
+//! - 起動時: `session::load_net`がiniの`[ui] lang`から1回だけ決める。`auto`ならOSのUIの言語に合わせる（`higanr_core::lang::resolve`）
+//! - メニューで替えたとき: ゲームのスレッドは今の値を替えるだけでファイルには触らない。iniは別のスレッドが書く（`script_win::save_ui_lang`）
 //!
-//! - 今の値は1か所のアトミック変数。ゲームのスレッドが書き（メニューで替えたとき）、監視の処理・ウィンドウの文を書くスレッドも読む。
-//!   決め方は起動時（`session::load_net`）に1回: iniの`[ui] lang` → `auto`ならOSのUIの言語（`higanr_core::lang::resolve`）。
-//! - メニューで替えたら起動時に読んだのと同じiniの`lang`の行を別のスレッド（`script_win::save_ui_lang`）が書き換える。
-//!   ゲームのスレッドはファイルに触らない。一時ファイルへ書いてから置き換える。ini以外のファイルは書かない。
-//! - 本ログ・CSVは言語を切り替えない（日本語のまま）。
-//! - 検査では今の値をスレッドごとに持つ（並列の検査が互いの言語を書き換えない）。
+//! 今の値はアトミック変数1つ。監視の処理とウィンドウの文を書くスレッドも読む。
+//! 検査ではスレッドごとに持つ。並列で走る検査が互いの言語を替えないようにするため。
+//! 本ログとCSVは言語によらず日本語で書く。
 
 #![forbid(unsafe_code)]
 
@@ -16,7 +15,7 @@ use higanr_core::ini_edit::Edit;
 use higanr_core::ini_store;
 use higanr_core::lang::Lang;
 
-/// 言語の番号（`Lang::index`）を持つ変数。
+/// 言語の番号（`Lang::index`）を持つアトミック変数。
 struct LangCell(AtomicU32);
 
 impl LangCell {
@@ -41,7 +40,7 @@ thread_local! {
     static CURRENT: LangCell = const { LangCell::new() };
 }
 
-/// 今の言語。起動中は日本語（`set`が呼ばれるまで）。確保しない。
+/// 今の言語。`set`が呼ばれるまでは日本語。メモリを確保しない。
 pub fn current() -> Lang {
     #[cfg(not(test))]
     {
@@ -53,7 +52,7 @@ pub fn current() -> Lang {
     }
 }
 
-/// 今の言語を設定する（起動時の読み取りのスレッドとメニューで替えたゲームのスレッド）。確保しない。
+/// 今の言語を替える。呼ぶのは起動時の読み取りのスレッドとメニューで替えたときのゲームのスレッド。メモリを確保しない。
 pub fn set(l: Lang) {
     #[cfg(not(test))]
     CURRENT.set(l);
@@ -61,8 +60,9 @@ pub fn set(l: Lang) {
     CURRENT.with(|c| c.set(l));
 }
 
-/// iniの`[ui] lang`を`lang`に書き換える。ほかの設定の書き戻しと同じロックの中で書く（`ini_store`）。
-/// 中身が変わらなければ書かない。`path`が無い（iniなしで走っている）なら書かずにエラーを返す。
+/// iniの`[ui] lang`を`lang`に書き換える。一時ファイルに書いてからiniと置き換え、ほかのファイルは書かない。
+/// ほかの設定の書き戻しと重ならないよう`ini_store`のロックの中で書く。中身が変わらなければ書かない。
+/// `path`は起動時に読んだini。`None`（iniなしの実行）なら書かずにエラーを返す。
 pub fn save_to_ini(path: Option<&Path>, lang: Lang) -> Result<(), String> {
     let path = path.ok_or("ini の場所が不明（ini なしの実行）なので言語を書きません")?;
     ini_store::update(
@@ -85,15 +85,7 @@ mod tests {
 
     impl Tmp {
         fn new(tag: &str) -> Tmp {
-            let d = std::env::temp_dir().join(format!(
-                "higanr_ui_lang_{tag}_{}_{}",
-                std::process::id(),
-                std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .map_or(0, |d| d.as_nanos())
-            ));
-            std::fs::create_dir_all(&d).unwrap();
-            Tmp(d)
+            Tmp(crate::test_dir::temp_dir(tag))
         }
     }
 
@@ -169,7 +161,7 @@ mod tests {
 
     #[test]
     fn the_current_language_is_one_value_shared_by_threads() {
-        // 検査ではthread_localだが変数そのものは別のスレッドから読める（本番は静的な1つ）。
+        // 検査では`thread_local`だが本番の静的変数と同じく別のスレッドからも読めることを見る。
         let cell = std::sync::Arc::new(LangCell::new());
         assert_eq!(cell.get(), Lang::Ja, "起動のあいだは日本語");
         let c2 = std::sync::Arc::clone(&cell);

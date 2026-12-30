@@ -1,4 +1,4 @@
-// 進行中のランダム対戦の一覧の検査: 入口（index.tsの /v0/watch/<ビルド番号>/postとview）→ 一覧（watch_list.ts）をローカルのworkerdの上で本物のWebSocketで叩く。
+// 進行中のランダム対戦の一覧の検査。入口（index.tsの /v0/watch/<ビルド番号>/postとview）から一覧（watch_list.ts）までを、ローカルのworkerdの上で本物のWebSocketを使って通す。
 import { env } from "cloudflare:workers";
 import { runDurableObjectAlarm, runInDurableObject } from "cloudflare:test";
 import { describe, expect, it } from "vitest";
@@ -41,7 +41,7 @@ function listStub(build: number): DurableObjectStub {
 }
 
 async function post(over: Record<string, unknown> = {}): Promise<Record<string, unknown>> {
-  // チケットはその名で揃った対戦のhostが受けるものと同じ（検査のSEAT_KEYで作る）。名が文字列でない誤りの検査には形だけの文字を指定する。
+  // チケットは、そのルーム名で対戦が成立した2人に渡るものと同じ（検査用のSEAT_KEYで作る）。roomが文字列でない誤りの検査では形だけの文字列にする。
   const room = "room" in over ? over.room : newRandomRoomName();
   const ticket = typeof room === "string" ? await ticketFor(await spectateRoomName(room)) : "0.0.x";
   return {

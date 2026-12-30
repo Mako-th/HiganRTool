@@ -1,18 +1,18 @@
-//! ルーム名の入力がウィンドウから文字を受ける仕組み（Win32の層。判断はcoreの`room_input`と`net_menu`）。
+//! ルーム名の入力のために、ゲームのウィンドウに打たれた文字を受け取る（Win32の層。判断はcoreの`room_input`と`net_menu`）。
+//! ゲームのウィンドウの手続きを自分の手続きに差し替えて文字を取る（サブクラス化。自分のプロセスのウィンドウだけ）。
+//! - 受付（`TextRing`）が開いている間: `WM_CHAR`をためてゲームへは渡さない。入力の地点が1 tickに1回`drain`で取り出す
+//! - 閉じている間: 何もためずに元の手続きへ渡す
 //!
-//! ゲームのウィンドウの手続きを別の手続きに差し替える（サブクラス化。自分のプロセスのウィンドウだけ）。
-//! 差し替えた手続きは文字（`WM_CHAR`）を横取りし、`WM_INPUT`と前面の喪失を`split_kb_win`へ知らせる。
-//! - 文字の受付（`TextRing`）が閉じている間は何も貯めず、全部のメッセージを元の手続きへ素通しする。
-//! - 開いている間は`WM_CHAR`を貯める（ゲームへは渡さない）。入力の地点が1 tickに1回`drain`で取る。ウィンドウからIMEも切り離す（開いたままだと打った文字が変換途中の文字になり`WM_CHAR`に来ない）。
+//! 開いている間はウィンドウからIMEも切り離す。IMEが有効だと打った文字が変換途中の文字になり`WM_CHAR`に来ない。
+//! `WM_INPUT`と前面でなくなったことは、受付に関係なく`split_kb_win`へ知らせる。
 //!
-//! ウィンドウの手続きも入力の地点もゲームのスレッドで走る。そのためリングバッファの書き手も読み手も同じスレッド。
-//! それでも`head` / `tail`はRelease / Acquireで進める。
-//! メモリ確保・待機・パニックはしない（ウィンドウの手続きは`catch_unwind`で包む）。
-//! 花映塚のメインループは`PeekMessageA`（`0x0042E672`）で取ったメッセージを必ず`TranslateMessage`（`0x0042E680`）→ `DispatchMessageA`（`0x0042E68A`）へ渡す。
-//! そのため`WM_CHAR`は作られ、打った文字は同じframeの入力の地点より前に届く。
-//! ウィンドウの手続き`0x0042D3D0`は`WM_CLOSE`・`WM_ACTIVATEAPP`・`WM_ERASEBKGND`・`WM_SETCURSOR`・`0x3C9`を扱う。ほかは`DefWindowProcA`へ渡す（`WM_CHAR`は何もされない）。
-//! ウィンドウはANSIのウィンドウなので`SetWindowLongPtrW`でUnicodeの手続きに替えると`WM_CHAR`はUTF-16の1単位で来る。
-//! 元の手続きへは`CallWindowProcW`がANSIに直して渡す。
+//! 花映塚の側の前提:
+//! - メインループは`PeekMessageA`（`0x0042E672`）で取ったメッセージを必ず`TranslateMessage`（`0x0042E680`）→ `DispatchMessageA`（`0x0042E68A`）へ渡す。そのため打った文字は同じフレームの入力の地点より前に`WM_CHAR`で届く
+//! - ウィンドウの手続き`0x0042D3D0`が扱うのは`WM_CLOSE`・`WM_ACTIVATEAPP`・`WM_ERASEBKGND`・`WM_SETCURSOR`・`0x3C9`。`WM_CHAR`などほかは`DefWindowProcA`へ渡すだけ
+//! - ウィンドウはANSI。`SetWindowLongPtrW`でUnicodeの手続きに替えると`WM_CHAR`はUTF-16の1単位で来る。元の手続きへは`CallWindowProcW`がANSIに直して渡す
+//!
+//! 手続きも入力の地点もゲームのスレッドで走るので、リングバッファの書き手と読み手は同じスレッド。それでも`head` / `tail`はRelease / Acquireで進める。
+//! メモリ確保・待機・パニックはしない。手続きの中は`catch_unwind`で包む。
 
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 use std::panic::catch_unwind;
@@ -23,7 +23,8 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     CallWindowProcW, DefWindowProcW, GWLP_WNDPROC, SetWindowLongPtrW, WM_CHAR, WNDPROC,
 };
 
-/// リングバッファの長さ（2のべき乗）。台本が一度に書き込む最大（Backspace 32 ＋ 文字32 ＋ Enter = 65単位）と人が打つ文字を足してもまだ余裕がある。溢れたら新しい文字を捨てる。
+/// リングバッファの長さ（2のべき乗）。溢れたら新しい文字を捨てる。
+/// 台本が一度に書き込むのは最大65単位（Backspace 32 ＋ 文字32 ＋ Enter）。人が打つ文字を足しても余裕がある。
 const RING_LEN: usize = 128;
 const _: () = assert!(RING_LEN.is_power_of_two());
 
@@ -44,7 +45,7 @@ impl TextRing {
         }
     }
 
-    /// 受付を開ける・閉じる。**どちらも貯まっている文字を捨てる**（次の入力へ持ち越さない）。読み手（ゲームのスレッド）から呼ぶ。
+    /// 受付を開けるか閉じる。どちらのときもたまっている文字を捨て、次の入力へ持ち越さない。読み手（ゲームのスレッド）から呼ぶ。
     pub fn set_open(&self, on: bool) {
         self.tail
             .store(self.head.load(Ordering::Acquire), Ordering::Release);
@@ -55,7 +56,7 @@ impl TextRing {
         self.open.load(Ordering::Acquire)
     }
 
-    /// 文字を1つ貯める（書き手）。受付が閉じている・満杯なら貯めずにfalse。
+    /// 文字を1つためる（書き手用）。戻り値: ためたかどうか。受付が閉じているか満杯ならfalse
     pub fn push(&self, unit: u16) -> bool {
         if !self.is_open() {
             return false;
@@ -72,6 +73,7 @@ impl TextRing {
         true
     }
 
+    /// たまっている文字を古い順に`out`へ取り出す（読み手用）。戻り値は取り出した数。
     pub fn drain(&self, out: &mut [u16]) -> usize {
         let mut tail = self.tail.load(Ordering::Relaxed);
         let head = self.head.load(Ordering::Acquire);
@@ -100,36 +102,37 @@ impl Default for TextRing {
 
 static RING: TextRing = TextRing::new();
 
-/// メッセージ1つが入力の文字として横取りされるかどうか（横取りするのは受付が開いている間だけ）。横取りしたら文字を貯める（`true` = 元の手続きへ渡さない）。
+/// メッセージを入力の文字として受け取るかどうか。trueなら元の手続きへ渡さない。
+/// 受け取るのは受付が開いている間の`WM_CHAR`だけ。受け取った文字はためる。
 fn consume(ring: &TextRing, msg: u32, wparam: usize) -> bool {
     if msg != WM_CHAR || !ring.is_open() {
         return false;
     }
-    // 貯められなかった（満杯）文字も入力の間はゲームへ渡さない。
+    // 満杯でためられなかった文字も入力の間はゲームへ渡さない。
     ring.push(wparam as u16);
     true
 }
 
 // ---- ウィンドウの手続きの差し替え ----
 
-/// 差し替える前のウィンドウの手続き（`SetWindowLongPtrW`が返したもの。0 = 差し替えていない）。
+/// 差し替える前のウィンドウの手続き（`SetWindowLongPtrW`の戻り値）。0 = 差し替えていない。
 static PREV_PROC: AtomicUsize = AtomicUsize::new(0);
 static HOOKED: AtomicUsize = AtomicUsize::new(0);
 /// 差し替えの結果。
-/// 0 = 未試行（ウィンドウが見つからなかったときも0。次に開くときに探し直す）。
-/// 1 = 差し替え済み。
-/// 2 = 差し替え失敗（ウィンドウは見つかったが断られた。同じウィンドウへ何度やっても同じなので二度は試さない）。
+/// - `INSTALL_NOT_TRIED`: まだ試していない。ウィンドウが見つからなかったときもこの値のままにし、次に開くときに探し直す
+/// - `INSTALL_OK`: 差し替えた
+/// - `INSTALL_FAILED`: ウィンドウは見つかったが差し替えを断られた。同じウィンドウへ何度やっても同じなので二度は試さない
 static INSTALL: AtomicU32 = AtomicU32::new(INSTALL_NOT_TRIED);
-/// 直近の探索でゲームのウィンドウが見つからなかったかどうか（`install_text`が本ログの1行に書き分ける）。
+/// 最後に探したときにゲームのウィンドウが見つからなかったかどうか。`install_text`が本ログの1行を書き分けるのに使う。
 static NO_WINDOW: AtomicBool = AtomicBool::new(false);
 const INSTALL_NOT_TRIED: u32 = 0;
 const INSTALL_OK: u32 = 1;
 const INSTALL_FAILED: u32 = 2;
 static IME_OFF: AtomicBool = AtomicBool::new(false);
-/// 切り離す前のIMEの文脈（`HIMC`の値。0 = 元から無かった）。
+/// 切り離す前のIMEの文脈（`HIMC`の値。0 = 元からなかった）。
 static SAVED_IMC: AtomicUsize = AtomicUsize::new(0);
 
-/// 差し替えたウィンドウの手続き。文字を横取りする以外は全部元の手続きへ渡す。
+/// 差し替えたウィンドウの手続き。受け取った文字のほかは全部元の手続きへ渡す。
 ///
 /// # Safety
 /// Windowsがウィンドウの手続きとして呼ぶ（引数はWindowsが渡した値）。
@@ -139,16 +142,16 @@ unsafe extern "system" fn subclass_proc(
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
-    // キーボードごとの押下の表（`split_kb_win`）へWM_INPUTと前面の喪失を知らせる。ゲーム自身の処理は止めない。
+    // `WM_INPUT`と前面でなくなったことを`split_kb_win`（キーボードごとの押下の表）へ知らせる。ゲーム自身の処理は止めない。
     let _ = catch_unwind(|| crate::split_kb_win::on_message(msg, wparam, lparam));
-    // パニックはウィンドウの手続きの外へ出さない。起きたら横取りしなかったことにして元へ渡す。
+    // パニックはウィンドウの手続きの外へ出さない。起きたら文字を受け取らなかったことにして元の手続きへ渡す。
     let taken = catch_unwind(|| consume(&RING, msg, wparam)).unwrap_or(false);
     if taken {
         return 0;
     }
     let prev = PREV_PROC.load(Ordering::Acquire);
     if prev == 0 {
-        // 差し替えの記録が無いのに呼ばれた（来ない見込み）。ウィンドウの既定の処理に任せる。
+        // 差し替えの記録がないのに呼ばれた（来ない見込み）。ウィンドウの既定の処理に任せる。
         // SAFETY: 引数はWindowsが渡した、この手続きの引数そのもの。
         return unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) };
     }
@@ -166,7 +169,8 @@ unsafe extern "system" fn subclass_proc(
 
 fn install_on(hwnd: HWND) -> bool {
     let me = subclass_proc as *const () as usize;
-    // SAFETY: `hwnd`は自分のプロセスのウィンドウ。`me`は上の署名どおりの手続きで、このDLLが生きている間（注入されたDLLは外れない）有効。戻り値は元の手続き（失敗は0）。ウィンドウの手続きの差し替えは、ウィンドウを作ったスレッドに依らず同じプロセスの中なら通る。
+    // SAFETY: `hwnd`は自分のプロセスのウィンドウ。`me`は上の署名どおりの手続きで、このDLLが生きている間（注入されたDLLは外れない）有効。
+    // 戻り値は元の手続き（失敗は0）。ウィンドウの手続きの差し替えは、ウィンドウを作ったスレッドでなくても同じプロセスの中なら通る。
     let prev = unsafe { SetWindowLongPtrW(hwnd, GWLP_WNDPROC, me as _) } as usize;
     if prev == 0 {
         INSTALL.store(INSTALL_FAILED, Ordering::Release);
@@ -178,9 +182,9 @@ fn install_on(hwnd: HWND) -> bool {
     true
 }
 
-/// 差し替えを済ませる（初めて受付を開けるときに1回）。差し替えられたらtrue。
-/// ウィンドウが見つからないときは何も記録しない（起動直後など。次に探し直す）。
-/// 見つかったのに断られたときだけ記録して二度は試さない。`find`はウィンドウの探し方。
+/// ウィンドウの手続きをまだ差し替えていなければ差し替える。戻り値: 差し替えてあるかどうか
+/// ウィンドウが見つからないとき（起動直後など）は結果を記録せず、次に呼ばれたときに探し直す。見つかったのに断られたら記録し、二度は試さない。
+/// `find`: ゲームのウィンドウを探す関数
 fn ensure_installed_with(find: impl FnOnce() -> Option<HWND>) -> bool {
     match INSTALL.load(Ordering::Acquire) {
         INSTALL_OK => true,
@@ -202,7 +206,7 @@ fn ensure_installed() -> bool {
     ensure_installed_with(crate::notify_win::game_window)
 }
 
-/// 手続きを差し替えたゲームのウィンドウ（まだなら差し替えてから）。ゲームのスレッドから呼ぶ。
+/// 手続きを差し替えたゲームのウィンドウ。まだなら差し替えてから返す。ゲームのスレッドから呼ぶ。
 pub(crate) fn hooked_window() -> Option<HWND> {
     ensure_installed().then(|| HOOKED.load(Ordering::Acquire) as HWND)
 }
@@ -227,7 +231,8 @@ fn ime_off() {
     if hwnd.is_null() || IME_OFF.swap(true, Ordering::AcqRel) {
         return;
     }
-    // SAFETY: `hwnd`は差し替えた自分のウィンドウ。ウィンドウを作ったスレッド（ゲームのスレッド）から呼ぶ（別のスレッドからは断られるだけで戻り値が空になる）。第2引数の空はIMEの文脈を切り離す約束。
+    // SAFETY: `hwnd`は差し替えた自分のウィンドウ。ウィンドウを作ったスレッド（ゲームのスレッド）から呼ぶ。別のスレッドからは断られ、戻り値が空になるだけ。
+    // 第2引数の空はIMEの文脈を切り離す約束。
     let prev = unsafe { ImmAssociateContext(hwnd, core::ptr::null_mut()) };
     SAVED_IMC.store(prev as usize, Ordering::Release);
 }
@@ -247,9 +252,9 @@ fn ime_restore() {
 
 // ---- ゲームのスレッドから使う関数 ----
 
-/// 文字の受付を開ける・閉じる（ルーム名の入力に入った・出たtickに1回）。
-/// 開けるときウィンドウの手続きをまだ差し替えていなければ差し替える（人の操作で1回だけの重い処理）。
-/// 差し替えられなければ受付は開けずfalse。
+/// 文字の受付を開けるか閉じる。ルーム名の入力に入ったtickと出たtickに1回ずつ呼ぶ。
+/// 開けるときにウィンドウの手続きをまだ差し替えていなければ差し替える。重い処理だが、人の操作で1回だけ。
+/// 戻り値: できたかどうか。差し替えられなければ受付を開けずにfalse
 pub fn set_gate(open: bool) -> bool {
     if open {
         if !ensure_installed() {
@@ -264,7 +269,7 @@ pub fn set_gate(open: bool) -> bool {
     true
 }
 
-/// 文字の受付が開いているかどうか。数字キーで遅れの量を変える処理は、打った数字を文字として取っている間は読まない。そのために開いているかどうかを見る。
+/// 文字の受付が開いているかどうか。開いている間は打った数字を文字として受け取るので、数字キーでディレイを変える処理はキーを読まない。
 #[cfg_attr(test, allow(dead_code))] // 検査では`digit_keys_win::held`が偽の読みを返し、この関数は呼ばない
 pub fn gate_open() -> bool {
     RING.is_open()
@@ -274,17 +279,17 @@ pub fn drain(out: &mut [u16]) -> usize {
     RING.drain(out)
 }
 
-/// 台本の文字をリングバッファへ追加する（受付が閉じていれば追加されない。本物のキーボードと同じ決まり）。追加できた数を返す。
+/// 台本の文字をリングバッファへ足す。本物のキーボードと同じく受付が閉じていれば入らない。戻り値は入った数。
 pub fn push_script(units: impl Iterator<Item = u16>) -> usize {
     units.filter(|&u| RING.push(u)).count()
 }
 
-/// 検査用: 本物の静的な状態を使う検査は、このモジュールのものも`script_win`のものも1本ずつ走らせる。
+/// 検査用。本物の静的な状態を使う検査は、このモジュールのものも`script_win`のものも1本ずつ走らせる。
 #[cfg(test)]
 pub(crate) static TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
-/// 検査用: ウィンドウの手続きを差し替えずに本物のリングバッファの受付だけを開け閉めする。
-/// `script_win`の検査が、台本の文字がリングバッファへ入ることを検証するために使う。
+/// 検査用。ウィンドウの手続きを差し替えずに本物のリングバッファの受付だけを開けるか閉じる。
+/// 台本の文字がリングバッファへ入ることを`script_win`の検査が見るのに使う。
 #[cfg(test)]
 pub(crate) fn test_set_ring_open(on: bool) {
     RING.set_open(on);
@@ -296,8 +301,8 @@ mod tests {
     use windows_sys::Win32::Foundation::GetLastError;
     use windows_sys::Win32::UI::Input::Ime::{ImmGetContext, ImmReleaseContext};
     use windows_sys::Win32::UI::WindowsAndMessaging::{
-        CreateWindowExW, DestroyWindow, GetWindowLongPtrW, GetWindowTextW, SetWindowTextW,
-        WM_KEYDOWN,
+        CreateWindowExW, DestroyWindow, GetClassNameW, GetWindowLongPtrW, GetWindowTextW,
+        SetWindowTextW, WM_KEYDOWN,
     };
 
     fn wide(s: &str) -> Vec<u16> {
@@ -331,7 +336,7 @@ mod tests {
         assert_eq!(r.drain(&mut out), 0, "閉じても文字が残った");
         r.set_open(true);
         assert_eq!(r.drain(&mut out), 0);
-        // tailを2^32の手前に設定して1周させても番号の桁あふれで壊れない。
+        // `head`と`tail`を2^32の手前から始め、番号が桁あふれしても壊れないことを見る。
         r.head.store(u32::MAX - 3, Ordering::Release);
         r.tail.store(u32::MAX - 3, Ordering::Release);
         for u in 1..=10u16 {
@@ -445,7 +450,7 @@ mod tests {
             "room-title",
             "WM_CHAR 以外が元の手続きへ届かない"
         );
-        // 開ける: IMEを切り離して文字を取り込む（戻りは0）。
+        // 開ける: IMEを切り離し、文字を受け取る（手続きの戻り値は0）。
         // SAFETY: 検査のウィンドウから今のIMEの文脈を読むだけ（取ったら返す）。
         let before = unsafe { ImmGetContext(hwnd) };
         if !before.is_null() {
@@ -530,7 +535,16 @@ mod tests {
     fn without_a_game_window_the_gate_stays_shut_and_the_search_is_repeated_next_time() {
         let _g = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         assert_eq!(INSTALL.load(Ordering::Acquire), INSTALL_NOT_TRIED);
-        assert!(!set_gate(true), "ウィンドウが無いのに受付を開けた");
+        assert!(
+            !set_gate(true),
+            "ウィンドウが無いのに受付を開けた（当たったウィンドウのクラス名: {:?}）",
+            crate::notify_win::game_window().map(|h| {
+                let mut buf = [0u16; 64];
+                // SAFETY: 読むだけの問い合わせ。`buf`は渡した長さだけ書き込み可能。
+                let n = unsafe { GetClassNameW(h, buf.as_mut_ptr(), buf.len() as i32) }.max(0);
+                String::from_utf16_lossy(&buf[..n as usize])
+            })
+        );
         assert!(!RING.is_open());
         assert!(
             !IME_OFF.load(Ordering::Acquire),

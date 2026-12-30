@@ -1,0 +1,32 @@
+[package]
+name = "higanr_module_at"
+description = "アドレスを含むモジュール（exe・DLL）の名前を引く。loader と dll の例外の記録が使う"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[lib]
+path = "src/lib.rs"
+
+# Win32 の宣言だけ（MIT OR Apache-2.0。dll・loader と同じバージョン）。
+#   Wdk_Storage_FileSystem  NtQueryVirtualMemory
+#   System_Memory           VirtualQuery
+#   System_Threading        GetCurrentProcess
+[dependencies.windows-sys]
+version = "0.61"
+features = [
+    "Wdk_Storage_FileSystem",
+    "Win32_Foundation",
+    "Win32_System_Memory",
+    "Win32_System_Threading",
+]
+
+# 検査だけ: GetModuleHandleW（自分の exe の先頭のアドレス）。
+[dev-dependencies.windows-sys]
+version = "0.61"
+features = ["Win32_System_LibraryLoader"]

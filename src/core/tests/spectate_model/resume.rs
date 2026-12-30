@@ -1,11 +1,13 @@
-//! 続きの番号から記録を受け取り直すためのJOIN（観戦者がホストへ送る。`JoinTree::resume_from`）とホストが観戦者ごとに持つ中継の木のフィールド。
+//! 観戦者がホストへ送るJOINの中の次の2つの検査。
+//! - 続きの番号（`JoinTree::resume_from`）: 入り直した観戦者が、前に受け取った所の続きから記録を受け取る
+//! - 中継の木のフィールド: ホストが観戦者ごとに持つ
 
 use super::*;
 use higanr_core::nat::{NatMark, Symmetry};
 use higanr_core::spectate::TreeView;
 use higanr_core::wire::{JoinTree, RelayState};
 
-/// `from`〜`to` msの間はホストと観戦者`w`（送り元`wa`）の間で便を落とさずすぐ渡し合う。使った記録を`got`へ。
+/// 時刻`from`から`to`の手前までホストと観戦者`w`（アドレス`wa`）の間でパケットを失わずにすぐ渡し合う。観戦者が使った記録は`got`に足す。
 fn pump(
     host: &mut SpectateHost,
     w: &mut Watcher,
@@ -53,16 +55,17 @@ fn resume_join(nonce: u64, resume_from: Option<u32>) -> Message {
 }
 
 struct Rejoin {
-    /// 観戦者が使った列（番号つき）。
+    /// 観戦者が使った記録（番号つき）。
     got: Vec<(u32, Record)>,
     jumps: u64,
-    /// 入り直した流れの始まり（ホストのack）。
+    /// 入り直した観戦者へホストが送り始める番号。
     start: Option<u32>,
-    /// ホストが積んだ列。
+    /// ホストが積んだ記録。
     log: Vec<Record>,
 }
 
-/// 観戦者が10記録を受けた後でホストに外され、その間に次のseg（15〜）が始まる。`resume`なら続きの番号でJOINし直す。
+/// 観戦者が10個目まで受けて抜け、その間に次のマッチ（番号15から）が始まり、その後で入り直す。
+/// `resume`: 続きの番号をJOINに載せるかどうか
 fn rejoin_after_a_new_seg(resume: bool) -> Rejoin {
     let mut host = SpectateHost::with_capacity(host_cfg(), 256);
     let mut log = vec![Record::Seg { seg: 0 }];
@@ -125,7 +128,7 @@ fn a_rejoin_with_resume_from_continues_the_column_without_a_jump() {
     assert_eq!(got, want, "観戦者の列がホストの列と一致しない");
 }
 
-/// 比べ: 続きの番号が無いといまのsegの始まりへ飛んで10〜14を受けない（上の検査が`resume_from`を読んでいる証拠）。
+/// 上の検査との比較。続きの番号を載せないと今のマッチの始まりへ飛び、10〜14を受け取れない。
 #[test]
 fn a_rejoin_without_resume_from_jumps_to_the_join_start() {
     let Rejoin {
@@ -139,7 +142,7 @@ fn a_rejoin_without_resume_from_jumps_to_the_join_start() {
 
 #[test]
 fn a_resume_from_outside_the_ring_falls_back_to_the_join_start() {
-    // リングバッファ12に13記録: 先頭は9（seg 1の始まり）、積んだ終わりは13（`a_rematch_join_falls_back_…`と同じ形）。
+    // 12個入るリングバッファに13個積む。先頭は9（マッチ1の始まり）になり、次に積む番号は13。
     let recs = rematch_order();
     for (resume, want) in [
         (Some(8), 9),
@@ -223,7 +226,7 @@ fn the_host_keeps_the_tree_fields_of_the_join_and_the_last_ack() {
     };
     ack_relay(&mut host, 5, two, 4, 1);
     assert_eq!(host.tree_of(addr(1)), view(two, 4));
-    // 遅れて着いた古いACK（ackが戻る）の値は持たない。
+    // 遅れて着いた古いACK（番号が戻る）の値では上書きしない。
     ack_relay(&mut host, 3, RelayState::NO_INTRO, 9, 2);
     assert_eq!(host.tree_of(addr(1)), view(two, 4));
     let one = RelayState {

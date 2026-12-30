@@ -1,5 +1,5 @@
-//! `HiganRTool_replay_fix.exe`。古いリプレイのチャージ型を直すウィンドウ（中身は`higanrtool_replay_fix`と`higanr_core::replay_rewrite`）。
-//! 黒いコンソールのウィンドウを出さない。引数で`--batch`を付けるとウィンドウを出さずに作る（終了コードとログのファイルで結果を返す）。
+//! 古いリプレイのチャージ型を直すツール`HiganRTool_replay_fix.exe`の入口。処理は`higanrtool_replay_fix`と`higanr_core::replay_rewrite`にある。
+//! コンソールは出さない。`--batch`ではウィンドウも出さず、結果を終了コードと`--log`のファイルで返す。
 #![windows_subsystem = "windows"]
 
 #[cfg(windows)]

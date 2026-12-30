@@ -1,25 +1,24 @@
-//! 相手を待ち続けている間の知らせと切断（pure）。
+//! 相手を待ち続けているときに、画面で知らせるかどうかと切るかどうかを決める。
+//! - 待ちが`NOTICE_TICKS`続いたら画面に1行出す（`shown`）
+//! - 知らせを出している間にEscを`ESC_HOLD_MS`押し続けたら切る。一時停止のつもりの1回の押下では切らない
+//! - 待ちが`LIMIT_MS`続いたら自動で切る
 //!
-//! 入力の地点がtickごとに「このtickは相手を待っていたか」を`PeerWait::step`へ渡す。
-//! `NOTICE_TICKS`続いたら画面に1行出し（`shown`）、その間にEscが`ESC_HOLD_MS`押され続けたら切る（一時停止のつもりの1回の押下では切らない）。
-//! 待ちが`LIMIT_MS`続いても切る。
-//! 何を「待っていた」とするかは呼び手が決める（`NetPlay::peer_wait_tick`）。
-//! ゲームスレッドで毎tick走るので確保しない・パニックしない。
+//! 呼び手は`NetPlay::peer_wait_tick`。このtickに相手を待っていたかどうかを場面ごとに判断して`step`へ渡す。切る処理も呼び手がする。
+//! ゲームのスレッドで毎tick走るので確保もパニックもしない。
 #![forbid(unsafe_code)]
 
 use higanr_core::liveness::{PING_INTERVAL_MS, SILENCE_LIMIT_MS};
 
 /// 待ちが何tick続いたら知らせを出すか（約2秒）。
 pub const NOTICE_TICKS: u32 = 120;
-/// 待ちが続いたら切るまで（ms）。自分のゲームスレッドが同じ長さ止まると相手の側でも切れる（`liveness::HEARTBEAT_LIMIT_MS`）ので、そろえた。
-/// 相手が最小化してコードを渡す間も待つ長さ。
+/// 待ちがこの長さ続いたら切る（ms）。自分のゲームのスレッドが同じ長さ止まると相手の側でも切れる（`liveness::HEARTBEAT_LIMIT_MS`）のでそろえた。
+/// 相手がゲームを最小化して接続コードを渡す間も待てる長さ。
 pub const LIMIT_MS: u32 = SILENCE_LIMIT_MS;
-/// 選択の画面で相手のゲームスレッドが黙ったとみなす長さ（ms）。
-/// 相手は1秒ごとにPINGを送るので、その間隔より長くした。
-/// PINGが1通失われても黙ったとみなすのは0.5秒ほど。知らせ（`NOTICE_TICKS`）までは続かない。
+/// 選択画面で相手のゲームのスレッドが止まったとみなす長さ（ms）。相手は1秒ごとにPINGを送るのでその間隔より長くした。
+/// PINGが1通失われても、止まったとみなすのは0.5秒ほど。`NOTICE_TICKS`までは続かないので知らせは出ない。
 pub const QUIET_MS: u32 = 1_500;
 const _: () = assert!(QUIET_MS > PING_INTERVAL_MS);
-/// 知らせを出している間にEscをこの長さ（ms）押し続けると切る。画面の文（`net_menu::T_PEER_WAIT`）の「3秒」と同じ。
+/// 知らせを出している間にEscをこの長さ（ms）押し続けると切る。画面の文（`net_menu::T_PEER_WAIT`）の「3秒」と同じ値。
 pub const ESC_HOLD_MS: u32 = 3_000;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -33,17 +32,20 @@ pub enum Verdict {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct PeerWait {
+    /// 待ちが続いているtick数。
     run: u32,
+    /// 待ちが始まった時刻（ms）。
     since_ms: u32,
-    /// 知らせを出してからEscが離れているのを1度見たかどうか（押したまま待ちに入った瞬間に切らないため）。
+    /// 知らせを出した後にEscが離れているのを1度見たかどうか。Escを押したまま待ちに入ったときに切らないため。
     esc_armed: bool,
-    /// 離れているのを見た後にEscが押され始めた時刻。離れたらNone。
+    /// `esc_armed`の後にEscが押され始めた時刻（ms）。離れたらNone。
     esc_since: Option<u32>,
 }
 
 impl PeerWait {
-    /// 1 tick。`blocked`はこのtickに相手を待っていたなら`Some(待ちの始まりの時刻)`（始まりは待ちの最初のtickのものだけを使う）。
-    /// `esc`はEscが押されているかどうかの読み。このtickに知らせを出しているときだけ呼ぶ。
+    /// 1 tickに1回呼ぶ。
+    /// `blocked`: このtickに相手を待っていたら`Some(待ちが始まった時刻)`。使うのは待ちの最初のtickの値だけ
+    /// `esc`: Escが押されているかどうかを読む関数。知らせを出しているtickにだけ呼ぶ
     pub fn step(
         &mut self,
         blocked: Option<u32>,

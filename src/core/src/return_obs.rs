@@ -1,38 +1,40 @@
-//! 戻り道（`return_flow`）が読むアドレスを`_menu.csv`で照らす（pure）。
-//! 照らす相手は戻り道を動かさない実機の検証の記録。
+//! 戻り道（`return_flow`）が使うメニューのアドレスと状態の意味が正しいかを実機の記録で検証する。
+//! 使うのは、戻り道を動かさずにメニューを操作した実機の記録（`_menu.csv`）。
 //!
-//! 読むのは一時停止のメニュー（`0x4D66F8`）と終わりのメニュー（`0x4D8C00`）の状態・フレームの数え、一時停止の旗、終わりのメニューの印。
-//! DLLの読み取りのスレッドが約1 msごとに読む。
-//! 変わったときだけ（開発用のビルドはフレームの数えが変わるたびに）`_menu.csv`に1行書く（`higanrtool_dll::menu`）。
-//! 行の`seq_after`は読んだ直後までに入力の地点が通った数（= ゲームのtickの通し番号）。
-//! 照らす項目は`Finding::check`の名前のとおり（前半が一時停止`pause` / 終わりのメニュー`end`）。
-//! - 状態の範囲（`state_range`）。
-//! - 移り方が逆アセンブルで読んだ表（`PAUSE_MOVES` / `END_MOVES`）の中かどうか（`transitions`）。
-//! - 入力のゲートと数えのリセット（`gate` / `frames_reset`）。
-//! - 閉じるまでの`CLOSE_FRAMES` tick（`pause.close_delay`）。
-//! - 数えがtickより速く進まないこと（`frames_vs_ticks`）。
-//! - 求めた移りが全部見えたかどうか（`coverage`）。
-//! - 1回目の一時停止の移りの列（`pause.first_moves`）。
+//! 記録のしかた: DLLの読み取りのスレッドが約1 msごとに一時停止のメニュー（`0x4D66F8`）と終わりのメニュー（`0x4D8C00`）を読み、変わったときだけ1行書く。
+//! 開発用のビルドはフレームのカウンタが変わるたびに書く。
+//! 行の`seq_after`は読んだ直後までに入力の地点を通った回数。ゲームのtickの通し番号として使う。
 //!
-//! 母数0は「測れていない」: 求めたのに区間が1つも無いときは`Status::NotMeasured`で合格に数えない。
-//! 合否（`Report::not_all_passed`）を決めるのは求めた区間・求めた検査の結果だけ。求めていない区間の結果は照らして出すが数えない。
+//! 検証する項目。名前は`pause.`（一時停止）か`end.`（終わりのメニュー）で始まる:
+//! - `readable`: 状態とカウンタが全部の行で読めている
+//! - `state_range`: 状態が`STATES`の範囲に入っている
+//! - `transitions`: 状態の移り方が逆アセンブルで読んだ表（`PAUSE_MOVES`・`END_MOVES`）にある
+//! - `gate`: カウンタが`MENU_READ_FRAMES`に届く前の入力で状態が動いていない
+//! - `frames_reset`: カウンタが0に戻る移りと戻らない移りが表のとおり
+//! - `frames_vs_ticks`: カウンタがtickより速く進んでいない
+//! - `pause.close_delay`: 決定から閉じるまでが`CLOSE_FRAMES` tick（±1）
+//! - `coverage`: 求めた移りが全部見えた
+//! - `pause.first_moves`: 1回目の一時停止の移りが台本のとおり
+//!
+//! メニューが1回も出ていない記録は`Status::NotMeasured`（測れていない）にし、合格に数えない。
+//! 合否（`Report::not_all_passed`）は`Expect`で求めた項目だけで決める。求めていない項目も結果は出す。
 #![forbid(unsafe_code)]
 
 use std::fmt::Write as _;
 
 use crate::return_flow::{MENU_READ_FRAMES, end_menu, pause};
 
-/// `_menu.csv`のヘッダ。`t_us`は読み取りのスレッドが始まってからのµs（QueryPerformanceCounter）。
-/// 末尾の6フィールドが一時停止と終わりのメニュー（`parse_menu_csv`が列の名前で取得する）。書き手は`higanrtool_dll::menu`。
+/// `_menu.csv`のヘッダ。DLLもこの定数で書く。
+/// `t_us`は読み取りのスレッドが始まってからのµs（QueryPerformanceCounter）。最後の6列が一時停止と終わりのメニューの表示中かどうか・状態・カウンタ。
 pub const MENU_CSV_HEADER: &str = "seq_before,seq_after,t_us,menu_ptr,screen_id,substate,cursor,prev_screen,transitioning,anim,p1_ptr,p1_life,p2_ptr,p2_life,replay_ptr,replay_counter,replay_mode,gui_ptr,gui_talk,pause_flag,pause_state,pause_frames,end_flag,end_state,end_frames";
 
 pub use crate::return_flow::CLOSE_FRAMES;
-/// tickの数えの許容（読むのは1 msごとで1 tickの途中で読みうる）。
+/// tickの数の許容。約1 msごとに読むのでゲームがtickを進めている途中で読むことがある。
 const TICK_SLACK: u32 = 1;
 
-/// 一時停止の状態の移り（`0x00434740`）。(移り元, 移り先, 数えをリセットするかどうか)。
-/// 出どころ: 0→1 `0x00434878`・1→2 `0x00434911` / `0x00434936`・1→3 `0x0043497F`・2→1 `0x00434A20` / `0x00434A4F`・2→5 `0x00434ABD`・5→4 / 4→5 `0x00434BF2` / `0x00434CF6`・5→2 `0x00434D62`・4→8 `0x00434C4E`。
-/// 3→0 / 8→0は閉じる呼び出しの途中（状態を0にしてから旗を下ろす2命令の間`0x00434AD2`〜`0x00434AD8`）で読んだときの行。
+/// 一時停止の状態の移り（`0x00434740`）。(前の状態, 次の状態, カウンタが0に戻るかどうか)
+/// 移る命令: 0→1 `0x00434878`・1→2 `0x00434911` / `0x00434936`・1→3 `0x0043497F`・2→1 `0x00434A20` / `0x00434A4F`・2→5 `0x00434ABD`・5→4 / 4→5 `0x00434BF2` / `0x00434CF6`・5→2 `0x00434D62`・4→8 `0x00434C4E`。
+/// 3→0と8→0は閉じる途中で読んだ行。ゲームは状態を0にしてから表示中のフラグを下ろす。その間（`0x00434AD2`〜`0x00434AD8`）に読むと見える。
 const PAUSE_MOVES: [(u32, u32, bool); 11] = [
     (pause::INIT, pause::RESUME, true),
     (pause::RESUME, pause::TITLE, false),
@@ -47,15 +49,16 @@ const PAUSE_MOVES: [(u32, u32, bool); 11] = [
     (pause::LEAVING, pause::INIT, false),
 ];
 
-/// Esc（`0x0043474B push $0x8`）とQ（`0x004347AD push $0x200`）はどの状態からでも3 / 8へ数えをリセットして入力のゲートなしで移る。
+/// EscかQで移る状態かどうか。Escは状態3（`0x0043474B push $0x8`）、Qは状態8（`0x004347AD push $0x200`）。
+/// どの状態からでも移り、カウンタは0に戻る。カウンタが`MENU_READ_FRAMES`に届いていなくても効く。
 fn pause_shortcut(to: u32) -> bool {
     to == pause::RESUMING || to == pause::LEAVING
 }
 
-/// 終わりのメニューの状態の移り（`0x004355F0`）。上下は循環。
-/// 出どころ: 1→3 `0x00435715`・1→2 `0x0043573A`・1→4 `0x0043577F`・2→1 `0x0043585E`・2→3 `0x00435883`・3→2 `0x0043597D`・3→1 `0x004359A2`。
-/// 2→5 / 3→6は決定（`0x00435A00`前後）。
-/// 4→0 / 5→0 / 6→0は閉じる呼び出しの途中（状態を0にしてから旗を下ろす2命令の間`0x00435A1E` / `0x00435A3A` → `0x00435A4A`）で読んだときの行。
+/// 終わりのメニューの状態の移り（`0x004355F0`）。並びは`PAUSE_MOVES`と同じ。カーソルは一番上と一番下がつながっている。
+/// 移る命令: 1→3 `0x00435715`・1→2 `0x0043573A`・1→4 `0x0043577F`・2→1 `0x0043585E`・2→3 `0x00435883`・3→2 `0x0043597D`・3→1 `0x004359A2`。
+/// 2→5と3→6は決定（`0x00435A00`前後）。
+/// 4→0・5→0・6→0は閉じる途中で読んだ行（状態を0にする`0x00435A1E` / `0x00435A3A`からフラグを下ろす`0x00435A4A`までの間）。
 const END_MOVES: [(u32, u32, bool); 13] = [
     (end_menu::INIT, end_menu::REMATCH, true),
     (end_menu::REMATCH, end_menu::SAVE, false),
@@ -72,7 +75,7 @@ const END_MOVES: [(u32, u32, bool); 13] = [
     (6, end_menu::INIT, false),
 ];
 
-/// 台本の操作で起きることを求める移り（`Expect`）。一時停止: 再開と「タイトルへ戻る」の往復・確認の枠の「いいえ」「はい」の往復と「いいえ」の決定・再開の確定。
+/// 一時停止で見えるはずの移り。台本は「再開」と「タイトルへ戻る」の往復、確認の「いいえ」と「はい」の往復、「いいえ」の決定、再開を操作する。
 pub const PAUSE_REQUIRED: [(u32, u32); 8] = [
     (pause::INIT, pause::RESUME),
     (pause::RESUME, pause::TITLE),
@@ -83,7 +86,7 @@ pub const PAUSE_REQUIRED: [(u32, u32); 8] = [
     (pause::YES, pause::NO),
     (pause::NO, pause::TITLE),
 ];
-/// 終わりのメニュー: 下と上を一周ずつ（再戦 → キャラ → 保存 → 再戦、再戦 → 保存 → キャラ → 再戦）と、再戦の決定。
+/// 終わりのメニューで見えるはずの移り。台本はカーソルを下に1周、上に1周させてから再戦を決定する。
 pub const END_REQUIRED: [(u32, u32); 8] = [
     (end_menu::INIT, end_menu::REMATCH),
     (end_menu::REMATCH, end_menu::CHARA),
@@ -95,9 +98,8 @@ pub const END_REQUIRED: [(u32, u32); 8] = [
     (end_menu::REMATCH, 4),
 ];
 
-/// 台本の1回目の一時停止（開いた直後の下 → 下 → 上 → Esc）で旗が立っている間に起きる状態の移りの列。
-/// 開いた直後の下は数えが`MENU_READ_FRAMES`に届く前なので効かない。
-/// 効けば1→2の後に2→1・1→2・2→3と続いて列が変わる。
+/// 1回目の一時停止で見えるはずの移りの列。台本は開いた直後の下・下・上・Escの順に押す。
+/// 開いた直後の下はカウンタが`MENU_READ_FRAMES`に届く前なので効かない。効いてしまうと1→2の後が2→1・1→2・2→3になってこの列と合わなくなる。
 pub const PAUSE_FIRST_MOVES: [(u32, u32); 4] = [
     (pause::INIT, pause::RESUME),
     (pause::RESUME, pause::TITLE),
@@ -105,6 +107,7 @@ pub const PAUSE_FIRST_MOVES: [(u32, u32); 4] = [
     (pause::RESUME, pause::RESUMING),
 ];
 
+/// 1行の中の片方のメニューの値。読めなかった値は`None`。`flag`は表示中かどうか（0以外 = 表示中）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 struct Menu {
     flag: Option<u32>,
@@ -112,7 +115,7 @@ struct Menu {
     frames: Option<u32>,
 }
 
-/// `_menu.csv`の1行（照らすのに要るフィールドだけ）。
+/// `_menu.csv`の1行。検証に使う列だけを持つ。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Row {
     pub seq_before: u32,
@@ -126,13 +129,13 @@ pub struct Row {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ParseError {
-    /// ヘッダの行が無い。
+    /// ヘッダの行がない。
     NoHeader,
-    /// 要る列がヘッダに無い（古いバージョンの`_menu.csv`）。
+    /// 必要な列がヘッダにない（古いバージョンのDLLが書いた`_menu.csv`）。
     MissingColumn(&'static str),
-    /// 行`line`（1から）の列`column`が数として読めない。
+    /// `line`行目（1から）の列`column`が数として読めない。
     BadNumber { line: usize, column: &'static str },
-    /// 行`line`のフィールドの数がヘッダと違う。
+    /// `line`行目の列の数がヘッダと違う。
     Width { line: usize },
 }
 
@@ -166,7 +169,7 @@ const COLUMNS: [&str; 11] = [
     "end_frames",
 ];
 
-/// `_menu.csv`を読む。列はヘッダの名前で取得する（列の並びに依らない）。空のフィールドは「読めなかった」で`None`。
+/// `_menu.csv`を読む。列は位置ではなくヘッダの名前で探す。空の列はDLLが読めなかった値なので`None`にする。
 pub fn parse_menu_csv(text: &str) -> Result<Vec<Row>, ParseError> {
     let text = text.strip_prefix('\u{FEFF}').unwrap_or(text);
     let mut lines = text.lines().enumerate();
@@ -205,7 +208,7 @@ pub fn parse_menu_csv(text: &str) -> Result<Vec<Row>, ParseError> {
         let seq = |k: usize| -> Result<u32, ParseError> {
             num(k)?.and_then(|v| u32::try_from(v).ok()).ok_or(bad(k))
         };
-        // 状態・数えは`(x as i32)`で書かれる。想定の外の値も捨てずに`u32`に直して持つ（範囲の検査が見る）。
+        // DLLはu32の値をi32として書いている。範囲の外の値も捨てない。範囲は`state_range`が調べる。
         let un = |k: usize| num(k).map(|o| o.map(|v| v as u32));
         let sn = |k: usize| num(k).map(|o| o.map(|v| v as i32));
         rows.push(Row {
@@ -233,9 +236,9 @@ pub fn parse_menu_csv(text: &str) -> Result<Vec<Row>, ParseError> {
 pub enum Status {
     Pass,
     Fail,
-    /// 測れていない（母数0・列が空）。合格に数えない。
+    /// 測れていない（メニューが1回も出ていないなど）。合格に数えない。
     NotMeasured,
-    /// 合否にしない記録。
+    /// 参考の記録。合否には使わない。
     Info,
 }
 
@@ -244,38 +247,39 @@ pub struct Finding {
     pub check: String,
     pub status: Status,
     pub detail: String,
-    /// 合否に数えるかどうか。求めていない区間の結果は照らして出すが数えない。
+    /// 合否に数えるかどうか。
     pub counts: bool,
 }
 
-/// 何を求めるか。`false`の区間はあれば照らして結果を出すが合否には数えない。
+/// 記録に求めるもの。求めなかったメニューも結果は出すが、合否には数えない。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct Expect {
-    /// 一時停止の`PAUSE_REQUIRED`の移りが全部見えること。
+    /// 一時停止を検証するかどうか。`PAUSE_REQUIRED`の移りが全部見えることも求める。
     pub pause: bool,
-    /// 終わりのメニューの`END_REQUIRED`の移りが全部見えること。
+    /// 終わりのメニューを検証するかどうか。`END_REQUIRED`の移りが全部見えることも求める。
     pub end: bool,
-    /// 1回目の一時停止の移りの列が`PAUSE_FIRST_MOVES`と一致すること（`pause`を求めなくてもこれだけ求められる）。
+    /// 1回目の一時停止の移りの列が`PAUSE_FIRST_MOVES`と一致することを求めるかどうか。`pause`がfalseでも使える。
     pub pause_first: bool,
-    /// 最後の行の画面とカーソル（戻り道の到着: 画面6・カーソル4）。
+    /// 最後の行に求める(画面, カーソル)。戻り道が着いたことを調べるなら(6, 4)。
     pub final_screen: Option<(u32, i32)>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Report {
     pub findings: Vec<Finding>,
-    /// 旗が立った区間の数（一時停止, 終わりのメニュー）。
+    /// メニューが出ていた区間の数（一時停止, 終わりのメニュー）。
     pub episodes: (usize, usize),
 }
 
 impl Report {
+    /// 求めた項目に不合格があるかどうか。
     pub fn failed(&self) -> bool {
         self.findings
             .iter()
             .any(|f| f.counts && f.status == Status::Fail)
     }
 
-    /// 求めたものが落ちたとき、または測れていないとき真。測れていないものは合格に数えない。求めていない区間の結果は数えない。
+    /// 求めた項目に不合格か測れていないものがあるかどうか。
     pub fn not_all_passed(&self) -> bool {
         self.findings
             .iter()
@@ -348,13 +352,13 @@ impl Kind {
         }
     }
 
-    /// 近道（どの状態からでも数えをリセットして入力のゲートなしで移る）かどうか。
+    /// EscかQで移る状態かどうか（`pause_shortcut`）。終わりのメニューにはない。
     fn shortcut(self, to: u32) -> bool {
         self == Kind::Pause && pause_shortcut(to)
     }
 }
 
-/// 旗が立っている行の連なり`rows[first..=last]`。`close`は旗が下りた最初の行。
+/// メニューが出ていた区間。`rows[first..=last]`が表示中の行で、`close`は閉じた最初の行（記録の終わりまで閉じなければ`None`）。
 #[derive(Debug, Clone, Copy)]
 struct Episode {
     first: usize,
@@ -362,6 +366,7 @@ struct Episode {
     close: Option<usize>,
 }
 
+/// 表示中のフラグが立っている行のまとまりを順に集める。フラグが読めなかった行は飛ばす。
 fn episodes(rows: &[Row], kind: Kind) -> Vec<Episode> {
     let mut out: Vec<Episode> = Vec::new();
     let mut open: Option<usize> = None;
@@ -392,20 +397,20 @@ fn episodes(rows: &[Row], kind: Kind) -> Vec<Episode> {
     out
 }
 
+/// 状態が変わった1回分。
 #[derive(Debug, Clone, Copy)]
 struct Move {
     from: u32,
     to: u32,
     /// 新しい状態の最初の行。
     row: usize,
-    /// 古い状態の最後の行のフレームの数え。
+    /// 前の状態の最後の行のカウンタ。
     prev_frames: u32,
     new_frames: u32,
 }
 
-/// 区間の状態の移り。
-/// 旗が立った直後の最初の行は前の値が残っていることがある（メニューの関数が1回も走っていない）。
-/// そのため状態が`INIT`のときだけ起点にし、そうでなければ2行目から数える。読めない行は飛ばす。
+/// 区間の中で状態が変わった所を順に集める。読めない行は飛ばす。
+/// 最初の行の状態が`INIT`でなければその行は使わない。メニューの処理がまだ走っていないので、前に開いたときの値が残っている。
 fn moves_of(rows: &[Row], ep: &Episode, kind: Kind) -> Vec<Move> {
     let mut out = Vec::new();
     let mut prev: Option<(u32, u32)> = None;
@@ -433,7 +438,7 @@ fn moves_of(rows: &[Row], ep: &Episode, kind: Kind) -> Vec<Move> {
     out
 }
 
-/// 結果1件。落ちた詳細が無ければ`pass_text`、あれば詳細を並べて`Fail`。
+/// 結果を1件追加する。`bad`（不合格の理由）が空なら`Pass`で`pass_text`を書き、空でなければ`Fail`で理由を並べる。
 fn verdict(out: &mut Vec<Finding>, kind: Kind, suffix: &str, bad: &[String], pass_text: String) {
     let (status, detail) = if bad.is_empty() {
         (Status::Pass, pass_text)
@@ -448,6 +453,7 @@ fn verdict(out: &mut Vec<Finding>, kind: Kind, suffix: &str, bad: &[String], pas
     });
 }
 
+/// 結果を1件追加する。合否は呼び手が決める。
 fn note(out: &mut Vec<Finding>, kind: Kind, suffix: &str, status: Status, detail: String) {
     out.push(Finding {
         check: format!("{}.{suffix}", kind.name()),
@@ -457,7 +463,7 @@ fn note(out: &mut Vec<Finding>, kind: Kind, suffix: &str, status: Status, detail
     });
 }
 
-/// 読めない行と範囲の外の状態。
+/// 項目`readable`と`state_range`。
 fn check_readable(rows: &[Row], eps: &[Episode], kind: Kind, out: &mut Vec<Finding>) {
     let (mut unread, mut total) = (0usize, 0usize);
     let mut out_of_range = Vec::new();
@@ -500,7 +506,7 @@ fn check_readable(rows: &[Row], eps: &[Episode], kind: Kind, out: &mut Vec<Findi
     );
 }
 
-/// 状態の移りの表・入力のゲート・数えのリセット。見えた移りを返す。
+/// 項目`transitions`・`gate`・`frames_reset`。戻り値: 見えた移りの列（`coverage`に使う）
 fn check_moves(
     rows: &[Row],
     eps: &[Episode],
@@ -523,7 +529,7 @@ fn check_moves(
                 continue;
             }
         };
-        // 入力で動く移り（0→1は自動）は前の状態のフレームの数えが読み始めの数え以上。近道は数えを問わない。
+        // カウンタが足りないうちに入力で動いたら不合格。0→1は入力なしで動くので除く。EscとQはカウンタに関係なく効くので数だけ残す。
         if m.from != 0 && m.prev_frames < MENU_READ_FRAMES {
             if shortcut {
                 shortcut_early += 1;
@@ -534,8 +540,7 @@ fn check_moves(
                 ));
             }
         }
-        // リセットする移りは新しい状態の最初の行の数えが0か1になる（0にして同じ呼び出しの終わりで1足す）。
-        // リセットしない移りは数えが続く。
+        // 0に戻る移りでは次の行のカウンタは0か1（0にした同じ呼び出しの終わりに1足される）。戻らない移りでは前の値から減らない。
         let ok = if reset {
             m.new_frames <= 1 + TICK_SLACK
         } else {
@@ -582,7 +587,7 @@ fn check_moves(
     seen
 }
 
-/// 数えはtickより速く進まない（1 tickに1回の更新）。
+/// 項目`frames_vs_ticks`。カウンタは1 tickに1回しか増えない。
 fn check_ticks(rows: &[Row], eps: &[Episode], kind: Kind, out: &mut Vec<Finding>) {
     let mut too_fast = Vec::new();
     for ep in eps {
@@ -616,7 +621,7 @@ fn check_ticks(rows: &[Row], eps: &[Episode], kind: Kind, out: &mut Vec<Finding>
     );
 }
 
-/// 再開の確定（3）かタイトルへ（8）に入ってから旗が下りるまで`CLOSE_FRAMES` tick。下りた行の状態は0。
+/// 項目`pause.close_delay`。状態3（再開）か8（タイトルへ）に入ってから`CLOSE_FRAMES` tick（±`TICK_SLACK`）でフラグが下りることと、下りた行の状態が0なことを調べる。
 fn check_close(rows: &[Row], eps: &[Episode], out: &mut Vec<Finding>) {
     let (mut bad, mut seen) = (Vec::new(), 0usize);
     for ep in eps {
@@ -671,7 +676,7 @@ fn check_close(rows: &[Row], eps: &[Episode], out: &mut Vec<Finding>) {
     }
 }
 
-/// 区間ごとに照らす。求めていない区間（`want`が偽）の結果は出すが合否に数えない。
+/// 片方のメニューを検証する。戻り値: 区間の数。`want`がfalseなら結果を合否に数えない印を付ける。
 fn judge_kind(rows: &[Row], kind: Kind, want: bool, out: &mut Vec<Finding>) -> usize {
     let from = out.len();
     let n = judge_episodes(rows, kind, want, out);
@@ -738,7 +743,7 @@ fn judge_episodes(rows: &[Row], kind: Kind, want: bool, out: &mut Vec<Finding>) 
     eps.len()
 }
 
-/// 1回目の一時停止の区間の移りの列が`PAUSE_FIRST_MOVES`と一致するかどうか。閉じる呼び出しの途中で読んだ3→0の行は列の終わりから外す。
+/// 項目`pause.first_moves`。最後の3→0は閉じる途中で読んだ行なので比べる前に外す。
 fn check_first_moves(rows: &[Row], out: &mut Vec<Finding>) {
     let show = |v: &[(u32, u32)]| {
         v.iter()
@@ -785,7 +790,7 @@ fn check_first_moves(rows: &[Row], out: &mut Vec<Finding>) {
     note(out, Kind::Pause, "first_moves", status, detail);
 }
 
-/// `_menu.csv`の行を照らす。`want`で求めたものだけが合否に効く。
+/// 記録を検証する。合否に数えるのは`want`で求めたものだけ。
 pub fn judge(rows: &[Row], want: &Expect) -> Report {
     let mut findings = Vec::new();
     let p = judge_kind(rows, Kind::Pause, want.pause, &mut findings);

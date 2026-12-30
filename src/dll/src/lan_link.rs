@@ -1,17 +1,19 @@
-//! LAN対戦の申し込みの運び手（stdのソケットだけ。unsafe無し）。
-//! 接続コードの受け渡しをクリップボードやルームサーバーでなくLANのUDPでやる（判断と手順はcoreの`lan_proto`）。
-//! ここはソケットを開いてステートマシンに受けたバイト列を渡し、出てきた「送る」「開く」「読ませる」を行うだけ。
-//! コードの中身も接続の手順もインターネットの経路と同じ（ホストが`Swapper::offer`で作ったコードをクライアントへ返し、クライアントが返すコードをホストへ返す）。
-//! - **別のスレッド・別のソケット**: 申し込みの受付用受信ソケットは対戦用受信ソケット（`net_udp`の受信ループ）とは別。ゲームのスレッドには何も足さない。
-//!   ホストの受付用受信ソケットはLANの自分のアドレスごとに1つずつ（`bind(アドレス:ポート)`）。
-//!   未指定アドレスで全部のアドレスを受ける待ち受けにはしない。理由はWAN側のアドレスで待たないことと、どのアドレスに申し込みが届いたか（＝その相手に届く自分のアドレス）をそのまま分かるようにすること。
-//! - **ゲームのネットワークは参加を受けてから開く**: ホストは申し込みが届いたアドレスで開く。クライアントは申し込み先へ届く自分のアドレスで開く。
-//!   開くときは`scope = lan`（VPNのアドレスではそのネットワークを足した範囲）・STUN・UPnP・IPv6なし（`LanEnv::open_net`）。
-//!   監視の処理（`net_code_game::GameWatcher`）が`LanBridge`を通してコードを受け渡す。
-//!   監視の処理は「作る」「貼る」と同じ手順を踏むが、コードの運び先がクリップボードでなく`LanBridge`。
-//! - **監視の処理との受け渡し**: 運び手と監視の処理の間は`LanBridge`（ロックで守った小さなバッファ）。
-//!   指示のリングバッファの読み手は監視の処理のまま。運び手はネットワークを開く前の取りやめの指示だけを自分で読み、開く頼みを出したら読まない。
-//!   スレッドは申し込みの文脈（ホスト・クライアント・観戦の3つ）ごとに1本。取りやめ・失敗・成立して務めを終えたときにスレッドも終わる。
+//! LAN対戦とLANの観戦で接続コードをUDPで相手と受け渡すスレッド（ログでの名前は「運び手」）。
+//! 受け渡しの手順は`higanr_core::lan_proto`が決める。このファイルはソケットの読み書きと手順が求めた動作（送信・ゲームのネットワークを開く・コードを読ませる）を実行する。
+//!
+//! 運び手は次の3種類。1回の申し込みに1本作り、同時に動くのは1本だけ。
+//! - `run_host`: 参加者を待ってコードを交換する。対戦の接続ができた後は観戦の申し込みにも答える
+//! - `run_client`: ホストのアドレスへ参加を申し込み、コードを交換する
+//! - `run_watch`: ホストのアドレスへ観戦を申し込み、観戦コードを受け取る
+//!
+//! 対戦のコードを作るのと読むのは監視の処理（`net_code_game::GameWatcher`）。運び手とは`LanBridge`で受け渡す。
+//! 監視の処理の手順は「作る」「貼る」と同じで、クリップボードの代わりに`LanBridge`を読み書きする。
+//!
+//! 守ること:
+//! - 受付用受信ソケットは自分のLANのアドレスごとに1つずつ開く。未指定アドレスで全部まとめて待つとWAN側でも待つことになり、どのアドレスに届いたか（= 相手に届く自分のアドレス）も分からない
+//! - ゲームのネットワークは参加が決まってから開く。範囲はLAN（VPNのアドレスならそのネットワークを足す）で、STUN・UPnP・IPv6は使わない（`LanEnv::open_net`）
+//! - メニューの指示のリングバッファを運び手が読むのはゲームのネットワークを開く頼みを出すまで。その後は監視の処理だけが読む
+//! - 対戦用受信ソケット（`net_udp`）とは別のソケットと別のスレッドを使い、ゲームのスレッドの処理を増やさない
 
 #![forbid(unsafe_code)]
 
@@ -34,28 +36,29 @@ use higanr_core::wire::MAX_DATAGRAM;
 use crate::clipboard::Clipboard;
 use crate::net_ui::{Order, UiLink};
 
-/// ホストの受付用受信ソケットをポーリングする間隔。申し込みは人が待つ程度の頻度なので短くしない（待つだけで処理の重さは無い）。
+/// 受信ソケットと`LanBridge`を見に行く間隔。人が待つ操作なので短くする必要はない。
 const POLL: Duration = Duration::from_millis(20);
-/// 申し込みを受けてからゲームのネットワークを開き、監視の処理が動き出すまで待つ上限。
+/// ゲームのネットワークを開く頼みを出してから監視の処理が動き出すまでに待つ上限。
 const ATTACH_WAIT: Duration = Duration::from_secs(20);
-/// 前のネットワークの後始末が済んで新しいネットワークを開ける（ポートが空く）のを待つ上限。
+/// 前のネットワークの後始末が済むのを待つ上限。済むまではポートが空かず、新しいネットワークを開けない。
 const NET_FREE_WAIT: Duration = Duration::from_secs(8);
 
-/// ゲームのネットワークを開くときの役。ホストは役割の乱数を大きくしていつも試合のホスト（観戦コードを出す側）になる。
+/// ゲームのネットワークを開くときの役。ホストは役割の乱数を大きくするのでいつも対戦のホスト（観戦コードを出す側）になる。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LanRole {
     Host,
     Client,
 }
 
-/// 運び手が監視の処理にさせたいこと。
+/// 運び手から監視の処理への頼み。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BridgeCmd {
-    /// 始める側のコードを作って`LanBridge`へ書く。
+    /// ホストの接続コードを作って`LanBridge`へ書く。
     Create,
-    /// `LanBridge`にあるコードを読む（ホストは返すコードを読み、クライアントは始める側のコードを読む）。
+    /// `LanBridge`に届いたコードを読む。ホストは返答コード、クライアントはホストの接続コードを読む。
     Paste,
-    /// 観戦コードを作って答える（`LanBridge::post_watch_answer`。`via`は申し込みを受けた受付用受信ソケットの番号。答えにそのまま付けて返す）。
+    /// 観戦コードを作り、コードか断る理由を`LanBridge::post_watch_answer`で返す。
+    /// `src`・`id`・`via`は、申し込みの送信元・番号・届いた受付用受信ソケットの番号。答えにそのまま付ける。
     WatchCode {
         src: SocketAddrV4,
         id: u32,
@@ -63,7 +66,7 @@ pub enum BridgeCmd {
     },
 }
 
-/// 観戦の申し込みへの答え（送信元・番号・受けた受付用受信ソケットの番号・観戦コードか断る理由）。
+/// 観戦の申し込みへの答え。順に、送信元・申し込みの番号・届いた受付用受信ソケットの番号・観戦コードか断る理由。
 type WatchAnswer = (SocketAddrV4, u32, usize, Result<String, Why>);
 
 #[derive(Default)]
@@ -72,16 +75,16 @@ struct Inner {
     closed: bool,
     connected: bool,
     aborted: bool,
-    /// 監視の処理が書いたコード（運び手が取って相手へ送る）。
+    /// 監視の処理が作ったコード。運び手が取り出して相手へ送る。
     outgoing: Option<String>,
-    /// 運び手が書いたコード（監視の処理が`read`で読む。読んでも消さない）。
+    /// 相手から届いたコード。監視の処理が`read`で読む。読んでも消さない。
     incoming: Option<String>,
     cmds: VecDeque<BridgeCmd>,
     watch_answers: VecDeque<WatchAnswer>,
     failure: Option<Event>,
 }
 
-/// 運び手と監視の処理の受け渡し。
+/// 運び手のスレッドと監視の処理のスレッドの受け渡し。
 #[derive(Default)]
 pub struct LanBridge {
     inner: Mutex<Inner>,
@@ -102,22 +105,22 @@ impl LanBridge {
 
     // ---- 監視の処理の側 ----
 
-    /// 監視の処理が動き出した。
+    /// 監視の処理が動き出したときに呼ぶ。
     pub fn attach(&self) {
         self.with(|i| i.attached = true);
     }
 
-    /// 監視の処理が終わった（以後は運び手が務めを終える）。
+    /// 監視の処理が終わったときに呼ぶ。運び手も終わる。
     pub fn close(&self) {
         self.with(|i| i.closed = true);
     }
 
-    /// 対戦が成立した（ホストが観戦者からの申し込みを受け始める）。
+    /// 対戦の接続ができたときに呼ぶ。ホストの運び手が観戦の申し込みを受け始める。
     pub fn set_connected(&self) {
         self.with(|i| i.connected = true);
     }
 
-    /// 監視の処理が待ちをやめた（メニューの取りやめ・失敗）。運び手は務めを終える。
+    /// 監視の処理が接続を待つのをやめたときに呼ぶ（メニューの取りやめ・失敗）。運び手も終わる。
     pub fn abort(&self) {
         self.with(|i| i.aborted = true);
     }
@@ -178,12 +181,12 @@ impl LanBridge {
         self.with(|i| i.watch_answers.pop_front())
     }
 
-    /// 監視の処理に、イベントを画面へ出させて待ちをやめさせる（時間切れなど）。
+    /// 監視の処理に接続を待つのをやめさせ、`ev`を画面に出させる（時間切れなど）。
     pub fn fail(&self, ev: Event) {
         self.with(|i| i.failure = Some(ev));
     }
 
-    /// 監視の処理が動き出すのを待つ。動き出したらtrue。
+    /// 監視の処理が動き出すまで待つ。戻り値: `limit`までに動き出したかどうか。
     pub fn wait_attached(&self, limit: Duration) -> bool {
         let end = Instant::now() + limit;
         let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
@@ -206,7 +209,7 @@ impl LanBridge {
     }
 }
 
-/// 監視の処理がコードを受け渡す「クリップボード」（`LanBridge`への書き込みと読み取り）。
+/// 監視の処理に渡すクリップボードの代わり。`LanBridge`を読み書きする。
 pub struct LanClip(pub Arc<LanBridge>);
 
 impl Clipboard for LanClip {
@@ -220,11 +223,11 @@ impl Clipboard for LanClip {
     }
 }
 
-/// ゲームのネットワークを開く頼み（`LanEnv::open_net`）。引数は自分のアドレス・開く範囲（`Scope::lan_via`）・役・監視の処理との受け渡し。
+/// ゲームのネットワークを開く関数の型（`LanEnv::open_net`）。引数は順に、自分のアドレス・通信してよい範囲（`Scope::lan_via`）・役・監視の処理との受け渡し。
 type OpenNet =
     Box<dyn Fn(Ipv4Addr, Scope, LanRole, Arc<LanBridge>) -> Result<(), String> + Send + Sync>;
 
-/// 運び手の材料。製品は`script_win`が、検査は偽物を渡す。
+/// 運び手が使う設定と、外の機能を呼ぶ入口。製品では`script_win`が渡し、検査では偽物を渡す。
 pub struct LanEnv {
     pub link: Arc<UiLink>,
     pub ver: Ver,
@@ -232,25 +235,26 @@ pub struct LanEnv {
     pub watch_ok: bool,
     /// ホストの受付用受信ソケットのポート。
     pub port: u16,
-    /// ホストが返すコードを待つ上限（ms。製品は`lan_proto::HOST_WAIT_REPLY_MS`）。過ぎたら待機へ戻る。
+    /// ホストが返答コードを待つ上限（ms）。過ぎたら次の参加者を待つ。製品では`lan_proto::HOST_WAIT_REPLY_MS`。
     pub reply_wait_ms: u64,
-    /// ホストの自分のLANのアドレス（本物のLAN → VPN → ほかの仮想の順）。
+    /// ホストが受付用受信ソケットを開く自分のアドレス。本物のLAN → VPNのツール → ほかの仮想アダプターの順。
     pub addresses: Box<dyn Fn() -> Result<Vec<HostAddr>, String> + Send + Sync>,
-    /// クライアント・観戦の自分のPCのVPNのアドレス（利用者が打ったアドレスがLANの外のとき、この中のネットワークなら受ける）。
+    /// 自分のPCのVPNのアドレス。クライアントと観戦で使う。打たれたアドレスがLANの外でもこのVPNのネットワークの中なら申し込む。
     pub vpn_links: Box<dyn Fn() -> Vec<VpnLink> + Send + Sync>,
-    /// 前のネットワークの後始末が済んでホストの受付用受信ソケットのポートが空いたかどうか。
+    /// 前のネットワークの後始末が済んだかどうか。済めばホストの受付用受信ソケットのポートも空いている。
     pub net_free: Box<dyn Fn() -> bool + Send + Sync>,
-    /// ゲームのネットワークを`ip`で開く頼み（開くスレッドを作って返る。監視の処理は動き出したら`LanBridge::attach`を呼ぶ）。
+    /// ゲームのネットワークを開く頼みを出す。開くのは別のスレッドなので待たずに戻る。監視の処理が動き出すと`LanBridge::attach`を呼ぶ。
     pub open_net: OpenNet,
-    /// 観戦コードを受けた。観戦者のネットワークを`ip`・範囲`scope`で開く頼みを出す（観戦者のセッションを作るのはゲームのスレッド）。
+    /// 受け取った観戦コードを渡し、観戦者のネットワークを開く頼みを出す。引数は順に、観戦コード・自分のアドレス・通信してよい範囲。
+    /// 観戦者のセッションを作るのはゲームのスレッド。
     pub start_watch: Box<dyn Fn(String, Ipv4Addr, Scope) -> Result<(), String> + Send + Sync>,
-    /// 本ログへ1行頼む（製品は`script_win`が本ログと「ネットワーク」の詳細へ書く。検査は記録する）。
+    /// ログに1行書く。製品では本ログと「ネットワーク」の詳細の両方に書く。
     pub note: Box<dyn Fn(String) + Send + Sync>,
-    /// 申し込みの番号（クライアント・観戦が生成する乱数）。
+    /// 申し込みの番号。クライアントと観戦で使う乱数。
     pub id: u32,
-    /// 今のUNIX秒（待機時間の起点）。
+    /// 今のUNIX時刻（秒）を返す。待機の画面に出す待ち時間の起点にする。
     pub unix: fn() -> u64,
-    /// 外から止める（プロセスの終了時など）。
+    /// 運び手を外から止めるフラグ。使うのは検査だけで、製品では立たない。
     pub stop: Arc<AtomicBool>,
 }
 
@@ -260,8 +264,7 @@ impl LanEnv {
     }
 }
 
-/// ゲームのネットワークをVPNの範囲で開く頼みの前に本ログへ1行書く（範囲lanの接続では何も書かない）。
-/// ツールの名前は`vpn_links`の`ip`で取得する（取得できなければ名前を省く）。アドレスは書かない。
+/// 通信してよい範囲にVPNのネットワークを足すときだけログに1行書く。ツールの名前が分からなければ省く。アドレスは書かない。
 fn note_vpn_open(env: &LanEnv, ip: Ipv4Addr, scope: Scope) {
     if let Scope::LanVpn(net) = scope {
         let tool = (env.vpn_links)()
@@ -272,7 +275,6 @@ fn note_vpn_open(env: &LanEnv, ip: Ipv4Addr, scope: Scope) {
     }
 }
 
-/// 本ログのVPNの行（ツールの名前とネットマスクの長さだけ）。
 fn vpn_open_line(tool: Option<VpnTool>, prefix: u8) -> String {
     match tool {
         Some(t) => format!(
@@ -283,7 +285,7 @@ fn vpn_open_line(tool: Option<VpnTool>, prefix: u8) -> String {
     }
 }
 
-/// 状態のタグの書き手（運び手が監視の処理に引き継ぐ前だけ使う）。
+/// メニューに出す接続の状態（`Note`）を書く。使うのは監視の処理が動き出すまで。ホストは待機へ戻ったときと次の参加者を受けたときにも書く。
 struct Say<'a> {
     link: &'a UiLink,
     note: Note,
@@ -303,28 +305,28 @@ impl<'a> Say<'a> {
     fn put(&mut self, state: CodeState, event: Event) {
         self.note.state = state;
         self.note.event = event;
-        // ホストは監視の処理が動いた後もタグを書く（待機へ戻ったとき）。そのため監視の処理が書いた数の続きから数える（同じ数だとメニューが変化を見落とす）。
+        // 監視の処理も同じ場所へ書くので最後に書かれた番号の続きから数える。同じ番号になるとメニューが変化を見落とす。
         let last = self.link.note().map_or(self.note.seq, |n| n.seq);
         self.note.seq = last.wrapping_add(1);
         self.link.publish(&self.note);
     }
 
-    /// 待ちを終える（元のメニューへ戻して理由を残す）。
+    /// 接続を待つのをやめる。メニューは元の画面に戻り、理由として`event`を出す。
     fn end(&mut self, event: Event) {
         self.put(CodeState::Idle, event);
     }
 }
 
-/// 申し込みの務めの終わり方（本ログと検査用）。
+/// 運び手の終わり方（本ログと検査用）。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum End {
-    /// メニューの取りやめ。
+    /// メニューで取りやめた。
     Cancelled,
-    /// 外から止められた。
+    /// `LanEnv::stop`で止められた。
     Stopped,
-    /// 失敗して理由を画面へ出した。
+    /// 失敗した。理由は画面に出す。
     Failed(Event),
-    /// 務めを終えた（コードの受け渡しが済んだ・監視の処理が終わった）。
+    /// コードの受け渡しが済んだか、監視の処理が終わった。
     Done,
 }
 
@@ -335,7 +337,8 @@ fn v4(a: SocketAddr) -> Option<SocketAddrV4> {
     }
 }
 
-/// 取りやめの指示が来ているかどうか（ネットワークを開く前だけ指示のリングバッファを読む。ほかの指示は読み捨てる）。
+/// メニューの取りやめの指示が来ているかどうか。ほかの指示も取り出して捨てる。
+/// ネットワークを開いた後の指示は監視の処理が読むので呼ぶのは開く前だけ。
 fn cancel_asked(link: &UiLink) -> bool {
     let mut cancel = false;
     while let Some(o) = link.take_order() {
@@ -376,21 +379,21 @@ fn wait_for(limit: Duration, mut ok: impl FnMut() -> bool, stop: &AtomicBool) ->
 
 // ---- ホスト ----
 
-/// 1回の巡回で1つの受付用受信ソケットから読む数の上限。
-/// 読み取りより速く送られ続けても巡回を終え、外からの停止・取りやめ・コードの受け渡しを待たせない（読み残しは次の巡回で読む）。
-/// 正直な申し込みは500 msごとに1通なので届くことはない。
+/// 1周に1つの受付用受信ソケットから読む数の上限。残りは次の周で読む。
+/// 大量に送りつけられても停止・取りやめ・コードの受け渡しを待たせないため。
+/// 普通の申し込みは1人500 msごとに1通なのでこの数には届かない。
 const RECV_PER_POLL: usize = 256;
 
 /// 開いた受付用受信ソケット1つ。
 struct Listener {
     ip: Ipv4Addr,
     sock: UdpSocket,
-    /// 私設でないVPNのアドレスの受付用受信ソケットなら、そのネットワーク。同じネットワークから来た申し込みだけを読み、ゲームのネットワークはこれを足した範囲で開く。
+    /// 私設でないVPNのアドレスならそのVPNのネットワーク。このネットワークの中からの申し込みだけを受け、ゲームのネットワークの範囲にも足す。
     net: Option<Net4>,
 }
 
-/// 受付用受信ソケット`at`（読む範囲は`vpn`。`Listener::net`）で受けた1通をステートマシンへ渡す。
-/// 送信元が受付用受信ソケットの読んでよい範囲（`source_ok`）の外なら相手にしない（WANから届いたものを読まない）。
+/// 受付用受信ソケット`at`に届いた1通を処理する。`vpn`はそのソケットの`Listener::net`。
+/// 受けてよい範囲（`source_ok`）の外から来たものは捨てる。
 fn host_receive(
     host: &mut Host,
     (at, vpn): (usize, Option<Net4>),
@@ -404,7 +407,7 @@ fn host_receive(
     host.on_datagram(src, at, bytes, now)
 }
 
-/// 受付用受信ソケット`at`からいま届いている分を`cap`通（製品は`RECV_PER_POLL`）まで読んでステートマシンへ渡し、返す内容を`acts`に追加する。読んだ数を返す。
+/// 受付用受信ソケット`at`に届いている分を`cap`通まで読んで処理する。返事などの動作は`acts`に足す。戻り値: 読んだ数。
 fn read_listener(
     host: &mut Host,
     (at, l): (usize, &Listener),
@@ -425,10 +428,12 @@ fn read_listener(
     n_read
 }
 
-/// ホストの務め。自分のLANのアドレスの受付用受信ソケットを開いて参加者を待つ。
-/// 先着1人を受けたらゲームのネットワークを開き、その人とコードを受け渡す。
-/// 対戦が成立した後は観戦の申し込みに観戦コードを答える。
-/// 参加者が返すコードを返さないまま上限が過ぎたら開いたネットワークのまま待機へ戻る。
+/// ホストの運び手。
+/// 1. 自分のLANのアドレスごとに受付用受信ソケットを開き、参加者を待つ。受けるのは先着1人
+/// 2. 参加者が来たらゲームのネットワークを開き、その人とコードを交換する
+/// 3. 対戦の接続ができたら観戦の申し込みに観戦コードを返す
+///
+/// 返答コードが上限までに来なければゲームのネットワークを開いたまま1へ戻る。
 pub fn run_host(env: &LanEnv) -> End {
     let mut say = Say::new(&env.link);
     if !wait_for(NET_FREE_WAIT, || (env.net_free)(), &env.stop) {
@@ -444,7 +449,7 @@ pub fn run_host(env: &LanEnv) -> End {
     };
     let mut socks: Vec<Listener> = Vec::new();
     let mut tools = [None; LAN_IPS_MAX];
-    // 画面に出せる数（`LAN_IPS_MAX`）までしか受付用受信ソケットを開かない。画面に無いアドレスで待っても相手はそのアドレスを知らない。
+    // 開くのは画面に出せる数（`LAN_IPS_MAX`）まで。画面に出ないアドレスで待っても相手には伝わらない。
     for h in ips {
         if socks.len() >= LAN_IPS_MAX {
             break;
@@ -467,7 +472,7 @@ pub fn run_host(env: &LanEnv) -> End {
         say.end(Event::LanPortBusy);
         return End::Failed(Event::LanPortBusy);
     }
-    // 画面に出すのは受付用受信ソケットを開けたアドレスの全部（VPNのツールのアドレスにはツールの名前を添える）。
+    // 受付用受信ソケットを開けたアドレスは全部画面に出す。VPNのツールのアドレスにはツールの名前を添える。
     say.note.lan_port = env.port;
     say.note.lan_tools = tools;
     for (i, l) in socks.iter().take(LAN_IPS_MAX).enumerate() {
@@ -481,7 +486,7 @@ pub fn run_host(env: &LanEnv) -> End {
     let now = || t0.elapsed().as_millis() as u64;
     let mut host = Host::new(env.ver, env.watch_ok).with_reply_wait(env.reply_wait_ms);
     let mut bridge: Option<Arc<LanBridge>> = None;
-    // ゲームのネットワークを開いたアドレス。待機へ戻った後の参加者はこのアドレスに届いた人だけ受けられる（ネットワークは開き直さない）。
+    // ゲームのネットワークを開いたアドレス。一度開いたら開き直さないので待機へ戻った後もこのアドレスに届いた人だけを受ける。
     let mut net_ip: Option<Ipv4Addr> = None;
     let mut buf = [0u8; MAX_DATAGRAM + 64];
     loop {
@@ -489,7 +494,7 @@ pub fn run_host(env: &LanEnv) -> End {
             say.end(Event::LanCancelled);
             return End::Stopped;
         }
-        // 取りやめの指示を自分で読むのはネットワークを開く前だけ。開いた後は監視の処理が読み、取りやめは`LanBridge::abort`で届く。
+        // 取りやめの指示を自分で読むのはゲームのネットワークを開く前だけ。開いた後は監視の処理が読み、`LanBridge::abort`で知らせてくる。
         if bridge.is_none() && cancel_asked(&env.link) {
             say.end(Event::LanCancelled);
             return End::Cancelled;
@@ -536,20 +541,20 @@ pub fn run_host(env: &LanEnv) -> End {
             match a {
                 HostAct::Send { .. } => send_host_act(&socks, a),
                 HostAct::Accepted { via, .. } => {
-                    // 番号はステートマシンが申し込みを受けたときに覚えた受付用受信ソケットの番号。受付用受信ソケットは開いた後に減らないのでいつも見つかる。
+                    // `via`は`socks`の中の番号。`socks`は開いた後に減らないのでいつも見つかる。
                     let Some(on) = socks.get(via) else {
                         continue;
                     };
                     let ip = on.ip;
                     let scope = Scope::lan_via(ip, on.net);
                     match (&bridge, net_ip) {
-                        // 待機へ戻った後は開いたままのネットワークで監視の処理に新しいコードを作らせる（前のコードは前の参加者に渡した）。
+                        // 待機へ戻った後の参加者。ネットワークは開いたまま監視の処理に新しいコードを作らせる。前のコードは前の参加者に渡してある。
                         (Some(b), Some(on)) if on == ip => {
                             say.note.name = [0; NAME_UNITS];
                             say.put(CodeState::LanLinking, Event::LanPeer);
                             b.post_cmd(BridgeCmd::Create);
                         }
-                        // ネットワークは別のアドレスで開いている。その相手に届くとは限らないので断る。
+                        // ゲームのネットワークは別のアドレスで開いている。この人に届くとは限らないので断る。
                         (Some(_), _) => {
                             for a in host.refuse_taken() {
                                 send_host_act(&socks, a);
@@ -585,7 +590,7 @@ pub fn run_host(env: &LanEnv) -> End {
                         b.post_cmd(BridgeCmd::WatchCode { src, id, via });
                     }
                 }
-                // 参加者が返すコードを返さなかった（取りやめた・打ち間違えた）。ネットワークは開いたまま待機の画面へ戻す。
+                // 返答コードが来ないまま上限が過ぎた（参加者がやめた・間違えて申し込んだ）。ゲームのネットワークは開いたまま待機の画面へ戻す。
                 HostAct::Rewait => {
                     say.note.name = [0; NAME_UNITS];
                     say.put(CodeState::LanWaiting, Event::None);
@@ -602,10 +607,11 @@ pub fn run_host(env: &LanEnv) -> End {
     }
 }
 
-/// 受付用受信ソケットが読んでよい送信元かどうか。
-/// VPNのネットワークの受付用受信ソケット（`vpn`）はそのネットワークの中の1台だけを読む。
-/// そうでない受付用受信ソケットは範囲lanの送信元なら誰でも読む（同じLANの誰でも先着1人。ルーターでつないだ別のサブネットの私設のアドレスも受ける）。
-/// どちらもWANから届いたもの・ポート0・どの範囲でも使えないアドレス（マルチキャストなど）は読まない。
+/// 受付用受信ソケットが受けてよい送信元かどうか。
+/// - VPNのネットワークのソケット（`vpn`がある）: そのネットワークの中の1台だけ
+/// - ほかのソケット: LANの範囲なら誰でも。ルーターでつないだ別のサブネットの私設のアドレスも受ける
+///
+/// どちらもWANから届いたもの・ポート0・マルチキャストなどの使えないアドレスは受けない。
 fn source_ok(src: SocketAddrV4, vpn: Option<Net4>) -> bool {
     let addr = SocketAddr::V4(src);
     match vpn {
@@ -616,7 +622,7 @@ fn source_ok(src: SocketAddrV4, vpn: Option<Net4>) -> bool {
     }
 }
 
-/// 送る。使う受付用受信ソケットは宛先の申し込みを受けた受付用受信ソケット（ステートマシンが受けたときに覚えた番号）。その相手に届く自分のアドレスから出す。
+/// `HostAct::Send`を実行する。申し込みが届いたソケット（`via`）から送るので相手に届く自分のアドレスが送信元になる。
 fn send_host_act(socks: &[Listener], a: HostAct) {
     if let HostAct::Send { to, via, bytes } = a
         && let Some(l) = socks.get(via)
@@ -625,10 +631,10 @@ fn send_host_act(socks: &[Listener], a: HostAct) {
     }
 }
 
-// ---- 申し込む側の下ごしらえ ----
+// ---- クライアントと観戦に共通 ----
 
-/// 利用者が打ったアドレスに申し込んでよいかどうか。範囲lanの中ならよい（`Ok(None)`）。
-/// 外なら自分のPCのVPNのネットワークの中の1台のときだけよい（`Ok(Some(その VPN のアドレス))`）。それ以外は断る。
+/// 打たれたアドレスに申し込んでよいかを調べる。
+/// LANの範囲なら`Ok(None)`、自分のPCのVPNのネットワークの中の1台なら`Ok(Some(そのVPN))`、どちらでもなければ`Err`。
 fn admit_host(addr: LanAddr, links: &[VpnLink]) -> Result<Option<VpnLink>, String> {
     if guard::allows(Scope::Lan, SocketAddr::V4(addr.socket())) {
         return Ok(None);
@@ -640,9 +646,9 @@ fn admit_host(addr: LanAddr, links: &[VpnLink]) -> Result<Option<VpnLink>, Strin
         .ok_or_else(|| "LAN の外のアドレス".to_string())
 }
 
-/// 申し込むソケットが選んだ自分のアドレス`local`から、その接続でゲームのネットワークを開く範囲を決める。
-/// VPNのアドレスへの申し込み（`link`）は`local`がそのVPNのアダプターのアドレスのときだけ通す。
-/// そうでなければ経路がVPNを通らず、世界のアドレスとして外へ出てしまう。
+/// ゲームのネットワークで通信してよい範囲を決める。`local`はホストへ届く自分のアドレス。
+/// VPNのアドレスへの申し込み（`link`がある）は`local`がそのVPNのアダプターのアドレスのときだけ通す。
+/// 違えば経路がVPNを通っていない。そのまま送るとVPNの外のインターネットへ出てしまう。
 fn scope_via(link: Option<VpnLink>, local: Ipv4Addr) -> Result<Scope, String> {
     match link {
         Some(l) if l.ip != local => Err("VPN を経由しない経路".to_string()),
@@ -650,7 +656,8 @@ fn scope_via(link: Option<VpnLink>, local: Ipv4Addr) -> Result<Scope, String> {
     }
 }
 
-/// ホストのアドレス宛てのUDPソケット・そのホストに届く自分のアドレス（OSの経路で決まる）・その接続でゲームのネットワークを開く範囲。
+/// ホスト宛てのUDPソケットを作る。戻り値は順に、ソケット・ホストへ届く自分のアドレス・ゲームのネットワークで通信してよい範囲。
+/// 自分のアドレスはOSが経路から選ぶ。UDPの`connect`はパケットを送らない。
 fn dial(addr: LanAddr, links: &[VpnLink]) -> Result<(UdpSocket, Ipv4Addr, Scope), String> {
     let to = SocketAddr::V4(addr.socket());
     let link = admit_host(addr, links)?;
@@ -670,9 +677,10 @@ fn dial(addr: LanAddr, links: &[VpnLink]) -> Result<(UdpSocket, Ipv4Addr, Scope)
 
 // ---- クライアント ----
 
-/// クライアントの務め。ホストのアドレスへ参加を申し込む。
-/// 始める側のコードを受けたらゲームのネットワークを開いて監視の処理に読ませる。
-/// 監視の処理が作った返すコードをホストへ返し、受け取りの確認を待つ。
+/// クライアントの運び手。
+/// 1. ホストのアドレスへ参加を申し込む
+/// 2. ホストの接続コードが届いたらゲームのネットワークを開き、監視の処理にコードを読ませる
+/// 3. 監視の処理が作った返答コードを送り、ホストから受け取りの返事が来たら終わる
 pub fn run_client(env: &LanEnv, addr: LanAddr) -> End {
     let mut say = Say::new(&env.link);
     let (sock, local, scope) = match dial(addr, &(env.vpn_links)()) {
@@ -684,8 +692,8 @@ pub fn run_client(env: &LanEnv, addr: LanAddr) -> End {
     };
     say.note.name = [0; NAME_UNITS];
     say.put(CodeState::LanLinking, Event::LanPeer);
-    // 前のネットワークの後始末（待っているだけのセッションを`request_lan`が手放した）が済むまで申し込まない。
-    // 済む前に始める側のコードが届くとゲームのネットワークを開けない。
+    // 前のネットワークの後始末が済むまで申し込まない。先に申し込むとホストの接続コードが届いてもゲームのネットワークを開けない。
+    // 接続を待っているだけの前のセッションはこの運び手を作った`request_lan`が手放している。
     if !wait_for(NET_FREE_WAIT, || (env.net_free)(), &env.stop) {
         if env.stopped() {
             say.end(Event::LanCancelled);
@@ -763,8 +771,8 @@ pub fn run_client(env: &LanEnv, addr: LanAddr) -> End {
 
 // ---- 観戦 ----
 
-/// 観戦の務め。ホストのアドレスへ観戦コードを頼み、受けたら観戦者のネットワークを開く頼みを出す。
-/// 前のネットワークの後始末は待たない（観戦者のネットワークを開く頼みは後始末の途中なら終えてから開く）。
+/// 観戦の運び手。ホストのアドレスへ観戦を申し込み、観戦コードが届いたら観戦者のネットワークを開く頼みを出して終わる。
+/// 前のネットワークの後始末は待たない。観戦者のネットワークを開く側が後始末を終えてから開く。
 pub fn run_watch(env: &LanEnv, addr: LanAddr) -> End {
     let mut say = Say::new(&env.link);
     let (sock, local, scope) = match dial(addr, &(env.vpn_links)()) {
@@ -824,10 +832,10 @@ pub fn run_watch(env: &LanEnv, addr: LanAddr) -> End {
     }
 }
 
-/// 同時に動かす運び手は1本まで（動いている間に次の頼みが来たら断る）。
+/// 運び手が動いているかどうか。同時に動くのは1本だけ。
 static ACTIVE: AtomicBool = AtomicBool::new(false);
 
-/// 運び手のスレッドを作る。動いている運び手があれば作らず`false`（呼び出し元は読み捨てる）。終了時に`done`を呼ぶ。
+/// 運び手のスレッドを作る。もう動いていれば作らずに`Ok(false)`を返す。`done`は運び手が終わったときに呼ぶ。
 pub fn spawn(
     name: &str,
     env: LanEnv,
@@ -840,7 +848,7 @@ pub fn spawn(
     let spawned = std::thread::Builder::new()
         .name(name.into())
         .spawn(move || {
-            // パニックは受けて外へ出さない（スレッドの入口）。
+            // パニックをスレッドの外へ出さない。
             let end = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run(&env)))
                 .unwrap_or(End::Failed(Event::Internal));
             ACTIVE.store(false, Ordering::SeqCst);
@@ -855,7 +863,7 @@ pub fn spawn(
     }
 }
 
-/// 運び手が動いているか。
+/// 運び手が動いているかどうか。
 pub fn is_active() -> bool {
     ACTIVE.load(Ordering::SeqCst)
 }
@@ -871,12 +879,34 @@ mod tests {
 
     const VER: Ver = Ver { proto: 7, build: 0 };
 
+    /// 空いているポート。同時に走る検査（別のプロセスも）に同じ番号を渡さない。
+    /// 渡した番号はどの検査も使わないアドレスで開いたままにして使用中の目印にする。検査のホストはアドレスごとに開くのでぶつからない。
     fn port_free() -> u16 {
-        let s = UdpSocket::bind("127.0.0.1:0").unwrap();
-        s.local_addr().unwrap().port()
+        static TAKEN: Mutex<Vec<UdpSocket>> = Mutex::new(Vec::new());
+        let mark = Ipv4Addr::new(127, 77, 77, 77);
+        for _ in 0..1_000 {
+            let s = UdpSocket::bind("127.0.0.1:0").unwrap();
+            let port = s.local_addr().unwrap().port();
+            if let Ok(m) = UdpSocket::bind((mark, port)) {
+                TAKEN.lock().unwrap().push(m);
+                return port;
+            }
+        }
+        panic!("空いているポートに印を付けられない");
     }
 
-    /// 偽の監視の処理。実物の監視の処理が`LanBridge`に対してすること（動き出す・指示を取る・コードを書く・読む）だけを真似る。
+    #[test]
+    fn a_port_handed_to_one_test_is_marked_so_no_other_test_gets_it() {
+        let port = port_free();
+        assert!(UdpSocket::bind(("127.77.77.77", port)).is_err(), "印が無い");
+        // ほかの検査の`bind("127.0.0.1:0")`が同じ番号を取ることがまれにあるので続けて何度か試す。
+        assert!(
+            (0..5).any(|_| UdpSocket::bind(("127.0.0.1", port_free())).is_ok()),
+            "印を付けた番号をホストが開けない"
+        );
+    }
+
+    /// 偽の監視の処理。`LanBridge`に対して本物がすること（動き出す・頼みを取る・コードを書く・読む）だけをする。
     fn fake_watcher(bridge: Arc<LanBridge>, role: LanRole, log: Arc<Mutex<Vec<String>>>) {
         thread::spawn(move || {
             bridge.attach();
@@ -1004,7 +1034,7 @@ mod tests {
         f()
     }
 
-    /// 別のスレッドで回す運び手。戻りは上限つきで受ける（取りやめ・止めを読まない変異で検査が止まらないように）。
+    /// 別のスレッドで動かす運び手。終わらない不具合があっても検査が止まらないよう上限を付けて終わりを待つ。
     struct Bg<T> {
         rx: mpsc::Receiver<T>,
         stop: Arc<AtomicBool>,
@@ -1036,7 +1066,7 @@ mod tests {
             }
         }
 
-        /// 外から止めて、戻りを受ける。
+        /// 外から止めて終わり方を受け取る。
         fn stop(self) -> T {
             self.stop.store(true, Ordering::SeqCst);
             self.wait(DONE)
@@ -1129,7 +1159,7 @@ mod tests {
             *w_watch.lock().unwrap(),
             vec![("WATCH-CODE".to_string(), Ipv4Addr::LOCALHOST)]
         );
-        // ホストの務めを外から止める（偽の監視の処理は閉じないので）。
+        // ホストの運び手を外から止める。偽の監視の処理は閉じないので自分では終わらない。
         assert_eq!(h.stop(), End::Stopped);
     }
 
@@ -1175,8 +1205,8 @@ mod tests {
         }
     }
 
-    /// 普通の受付用受信ソケットはルーターでつないだ別のサブネットの私設の送信元からの申し込みも受ける（同じLANの誰でも先着1人）。
-    /// 申し込みを受けた受付用受信ソケットの番号を覚える（返事はその受付用受信ソケットから出す）。WANの送信元は読まない。
+    /// ルーターでつないだ別のサブネットの私設のアドレスからの申し込みも受ける。WANからの申し込みは受けない。
+    /// 届いた受付用受信ソケットの番号を覚えることも見る。返事はそのソケットから出す。
     #[test]
     fn a_plain_listener_takes_private_senders_on_other_subnets_and_answers_from_the_listener_that_read_them()
      {
@@ -1269,7 +1299,7 @@ mod tests {
         );
     }
 
-    /// 127.0.0.2は127.0.0.1と別のアドレス（有線と無線の両方があるPCの見立て）。
+    /// 127.0.0.1と127.0.0.2で有線と無線の2つのアドレスがあるPCを真似る。
     #[test]
     fn the_network_opens_on_the_address_the_request_arrived_at() {
         let port = port_free();
@@ -1573,7 +1603,7 @@ mod tests {
         assert_eq!(h.stop(), End::Stopped);
     }
 
-    /// `dial`のガードを外すと最初のチェックで落ちる。何も送らない（UDPの`connect`はパケットを出さない）。
+    /// 外へは何も送らない。UDPの`connect`はパケットを出さない。
     #[test]
     fn an_outside_address_no_address_and_a_busy_port_end_with_their_own_events() {
         // 文書用のアドレス（TEST-NET-3）。LANの外。
@@ -1593,7 +1623,7 @@ mod tests {
             End::Failed(Ev::LanNoHost)
         );
         assert_eq!(last_note(&link).event, Ev::LanNoHost);
-        // 自分のLANのアドレスが無い。
+        // 自分のLANのアドレスがない。
         let mut h = rig(port_free(), 0, true);
         h.env.addresses = Box::new(|| Ok(Vec::new()));
         assert_eq!(run_host(&h.env), End::Failed(Ev::LanNoAddress));
@@ -1759,7 +1789,7 @@ mod tests {
                 "{out}"
             );
         }
-        // VPNのネットワークが無ければ今までどおりLANの外。
+        // VPNのネットワークがなければLANの外として断る。
         assert!(admit_host(at("26.200.0.1"), &[]).is_err());
         // 広いネットワーク（172/8など）が私設のアドレスを含んでいても私設の宛先はVPNの扱いにしない（LANのアダプターを通るのでVPNの経路のチェックで断らない）。
         let wide = link("172.99.1.1", 8);

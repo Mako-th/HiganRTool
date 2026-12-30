@@ -1,13 +1,13 @@
-//! 突き合わせの入力のCSVを読む。平文の`.csv`とdllが書く`.csv.gz`を先頭の2 Bで見分ける。
+//! 突き合わせるCSVを読む。平文の`.csv`とDLLが書く`.csv.gz`を先頭の2 Bで見分ける。
 //!
-//! gzipが終わりの印を失っていても最後のsync flushまでの行を読み、標準エラーに1行出す。
-//! 切れたCSVどうしの比較は「最後が違う」ように見えうるため。
+//! 途中で切れたgzipは最後のsync flushまでの行を返し、標準エラーに1行知らせる。
+//! 知らせないと、記録が切れただけなのに「最後の行が違う」ように見えることがある。
 
 use std::path::Path;
 
 use higanr_core::gzlog;
 
-/// 読めなければ`<パス> が読めない: …`。gzipが切れていたら読めた所までを返して標準エラーに知らせる。
+/// 読めなければ`<パス> が読めない: …`を返す。
 pub fn read_csv_text(path: &Path) -> Result<String, String> {
     let t =
         gzlog::read_log_text(path).map_err(|e| format!("{} が読めない: {e}", path.display()))?;
@@ -30,7 +30,7 @@ mod tests {
         if finish {
             w.finish().unwrap()
         } else {
-            // `finish`でしか取れないので終わりの8 B（CRC32 ＋ 長さ）を落として切れを真似る。
+            // 中身は`finish`でしか取り出せない。終わりの8 B（CRC32と長さ）を削って途中で切れた形にする。
             let mut v = w.finish().unwrap();
             v.truncate(v.len() - 8);
             v

@@ -1,28 +1,19 @@
-//! 画面の言語の決め方。iniの`[ui] lang`（`auto` / `ja` / `en`）→ `auto`ならOSのUIの言語（`higanr_core::lang::resolve`）。
+//! ローダーの画面の言語を決める。
+//! iniの`[ui] lang`が`ja`か`en`ならその言語、`auto`ならOSのUIの言語にする（`higanr_core::lang::resolve`）。
+//! iniが読めないときと`[ui]`が誤っているときは`auto`とみなす。言語が決まらないせいで起動が止まらないようにするため。
 //!
-//! 読めないini・誤った`[ui]`は`auto`として扱う（言語が決まらずに起動を止めない）。
-//! iniの場所はdllと同じ決め方（`code_relay::ini_location`）。
-//! メニューで選んだ値はdllがiniの`lang`の行へ書き戻す。
+//! 読むiniはDLLと同じ（`paths::ini_location`）。ゲームの中のメニューで選んだ言語はDLLがこのiniの`lang`の行に書く。
 
 use std::ffi::OsStr;
 use std::path::Path;
 
 use higanr_core::lang::{self, Lang, LangSetting};
 
-use crate::code_relay;
+use crate::paths;
 
-/// 2つの書式のうち言語に合う方で`format!`する。語順が違う文は片方を機械的にコピーせずそれぞれ書く。
-macro_rules! by_lang {
-    ($lang:expr, ja: $ja:literal, en: $en:literal $(, $($arg:tt)*)?) => {
-        match $lang {
-            ::higanr_core::lang::Lang::Ja => format!($ja $(, $($arg)*)?),
-            ::higanr_core::lang::Lang::En => format!($en $(, $($arg)*)?),
-        }
-    };
-}
-pub(crate) use by_lang;
+pub(crate) use higanr_core::by_lang;
 
-/// 材料から言語を決める。iniが読めなかった・`[ui]`が誤っていたときは`Auto`扱い。
+/// `ini_text`: iniの本文。読めなければNone / `os_langid`: OSのUIの言語（LANGID）
 pub fn decide(ini_text: Option<&str>, os_langid: u16) -> Lang {
     let setting = ini_text
         .and_then(|t| higanr_core::ini::parse(t).ok())
@@ -31,14 +22,14 @@ pub fn decide(ini_text: Option<&str>, os_langid: u16) -> Lang {
     lang::resolve(setting, os_langid)
 }
 
-/// iniの場所とDLLのフォルダからiniを読んで決める。`inherited`は親から継いだiniの環境変数。
+/// iniを探して読んで言語を決める。`ini_flag`は`--ini`の値、`inherited`は親から継いだ環境変数のiniのパス。
 pub fn detect_with(
     ini_flag: Option<&Path>,
     inherited: Option<&OsStr>,
     dll_dir: &Path,
     os_langid: u16,
 ) -> Lang {
-    let ini_text = code_relay::ini_location(ini_flag, inherited, dll_dir)
+    let ini_text = paths::ini_location(ini_flag, inherited, dll_dir)
         .and_then(|p| std::fs::read_to_string(p).ok());
     decide(ini_text.as_deref(), os_langid)
 }
@@ -48,7 +39,7 @@ pub fn detect(ini_flag: Option<&Path>, dll_dir: &Path, os_langid: u16) -> Lang {
     detect_with(ini_flag, inherited.as_deref(), dll_dir, os_langid)
 }
 
-/// ゲームのメニューの項目の名前。英語の文でも訳さずに書くので「英語に日本語が無い」検査は除いてから見る。
+/// ゲームのメニューの項目の名前。英語の文でも訳さずに書くので「英語の文に日本語がない」という検査では除いてから調べる。
 #[cfg(test)]
 pub const GAME_ITEM_NAMES: [&str; 2] = ["妖怪 対 妖怪", "人間 対 人間"];
 
@@ -63,21 +54,12 @@ pub fn without_game_items(s: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_dir::temp_dir;
     use crate::{cli, code_relay as relay, game_pick, hold, launch};
     use higanr_core::lang::{Tx, has_japanese};
 
     const JA_OS: u16 = 0x0411;
     const EN_OS: u16 = 0x0409;
-
-    fn temp_dir(tag: &str) -> std::path::PathBuf {
-        let d = std::env::temp_dir().join(format!(
-            "HiganRTool_loader_lang_{tag}_{}",
-            std::process::id()
-        ));
-        let _ = std::fs::remove_dir_all(&d);
-        std::fs::create_dir_all(&d).unwrap();
-        d
-    }
 
     #[test]
     fn ini_decides_and_auto_follows_the_os() {
@@ -103,7 +85,7 @@ mod tests {
         let root = temp_dir("detect");
         let dll_dir = root.join("bin");
         std::fs::create_dir_all(&dll_dir).unwrap();
-        // iniが無い: OSの言語。
+        // iniがない: OSの言語。
         assert_eq!(detect_with(None, None, &dll_dir, EN_OS), Lang::En);
         assert_eq!(detect_with(None, None, &dll_dir, JA_OS), Lang::Ja);
         // DLLのフォルダのiniの固定がOSに勝つ。
@@ -113,7 +95,7 @@ mod tests {
         let other = root.join("other.ini");
         std::fs::write(&other, "[ui]\nlang = ja\n").unwrap();
         assert_eq!(detect_with(Some(&other), None, &dll_dir, EN_OS), Lang::Ja);
-        // 継いだ環境変数のini（絶対パス）はそれに従い、空ならiniは無し（dllもネットワークの準備をしない）。
+        // 継いだ環境変数にiniの絶対パスがあればそのiniに従う。空ならiniはないものとして扱う（DLLもネットワークの準備をしない）。
         assert_eq!(
             detect_with(None, Some(other.as_os_str()), &dll_dir, EN_OS),
             Lang::Ja
@@ -125,7 +107,7 @@ mod tests {
         std::fs::remove_dir_all(&root).unwrap();
     }
 
-    /// 日英のペアの一覧。ここに無い定数は検査から漏れるので`Tx`の定数を足したらここにも足す。
+    /// 日英のペアの一覧。ここにない定数は検査されないので`Tx`の定数を足したらここにも足す。
     fn all_tx() -> Vec<(&'static str, Tx)> {
         vec![
             ("cli::USAGE", cli::USAGE),

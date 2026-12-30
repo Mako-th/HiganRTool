@@ -1,15 +1,14 @@
-//! 相手との接続が切れた知らせの音（短く下がる2音）を、その場で合成してWAVのバイト列にする。
-//!
-//! 接続した知らせ（`chime`。上がる2音の鐘で約0.9秒）と聞き分けられるよう、向きを逆にして短く切った柔らかい音にした。
+//! 相手との接続が切れた知らせの音をその場で合成してWAVのバイト列にする。
+//! 接続した知らせ（`chime`。上がる2音の鐘で約0.9秒）と聞き分けられるように下がる2音の短く柔らかい音にした。
 //! 確保するのでゲームのスレッドでは呼ばない。
 
 use std::f64::consts::TAU;
 
-use crate::chime::{PEAK, RATE, wav};
+use crate::chime::{RATE, smooth, to_peak, wav};
 
 pub const SECONDS: f64 = 0.3;
 
-/// 1音: 始まる時刻（秒）・基音（Hz）・長さ（秒）。シ（B5）→ ミ（E5）と接続の音（ミ → シ）の逆向き。
+/// 1音: 始まる時刻（秒）・基音（Hz）・長さ（秒）。シ（B5）→ ミ（E5）。
 const NOTES: [(f64, f64, f64); 2] = [(0.0, 987.767, 0.13), (0.14, 659.255, 0.16)];
 /// 倍音（基音の倍数と大きさ）。鐘のように長く響かせないので減衰は1音の長さの中で閉じる。
 const PARTIALS: [(f64, f64); 2] = [(1.0, 1.0), (2.0, 0.25)];
@@ -17,11 +16,6 @@ const PARTIALS: [(f64, f64); 2] = [(1.0, 1.0), (2.0, 0.25)];
 const EDGE: f64 = 0.006;
 /// 1音の中の減衰の時定数（秒）。
 const DECAY: f64 = 0.09;
-
-fn ramp(x: f64) -> f64 {
-    let x = x.clamp(0.0, 1.0);
-    0.5 - 0.5 * (x * TAU / 2.0).cos()
-}
 
 pub fn lost_samples() -> Vec<i16> {
     let n = (f64::from(RATE) * SECONDS) as usize;
@@ -35,7 +29,7 @@ pub fn lost_samples() -> Vec<i16> {
                 if !(0.0..len).contains(&u) {
                     continue;
                 }
-                let env = ramp(u / EDGE) * ramp((len - u) / EDGE) * (-u / DECAY).exp();
+                let env = smooth(u / EDGE) * smooth((len - u) / EDGE) * (-u / DECAY).exp();
                 for &(k, amp) in &PARTIALS {
                     v += env * amp * (TAU * f0 * k * u).sin();
                 }
@@ -43,13 +37,7 @@ pub fn lost_samples() -> Vec<i16> {
             v
         })
         .collect();
-    let max = raw.iter().fold(0.0f64, |m, v| m.max(v.abs()));
-    let scale = if max > 0.0 {
-        f64::from(PEAK) / max
-    } else {
-        0.0
-    };
-    raw.iter().map(|v| (v * scale).round() as i16).collect()
+    to_peak(&raw)
 }
 
 /// `volume`は`[ui] chime_volume`の0〜100。
@@ -62,6 +50,7 @@ pub fn lost_wav(volume: u8) -> Vec<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::chime::PEAK;
 
     /// `f` Hzの成分の強さ（Goertzel）。
     fn power_at(s: &[i16], from: usize, to: usize, f: f64) -> f64 {

@@ -27,7 +27,8 @@ const PARTIALS: [(f64, f64, f64); 4] = [
 const ATTACK: f64 = 0.004;
 const RELEASE: f64 = 0.03;
 
-fn smooth(x: f64) -> f64 {
+/// 0から1へ余弦で滑らかに上がる係数。
+pub(crate) fn smooth(x: f64) -> f64 {
     let x = x.clamp(0.0, 1.0);
     0.5 - 0.5 * (x * TAU / 2.0).cos()
 }
@@ -52,6 +53,11 @@ pub fn connected_samples() -> Vec<i16> {
             v * smooth((SECONDS - t) / RELEASE)
         })
         .collect();
+    to_peak(&raw)
+}
+
+/// 最大の振れを`PEAK`に合わせて16ビットにする。
+pub(crate) fn to_peak(raw: &[f64]) -> Vec<i16> {
     let max = raw.iter().fold(0.0f64, |m, v| m.max(v.abs()));
     let scale = if max > 0.0 {
         f64::from(PEAK) / max

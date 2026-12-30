@@ -1,39 +1,44 @@
-//! ゲーム内のメニューの「ルーム名の入力」（pure。確保しない）。
+//! ゲーム内のメニューでルーム名をキーボードから打つ入力欄。文字の受け方・編集・初期値だけを持つ。
+//! ウィンドウから文字（`WM_CHAR`）を受けるのはDLLの`text_input_win`。決定した名前は`ini_save`がiniの`room`に書く。次に入力するときの初期値になる。
 //!
-//! ルーム名はゲームの中でキーボードから打って決定する。決定したルーム名はiniの`room`に書き戻す（次の初期値になる）。
-//! ここが持つのは文字の受け方・編集・初期値だけ。ウィンドウから文字を受けること（`WM_CHAR`）とiniの書き換えはdll（`text_input_win` / `ini_save`）の仕事。
-//! - 受ける文字は`RoomName::accepts_char`（`ROOM_NAME_MAX` = 32文字まで）。全角の`！`〜`～`は半角に直して受け、ほかは捨てる。
-//! - Backspace（0x08・Ctrl+Backspaceの0x7F）で1文字消し、Enter（0x0D・0x0A）で決定する。決定の検証は`RoomName::parse`（空・`w.` `q.`で始まる名などは理由つきで断り、メニューが理由の行を出して入力に留まる）。前後の空白は決定時に除く。
-//! - 文字はUTF-16の1単位で来る。基本面の外の文字（絵文字）は2単位に割れて来るが、どちらも`fold_unit`が捨てる。
+//! 受けるキー:
+//! - `RoomName::accepts_char`の文字: 32文字（`ROOM_NAME_MAX`）まで。全角の`！`〜`～`は半角に直して受ける
+//! - Backspace・Ctrl+Backspace: 1文字消す
+//! - Enter: 決定する。前後の空白を除いて`RoomName::parse`で検証する。空や`w.`で始まる名前などは断られ、メニューが理由を出して入力を続ける
+//! - Ctrl+C・Ctrl+V: コピーと貼り付け
 //!
-//! ルーム名は本ログに書かないので`RoomBuf`の`Debug`は中身を書かない。
+//! ヒープを確保しない。ルーム名は本ログに書かないので`RoomBuf`の`Debug`も中身を書かない。
 
 use crate::room::{ROOM_NAME_MAX, RoomName, RoomNameError};
+use crate::text_field::{FieldKind, TextBuf, TextInput};
 
-/// 以前のバージョンがルーム名を覚えていたファイルの名前（置き場は接続コードの置き場）。今は読まない。dllが起動時にiniの`room`へ移して消す。
+/// 以前のバージョンがルーム名を保存していたファイルの名前。接続コードと同じフォルダにある。DLLが起動時に中身をiniの`room`へ移して消す。
 pub const ROOM_LAST_FILE: &str = "room_last.txt";
 
-/// `WM_CHAR`の制御文字（Backspace・Enter・改行・Ctrl+Backspaceの0x7F）。
+/// `WM_CHAR`で届く制御文字。`UNIT_DELETE`はCtrl+Backspace、`UNIT_COPY`はCtrl+C、`UNIT_PASTE`はCtrl+Vで届く。
 pub const UNIT_BACKSPACE: u16 = 0x08;
 pub const UNIT_DELETE: u16 = 0x7F;
 pub const UNIT_ENTER: u16 = 0x0D;
 pub const UNIT_LINE_FEED: u16 = 0x0A;
+pub const UNIT_COPY: u16 = 0x03;
+pub const UNIT_PASTE: u16 = 0x16;
 
+/// ルーム名の欄の種類。
 #[derive(Clone, Copy, PartialEq, Eq)]
-pub struct RoomBuf {
-    buf: [u8; ROOM_NAME_MAX],
-    len: usize,
-}
+pub struct RoomKind;
 
-/// `RoomBuf`をアトミック変数のワードに詰めた長さ（32バイトを4バイトずつ ＋ 長さ1ワード）。
-pub const ROOM_BUF_WORDS: usize = ROOM_NAME_MAX / 4 + 1;
-const _: () = assert!(ROOM_NAME_MAX.is_multiple_of(4));
-
-impl Default for RoomBuf {
-    fn default() -> Self {
-        RoomBuf::new()
+impl FieldKind for RoomKind {
+    const EMPTY: Self = RoomKind;
+    fn accepts(c: char) -> bool {
+        RoomName::accepts_char(c)
     }
 }
+
+pub type RoomBuf = TextBuf<RoomKind, ROOM_NAME_MAX>;
+
+/// `RoomBuf`をアトミック変数で渡すときのワードの数。文字を4バイトずつ入れ、最後の1ワードに長さを入れる。
+pub const ROOM_BUF_WORDS: usize = ROOM_NAME_MAX / 4 + 1;
+const _: () = assert!(ROOM_NAME_MAX.is_multiple_of(4));
 
 impl core::fmt::Debug for RoomBuf {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
@@ -42,51 +47,7 @@ impl core::fmt::Debug for RoomBuf {
 }
 
 impl RoomBuf {
-    pub const fn new() -> RoomBuf {
-        RoomBuf {
-            buf: [0; ROOM_NAME_MAX],
-            len: 0,
-        }
-    }
-
-    pub fn len(&self) -> usize {
-        self.len
-    }
-
-    pub fn is_empty(&self) -> bool {
-        self.len == 0
-    }
-
-    pub fn as_str(&self) -> &str {
-        core::str::from_utf8(self.buf.get(..self.len).unwrap_or(&[])).unwrap_or("")
-    }
-
-    pub fn push(&mut self, c: char) -> bool {
-        if !RoomName::accepts_char(c) {
-            return false;
-        }
-        match self.buf.get_mut(self.len) {
-            Some(slot) => {
-                *slot = c as u8;
-                self.len += 1;
-                true
-            }
-            None => false,
-        }
-    }
-
-    pub fn pop(&mut self) -> bool {
-        if self.len == 0 {
-            return false;
-        }
-        self.len -= 1;
-        if let Some(slot) = self.buf.get_mut(self.len) {
-            *slot = 0;
-        }
-        true
-    }
-
-    /// 前後の空白を除いた名で作る（`RoomName::parse`を通る名だけ）。
+    /// 名前の前後の空白を除いて作る。`RoomName::parse`が断る名前なら`None`。
     pub fn from_name(s: &str) -> Option<RoomBuf> {
         let name = RoomName::parse(s).ok()?;
         let mut b = RoomBuf::new();
@@ -102,41 +63,20 @@ impl RoomBuf {
         RoomName::parse(self.as_str())
     }
 
-    /// アトミック変数のワードに詰める（監視の処理のスレッドへ渡すバッファ`net_ui::RoomNameBox`）。
+    /// 監視の処理のスレッドへアトミック変数で渡すためにワードの列にする（`net_ui::RoomNameBox`）。
     pub fn to_words(&self) -> [u32; ROOM_BUF_WORDS] {
-        let mut w = [0u32; ROOM_BUF_WORDS];
-        for (d, chunk) in w.iter_mut().zip(self.buf.chunks(4)) {
-            let mut b = [0u8; 4];
-            for (x, s) in b.iter_mut().zip(chunk) {
-                *x = *s;
-            }
-            *d = u32::from_le_bytes(b);
-        }
-        w[ROOM_BUF_WORDS - 1] = self.len as u32;
-        w
+        self.pack()
     }
 
     /// `to_words`の逆。文字として受けない値・長すぎる長さは受けるところまでで切る。
     pub fn from_words(w: &[u32; ROOM_BUF_WORDS]) -> RoomBuf {
-        let len = (w[ROOM_BUF_WORDS - 1] as usize).min(ROOM_NAME_MAX);
-        let mut bytes = [0u8; ROOM_NAME_MAX];
-        for (chunk, word) in bytes.chunks_mut(4).zip(w) {
-            for (d, s) in chunk.iter_mut().zip(word.to_le_bytes()) {
-                *d = s;
-            }
-        }
-        let mut b = RoomBuf::new();
-        for &x in bytes.iter().take(len) {
-            if !b.push(char::from(x)) {
-                break;
-            }
-        }
-        b
+        Self::unpack(w)
     }
 }
 
-/// ウィンドウから来た文字1単位を受けられるASCIIの文字にする。半角のASCIIはそのまま返す。全角の`！`〜`～`（U+FF01〜U+FF5E）は半角（0x21〜0x7E）に直す。
-/// 受けるかどうかは`RoomName::accepts_char`が決める。ここでは文字の形を直すだけ。
+/// ウィンドウから来たUTF-16の1単位を半角の文字にする。全角の`！`〜`～`（U+FF01〜U+FF5E）は半角（0x21〜0x7E）に直す。ほかは`None`。
+/// 絵文字は2単位に割れて届くがどちらも`None`になる。
+/// 欄に使える文字かどうかはここでは見ない（`RoomName::accepts_char`）。
 pub fn fold_unit(unit: u16) -> Option<char> {
     match unit {
         0x20..=0x7E => Some(char::from(unit as u8)),
@@ -150,21 +90,27 @@ pub enum TextKey {
     Char(char),
     Backspace,
     Enter,
-    /// 文字として打たれたがルーム名に使えない（半角カナ・記号・日本語・空白・絵文字の割れた単位）。画面に一言出す元。
+    /// 欄に使えない文字。ルーム名なら半角カナ・日本語・`` ` `` `;` `/`・全角の空白・絵文字の割れた単位。画面に案内を出すために`Ignore`と分ける。
     Rejected,
+    /// Ctrl+C（欄の中身をクリップボードへコピーする）。
+    Copy,
+    /// Ctrl+V（欄の中身をクリップボードの文字で置き換える）。
+    Paste,
     Ignore,
 }
 
 pub fn classify(unit: u16) -> TextKey {
-    classify_by(unit, RoomName::accepts_char)
+    classify_by(unit, RoomKind::accepts)
 }
 
-/// `classify`に受ける文字の決まり`accepts`を渡す形。
-/// プレイヤー名の入力（`player_name`）が使う。制御文字・全角の直し方・Backspace / Enterの読みをルーム名と同じにして、受ける文字だけ替えるため。
+/// `classify`と同じ。受ける文字だけを`accepts`で変えられる。
+/// ほかの入力欄（`text_field`）も制御文字と全角の扱いをそろえるためにこれを使う。
 pub fn classify_by(unit: u16, accepts: fn(char) -> bool) -> TextKey {
     match unit {
         UNIT_BACKSPACE | UNIT_DELETE => TextKey::Backspace,
         UNIT_ENTER | UNIT_LINE_FEED => TextKey::Enter,
+        UNIT_COPY => TextKey::Copy,
+        UNIT_PASTE => TextKey::Paste,
         0..0x20 => TextKey::Ignore,
         u => match fold_unit(u) {
             Some(c) if accepts(c) => TextKey::Char(c),
@@ -180,51 +126,19 @@ pub enum Edit {
     Rejected,
     Changed,
     Enter,
+    /// `Copy`と`Paste`は欄の中身を変えない。クリップボードの読み書きは呼び出し元が頼む。
+    Copy,
+    Paste,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub struct RoomInput {
-    buf: RoomBuf,
-}
+pub type RoomInput = TextInput<RoomBuf>;
 
-impl RoomInput {
-    pub fn new(initial: RoomBuf) -> RoomInput {
-        RoomInput { buf: initial }
-    }
-
-    pub fn text(&self) -> &RoomBuf {
-        &self.buf
-    }
-
-    pub fn feed(&mut self, unit: u16) -> Edit {
-        match classify(unit) {
-            TextKey::Char(c) => {
-                if self.buf.push(c) {
-                    Edit::Changed
-                } else {
-                    Edit::Nothing
-                }
-            }
-            TextKey::Backspace => {
-                if self.buf.pop() {
-                    Edit::Changed
-                } else {
-                    Edit::Nothing
-                }
-            }
-            TextKey::Enter => Edit::Enter,
-            TextKey::Rejected => Edit::Rejected,
-            TextKey::Ignore => Edit::Nothing,
-        }
-    }
-}
-
-/// 入力の初期値はiniの`room`（文字の決まりを通るもの）。無ければ空。iniの文字が決まりの外なら黙って空にする。
+/// 入力欄の初期値。iniの`room`がないときと、ルーム名に使えない値のときは空にする。
 pub fn initial(ini: Option<&str>) -> RoomBuf {
     initial_from(ini).0
 }
 
-/// 初期値の出どころ（本ログの1行に出どころだけ書く。名は書かない）。
+/// 初期値をどこから取ったか。本ログにはこれだけを書き、ルーム名は書かない。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum InitialFrom {
     Ini,
@@ -238,8 +152,8 @@ pub fn initial_from(ini: Option<&str>) -> (RoomBuf, InitialFrom) {
     }
 }
 
-/// 以前のバージョンが覚えたファイル（`ROOM_LAST_FILE`）の中身を読む（引き継ぎ用）。先頭のBOMと前後の空白は除いて最初の1行だけを見る。
-/// 決まりの外・空・壊れた文字は`None`。
+/// 以前のバージョンのファイル（`ROOM_LAST_FILE`）の中身からルーム名を読む。先頭のBOMと前後の空白を除き、最初の1行だけを見る。
+/// ルーム名に使えない値なら`None`。
 pub fn parse_last(text: &str) -> Option<RoomBuf> {
     let first = text.trim_start_matches('\u{FEFF}').lines().next()?;
     RoomBuf::from_name(first.trim())
@@ -355,9 +269,12 @@ mod tests {
         assert_eq!(i.feed(0xFF21), Edit::Changed, "全角の A");
         assert_eq!(i.feed(UNIT_BACKSPACE), Edit::Changed);
         assert_eq!(i.feed(UNIT_ENTER), Edit::Enter);
-        for u in (0u16..0x20).filter(|u| ![0x08, 0x0A, 0x0D].contains(u)) {
+        for u in (0u16..0x20).filter(|u| ![0x03, 0x08, 0x0A, 0x0D, 0x16].contains(u)) {
             assert_eq!(i.feed(u), Edit::Nothing, "{u:#x}");
         }
+        assert_eq!(i.feed(0x03), Edit::Copy, "Ctrl+C");
+        assert_eq!(i.feed(0x16), Edit::Paste, "Ctrl+V");
+        assert_eq!(i.text().as_str(), "abc", "Ctrl+C・Ctrl+V が文字を変えた");
         assert_eq!(i.feed(0x7F), Edit::Changed, "0x7F は Backspace");
     }
 

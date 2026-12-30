@@ -1,21 +1,25 @@
-//! 遅れの量を選ぶ形の純粋な部分: 推奨値の式・初めの値・数字キーの押下の記録。両者が数字キーで変える（ゲストの押下はホストへの要求）。
+//! 入力のディレイの選び方。推奨値の計算・接続の始まりの値・autoの見直しの規則を持つ。
 //!
-//! - 推奨値（`recommend`）: 片道 ≈ RTT / 2を1フレームで割った数が元。範囲は`RECOMMEND_MIN`（1）〜`mode_pick::MAX_PICK_DELAY`（8）。
-//!   delay方式は片道を切り上げる。rollbackは片道の半分をDで吸って残りを予測で埋める。
-//!   0を推すのは直近の往復のウィンドウの最大がしきい値以下のときだけ（`recommend_with_max`）。RTTが測れていなければ推奨は出さない（`None`）。
-//! - 両者が選ぶ（`DelayPick`）: 押した瞬間ごとに1つ値を作って`Connected::press_delay`へ渡す。値を持ち続けて毎フレーム比べると両者が変えたとき古い値を要求し続けて上書きし合う。
-//! - 初めの値: delay方式は推奨値（`begin_match`でホストが1回だけ作る）。rollbackはAGREEのD。ゲストは推奨値を出さない（2つの値が競う）。範囲は`bounds`（0〜8）。
-//! - 数字キーとauto: Ctrl+数字の0〜8はその値。9は`AUTO`（ホストが接続ごとに持つフラグ。0〜8を押すと解除される。後勝ち）。
-//!   AUTOが有効な間はホストが次のときだけDを`recommend`にする: 9を押した瞬間・ゲストがautoを要求したとき・マッチの最初の取得のとき。
-//!   マッチの始まりの見直しを変わりにくくする規則は`AutoHold`に1つ。
-//! - メニューの「ディレイ」の並びはauto, 0F, 1F, …, 8F（端で止まって折り返さない。`DelayChoice::step`）。遅延の増分: 0（値は既存のINPUTのlatのフィールドで運ぶ）。
+//! 推奨値（`recommend`）は往復の時間（RTT）から計算する。範囲は1〜8:
+//! - delay方式: 片道（RTT / 2）のフレーム数を切り上げる
+//! - rollback: 片道の半分をディレイで隠して残りを予測で埋める
+//!
+//! 0にするのは直近の往復の最大がしきい値以下のときだけ（`recommend_with_max`）。RTTが測れていなければ推奨値はない（`None`）。
+//!
+//! ディレイを決めるのはホスト。ゲストが押した値はホストへの要求になる。
+//! - 接続の始まり（`DelayPick::begin_match`）: ホストが1回だけ値を作る。ゲストも作ると2つの値が競う
+//! - Ctrl+0〜8: その値にする。autoは解除される
+//! - Ctrl+9（`AUTO`）: autoにする。ホストが推奨値に合わせるのは9を押したとき・ゲストがautoを要求したとき・マッチの最初の取得のとき
+//!
+//! 値は作ったときか押した瞬間に1回だけ`Connected::press_delay`へ渡す。
+//! 選んだ値を持ち続けて毎フレーム比べると2人が変えたときに古い値を要求し続けて上書きし合う。
 #![forbid(unsafe_code)]
 
 use crate::frame::MAX_DELAY;
 use crate::mode_pick::MAX_PICK_DELAY;
 use crate::wire::Mode;
 
-/// RTT（ms）からフレーム数への換算: 片道RTT / 2を1フレーム1000 / 60 msで割る = RTT × 3 / 100。丸めを浮動小数に任せず整数で持つ。
+/// RTT（ms）をフレーム数にする係数。片道はRTT / 2、1フレームは1000 / 60 msなので RTT × 3 / 100。浮動小数の丸めを避けて整数で計算する。
 const PER_RTT_NUM: u64 = 3;
 const PER_RTT_DEN: u64 = 100;
 const _: () = assert!(
@@ -23,19 +27,19 @@ const _: () = assert!(
     "片道 = RTT / 2、1 フレーム = 1000 / 60 ms"
 );
 
-/// 選べる値の下限（← → と数字キーの0〜8。両形式とも）。delay方式の0は毎フレーム1往復を待つので止まりやすいが`Lockstep`は受ける。
+/// 選べる値の下限（両方式とも）。delay方式の0は毎フレーム1往復を待つので止まりやすいが選べる。
 /// 推奨値の下限は別（`RECOMMEND_MIN`）。
 pub const DELAY_MIN: u8 = 0;
 
-/// 往復から求める推奨値の下限。0を推すのは往復のウィンドウの最大が下のしきい値以下のときだけ（`recommend_with_max`）。
+/// 推奨値の下限。0を推すのは往復の最大が下のしきい値以下のときだけ（`recommend_with_max`）。
 pub const RECOMMEND_MIN: u8 = 1;
 
-/// 往復のウィンドウの最大がこれ以下なら推奨値を0にする（ms）。delay方式の0は毎フレーム相手のワードを待つのでrollbackの半分にした。
-/// どちらも実測の裏付けが無く決め直してよい値。
+/// 直近の往復の最大がこの値（ms）以下なら推奨値を0にする。delay方式の0は毎フレーム相手の入力を待つのでrollbackの半分にした。
+/// どちらも実測の裏付けがなく決め直してよい値。
 pub const ZERO_MAX_ROLLBACK_MS: u32 = 16;
 pub const ZERO_MAX_DELAY_MS: u32 = 8;
 
-/// 方式ごとの、推奨値0を許す往復の最大（ms）。
+/// 推奨値を0にしてよい往復の最大（ms）。
 pub fn zero_max_ms(mode: Mode) -> u32 {
     match mode {
         Mode::Delay => ZERO_MAX_DELAY_MS,
@@ -43,14 +47,13 @@ pub fn zero_max_ms(mode: Mode) -> u32 {
     }
 }
 
-/// 要求（ゲストのINPUTのlatのdelayのフィールド）と押下で「auto」を表す値（数字キーの9）。
-/// 選べる範囲の外で、wireが通す上限`frame::MAX_DELAY`（9）と同じ。
-/// そのため本文の形も検査も変えずに運べる。
-/// ホストが送る予定・切替がこの値になることは無い。
+/// autoを表す値（Ctrl+9）。押下の値とゲストの要求（INPUTの`lat`のディレイ）に使う。
+/// 選べる範囲（0〜8）の外の値。`wire`が受け付ける上限`frame::MAX_DELAY`（9）と同じなのでパケットの形も検査も変えずに送れる。
+/// ホストが送る予定と切替がこの値になることはない。
 pub const AUTO: u8 = MAX_DELAY;
 const _: () = assert!(MAX_PICK_DELAY < AUTO, "auto の値は選べる範囲の外");
 
-/// 遅延の選び1つ（メニューの値と接続の始まりの値）。`raw`が押下の値（`Connected::press_delay`へ渡す形。autoは`AUTO`）。
+/// ディレイの選択肢。メニューの値と接続の始まりの値に使う。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DelayChoice {
     Auto,
@@ -58,7 +61,7 @@ pub enum DelayChoice {
 }
 
 impl DelayChoice {
-    /// 押下の値から。範囲の外（`AUTO`以外の10以上）は`None`。
+    /// `raw`の値から戻す。10以上は`None`。
     pub fn from_raw(x: u8) -> Option<DelayChoice> {
         if x == AUTO {
             Some(DelayChoice::Auto)
@@ -67,6 +70,7 @@ impl DelayChoice {
         }
     }
 
+    /// `Connected::press_delay`へ渡す値。autoは`AUTO`。
     pub fn raw(self) -> u8 {
         match self {
             DelayChoice::Auto => AUTO,
@@ -74,6 +78,7 @@ impl DelayChoice {
         }
     }
 
+    /// メニューの並びの中の位置。0 = auto、1〜9 = ディレイ0〜8。
     pub fn index(self) -> usize {
         match self {
             DelayChoice::Auto => 0,
@@ -81,7 +86,7 @@ impl DelayChoice {
         }
     }
 
-    /// 並びの中で`by`（-1が ←、+1が →）だけ動かした値。両端で止まる。範囲の外の`Fixed`は上限へ寄せてから動かす。
+    /// メニューの並び（auto, 0, 1, …, 8）の中で1つ動かす。`by`が負なら前へ動かす。ほかは次へ動かす。端で止まり折り返さない。範囲の外の`Fixed`は8とみなす。
     pub fn step(self, by: i8) -> DelayChoice {
         let last = usize::from(MAX_PICK_DELAY) + 1;
         let i = self.index().min(last);
@@ -97,8 +102,8 @@ impl DelayChoice {
     }
 }
 
-/// 往復の最大が無い呼び出し側向けの推奨値（delay方式なら遅れ・rollbackならD）。RTTが測れていなければ`None`。
-/// 下限は`RECOMMEND_MIN`（0は推さない）。上限は`bounds`。
+/// 往復`rtt_ms`から計算した推奨値。測れていなければ`None`。
+/// 0は返さない。往復の最大が分かるなら`recommend_with_max`を使う。
 pub fn recommend(mode: Mode, rtt_ms: Option<u32>) -> Option<u8> {
     let scaled = u64::from(rtt_ms?) * PER_RTT_NUM;
     let frames = match mode {
@@ -109,8 +114,8 @@ pub fn recommend(mode: Mode, rtt_ms: Option<u32>) -> Option<u8> {
     Some(frames.clamp(u64::from(RECOMMEND_MIN), u64::from(bounds(mode).1)) as u8)
 }
 
-/// 推奨値。往復のウィンドウの最大`max_ms`がしきい値（`zero_max_ms`）以下なら0。そうでなければ`recommend`（中央値`rtt_ms`で求める）。
-/// `max_ms`が`None`なら0を推さない。
+/// 推奨値。直近の往復の最大`max_ms`がしきい値（`zero_max_ms`）以下なら0。ほかは往復の中央値`rtt_ms`から`recommend`で計算する。
+/// `max_ms`が`None`なら0にはしない。
 pub fn recommend_with_max(mode: Mode, rtt_ms: Option<u32>, max_ms: Option<u32>) -> Option<u8> {
     let r = recommend(mode, rtt_ms)?;
     Some(if max_ms.is_some_and(|m| m <= zero_max_ms(mode)) {
@@ -120,7 +125,8 @@ pub fn recommend_with_max(mode: Mode, rtt_ms: Option<u32>, max_ms: Option<u32>) 
     })
 }
 
-/// 選べる範囲 (下限, 上限)。ホストがゲストの要求を範囲に収めるのにも使う。`mode`は方式で範囲を分けたくなったとき呼び出し側を直さずに済むよう残す。
+/// 選べる範囲（下限, 上限）。ホストがゲストの要求をこの範囲に収めるのにも使う。
+/// 今はどの方式でも同じ。方式で範囲を分けるときに呼び出し側を直さずに済むよう`_mode`を受け取る。
 pub fn bounds(_mode: Mode) -> (u8, u8) {
     (DELAY_MIN, MAX_PICK_DELAY)
 }
@@ -130,19 +136,21 @@ pub fn clamp(mode: Mode, x: u8) -> u8 {
     x.clamp(lo, hi)
 }
 
-// ---- autoの「マッチごとに見直す ＋ 変わりにくくする」----
+// ---- autoのマッチごとの見直し ----
 //
-// 往復が推奨値の境目に乗ると、マッチの始まりごとに素の推奨値へ合わせては往復が数ms揺れるだけでマッチごとにDが替わってしまう。
+// 往復が推奨値の境目に近いと数msの揺れでマッチごとにディレイが変わってしまう。
 // 境目はdelay方式の1と2が33 msで1、34 msで2。rollbackの1と2が100 msで1、101 msで2。
-// そのためマッチの始まりの見直しだけ「上げにくく・下げにくく」する。
+// そこでマッチの始まりの見直しだけは上げる条件も下げる条件も厳しくする。
 
-/// 上げるときに往復から差し引く余裕（ms）。delay方式で今1なら往復39 ms以上で2（34〜38 msは1のまま）。5 msは往復の揺れ幅の見込みで実測の裏付けは無い。
+/// 上げるかどうかを決めるときに往復から引く余裕（ms）。delay方式で今1なら往復39 ms以上で2にする（34〜38 msは1のまま）。
+/// 5 msは往復の揺れ幅の見込みで実測の裏付けはない。
 pub const UP_MARGIN_MS: u32 = 5;
 
-/// 下げるのに必要な「今のDより低い」と続けて出たマッチの始まりの数（間に「下げない」マッチの始まりが挟まれば数え直し）。
+/// 推奨値が今より低いマッチの始まりが何回続いたら下げるか。間に低くない回が挟まれば数え直す。
 pub const DOWN_RUN: u8 = 2;
 
-/// 往復から求めた推奨値のペア。`raw`は素の値。`up`は「往復 − `UP_MARGIN_MS`」から求めた上げる判断用の値（`raw`以下）。
+/// 往復から計算した推奨値のペア。`raw`はそのままの推奨値。
+/// `up`は上げるかどうかの判断に使う値。往復から`UP_MARGIN_MS`を引いて計算する（`raw`以下）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Recommend {
     pub raw: u8,
@@ -150,12 +158,12 @@ pub struct Recommend {
 }
 
 impl Recommend {
-    /// 往復（ms）から。測れていなければ`None`。最大を持たないので0は推さない。
+    /// 往復（ms）から計算する。測れていなければ`None`。往復の最大を渡さないので0にはならない。
     pub fn from_rtt(mode: Mode, rtt_ms: Option<u32>) -> Option<Recommend> {
         Recommend::from_rtt_max(mode, rtt_ms, None)
     }
 
-    /// 往復の中央値とウィンドウの最大（ms）から。測れていなければ`None`。`up`は両方から余裕を引く。引く値は0で止める。
+    /// 直近の往復の中央値と最大（ms）から計算する。測れていなければ`None`。`up`はどちらからも余裕を引く（0未満にはしない）。
     pub fn from_rtt_max(mode: Mode, rtt_ms: Option<u32>, max_ms: Option<u32>) -> Option<Recommend> {
         let raw = recommend_with_max(mode, rtt_ms, max_ms)?;
         let up = recommend_with_max(
@@ -166,35 +174,35 @@ impl Recommend {
         Some(Recommend { raw, up })
     }
 
-    /// 余裕の無いペア（`raw` = `up` = `r`）。往復を持たない検査とpeer_sim用。
+    /// 余裕のないペア（`raw`と`up`が同じ）。往復を持たない検査用。
     pub fn flat(r: u8) -> Recommend {
         Recommend { raw: r, up: r }
     }
 }
 
-/// `AutoHold::pick_head`の答え: 使うDと変わりにくくして据え置いたかどうか。
+/// マッチの始まりの見直しの結果。`d`は使うディレイ。`held`は推奨値が今と違うのに変えなかったかどうか。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct HeadPick {
     pub d: u8,
     pub held: bool,
 }
 
-/// ホストが持つautoのフラグと、マッチの始まりの見直しの規則。
-/// 最初の適用・押した瞬間・ゲストの要求は素の推奨値をすぐ使う（`pick_now`）。
-/// マッチの始まりは余裕つきで見直す（`pick_head`）。
-/// 数字（0〜8）でフラグを降ろすと数えも捨てる（`lower`）。確保しない。
+/// ホストが持つautoの状態と見直しの規則。ゲームのスレッドで使うので確保しない。
+/// - 9を押した・ゲストがautoを要求した（`pick_now`）: 推奨値をすぐ使う
+/// - マッチの始まり（`pick_head`）: 変わりにくくして見直す。autoにしてから最初の1回だけは推奨値をすぐ使う
+/// - 数字の0〜8を押した（`lower`）: autoをやめて数えも捨てる
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct AutoHold {
     on: bool,
-    /// フラグが立ってから、まだ一度も推奨値を使っていない。測れる前に立てたフラグの最初の適用も素の推奨値をすぐ使うため。
+    /// autoにしてからまだ推奨値を使っていないかどうか。往復が測れる前にautoにしても最初の1回は推奨値をすぐ使うため。
     fresh: bool,
-    /// 続けて「今のDより低い」と出たマッチの始まりの数とそのうちの大きい推奨値（下げる先）。
+    /// 推奨値が今より低いマッチの始まりが続いた数とその間の推奨値の最大（下げる先）。
     low_run: u8,
     low_max: u8,
 }
 
 impl AutoHold {
-    /// フラグを立てる（もう立っていても立て直す: 次の適用は素の推奨値をすぐ使う）。
+    /// autoにする。もうautoでも最初からやり直す（次は推奨値をすぐ使う）。
     pub fn raise(&mut self) {
         *self = AutoHold {
             on: true,
@@ -211,7 +219,7 @@ impl AutoHold {
         self.on
     }
 
-    /// 押した瞬間・ゲストの要求・フラグが立ってから最初の適用: 素の推奨値をすぐ使う。下げの数えは0に戻す。フラグが降りている・測れていないときは`None`。
+    /// 推奨値をすぐ使うときの値。下げる数えは0に戻す。autoでないか測れていなければ`None`。
     pub fn pick_now(&mut self, rec: Option<Recommend>) -> Option<u8> {
         if !self.on {
             return None;
@@ -223,10 +231,11 @@ impl AutoHold {
         Some(rec.raw)
     }
 
-    /// マッチの始まりの見直し。`d`は今のD。最初の適用なら`pick_now`と同じ。
-    /// それ以外は`up`が`d`より大きければ上げる。
-    /// 素の推奨値が`d`より小さいマッチの始まりが`DOWN_RUN`回続いたときだけ下げる（先はその間の大きい方）。
-    /// フラグが降りている・測れていないときは`None`。
+    /// マッチの始まりの見直し。`d`は今のディレイ。autoでないか測れていなければ`None`。
+    /// - autoにしてから最初の1回: `pick_now`と同じ
+    /// - `up`が`d`より大きい: `up`に上げる
+    /// - `raw`が`d`より小さい: `DOWN_RUN`回続いたら下げる。下げる先はその間の`raw`の最大
+    /// - ほか: 変えない
     pub fn pick_head(&mut self, d: u8, rec: Option<Recommend>) -> Option<HeadPick> {
         if !self.on {
             return None;
@@ -257,7 +266,7 @@ impl AutoHold {
         }
         self.low_run = 0;
         self.low_max = 0;
-        // 素の推奨値が`d`以上で上げる条件に届かなかった。素なら上がる値を据え置いたときだけ「変わりにくくした」と数える。
+        // `raw`が`d`より大きいのに上げなかったときだけ`held`にする。`raw`が`d`と同じなら変える必要がなかっただけ。
         Some(HeadPick {
             d,
             held: rec.raw > d,
@@ -265,20 +274,21 @@ impl AutoHold {
     }
 }
 
-/// 1本の接続の遅れの量の選び（ゲームのスレッドが持つ。確保しない）。
+/// 1つの接続の中でのディレイの選択。接続の始まりの値を1回だけ作る。先に数字キーが押されたら作らない。
+/// ゲームのスレッドが持つ。確保しない。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct DelayPick {
     host: bool,
     mode: Mode,
-    /// 押した（か推奨値で作った）がまだネットワーク側へ渡していない値（`take`で取る）。
+    /// 作ったがまだネットワーク側へ渡していない値。`take`で取り出す。
     pending: Option<u8>,
-    /// 最後に作った値（ログ用）。
+    /// 最後に作ったか押された値（ログ用）。autoは`AUTO`。
     last: Option<u8>,
     /// 数字キーの押下の回数。
     digits: u32,
-    /// delay方式の推奨値を出したか、それより先に数字キーで値を作ったかどうか。
+    /// 始まりの値を作り終えたかどうか。先に数字キーを押したか同期方式を切り替えたときもtrue。trueならもう作らない。
     first_done: bool,
-    /// 接続前にメニュー（かiniのauto）で決めた遅延（ホストだけが使う）。
+    /// 接続する前にメニューかiniで決めたディレイ。ホストだけが使う。
     start: Option<DelayChoice>,
 }
 
@@ -295,13 +305,13 @@ impl DelayPick {
         }
     }
 
-    /// 接続前に決めた遅延を設定する（ホストの`begin_match`が使う。ゲストは使わない。両者が決めると2つの値が競う）。
+    /// 接続する前に決めたディレイを設定する。使うのはホストの`begin_match`だけ。ゲストの値も使うと2つの値が競う。
     pub fn set_start(&mut self, c: Option<DelayChoice>) {
         self.start = c;
     }
 
-    /// 形式の切替で作り直す: 形式を替え、渡す前の値と接続前の遅延は捨てる（切替のSTEPのDが新しい形式の初めの値になる）。
-    /// 押下の回数はそのまま。
+    /// 同期方式を切り替える。渡す前の値と接続前のディレイは捨てる。新しい方式の始まりの値は切替のSTEPに入っているディレイになるため。
+    /// 数字キーを押した回数は残す。
     pub fn switch_mode(&mut self, mode: Mode) {
         self.mode = mode;
         self.pending = None;
@@ -325,7 +335,7 @@ impl DelayPick {
         self.last
     }
 
-    /// まだネットワーク側へ渡していない値（画面に出す値の上書き）。
+    /// まだネットワーク側へ渡していない値。画面のディレイはこの値を優先して出す（autoを除く）。
     pub fn pending(&self) -> Option<u8> {
         self.pending
     }
@@ -334,11 +344,10 @@ impl DelayPick {
         self.digits
     }
 
-    /// マッチの始まり: ホストでまだ値を作っていなければ1回だけ初めの値を作る。
-    /// 接続前に決めた遅延（`set_start`）があればそれを使う。
-    /// 無ければdelay方式だけ今の推奨値を使う（測れていなければ作らず次のマッチの始まりで見る）。
-    /// rollbackの初めの値はAGREEのDのまま。
-    /// ゲストは何もしない。
+    /// マッチの始まりに呼ぶ。ホストがまだ値を作っていなければ始まりの値を1回だけ作る。ゲストは何もしない。
+    /// - 接続前に決めたディレイ（`set_start`）がある: その値
+    /// - ない・delay方式: 今の推奨値。往復が測れていなければ作らずに次のマッチの始まりにまた試す
+    /// - ない・rollback: 作らない。接続の取り決め（AGREE）で決まったディレイのまま
     pub fn begin_match(&mut self, rtt_ms: Option<u32>) {
         if !self.host || self.first_done {
             return;
@@ -359,8 +368,8 @@ impl DelayPick {
         }
     }
 
-    /// 数字キーの押下を呼び出し側が直に`Connected::press_delay`へ渡した後に知らせる: 渡す前の値（マッチの始まりの初めの値）は捨てる（数字が後勝ち）。
-    /// ログ用の`chosen`は押した値。
+    /// 数字キーが押されたことを記録する。`x`は呼び出し側が先に`Connected::press_delay`へ直接渡しておく。
+    /// まだ渡していない始まりの値は捨てる。後から押した数字を優先するため。
     pub fn note_digit(&mut self, x: u8) {
         self.digits = self.digits.saturating_add(1);
         self.pending = None;
@@ -446,7 +455,7 @@ mod tests {
         assert_eq!(dl(2, 9), Some(1));
         assert_eq!(dl(2, 16), Some(1), "rollback のしきい値では 0 にしない");
         assert_eq!(dl(70, 70), Some(3));
-        // 最大が無い（ウィンドウが3個に満たない・往復を持たない呼び出し側）なら0を推さない。
+        // 最大がない（ウィンドウが3個に満たない・往復を持たない呼び出し側）なら0を推さない。
         for mode in [Mode::Delay, Mode::Rollback] {
             assert_eq!(recommend_with_max(mode, Some(0), None), Some(1), "{mode:?}");
             assert_eq!(recommend_with_max(mode, None, Some(0)), None, "{mode:?}");

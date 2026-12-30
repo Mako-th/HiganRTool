@@ -1,41 +1,45 @@
-//! マッチの前の選択（難易度・キャラ・マップの画面）のステートマシン。MENU・STEP_REQ・STEP・SELECT。
-//! バイト列の形は`wire.rs`。ここは「いつ何をゲームへ書き込み、何を送るか」だけを持つ。
-//! 画面を移る押下はゲームの中で戻せない。
-//! そのため順番を決めるのはstepごとにホスト1人にした。
-//! これでコピーが遅れて届いてもstepの食い違いで捨てられる。
-//! 両者が対称に要求と了承をやり取りする形では断られた要求のコピーが遅れて了承され、両者が同じstepに別の押下を書き込んだ。
-//! これは`old_symmetric_protocol_diverges_on_note_scenario`が再現する。
-//! dllは1フレームごとに、届いたMENU / STEP_REQ / STEP / SELECTを`on_*`へ渡す。
-//! 次に`local_frame`を呼び、返った`remote`と`apply`をゲームへ書き込む。
-//! 最後に`build_menu()`と`poll_send(いまの ms)`が返すものを送る。
-//! 選択を出る押下は`build_menu`より先に`leave()`を呼ぶ。
-//! 出た後に送ったMENUが遅れて次の選択に届くと、相手が来ていないのに「来た」になる。
-//! そうなるとホストの押下が相手の居ない画面へ入る。
-//! 押下の持ち越し（`ready_ok`）・合わせ（`StepKind::Align`）・相手のサイドの位置（`take_peer_cursor`）・相手の入力ワードの再生（`fresh` / `next_remote`）を扱う。
-//! ゲームスレッドで呼ぶのでヒープを使わず、パニックしうる添字を使わない。
-//! 入力ワードの列は32ワードの固定のリングバッファで、添字はいつも`% 32`。
-//! 数の足し算は飽和させる。
+//! マッチの前の選択画面（難易度・キャラ・マップ）を2台で同じように進める。
+//! 使うメッセージはMENU・STEP_REQ・STEP・SELECT（バイト列の形は`wire.rs`）。ここで決めるのは、いつ何をゲームへ入力して何を送るか。
+//!
+//! 決定とキャンセルで画面が移るとゲームの中では戻せないので入力する順番はホストだけが決める。`step`は決まった押下の通し番号。
+//! - ホストの押下: すぐ自分のゲームへ入力し、STEPで送る
+//! - ゲストの押下: STEP_REQで要求する。ホストが受け入れてSTEPを送ってきたら入力する
+//! - `step`が合わないメッセージは捨てる。遅れて届いたコピーを別の押下と取り違えない
+//!
+//! 両者が対等に要求と了承をやり取りする形にはしない。断られた要求のコピーが遅れて了承され、両者が同じ`step`に別の押下を入力してしまう。
+//! STEPでは決定とキャンセルのほかにカーソルの合わせ（`StepKind::Align`）と同期方式の切り替え（`StepKind::Format`）も送る。
+//!
+//! DLLが1フレームごとにすること:
+//! 1. 届いたメッセージを`on_*`へ渡す
+//! 2. `local_frame`を呼び、返った`remote`と`apply`をゲームへ入力する
+//! 3. 選択を出る押下なら`leave`を呼ぶ
+//! 4. `build_menu`と`poll_send`が返すものを送る
+//!
+//! 3は4より先に呼ぶ。出た後に送ったMENUが遅れて次の選択に届くと相手が来ていないのに「来た」になり、ホストの押下が相手のいない画面へ入る。
+//!
+//! ゲームのスレッドで呼ぶのでヒープもパニックしうる添字も使わない。リングバッファの添字はいつも`% 32`、数の足し算は飽和させる。
 
+use crate::handshake::due;
 use crate::menu_model::{KEY_CTRL, Model, Outcome, uses_align};
 use crate::wire::{CURSOR_NONE, MAX_WORDS, Menu, Message, Select, Step, StepKind};
 
-/// STEP・STEP_REQ・SELECTを送り直す間隔（ms）。INPUTの待ち中の再送と同じ値に揃えてある。
-/// 由来が別なので別の名前で持つ。
+/// STEP・STEP_REQ・SELECTを送り直す間隔（ms）。INPUTの待ち中の再送と同じ値だが、別の理由で決めた値なので定数を分ける。
 pub const RESEND_MS: u32 = 4;
 
-/// MENUの入力ワードのリングの長さ。送信側は未ackの新しい方から32ワードまで送る。
-/// 受信側もそれ以上は溜めない（入力ワードはカーソルの表示にだけ効く）。
+/// MENUの入力ワードのリングバッファの長さ。送る側は相手に届いていないワードを新しい方から32ワードまで送り、受ける側もそれ以上は溜めない。
+/// 古いワードを捨ててよいのはカーソルの表示にだけ効くため。
 const RING: u32 = MAX_WORDS as u32;
 
 /// 役割（接続の手順で決まる）。lockstepと同じ型。
 pub use crate::lockstep::Role;
 
-/// 画面を移る押下。stepはこのステートマシンが付ける。
+/// STEPで送る押下。`step`は`Selection`が付ける。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Press {
     pub kind: StepKind,
-    /// 難易度・マップの画面ではカーソルの値。キャラ選択では押したサイドとShift。ここでは意味を見ない。
+    /// 難易度・マップの画面ではカーソルの値。キャラ選択では押したサイドとShift。`Selection`は中身を見ない。
     pub value: u8,
+    /// 押した画面の番号。
     pub screen: u8,
 }
 
@@ -52,38 +56,38 @@ impl Press {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct FrameOut {
-    /// 相手の入力ワード（届いた順に1フレーム1ワード。無ければ直前の入力ワード。画面が移るstepの直後は0）。
+    /// 相手の入力ワード。届いた順に1フレームに1ワード渡す。次がなければ直前のワードを続ける。画面が移るstepの直後は0。
     pub remote: u16,
-    /// このフレームでゲームへ書き込む画面を移る押下。`value`へカーソルを合わせてから書き込む。
-    /// `step`はこの押下の通し番号（ログ用。ゲームへは書き込まない）。
+    /// このフレームでゲームへ入力する押下。`value`へカーソルを合わせてから入力する。
+    /// `step`はログ用の通し番号。ゲームへは入力しない。
     pub apply: Option<Step>,
 }
 
-/// `poll_send`が返す、いま送るもの。送り直しの対象は同時に2つまであり得る（ホストの最後のSTEPとSELECT）。
+/// `poll_send`が返す今送るもの。ホストは最後のSTEPとSELECTを同時に送り直すことがある。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct Outbox {
     pub step: Option<Message>,
     pub select: Option<Message>,
 }
 
-/// SELECTの値の食い違い（違えばログに残し、ホストの値を採る）。
+/// 両者のSELECTの値が食い違ったかどうか。食い違えばログに残してホストの値を使う。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct Mismatch {
     pub map: bool,
     pub difficulty: bool,
-    /// オプションの意味の分からないフィールドのダイジェスト（違えばログだけ）。
+    /// オプションのうち意味の分からないフィールドのダイジェスト。違ってもログに残すだけ。
     pub option_digest: bool,
 }
 
 /// 両者のSELECTが揃ったときの値。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Agreed {
-    /// 相手のSELECTそのまま（相手のサイドのキャラ・色・初期ライフ・チャージ型はここから書く）。
+    /// 相手のSELECTそのまま。相手のサイドのキャラ・色・初期ライフ・チャージ型はこれを使う。
     pub peer: Select,
-    /// マップ・難易度はホストの値（食い違いは`mismatch`）。
+    /// マップと難易度。ホストの値を使う（食い違いは`mismatch`）。
     pub map: u8,
     pub difficulty: u8,
-    /// ホストだけが意味を持つ値。
+    /// 下の4つはホストだけが決める値。
     pub cpu_1p: u8,
     pub cpu_2p: u8,
     pub background: u8,
@@ -91,117 +95,116 @@ pub struct Agreed {
     pub mismatch: Mismatch,
 }
 
-/// 相手のサイドのキャラのカーソル（相手のMENUの末尾）。
+/// キャラ選択での相手のカーソル。相手のMENUの末尾に載っている位置。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PeerCursor {
-    /// 相手の画面（MENUの送信側）。
+    /// MENUを送ったときの相手の画面の番号。
     pub screen: u8,
-    /// 0〜15。
+    /// カーソルの位置（0〜15）。
     pub cursor: u8,
-    /// 前に受けた位置（同じ画面）から動き、その間の相手の入力ワードに「ランダム」（Ctrl）が無かった。
-    /// `take_peer_cursor`で消える。
+    /// 同じ画面で前に受けた位置から動いたかどうか。DLLはtrueならカーソルの音を鳴らす。
+    /// その間に「ランダム」（Ctrl）が押されていればfalse。`take_peer_cursor`で取るとfalseに戻る。
     pub moved: bool,
 }
 
-/// 捨てたものの数（ログ用）。増え続けるなら相手か経路がおかしい。
+/// 捨てたメッセージと押下の数（ログ用）。増え続けるなら相手か経路がおかしい。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct Counters {
-    /// 自分の画面を移る押下を書き込まなかった（相手が来ていない / 前のSTEPが届いていない / 要求を持っている / 選択の外）。
+    /// 入力も要求もしなかった自分の押下。相手が来ていない / 前のSTEPが届いていない / 要求をもう出している / 選択の外。
     pub press_dropped: u32,
-    /// ホストが捨てたSTEP_REQ（違うstep / 選択の外 / 同じフレームのホストの押下に負けた / 相手が来ていない）。
+    /// ホストが捨てたSTEP_REQ。stepが違う / 選択の外 / 同じフレームのホストの押下を優先した / 相手が来ていない。
     pub req_dropped: u32,
-    /// ゲストが捨てたSTEP（古い = 重複 / 選択の外）。
+    /// ゲストが捨てたSTEP。古いstepの重複 / 選択の外。
     pub step_dropped: u32,
-    /// 自分と違うstepのMENU、選択の外で届いたMENU。
+    /// 捨てたMENU。自分とstepが違う / 選択の外。
     pub menu_dropped: u32,
-    /// match_noの違うSELECT、2通目以降のSELECT。
+    /// 捨てたSELECT。`match_no`が違う / 2通目以降。
     pub select_dropped: u32,
-    /// 手順の上では来ないもの（ゲストのstepがホストより先、新しすぎるSTEP、役割の逆向きのメッセージ）。
+    /// 手順どおりなら来ないもの。ゲストのstepがホストより先 / 新しすぎるSTEP / 役割が逆のメッセージ。
     pub impossible: u32,
 }
 
-/// 選択のステートマシン。接続ごとに1つ作る。
-/// 選択に入るたびに`enter()`を呼び、出るたびに`leave()`を呼ぶ。
-/// stepとワードの番号は接続の間持ち越す。
+/// 選択画面のステートマシン。接続ごとに1つ作る。
+/// 選択に入るたびに`enter()`を呼び、出るたびに`leave()`を呼ぶ。入り直しても`step`と入力ワードの番号は0に戻さない。
 #[derive(Debug, Clone)]
 pub struct Selection {
     role: Role,
     active: bool,
-    /// 「相手が来た」: この選択に入ってから自分と同じstepの相手のMENUが届いた。
+    /// 相手が来たかどうか。この選択に入ってから自分と同じstepの相手のMENUが届いたらtrue。
     present: bool,
-    /// 次に決まる押下の通し番号 = 書き込み終えた押下の数。
+    /// 次に決まる押下の番号。入力し終えた押下の数と同じ。
     step: u16,
-    /// 最後に書き込んだ合わせの画面（この選択に入ってからの分。`enter`で消す）。
-    /// 今の画面と同じならその画面の合わせは済み。
+    /// カーソルの合わせ（`StepKind::Align`）を最後に済ませた画面。今の画面と同じならその画面の合わせは済んでいる。`enter`で消す。
     aligned: Option<u8>,
-    /// 選択に入ってからまだ相手のMENU（同じstep）を1通も受けていない（最初のMENUは古い入力ワードを再生しない）。
+    /// 選択に入ってから相手のMENU（同じstep）をまだ1通も受けていないかどうか。最初のMENUに溜まっている古い入力ワードは使わない。
     fresh: bool,
 
     // ---- ホストだけが使う ----
-    /// ゲストが書き込み終えたと分かっているstep（ゲストのMENU・STEP_REQのstepの最大。SELECTでも進む）。
-    /// `guest_step >= step`が「前のSTEPがゲストに届いた」。
+    /// ゲストが今いるstep。ゲストのMENU・STEP_REQのstepの最大で、SELECTでも進む。
+    /// `guest_step >= step`なら前のSTEPがゲストに届いている。
     guest_step: u16,
-    /// 受け入れ待ちのSTEP_REQ（自分と同じstepのものだけ。次の`local_frame`で書き込むか捨てる）。
+    /// 受け付けたゲストの要求。自分と同じstepのものだけ。次の`local_frame`で入力するか捨てるか持ち越す。
     held_req: Option<Press>,
-    /// 最後に決めたSTEP（`guest_step`がこれを越えるまで送り直す）。
+    /// 最後に決めたSTEP。`guest_step`がこれを越えるまで送り直す。
     last_step: Option<Step>,
     last_step_sent: Option<u32>,
 
     // ---- ゲストだけが使う ----
-    /// 自分の要求（1つだけ。stepはいつも`self.step`。stepが進んだら捨てる）。
+    /// 出している要求。1つだけ持つ。stepはいつも`self.step`で、stepが進んだら捨てる。
     pending: Option<Press>,
     pending_sent: Option<u32>,
-    /// 届いているSTEPのうち次に書き込むもの（`step == self.step`のものだけ）。
+    /// 届いたSTEPのうち次に入力するもの（`step == self.step`のものだけ）。
     ready: Option<Step>,
 
     // ---- MENUの入力ワード（番号はstepごとに0から） ----
     tx_ring: [u16; MAX_WORDS],
     tx_next: u32,
-    /// 相手のack（相手が次に要る自分の入力ワードの番号）。
+    /// 相手のack。相手が次に要る自分の入力ワードの番号。
     tx_acked: u32,
-    /// 今のstepの相手の入力ワード（`rx.end`が自分の送るack）。
+    /// 今のstepの相手の入力ワード。`rx.end`を相手へのackとして送る。
     rx: RxWords,
-    /// 1つ前のstepの相手の入力ワードの残り（同じ画面に残るstepの後だけ）。
-    /// 詳細はモジュールdocの「同じ画面に残るstepをまたぐ相手の入力ワード」。
-    /// `prev_step`がSomeの間だけ受け`rx`より先に渡す。
+    /// 1つ前のstepの相手の入力ワードの残り。同じ画面に残るstep（キャラ選択で片方だけが決定したときなど）の後だけ使い、`rx`より先に渡す。
+    /// 残りを捨てると相手が押し続けている方向が一瞬離れたように見えてカーソルが余分に動く。
     prev_rx: RxWords,
-    /// `prev_rx`のstep。次のどれかでNoneになる: 新しいstepの入力ワードを渡し始めた・画面が移るstepを書き込んだ・選択に入り直した。
+    /// `prev_rx`のstep。`None`なら`prev_rx`を使わない。
+    /// `None`にするのは、新しいstepの入力ワードを渡し始めたとき・画面が移るstepを入力したとき・選択に入り直したとき。
     prev_step: Option<u16>,
-    /// 直前にゲームへ渡した相手の入力ワード（次の入力ワードが無いフレームに続ける）。
+    /// 直前にゲームへ渡した相手の入力ワード。次のワードがないフレームではこれを続ける。
     rx_last: u16,
-    /// この選択に入ってから書き込んだSTEPで追う画面（同じ画面に残るstepかを判定する）。
+    /// この選択で入力したSTEPから追う今の画面。同じ画面に残るstepかどうかの判定に使う。
     screens: Screens,
 
     // ---- サイドの位置（MENUの末尾） ----
-    /// 送る自分の画面と自分のサイドのキャラのカーソル（0〜15か`CURSOR_NONE`）。
+    /// MENUに載せる自分の画面と、自分のサイドのキャラのカーソル（0〜15か`CURSOR_NONE`）。
     own_screen: u8,
     own_cursor: u8,
     peer_cursor: Option<PeerCursor>,
-    /// `peer_cursor`を運んだMENUの入力ワードの終わりの番号（今のstep。これより古いMENUの位置は使わない）。
+    /// `peer_cursor`を載せてきたMENUの入力ワードの終わりの番号（今のstep）。これより古いMENUの位置は使わない。
     peer_cursor_end: u32,
-    /// 今のstepで受けた相手の入力ワードのうち、Ctrlが立っていたいちばん大きい番号。
+    /// 今のstepで受けた相手の入力ワードのうち、Ctrlが立っていた最後の番号。
     peer_ctrl_at: Option<u32>,
 
     // ---- SELECT ----
-    /// その接続で何戦目か（0から。SELECTを決めた選択の次の`enter`で1進む）。
+    /// この接続で何戦目か（0から）。SELECTを決めた選択の次の`enter`で1進む。
     match_no: u16,
     own_select: Option<Select>,
-    /// 自分のSELECTを決めたときのstep（ホスト: ゲストのSELECTが届いたらゲストはここまで書き込み終えている）。
+    /// 自分のSELECTを決めたときのstep。ホストはゲストのSELECTが届いたらゲストがここまで入力し終えたとみなす。
     own_select_step: u16,
     peer_select: Option<Select>,
-    /// 相手の最初のINPUTが届いた（SELECTの送り直しをやめる）。
+    /// 相手の最初のINPUTが届いたかどうか。trueならSELECTの送り直しをやめる。
     peer_input_seen: bool,
     select_sent: Option<u32>,
 
     counters: Counters,
 }
 
-/// 相手の入力ワードの受け取りの列（1つのstepの分。番号はstepごとに0から）。32ワードの固定のリングで持つ。
+/// 1つのstepの間に受けた相手の入力ワード。番号はstepごとに0から。
 #[derive(Debug, Clone, Copy)]
 struct RxWords {
     ring: [u16; MAX_WORDS],
+    /// 次にゲームへ渡すワードの番号。
     play: u32,
-    /// 受け取った入力ワードの番号の終わり。`play..end`は全部リングにある（いつも`play <= end`）。
+    /// 受け取ったワードの終わりの番号。`play..end`は全部リングバッファにある（いつも`play <= end`）。
     end: u32,
 }
 
@@ -226,7 +229,8 @@ impl RxWords {
         Some(w)
     }
 
-    /// MENUの入力ワード（番号`base`から）を番号の順に足す。番号がu32を越えるMENUは手順の外なので何もせずfalse。
+    /// MENUの入力ワード（番号`base`から）のうち、まだ受けていないものを番号の順に足す。
+    /// 戻り値: 受けたかどうか。番号がu32を越えるMENUは手順どおりなら来ないので何もせずfalseを返す。
     fn receive(&mut self, base: u32, words: &[u16]) -> bool {
         // 下の`base + i`が桁あふれしないことの検証も兼ねる。
         let fits = u32::try_from(words.len())
@@ -237,7 +241,7 @@ impl RxWords {
             return false;
         }
         if base > self.end {
-            // 番号が飛んだ = 送信側が32ワードを越えて落とした。飛んだ先から続ける。
+            // 番号が飛んだ。送る側が32ワードを越えた古い分を捨てたので飛んだ先から続ける。
             self.play = base;
             self.end = base;
         }
@@ -249,29 +253,21 @@ impl RxWords {
             }
         }
         if self.len() > RING {
-            // 32ワードより溜まった（片道の遅れが揺れて一度に届いた）。古い方を落とす。
+            // 32ワードより溜まったので古い方を捨てる。片道の遅れが揺れて一度に届くとこうなる。
             self.play = self.end - RING;
         }
         true
     }
 }
 
-/// この選択に入ってから書き込んだSTEPで追う画面（`menu_model::Model`）。両者が同じ順に書き込んだSTEPの列から同じモデルを進める。
+/// この選択で入力したSTEPから追う画面（`menu_model::Model`）。両者が同じ順に入力するので両者のモデルは同じになる。
 #[derive(Debug, Clone, Copy)]
 enum Screens {
-    /// まだSTEPを書き込んでいない（入った画面はサイドのフラグが0 —— `Model::new`）。
+    /// まだSTEPを入力していない。最初のSTEPの画面から両サイドとも未決定のモデルを作る。
     Unseen,
     Known(Model),
-    /// 書き込んだSTEPがモデルと食い違った。この選択の間はどのstepも画面が移るものとして扱う。
+    /// 入力したSTEPがモデルと食い違った。この選択の間はどのstepも画面が移るものとして扱う。
     Lost,
-}
-
-/// 前に送った時刻から`RESEND_MS`経ったかどうか。まだ送っていなければすぐ送る（遅延を足さないため）。
-fn due(last: Option<u32>, now: u32) -> bool {
-    match last {
-        None => true,
-        Some(t) => now.wrapping_sub(t) >= RESEND_MS,
-    }
 }
 
 fn slot(n: u32) -> usize {
@@ -333,7 +329,7 @@ impl Selection {
         self.active
     }
 
-    /// ゲストの持っている要求。ホストはいつもNone。
+    /// ゲストが出している要求。ホストはいつも`None`。
     pub fn pending_press(&self) -> Option<Press> {
         self.pending
     }
@@ -346,11 +342,12 @@ impl Selection {
         self.counters
     }
 
-    /// 選択に入る（Matchの難易度画面。2戦目以降はキャラ選択）。「相手が来た」を戻す。相手の入力ワードの溜まりは捨てる。直前の入力ワードは0に戻す。
-    /// ワードの番号は戻さない（相手は番号を続けて送るので戻すと相手の入力ワードを古いと見て捨て続ける）。ホストの最後のSTEPの送り直しは止めない。
+    /// 選択に入る（最初は難易度の画面、2戦目からはキャラ選択）。
+    /// 「相手が来た」を取り消し、溜まっている相手の入力ワードを捨てる。ホストの最後のSTEPの送り直しは止めない。
+    /// ワードの番号は戻さない。片方だけが戻すと番号を続けて数えている側と食い違って古いワードとして捨てられ続ける。
     pub fn enter(&mut self) {
         if self.own_select.is_some() {
-            // 前の選択でSELECTを決めた = 1戦を始めた。両者のmatch_noは同じ所で進む。
+            // 前の選択でSELECTを決めた = マッチを1つ始めた。両者の`match_no`は同じ所で進む。
             self.match_no = self.match_no.wrapping_add(1);
             self.own_select = None;
             self.peer_select = None;
@@ -372,14 +369,14 @@ impl Selection {
         self.forget_peer_cursor();
     }
 
-    /// 今の画面`screen`の合わせを書き込み終えたかどうか。ゲストはこれが偽の間動かない。合わせを使わない画面（キャラ選択）はいつも真。
+    /// 今の画面`screen`のカーソルの合わせが済んだかどうか。falseの間ゲストは動かない。合わせを使わないキャラ選択ではいつもtrue。
     pub fn is_aligned(&self, screen: u8) -> bool {
         !uses_align(screen) || self.aligned == Some(screen)
     }
 
-    /// ホスト: 今の画面`screen`の合わせをいま押下として渡してよいかどうか（次が全部揃っているとき: 相手が来ている・前のSTEPが届いている・この画面の合わせがまだ）。
-    /// ゲームが読む状態かどうかと自分の入力ワードに方向が立っていないかどうかはdllが見る。
-    /// ゲストと合わせを使わない画面ではいつもfalse。
+    /// ホストが今の画面`screen`のカーソルの合わせを出してよいかどうか。
+    /// 相手が来ていて、前のSTEPが届いていて、この画面の合わせがまだのときだけtrue。ゲストと合わせを使わない画面ではいつもfalse。
+    /// ゲームが押下を読む状態かどうかと、自分の入力ワードに方向が立っていないかどうかはDLLが見る。
     pub fn align_due(&self, screen: u8) -> bool {
         self.role == Role::Host
             && uses_align(screen)
@@ -390,10 +387,10 @@ impl Selection {
             && self.aligned != Some(screen)
     }
 
-    /// 選択を出る。自分の押下・ゲストの要求・STEPの受け入れをやめる。
+    /// 選択を出る。自分の押下・ゲストの要求・STEPを受け付けなくなる。
     ///
-    /// ホストの最後のSTEPとSELECTの送り直しは止めない。
-    /// 選択を出る押下（難易度の画面でキャンセルを押すこと）のSTEPが落ちたまま送り直しをやめると、ゲストだけが選択の画面に残って戻れない（`exit_step_lost_after_host_left_still_reaches_guest`）。
+    /// ホストの最後のSTEPとSELECTは送り直し続ける。
+    /// 難易度の画面でキャンセルしたSTEPが届かないまま送り直しをやめるとゲストだけが選択の画面に残って戻れない。
     /// STEPはゲストのstepがそれを越えたら止まり、SELECTは相手の最初のINPUTで止まる。
     pub fn leave(&mut self) {
         self.active = false;
@@ -405,19 +402,19 @@ impl Selection {
         self.forget_peer_cursor();
     }
 
-    /// 次に送るMENUに載せる自分の画面と自分のサイドのキャラのカーソルを設定する（キャラ選択の外は`CURSOR_NONE`）。
-    /// 0〜15の外は`CURSOR_NONE`にする（相手のdecodeは範囲の外のMENUを丸ごと捨てる）。
+    /// 次のMENUに載せる自分の画面とカーソルの位置を設定する。キャラ選択の外では`CURSOR_NONE`を渡す。
+    /// 0〜15の外は`CURSOR_NONE`にする。そのまま送ると相手の`decode`がMENUを丸ごと捨てる。
     pub fn set_own_cursor(&mut self, screen: u8, cursor: u8) {
         self.own_screen = screen;
         self.own_cursor = if cursor <= 15 { cursor } else { CURSOR_NONE };
     }
 
-    /// 相手のサイドの最新の位置（見るだけ。`moved`は消さない）。
+    /// 相手のカーソルの最新の位置。見るだけで`moved`は消さない。
     pub fn peer_cursor(&self) -> Option<PeerCursor> {
         self.peer_cursor
     }
 
-    /// 相手のサイドの最新の位置（同じstepのMENUから）。返した後`moved`を消す（位置は持ったまま）。
+    /// 相手のカーソルの最新の位置を返して`moved`をfalseに戻す。位置は残す。
     pub fn take_peer_cursor(&mut self) -> Option<PeerCursor> {
         let pc = self.peer_cursor?;
         if let Some(p) = self.peer_cursor.as_mut() {
@@ -432,7 +429,7 @@ impl Selection {
         self.peer_ctrl_at = None;
     }
 
-    /// 今のstepの相手のMENUから相手のサイドの位置を取る。`end`はそのMENUの入力ワードの終わりの番号。
+    /// 今のstepの相手のMENUからカーソルの位置を取る。`end`はそのMENUの入力ワードの終わりの番号。
     fn note_peer_cursor(&mut self, m: &Menu, words: &[u16], end: u32) {
         for (i, &w) in words.iter().enumerate() {
             if w & KEY_CTRL != 0 {
@@ -441,11 +438,11 @@ impl Selection {
             }
         }
         if end < self.peer_cursor_end {
-            // 入れ替わって遅れて届いた古いMENU。
+            // 順が入れ替わって遅れて届いた古いMENU。
             return;
         }
-        // 前の位置を運んだMENUのいちばん新しいワード（番号`peer_cursor_end − 1`）から、このMENUのいちばん新しいワードまでにCtrlがあればその間の動きは「ランダム」と見る。
-        // 位置はワードの1つ前までの結果なので、前のMENUの最後のワードから数える。
+        // 前の位置を受けてからのワードにCtrlがあれば「ランダム」で動いたとみなす。
+        // MENUの位置は最後のワードの1つ前までの結果なので前のMENUの最後のワード（番号`peer_cursor_end − 1`）も含めて見る。
         let random = self
             .peer_ctrl_at
             .is_some_and(|n| n.saturating_add(1) >= self.peer_cursor_end);
@@ -464,11 +461,12 @@ impl Selection {
         });
     }
 
-    /// 1フレームぶん。
-    /// `local`は画面を移るビットを落とした自分の入力ワード。
-    /// `press`は画面を移る押下（ゲームがこのフレームに押下を読む状態のときだけ渡す）。
-    /// `ready_ok`は持っている押下をこのフレームにゲームへ書き込めるかどうか（falseなら持ち越す）。
-    /// このフレームのワードは押下で画面が移る前の画面で使われる。そのため押下を書き込む前のstepに数える。
+    /// 1フレーム進める。
+    /// - `local`: 自分の入力ワード。決定とキャンセルのビットは除いて渡す
+    /// - `press`: 自分の押下。ゲームがこのフレームに押下を読む状態のときだけ渡す
+    /// - `ready_ok`: `next_apply`の押下をこのフレームにゲームへ入力できるかどうか。falseなら持ち越す
+    ///
+    /// `local`は押下を入力する前のstepに数える。押下で画面が移る前の画面で使われるため。
     pub fn local_frame(&mut self, local: u16, press: Option<Press>, ready_ok: bool) -> FrameOut {
         let remote = self.next_remote();
         self.tx_ring[slot(self.tx_next)] = local;
@@ -482,7 +480,7 @@ impl Selection {
             let stays = self.stays_on_screen(&st);
             self.advance_step(stays);
             if stays {
-                // 押下を書き込んだフレームの自分の入力ワードは同じ画面でカーソルを動かしている。
+                // 同じ画面に残るならこのフレームの入力ワードもその画面のカーソルを動かす。
                 // 前のstepのMENUはもう作らないので新しいstepの0番に積み直す。
                 self.tx_ring[slot(0)] = local;
                 self.tx_next = 1;
@@ -494,8 +492,8 @@ impl Selection {
         FrameOut { remote, apply }
     }
 
-    /// 書き込んだ押下`st`の後も同じ画面に残るか（相手の入力ワードをstepをまたいで続けるか）を判定し、画面のモデルを進める。
-    /// 合わせはfalse（合わせの値がそれより前のワードを全部含むので続けると二重に動く）。
+    /// 押下`st`の後も同じ画面に残り、相手の入力ワードを続けて使えるかどうか。画面のモデルも進める。
+    /// カーソルの合わせではfalse。合わせの値にはそれより前のワードの動きが全部入っているので続けると二重に動く。
     fn stays_on_screen(&mut self, st: &Step) -> bool {
         let mut model = match self.screens {
             Screens::Lost => return false,
@@ -509,15 +507,15 @@ impl Selection {
                 outcome == Outcome::Stay && st.kind != StepKind::Align && model.screen() == before
             }
             Err(_) => {
-                // モデルと食い違った。古い画面のワードを新しい画面へ渡すより捨てる側に倒す。
+                // 今の画面が分からなくなった。前の画面のワードを次の画面へ渡さないよう残りは捨てる。
                 self.screens = Screens::Lost;
                 false
             }
         }
     }
 
-    /// 持っている押下（ホスト: 受けたゲストの要求 / ゲスト: 届いたSTEP）。次の`local_frame`が`ready_ok = true`なら書き込む。
-    /// dllはこれを見て、ゲームがその押下を読む状態かどうかを判定する。
+    /// 次に入力する押下。ホストは受けたゲストの要求、ゲストは届いたSTEP。
+    /// DLLはゲームがこの押下を読む状態かどうかを調べて次の`local_frame`の`ready_ok`に渡す。
     pub fn next_apply(&self) -> Option<Step> {
         match self.role {
             Role::Host => {
@@ -531,10 +529,10 @@ impl Selection {
         }
     }
 
-    /// ホスト: このフレームで決める押下。自分の押下を先に見る（同じフレームにゲストの要求があってもホストを採る）。
+    /// ホスト: このフレームで入力する押下を決める。ゲストの要求と重なったら自分の押下を使う。
     fn host_decide(&mut self, press: Option<Press>, ready_ok: bool) -> Option<Step> {
         let req = self.held_req.take();
-        // 前のSTEPがゲストに届いたかどうか = ゲストのMENUかSTEP_REQのstepがそれを越えた。
+        // 前のSTEPがゲストに届いたかどうか。
         let delivered = self.guest_step >= self.step;
         let open = self.active && self.present && delivered && self.step < u16::MAX;
         if !open {
@@ -549,14 +547,14 @@ impl Selection {
         }
         let p = match (press, req) {
             (Some(p), Some(_)) => {
-                // ゲストの要求はstepの食い違いで捨てられる。
+                // 送り直されてくるゲストの同じ要求もstepが進んだ後はstepの食い違いで捨てられる。
                 self.counters.req_dropped = self.counters.req_dropped.saturating_add(1);
                 p
             }
             (Some(p), None) => p,
             (None, Some(r)) if ready_ok => r,
             (None, Some(r)) => {
-                // ゲームがまだ読まない（入る演出の間など）。同じstepのまま持ち越す。
+                // ゲームがまだ押下を読まない（画面に入る演出の間など）。同じstepのまま持ち越す。
                 self.held_req = Some(r);
                 return None;
             }
@@ -568,10 +566,10 @@ impl Selection {
         Some(st)
     }
 
-    /// ゲスト: 自分の押下はゲームへ書き込まず要求にして、届いたSTEPをstepの順に書き込む。
+    /// ゲスト: 自分の押下はゲームへ入力せず要求にする。ゲームへは届いたSTEPをstepの順に入力する。
     fn guest_take(&mut self, press: Option<Press>, ready_ok: bool) -> Option<Step> {
         if let Some(p) = press {
-            // 相手が来ていなければ要求しない（どちらも画面を移れない）。要求を持っている間の押下は捨てる。
+            // 相手が来ていなければ要求しない。要求を出している間の次の押下は捨てる。
             if self.active && self.present && self.pending.is_none() && self.step < u16::MAX {
                 self.pending = Some(p);
                 self.pending_sent = None;
@@ -585,29 +583,28 @@ impl Selection {
         }
         let st = self.ready.take()?;
         if st.step != self.step {
-            // on_stepでstepを見てから保持するので来ない。
+            // `on_step`がstepを見てから入れるので来ない。
             self.counters.impossible = self.counters.impossible.saturating_add(1);
             return None;
         }
-        // 要求はここで捨てる。このフレームに押した分も移る前の画面で押したものなので捨てる。
+        // 要求はここで捨てる。このフレームに押した分も画面が移る前に押したものなので捨てる。
         self.pending = None;
         self.pending_sent = None;
         Some(st)
     }
 
-    /// stepを1進めワードの番号を0から数え直す。
-    /// `stays`（同じ画面に残るstep）なら相手の入力ワードの残りを前のstepの分として持ち、直前の入力ワードも続ける。
-    /// 画面が移るstepなら残りを捨てて直前の入力ワードを0に戻す。
+    /// stepを1進めてワードの番号を0から数え直す。
+    /// `stays`: 同じ画面に残るstepかどうか。trueなら相手の入力ワードの残りと直前のワードを引き継ぐ。falseなら残りを捨てて直前のワードを0に戻す。
     fn advance_step(&mut self, stays: bool) {
         if stays {
-            // 前のstepの残りをまだ持っていたら（新しいstepの入力ワードを1つも渡さないうちにもう1つ来た）捨てる。
+            // 前の残りがまだあれば上書きして捨てる。新しいstepのワードを1つも渡さないうちに次のstepが来たときに起きる。
             self.prev_rx = self.rx;
             self.prev_step = Some(self.step);
         } else {
             self.prev_step = None;
             self.rx_last = 0;
         }
-        // 位置は同じ画面に残るstepなら持ち越す（相手はその画面で動き続けている）。ワードの番号はstepごとに0から。
+        // 同じ画面に残るなら相手はその画面で動き続けているのでカーソルの位置は引き継ぐ。
         let kept = if stays { self.peer_cursor } else { None };
         self.forget_peer_cursor();
         self.peer_cursor = kept;
@@ -618,12 +615,12 @@ impl Selection {
         self.rx = RxWords::EMPTY;
     }
 
-    /// 相手の入力ワードを1つ。次の入力ワードがまだ無ければ直前の入力ワードを続ける（0にすると押し続けた方向が一瞬離れてカーソルが余分に動く）。
-    /// 前のstepの残りがあれば先に渡す。
+    /// 相手の入力ワードを1つ取り出す。前のstepの残りがあれば先に渡す。
+    /// 次のワードがまだなければ直前のワードを続ける。0にすると押し続けた方向が一瞬離れてカーソルが余分に動く。
     fn next_remote(&mut self) -> u16 {
-        // ワードが溜まっているときは「何も押していない」ワードが続く分を飛ばして追いつく（押した瞬間も押している長さも変わらない）。
-        // 溜まりの原因の1つは、ゲストが合わせを書き込む前の入る演出（8〜9 tick）の間にホストが送り続けたワード。
-        // 押しているワードは飛ばさない。
+        // ワードが溜まっているときは「何も押していない」ワードが続く分を飛ばして追いつく。
+        // 押しているワードは飛ばさないので押した瞬間も押している長さも変わらない。
+        // 溜まる原因の1つは画面に入る演出（8〜9 tick）。ゲストが合わせを入力できない間もホストはワードを送り続ける。
         while self.queued() > 1 && self.rx_last == 0 && self.front() == Some(0) {
             self.pop();
         }
@@ -633,7 +630,7 @@ impl Selection {
         self.rx_last
     }
 
-    /// 溜まっていてまだ渡していない相手の入力ワードの数（前のstepの残りと今のstepの分）。
+    /// まだ渡していない相手の入力ワードの数（前のstepの残りと今のstepの分）。
     fn queued(&self) -> u32 {
         let prev = if self.prev_step.is_some() {
             self.prev_rx.len()
@@ -657,12 +654,12 @@ impl Selection {
             return Some(w);
         }
         let w = self.rx.pop()?;
-        // 新しいstepの入力ワードを渡し始めた。この後に前のstepの入力ワードが遅れて届いても渡すと順が入れ替わるので受けない。
+        // 新しいstepのワードを渡し始めた。この後に前のstepのワードが届いても渡すと順が入れ替わるので受けない。
         self.prev_step = None;
         Some(w)
     }
 
-    /// 毎フレーム送るMENU。未ackの新しい方から32ワードまで。選択の外では返さない。
+    /// 毎フレーム送るMENU。相手に届いていない入力ワードを新しい方から32ワードまで載せる。選択の外では`None`。
     pub fn build_menu(&self) -> Option<Menu> {
         if !self.active {
             return None;
@@ -686,7 +683,7 @@ impl Selection {
         })
     }
 
-    /// ホスト: ゲストがstep `s`にいると分かった。自分のstepより大きい値は手順の外として数えない。
+    /// ホスト: ゲストがstep `s`にいると分かった。自分のstepより大きい値は手順どおりなら来ないので使わない。
     fn note_guest_step(&mut self, s: u16) {
         if s > self.step {
             self.counters.impossible = self.counters.impossible.saturating_add(1);
@@ -695,15 +692,15 @@ impl Selection {
         }
     }
 
-    /// 相手のMENU。自分と違うstepのものは捨てる（ホストはackとしてstepだけ見る）。
-    /// ただし同じ画面に残るstepの後は1つ前のstepのMENUの入力ワードも残りとして受ける。
+    /// 相手のMENUを受ける。自分と違うstepのものは捨てる。ホストは捨てる前にゲストがいるstepだけをackとして記録する。
+    /// 同じ画面に残るstepの後は1つ前のstepのMENUの入力ワードも残りとして受ける。
     pub fn on_menu(&mut self, m: &Menu) {
         if self.role == Role::Host {
             self.note_guest_step(m.step);
         }
         let count = (m.count as usize).min(MAX_WORDS);
         if self.active && self.prev_step == Some(m.step) {
-            // 前のstepの残り。ackは前のstepの自分の入力ワードの番号なので見ない。「相手が来た」はもう立っている。
+            // 前のstepの残り。ackは前のstepのワードの番号なので使わない。`present`はもうtrueになっている。
             if !self.prev_rx.receive(m.base, &m.words[..count]) {
                 self.counters.impossible = self.counters.impossible.saturating_add(1);
             }
@@ -715,7 +712,7 @@ impl Selection {
         }
         self.present = true;
         let first = std::mem::take(&mut self.fresh);
-        // 送っていない番号までackされることは無いが、来ても送った所で止める。
+        // 送っていない番号までackされることはないはずだが、来ても送った所で止める。
         let ack = m.ack.min(self.tx_next);
         if ack > self.tx_acked {
             self.tx_acked = ack;
@@ -727,19 +724,19 @@ impl Selection {
         // `receive`がtrueなら`base + count`は桁あふれしない。
         self.note_peer_cursor(m, &m.words[..count], m.base.saturating_add(count as u32));
         if first && self.rx.len() > 1 {
-            // 選択に入って最初のMENU: 相手が入る前から溜めていた古い入力ワードは再生しない（再生すると以後の入力ワードもその分遅れる）。
+            // 選択に入って最初のMENU。相手が先に入って溜めていた古いワードは最後の1つを残して捨てる。全部使うと以後のワードもその分遅れる。
             self.rx.play = self.rx.end - 1;
         }
     }
 
-    /// ゲストのSTEP_REQ（ホストだけが意味を持つ）。自分と同じstepの要求だけを次の`local_frame`まで持つ。
+    /// ゲストのSTEP_REQを受ける（ホストだけ）。自分と同じstepの要求だけを次の`local_frame`まで持つ。
     pub fn on_step_req(&mut self, r: &Step) {
         if self.role != Role::Host {
             self.counters.impossible = self.counters.impossible.saturating_add(1);
             return;
         }
         if r.kind == StepKind::Align {
-            // 合わせを出すのはホストだけ（wireのdecodeも捨てる。ここはステートマシンを直に呼ぶ経路の守り）。
+            // 合わせを出すのはホストだけ。`wire`の`decode`でも捨てるが、直に呼ばれたときのためにここでも断る。
             self.counters.impossible = self.counters.impossible.saturating_add(1);
             return;
         }
@@ -757,8 +754,8 @@ impl Selection {
         }
     }
 
-    /// ホストのSTEP（ゲストだけが意味を持つ）。自分のstepと同じものだけを次の`local_frame`で書き込む。
-    /// 古いものは重複なので捨てる。新しすぎるものは来ない（ホストは前のSTEPが届くまで次を決めない）。
+    /// ホストのSTEPを受ける（ゲストだけ）。自分と同じstepのものだけを次の`local_frame`で入力する。
+    /// 古いstepは重複なので捨てる。新しすぎるstepは来ない。ホストは前のSTEPが届くまで次を決めないため。
     pub fn on_step(&mut self, s: &Step) {
         if self.role != Role::Guest || s.step > self.step {
             self.counters.impossible = self.counters.impossible.saturating_add(1);
@@ -773,7 +770,8 @@ impl Selection {
         }
     }
 
-    /// 自分のSELECTを決める（マップの決定を書き込んだフレームに呼ぶ）。ゲストはホストだけが意味を持つフィールドを0にする。2度目以降は無視する。
+    /// 自分のSELECTを決める。マップの決定を入力したフレームに呼ぶ。2度目以降は無視する。
+    /// ゲストはホストだけが決める値を0にする。
     pub fn set_local_select(&mut self, sel: &Select) {
         if self.own_select.is_some() {
             return;
@@ -792,7 +790,7 @@ impl Selection {
         self.select_acks_final_step();
     }
 
-    /// 相手のSELECT。match_noの合うものの最初の1通だけ受ける。
+    /// 相手のSELECTを受ける。`match_no`の合うものの最初の1通だけ。
     pub fn on_select(&mut self, s: &Select) {
         if s.match_no != self.match_no || self.peer_select.is_some() {
             self.counters.select_dropped = self.counters.select_dropped.saturating_add(1);
@@ -802,8 +800,8 @@ impl Selection {
         self.select_acks_final_step();
     }
 
-    /// ホスト: ゲストはマップの決定を書き込んでからSELECTを送るので、ゲストのSELECTは最後のSTEPのackを兼ねる。
-    /// ゲストのMENUは選択を出た後は来ないので、これが無いと送り直しが止まらない。
+    /// ホスト: ゲストのSELECTを最後のSTEPのackとしても扱う。ゲストはマップの決定を入力してからSELECTを送るため。
+    /// ゲストは選択を出た後はMENUを送らないのでこの処理がないとSTEPの送り直しが止まらない。
     fn select_acks_final_step(&mut self) {
         if self.role == Role::Host && self.own_select.is_some() && self.peer_select.is_some() {
             let s = self.own_select_step.min(self.step);
@@ -814,8 +812,8 @@ impl Selection {
     }
 
     /// 相手の最初のINPUTが届いた。自分のSELECTの送り直しをやめる。
-    /// dllはこれから始まるマッチのINPUTが届いたときだけ呼ぶこと（前のマッチのINPUTを数えると、相手にSELECTが届かないまま送り直しが止まる）。
-    /// 自分のSELECTを決める前の呼び出しは数えない。
+    /// これから始まるマッチのINPUTが届いたときだけ呼ぶこと。前のマッチのINPUTで呼ぶと相手にSELECTが届かないまま送り直しが止まる。
+    /// 自分のSELECTを決める前に呼んでも何もしない。
     pub fn on_peer_input(&mut self) {
         if self.own_select.is_some() {
             self.peer_input_seen = true;
@@ -826,7 +824,7 @@ impl Selection {
         self.own_select.is_some() && self.peer_select.is_some()
     }
 
-    /// 揃った値。マップ・難易度・ホストだけの値はホストのSELECTから採り、食い違いのフラグを立てる。
+    /// 両者のSELECTがそろったときの値。マップ・難易度・ホストだけが決める値はホストのSELECTから取り、食い違いのフラグを立てる。
     pub fn agreed(&self) -> Option<Agreed> {
         let own = self.own_select?;
         let peer = self.peer_select?;
@@ -850,14 +848,14 @@ impl Selection {
         })
     }
 
-    /// いま送るもの（新しいものはすぐ、送り直しは`RESEND_MS`ごと）。
+    /// 今送るものを返す。新しいものはすぐ、送り直しは`RESEND_MS`ごと。
     pub fn poll_send(&mut self, now: u32) -> Outbox {
         let mut out = Outbox::default();
         match self.role {
             Role::Host => {
                 if let Some(st) = self.last_step
                     && self.guest_step <= st.step
-                    && due(self.last_step_sent, now)
+                    && due(self.last_step_sent, now, RESEND_MS)
                 {
                     out.step = Some(Message::Step(st));
                     self.last_step_sent = Some(now);
@@ -866,7 +864,7 @@ impl Selection {
             Role::Guest => {
                 if let Some(p) = self.pending
                     && self.active
-                    && due(self.pending_sent, now)
+                    && due(self.pending_sent, now, RESEND_MS)
                 {
                     out.step = Some(Message::StepReq(p.at(self.step)));
                     self.pending_sent = Some(now);
@@ -875,7 +873,7 @@ impl Selection {
         }
         if let Some(sel) = self.own_select
             && !self.peer_input_seen
-            && due(self.select_sent, now)
+            && due(self.select_sent, now, RESEND_MS)
         {
             out.select = Some(Message::Select(sel));
             self.select_sent = Some(now);
@@ -946,7 +944,7 @@ mod tests {
         G2H,
     }
 
-    /// 送達の筋書きが見る種類。旧バージョンのモデルでは要求がReq、了承 / 断りがStep。
+    /// 送達の筋書きが見る種類。
     #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
     enum Kind {
         Menu,
@@ -966,7 +964,7 @@ mod tests {
         nth: u32,
     }
 
-    /// 片方のノード。新しい手順（`NewNode`）と旧バージョンのコピー（`OldNode`）を同じモデルで回すためのトレイト。
+    /// 片方のノード。部品ごとのモデルを同じ時計と送達の列で回すためのトレイト。
     trait Node {
         type Msg: Clone;
         fn frame(&mut self, now: u32, press: Pr, out: &mut Vec<Self::Msg>);
@@ -1090,7 +1088,7 @@ mod tests {
         vec![10]
     }
 
-    /// 合格の不変量。stepが0から抜けも重なりも無く並び、ゲストの列はホストの列の先頭と一致する。
+    /// 合格の不変量。stepが0から抜けも重なりもなく並び、ゲストの列はホストの列の先頭と一致する。
     /// `final_eq`なら全部一致する。
     fn check_logs(h: &[Entry], g: &[Entry], final_eq: bool) -> Result<(), String> {
         for (who, log) in [("host", h), ("guest", g)] {
@@ -1111,12 +1109,38 @@ mod tests {
         Ok(())
     }
 
+    #[test]
+    fn check_logs_finds_every_kind_of_mismatch() {
+        let h: [Entry; 3] = [(0, D, 1), (1, C, 5), (2, D, 2)];
+        assert_eq!(check_logs(&h, &h, true), Ok(()));
+        assert_eq!(check_logs(&h, &h[..2], false), Ok(()));
+        for (what, host, guest, final_eq) in [
+            (
+                "同じstepに別の押下",
+                &h[..],
+                &[(0, D, 1), (1, D, 1)][..],
+                false,
+            ),
+            (
+                "ゲストのstepの抜け",
+                &h[..],
+                &[(0, D, 1), (2, D, 2)][..],
+                false,
+            ),
+            ("両者に同じ抜け", &h[1..], &h[1..], true),
+            ("ゲストが先へ進んだ", &h[..2], &h[..], false),
+            ("最後に揃っていない", &h[..], &h[..2], true),
+        ] {
+            assert!(check_logs(host, guest, final_eq).is_err(), "{what}");
+        }
+    }
+
     /// 検査のシナリオで「選択を出る押下」とみなすもの（キャンセルでvalueの下2ビットが3）。
     fn is_exit(st: &Step) -> bool {
         st.kind == StepKind::Cancel && st.value % 4 == 3
     }
 
-    /// 新しい手順の1台。dllの呼ぶ順（モジュールdoc）で呼ぶ。
+    /// 選択の手順を動かす1台。DLLと同じ順（ファイルの先頭の説明）で`Selection`を呼ぶ。
     struct NewNode {
         sel: Selection,
         log: Vec<Entry>,
@@ -1131,7 +1155,7 @@ mod tests {
         steps_sent: Vec<(u32, Entry)>,
         applied_at: Vec<u32>,
         exits_done: u32,
-        /// 押下を書き込んだ後の「入る演出」の長さの上限（フレーム。0なら演出なし）。演出の間はゲームが押下を読まないモデル。
+        /// 押下を入力した後に続く「画面に入る演出」の長さの上限（フレーム。0なら演出なし）。演出の間はゲームが押下を読まない。
         busy_max: u32,
         busy_left: u32,
         /// 演出の間に持っている押下を持ち越したフレームの数。
@@ -1251,8 +1275,8 @@ mod tests {
         }
     }
 
-    /// 受信側がゲームへ渡した相手の入力ワード（直前の入力ワードの繰り返しと0を除く）が、stepごとに送信側の積んだ入力ワードの部分列になっているかを検証する（順が入れ替わらない・作られない）。
-    /// 検証した入力ワードの数を返す。
+    /// ゲームへ渡した相手の入力ワードが、stepごとに送った順のとおりで、送っていないワードもないかを検証する。0と直前のワードの繰り返しは除く。
+    /// 戻り値: 検証したワードの数。
     fn words_ok(sent: &[(u16, u16)], got: &[(u16, u16)]) -> Result<usize, String> {
         let mut by_step: HashMap<u16, Vec<u16>> = HashMap::new();
         for &(s, w) in sent {
@@ -1282,138 +1306,7 @@ mod tests {
         Ok(n)
     }
 
-    // ================= 旧バージョンのコピー（対称の了承制） =================
-
-    /// 旧バージョンの手順を再現したモデル。
-    /// 要求した側は了承を受けて書き込む。受けた側は了承を返して書き込む。
-    /// 了承待ちの間に同じstepの要求を受けたら、ホストは断り、ゲストは取り下げて了承する。
-    /// 違うstepは断る。書いていない所は旧バージョンに有利に読んだ。
-    #[derive(Clone, Debug)]
-    enum OldMsg {
-        Req(u16, StepKind, u8),
-        Ack(u16, bool),
-    }
-
-    struct OldNode {
-        host: bool,
-        step: u16,
-        log: Vec<Entry>,
-        pending: Option<(StepKind, u8)>,
-        sent: Option<u32>,
-    }
-
-    impl OldNode {
-        fn new(host: bool) -> Self {
-            Self {
-                host,
-                step: 0,
-                log: Vec::new(),
-                pending: None,
-                sent: None,
-            }
-        }
-        fn apply(&mut self, k: StepKind, v: u8) {
-            self.log.push((self.step, k, v));
-            self.step += 1;
-        }
-    }
-
-    impl Node for OldNode {
-        type Msg = OldMsg;
-
-        fn frame(&mut self, _now: u32, press: Pr, _out: &mut Vec<OldMsg>) {
-            if let Some(p) = press
-                && self.pending.is_none()
-            {
-                self.pending = Some(p);
-                self.sent = None;
-            }
-        }
-
-        fn recv(&mut self, _now: u32, m: OldMsg, out: &mut Vec<OldMsg>) {
-            match m {
-                OldMsg::Req(s, k, v) => {
-                    let accept_now = s == self.step && !(self.pending.is_some() && self.host);
-                    if s < self.step {
-                        let same = self.log.get(usize::from(s)) == Some(&(s, k, v));
-                        out.push(OldMsg::Ack(s, same));
-                    } else if accept_now {
-                        self.pending = None;
-                        self.apply(k, v);
-                        out.push(OldMsg::Ack(s, true));
-                    } else {
-                        out.push(OldMsg::Ack(s, false));
-                    }
-                }
-                OldMsg::Ack(s, ok) => {
-                    if s == self.step
-                        && let Some((k, v)) = self.pending.take()
-                        && ok
-                    {
-                        self.apply(k, v);
-                    }
-                }
-            }
-        }
-
-        fn tick(&mut self, now: u32, out: &mut Vec<OldMsg>) {
-            if let Some((k, v)) = self.pending
-                && due(self.sent, now)
-            {
-                out.push(OldMsg::Req(self.step, k, v));
-                self.sent = Some(now);
-            }
-        }
-
-        fn cur_step(&self) -> u16 {
-            self.step
-        }
-
-        fn label(m: &OldMsg) -> (Kind, u16) {
-            match m {
-                OldMsg::Req(s, ..) => (Kind::Req, *s),
-                OldMsg::Ack(s, _) => (Kind::Step, *s),
-            }
-        }
-    }
-
-    // ================= 旧バージョンの筋 =================
-
-    #[test]
-    fn old_symmetric_protocol_diverges_on_note_scenario() {
-        // ホストのPのコピーの1通だけが遅れ、stepの追いついたゲストがQを了承待ちで持つ時刻に届く。
-        let mut h = OldNode::new(true);
-        let mut g = OldNode::new(false);
-        let cfg = Cfg {
-            end: 400,
-            guest_phase: 0,
-            ..CFG
-        };
-        let mut faults = |c: Ctx| match (c.dir, c.kind, c.step, c.nth) {
-            (Dir::H2G, Kind::Step, 0, _) => vec![50],
-            (Dir::H2G, Kind::Req, 1, 4) => vec![68],
-            (Dir::H2G, Kind::Step, 1, _) => vec![40],
-            _ => vec![10],
-        };
-        let mut presses = |r: Role, t: u32, _: u16| match (r, t) {
-            (Role::Guest, 0) => Some((D, 4)),
-            (Role::Host, 16) => Some((D, 1)),
-            (Role::Guest, 64) => Some((C, 5)),
-            _ => None,
-        };
-        run(&mut h, &mut g, &cfg, &mut faults, &mut presses);
-        assert_eq!(
-            h.log,
-            vec![(0, D, 4), (1, C, 5)],
-            "ホストはゲストの Q を入れる"
-        );
-        assert_eq!(
-            g.log,
-            vec![(0, D, 4), (1, D, 1)],
-            "ゲストは遅れて届いた P を入れる"
-        );
-        assert!(check_logs(&h.log, &g.log, true).is_err());
-    }
+    // ================= 2台のモデルの筋書き =================
 
     #[test]
     fn new_protocol_agrees_on_note_scenario_lagging_guest() {
@@ -1801,21 +1694,24 @@ mod tests {
 
     #[test]
     fn random_runs_keep_both_sides_in_step() {
-        let mut tally = Tally::default();
-        for seed in 0..1000u64 {
-            if let Err(e) = random_new_run(seed, true, 0, &mut tally) {
-                panic!("seed {seed}: {e}");
+        // `exits`がfalseの回は選択を出ないので1回の選択の中でstepが伸び続ける。
+        for exits in [true, false] {
+            let mut tally = Tally::default();
+            for seed in 0..1000u64 {
+                if let Err(e) = random_new_run(seed, exits, 0, &mut tally) {
+                    panic!("exits={exits} seed {seed}: {e}");
+                }
             }
+            eprintln!("selection random (1000 seed, exits={exits}): {tally:?}");
+            // 調べたい場面が実際に起きた回数を見る。0なら何も検証できていない。
+            assert!(tally.entries > 1000, "{tally:?}");
+            assert!(tally.by_guest > 100, "{tally:?}");
+            assert_eq!(tally.exits > 100, exits, "{tally:?}");
+            assert!(tally.req_dropped > 100, "{tally:?}");
+            assert!(tally.step_dropped > 100, "{tally:?}");
+            assert!(tally.press_dropped > 100, "{tally:?}");
+            assert!(tally.words > 10_000, "{tally:?}");
         }
-        eprintln!("selection random (1000 seed): {tally:?}");
-        // 効く期間が本当に踏まれていること（0なら何も測れていない）。
-        assert!(tally.entries > 1000, "{tally:?}");
-        assert!(tally.by_guest > 100, "{tally:?}");
-        assert!(tally.exits > 100, "{tally:?}");
-        assert!(tally.req_dropped > 100, "{tally:?}");
-        assert!(tally.step_dropped > 100, "{tally:?}");
-        assert!(tally.press_dropped > 100, "{tally:?}");
-        assert!(tally.words > 10_000, "{tally:?}");
     }
 
     #[test]
@@ -1831,38 +1727,6 @@ mod tests {
         assert!(tally.by_guest > 100, "{tally:?}");
         assert!(tally.held_frames > 100, "{tally:?}");
         assert!(tally.words > 10_000, "{tally:?}");
-    }
-
-    #[test]
-    fn random_runs_old_protocol_diverges_new_does_not() {
-        let mut old_bad = 0u32;
-        let mut new_entries = 0usize;
-        for seed in 0..1000u64 {
-            let mut rng = Rng(seed);
-            let cfg = random_cfg(&mut rng, RANDOM_END);
-            let mut oh = OldNode::new(true);
-            let mut og = OldNode::new(false);
-            run(
-                &mut oh,
-                &mut og,
-                &cfg,
-                &mut chaos_faults(seed),
-                &mut chaos_presses(seed),
-            );
-            if check_logs(&oh.log, &og.log, true).is_err() {
-                old_bad += 1;
-            }
-            let mut tally = Tally::default();
-            if let Err(e) = random_new_run(seed, false, 0, &mut tally) {
-                panic!("新しい手順が seed {seed} で食い違った: {e}");
-            }
-            new_entries += tally.entries;
-        }
-        eprintln!(
-            "旧バージョンのコピーが食い違った seed: {old_bad} / 1000、新しい手順が入れた押下: {new_entries}"
-        );
-        assert!(old_bad > 0);
-        assert!(new_entries > 1000);
     }
 
     // ================= 部品: ホストとゲストの規則 =================
@@ -2676,9 +2540,9 @@ mod tests {
         [v & 0x0F, v >> 4]
     }
 
-    /// 合わせの検査の1台。画面`SCR`で2つのカーソル（0〜15）を持ち、dllの`menu_tick`と同じ順に`Selection`を呼ぶ。
-    /// ゲームはワードの押した瞬間（右 = +1・左 = −1）でサイドごとのカーソルを動かす。
-    /// 合わせを受けたゲストは、カーソルを書き込んだtickには動かさない。
+    /// カーソルの合わせの検査の1台。画面`SCR`で2つのカーソル（0〜15）を持ち、DLLの`menu_tick`と同じ順に`Selection`を呼ぶ。
+    /// 方向を押した瞬間にそのサイドのカーソルを動かす（右 = +1、左 = −1）。
+    /// 合わせを受けたゲストはカーソルを書き込んだtickには動かさない。
     struct CursorNode {
         sel: Selection,
         role: Role,
@@ -2885,7 +2749,7 @@ mod tests {
 
     #[test]
     fn random_runs_end_with_equal_cursors() {
-        // 効く期間が本当に踏まれたか（0なら何も測れていない）。
+        // 調べたい場面が実際に起きた回数。0なら何も検証できていない。
         let (mut host_before, mut guest_after, mut host_after) = (0u32, 0u32, 0u32);
         for seed in 0..300u64 {
             let mut rng = Rng(seed ^ 0xC0FFEE);
@@ -2940,9 +2804,9 @@ mod tests {
 
     use crate::menu_model::{SCREEN_CHARA, SCREEN_DIFFICULTY, SCREEN_MAP, chara_value};
 
-    /// ゲストにSTEPの列`steps`（kind, value, screen）を渡す。
-    /// 各STEPの前にそのstepの相手の入力ワード0x10を1つ届け、最後のSTEPの後に前のstepの入力ワード0x11を遅れて届ける。
-    /// 返すのは、最後のSTEPの後の2フレームの相手の入力ワードと、遅れた入力ワードで`menu_dropped`が増えたかどうか。
+    /// ゲストにSTEPを`steps`（kind, value, screen）の順に渡し、その後の相手の入力ワードを見る。
+    /// 各STEPの前に今のstepのワード0x10を1つ届け、最後のSTEPの後に前のstepのワード0x11を遅れて届ける。
+    /// 戻り値: 最後のSTEPの後の2フレームの相手の入力ワードと、遅れたワードで`menu_dropped`が増えたかどうか。
     fn after_last_step(steps: &[(StepKind, u8, u8)]) -> ([u16; 2], bool) {
         let mut g = present(Role::Guest);
         let mut last = 0u16;
@@ -3036,9 +2900,8 @@ mod tests {
 
     type WordRec = (u32, u16, u32, u16);
 
-    /// 同じ画面に残るstepの検査の1台。
-    /// キャラ選択（画面8）に入り、毎フレーム台本のワードを積み、押下は自分の画面のモデルから作る。
-    /// 期待は、受信側が渡す相手の入力ワードの並びが送信側が自分のゲームへ書き込んだ入力ワードの列と同じで、画面の区切りをまたがないこと。
+    /// 同じ画面に残るstepの検査の1台。キャラ選択（画面8）から始め、毎フレーム台本のワードを積む。押下は自分の画面のモデルから作る。
+    /// 受ける側が渡すワードの並びが送った側の並びと同じで、画面の区切りをまたがないことを検証する。
     struct ScreenNode {
         sel: Selection,
         seat: usize,
@@ -3316,8 +3179,8 @@ mod tests {
         assert!(words > 50_000 && carried > 5_000 && stays > 1_000 && moves > 1_000);
     }
 
-    /// 受信側が渡した相手の入力ワード（0と直前の入力ワードの繰り返しを除く）が、送信側の積んだ入力ワードの並びの部分列で、渡したときの画面の区切りが積んだときと同じかを検証する。
-    /// （検証した入力ワードの数, 前のstepの入力ワードを次のstepで渡した数）を返す。
+    /// ゲームへ渡した相手の入力ワードが、送った順のとおりで、送ったときと同じ画面の区切りの中で渡されたかを検証する。0と直前のワードの繰り返しは除く。
+    /// 戻り値: （検証したワードの数, 前のstepのワードを次のstepで渡した数）
     fn stream_ok(sent: &[WordRec], got: &[WordRec]) -> Result<(usize, usize), String> {
         let at: HashMap<u16, (usize, u16, u32)> = sent
             .iter()

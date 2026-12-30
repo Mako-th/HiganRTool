@@ -1,9 +1,11 @@
-//! 配布側（`spectate_offer.rs`）の検査。
-//! 部品の検査は毎回の回に含める。観戦用のルームとの往復（loopbackの偽サーバーと本物のスレッド。実時間で数秒）は`#[ignore]`にして、全件の回（`build.bat`）が`--ignored`で走らせる。
+//! 配信側（`spectate_offer.rs`）の検査。
+//! 観戦用のルームとやり取りする検査はloopbackの偽サーバーと本物のスレッドを使い、実時間がかかるので`#[ignore]`にしてある。全件の検査（`build.bat`）が`--ignored`で走らせる。
 //! 外へは接続しない（`127.0.0.1`と`Proxy::Direct`）。ルーム名・アドレス・コードは合成の値だけ。
 use super::*;
 
 use std::time::{Duration, Instant};
+
+use higanr_core::code::Code;
 
 use crate::net_room::Base;
 use crate::net_room::fake::FakeServer;
@@ -13,7 +15,7 @@ fn lo(port: u16) -> SocketAddr {
     SocketAddr::from(([127, 0, 0, 1], port))
 }
 
-/// ゲーム内のメニューの経路の設定（`code_side = game`・`[spectate] enable = 1`）。`extra`は`[netplay]`に足す行。
+/// ゲーム内のメニューの経路の設定。`extra`は`[netplay]`に足す行。
 fn settings(extra: &str) -> NetSettings {
     crate::net_config::from_text(&format!(
         "[netplay]\nenable = 1\nbind = 127.0.0.1:0\ncode_side = game\nclipboard = file\nname = host\n{extra}[spectate]\nenable = 1\n"
@@ -62,7 +64,7 @@ fn armed_v6(s: &NetSettings, mapped: Option<SocketAddr>, v6: Option<SocketAddr>)
     .unwrap()
 }
 
-/// 期限`expires`の観戦用のコードへの返答（返答の期限はコードの期限）。
+/// 期限が`expires`の観戦用のコードへの返答。返答の期限もコードの期限と同じになる。
 fn reply_text(session: u32, secret: Secret, cands: &[SocketAddr], expires: u64) -> String {
     let spec = Code {
         side: code::Side::Spectate,
@@ -149,16 +151,16 @@ fn the_offer_and_watch_codes_carry_an_ipv6_candidate_only_when_a_v6_socket_exist
         "観戦コードに IPv6 が無い"
     );
     assert_eq!(a.kit.families, BOTH);
-    // 読み戻した観戦用のコードにも載っている（コードの形式が観戦でもIPv6を運べる）。
+    // 作った観戦コードを読み戻してもIPv6の候補がある。
     let text = a.oneway.write(5_000_000).unwrap();
     let read = code::read_spectate(&text, 5_000_000).unwrap();
     assert!(addrs(&read.code.candidates).contains(&v6));
-    // IPv6のソケットが無ければ載せない。
+    // IPv6のソケットがなければ載せない。
     let a = armed_v6(&on, None, None);
     assert!(addrs(&a.kit.candidates).iter().all(SocketAddr::is_ipv4));
     assert!(addrs(&a.oneway.candidates).iter().all(SocketAddr::is_ipv4));
     assert_eq!(a.kit.families, V4_ONLY);
-    // インターネットに通じないIPv6（文書用・リンクローカル）はソケットがあっても載せない（対戦のコードと同じ判定）。
+    // インターネットに通じないIPv6（文書用・リンクローカル）はソケットがあっても載せない。対戦のコードと同じ判定。
     for bad in ["[2001:db8::1]:47001", "[fe80::1]:47001"] {
         let a = armed_v6(&on, None, Some(bad.parse().unwrap()));
         assert!(
@@ -185,7 +187,7 @@ fn arming_follows_the_link_so_a_host_both_allow_keeps_the_mapping() {
     assert!(!offer.keeps_mapping(), "片方が禁止したホスト");
 }
 
-/// 候補が空になる設定（STUNの答えが無い`candidates = mapped`）で用意に失敗したとき、失敗の句が問題と判定される形になる（簡潔なログにも出る）。
+/// 用意に失敗した理由は本ログで「問題」と判定される形の文にする。簡潔なログにも出すため。候補が空になる設定（STUNの答えがない`candidates = mapped`）で見る。
 #[test]
 fn an_arm_failure_note_is_seen_as_a_problem() {
     let s = settings("scope = internet\ncandidates = mapped\nstun = stun.example.invalid:3478\n");
@@ -217,7 +219,7 @@ fn arming_needs_the_spectate_section_and_draws_fresh_values() {
     );
     assert!(a.is_none() && note.is_empty(), "{note}");
     let on = settings("");
-    // ルームサーバーが無くても用意する（観戦コードの経路だけ）。配布側のスレッドは作れない。
+    // ルームサーバーがなくても観戦コードのために用意する。配信側のスレッドは作れない。
     let (a, note) = arm(&on, lo(47_001), None, None, None, None, &link);
     let a = a.expect(&note);
     assert!(note.contains("観戦用のルームへは入りません"), "{note}");
@@ -332,7 +334,7 @@ fn only_a_reply_with_the_right_tag_session_and_expiry_asks_for_a_punch() {
     );
 }
 
-/// 観戦者のPCの時計がずれていてもすぐ出した返答はホストの時計で通る（返答の期限はホストのコードの期限）。
+/// 観戦者のPCの時計がずれていてもすぐ出した返答はホストの時計で期限内になる。返答の期限にはホストのコードの期限を使うため。
 #[test]
 fn a_reply_from_a_viewer_with_a_skewed_clock_still_asks_for_a_punch() {
     let host_now = 5_000_000u64;
@@ -347,7 +349,7 @@ fn a_reply_from_a_viewer_with_a_skewed_clock_still_asks_for_a_punch() {
     );
     for skew in [-600i64, 0, 600] {
         let viewer_now = host_now.checked_add_signed(skew).unwrap();
-        // 観戦者の側の手順（`spectate_join`と同じ: 自分の時計でコードを読み、返答を書く）。
+        // `spectate_join`と同じ手順。観戦者の時計でコードを読み、返答を書く。
         let spec = code::read_spectate(&host_code, viewer_now).unwrap();
         let reply = code::write_spectate_reply_to(
             &spec.code,
@@ -371,7 +373,7 @@ fn a_reply_from_a_viewer_with_a_skewed_clock_still_asks_for_a_punch() {
     }
 }
 
-/// `follow_mapping`を直接呼ぶ（ルームへは接続しない）。
+/// `follow_mapping`を直接呼ぶための`Runner`。ルームへは接続しない。
 fn remap_runner(mapped: SocketAddr, upnp: Option<u16>) -> (Runner, OnewayCode, Arc<Shared>) {
     let a = arm_with(
         &settings(""),
@@ -413,12 +415,12 @@ fn a_moved_mapping_rebuilds_both_codes_and_the_same_mapping_does_not() {
                 .candidates,
         )
     };
-    // 聞き直しの答えが最初と同じなら作り直さない。
+    // 最初と同じアドレスなら作り直さない。
     shared.offer.note_mapped(first);
     r.follow_mapping(0);
     assert_eq!(shared.get().offer.remapped, 0);
     assert_eq!(addrs_of(&r.kit.candidates), before);
-    // ポートが動いた: 登録する候補と観戦コードの候補が新しいポートになる。
+    // ポートが変わったら登録する候補も観戦コードの候補も新しいポートになる。
     shared.offer.note_mapped(moved);
     r.follow_mapping(10);
     let now = addrs_of(&r.kit.candidates);
@@ -431,12 +433,12 @@ fn a_moved_mapping_rebuilds_both_codes_and_the_same_mapping_does_not() {
         "観戦コードの UPnP の候補が落ちた: {w:?}"
     );
     assert_eq!(oneway.candidates_len(), w.len());
-    // 同じ答えが続いても作り直さない。
+    // 同じアドレスが続く間は作り直さない。
     for t in [20, 30, 40] {
         r.follow_mapping(t);
     }
     assert_eq!(shared.get().offer.remapped, 1);
-    // アドレスが変わるとUPnPの候補もそのアドレスへ付く。
+    // IPアドレスが変わったらUPnPのポートの候補も新しいIPアドレスになる。
     shared.offer.note_mapped(other_ip);
     r.follow_mapping(50);
     assert_eq!(shared.get().offer.remapped, 2);
@@ -449,12 +451,12 @@ fn a_moved_mapping_rebuilds_both_codes_and_the_same_mapping_does_not() {
             && w.iter().all(|a| a.ip() != first.ip()),
         "{w:?}"
     );
-    // 最初のアドレスへ戻れば、候補も最初と同じ並びへ戻る。
+    // 最初のアドレスに戻ったら候補も最初と同じ並びに戻る。
     shared.offer.note_mapped(first);
     r.follow_mapping(60);
     assert_eq!(shared.get().offer.remapped, 3);
     assert_eq!(addrs_of(&r.kit.candidates), before);
-    // IPv6の答えは受けない（NATの付け替えはIPv4の話）。
+    // IPv6のアドレスは受け付けない。
     shared
         .offer
         .note_mapped("[2606:4700::1]:4000".parse().unwrap());
@@ -515,7 +517,7 @@ fn wait_until(what: &str, limit: Duration, mut cond: impl FnMut() -> bool) {
     }
 }
 
-/// 観戦者の役（ルームのguest）で入って配布側の観戦用のコードを受け取り、`make`で作った返答をanswerする。サーバーが1000で閉じるまで回す。
+/// 観戦者として観戦用のルームに入り、受け取ったコードから`make`で作った返答を送る。サーバーが閉じる（1000）まで続ける。
 fn viewer_answers(base: &str, room: &RoomName, make: impl FnOnce(&Code) -> String) -> Code {
     let mut c = RoomConn::start(&room_opts(base), room).unwrap();
     let t0 = Instant::now();
@@ -554,8 +556,7 @@ fn viewer_answers(base: &str, room: &RoomName, make: impl FnOnce(&Code) -> Strin
     spec.expect("観戦用のコードを受けた")
 }
 
-/// 配布側のスレッドの結合テスト（本物のスレッド ＋ 偽のルームサーバー ＋ 本物のWinHTTP）。
-/// 観戦用のルーム（元のルーム名のハッシュ）だけへ入り、サーバーの1000の後に入り直し、止めたら終わる。
+/// 本物のスレッドで通しに動かす。元のルームではなく観戦用のルームにだけ入り、サーバーに閉じられたら（1000）入り直し、止めたら終わる。
 #[test]
 #[ignore = "偽サーバー・本物のスレッドと WinHTTP（loopback）で実時間に回す（入り直しの 2 秒を 2 回含む。十数秒）。全件の回（build.bat）で --ignored で走る"]
 fn the_offer_thread_serves_one_viewer_per_entry_and_rejoins_after_each() {
@@ -689,7 +690,7 @@ fn the_offer_thread_serves_one_viewer_per_entry_and_rejoins_after_each() {
     );
 }
 
-/// 登録したコードを誰も受け取っていない間に外側のポートが動いたら入り直して、新しいポートのコードを登録する。同じアドレスなら入り直さない。
+/// コードを誰も受け取っていない間に外側のポートが変わったら入り直して新しいポートのコードを登録する。変わらなければ入り直さない。
 #[test]
 #[ignore = "偽サーバー・本物のスレッドと WinHTTP（loopback）で実時間に回す（数秒）。全件の回（build.bat）で --ignored で走る"]
 fn a_moved_mapping_enters_again_and_the_viewer_gets_the_new_port() {
@@ -764,8 +765,8 @@ fn a_moved_mapping_enters_again_and_the_viewer_gets_the_new_port() {
     r.close();
 }
 
-/// 観戦者がコードを受け取った（`matched`が届いている）のと同じポーリングで外側のポートが動いても、閉じずにその手順を終えさせる。
-/// 次の入室で新しいポートのコードを登録する。
+/// 観戦者がコードを受け取ったのと同じポーリングで外側のポートが変わっても閉じずにその手順を終えさせる。
+/// 新しいポートのコードは次に入ったときに登録する。
 #[test]
 #[ignore = "偽サーバー・本物のスレッドと WinHTTP（loopback）で実時間に回す（入り直しの 2 秒を含む。数秒）。全件の回（build.bat）で --ignored で走る"]
 fn a_moved_mapping_lets_a_viewer_who_got_the_code_finish() {
@@ -796,7 +797,7 @@ fn a_moved_mapping_lets_a_viewer_who_got_the_code_finish() {
         r.step(ms(), crate::net_udp::now_unix());
         std::thread::sleep(Duration::from_millis(20));
     }
-    // 観戦者が入ってコードを受け取る。配布側はポーリングしないので、`matched`は配布側の接続に届いたまま読まれていない。
+    // 観戦者がコードを受け取るまで配信側の`step`は呼ばない。`matched`は届いているがまだ読まれていない状態になる。
     let mut v = RoomConn::start(&room_opts(&base), &spec_room).unwrap();
     let mut spec = None;
     let t1 = Instant::now();
@@ -850,7 +851,7 @@ fn a_moved_mapping_lets_a_viewer_who_got_the_code_finish() {
         );
         std::thread::sleep(Duration::from_millis(10));
     }
-    // 配布側も同じ接続で返答を受け取り、穴あけを頼んで手順を終える。
+    // 配信側も同じ接続で返答を受け取り、穴あけを頼んで手順を終える。
     while shared.get().offer.done < 1 {
         assert!(
             t1.elapsed() < Duration::from_secs(10),
@@ -879,7 +880,7 @@ fn a_moved_mapping_lets_a_viewer_who_got_the_code_finish() {
     r.close();
 }
 
-// ---------------- 進行中のランダム対戦の一覧に載せる ----------------
+// ---------------- 進行中のランダムマッチの一覧に載せる ----------------
 
 const LIST_BUILD: u32 = 7;
 const Q_NAME: &str = "q.0123456789abcdef0123456789abcd";
@@ -903,7 +904,7 @@ fn listing_info(cap: u8, ticket: SeatTicket) -> ListingInfo {
     }
 }
 
-/// 一覧に載せる配布側（観戦用のルームの名は割り当ての名から導く）。
+/// 一覧に載せる配信側。元のルーム名は割り当てのルーム名`Q_NAME`。
 fn listing_runner(srv: &FakeServer, listing: Option<ListingInfo>) -> (Runner, Arc<Shared>) {
     let base = srv.base();
     let s = settings(&format!("room_server = {base}\n"));
@@ -923,7 +924,7 @@ fn listing_runner(srv: &FakeServer, listing: Option<ListingInfo>) -> (Runner, Ar
     (Runner::new(a.kit, q, q_ticket(srv), listing), shared)
 }
 
-/// ポーリングを実時間で20 msごとに回して条件が整うまで待つ。
+/// 条件が整うまで実時間で20 msごとに`step`を呼ぶ。
 fn step_until(r: &mut Runner, what: &str, limit: Duration, mut cond: impl FnMut() -> bool) {
     let t0 = Instant::now();
     while !cond() {
@@ -978,7 +979,7 @@ fn a_random_host_lists_the_match_follows_the_spectator_count_and_leaves_when_sto
         Duration::from_secs(5),
         || shared.get().offer.listed == 1,
     );
-    // 観戦者の数に追従する（上限を超える数は上限に収める）。
+    // 観戦者の数が変わると一覧の数も変わる。上限を超えた数は上限にする。
     for (n, want) in [(3u32, 3i64), (0, 0), (99, 10), (1, 1)] {
         shared.set_spectators(n);
         step_until(
@@ -1005,7 +1006,7 @@ fn a_random_host_lists_the_match_follows_the_spectator_count_and_leaves_when_sto
 fn a_host_without_listing_info_never_touches_the_list() {
     let srv = FakeServer::start();
     let (mut r, shared) = listing_runner(&srv, None);
-    // 観戦用のルームへは入る（配布側は動く）。一覧のエンドポイントには触らない。
+    // 観戦用のルームには入る。一覧には接続しない。
     step_until(
         &mut r,
         "観戦用のルームへ入る",
@@ -1029,7 +1030,7 @@ fn a_refused_listing_retries_after_a_growing_delay_and_a_full_list_is_given_up()
     let srv = FakeServer::start();
     let (mut r, shared) = listing_runner(&srv, Some(listing_info(10, q_ticket(&srv))));
     let posts = || srv.seen.watch_post_upgrades.load(Ordering::Acquire);
-    // 件数の上限（list_full）で断られたら入り直さない。
+    // 件数の上限（list_full）で断られたら載せ直さない。
     srv.knobs.list_full.store(true, Ordering::Release);
     let t0 = Instant::now();
     r.step(0, 0);
@@ -1047,14 +1048,14 @@ fn a_refused_listing_retries_after_a_growing_delay_and_a_full_list_is_given_up()
     assert!(srv.watch_items(LIST_BUILD).is_empty());
     r.close();
 
-    // それ以外の失敗（bad_message）は間隔を空けて入り直す（30秒・60秒・…）。時計はポーリングに渡す値で進める。
+    // ほかの失敗（bad_message）は30秒・60秒と間隔を延ばしながら載せ直す。時計は`step`に渡す値で進める。
     let srv = FakeServer::start();
     let (mut r, shared) = listing_runner(&srv, Some(listing_info(10, q_ticket(&srv))));
     let posts = || srv.seen.watch_post_upgrades.load(Ordering::Acquire);
     srv.knobs.list_bad.store(true, Ordering::Release);
     let mut now = 0u64;
     r.step(now, 0);
-    // 失敗のイベントは次のポーリングで届く。
+    // 失敗のイベントは後の`step`で届く。
     let t0 = Instant::now();
     while shared.get().offer.list_failed < 1 {
         assert!(t0.elapsed() < Duration::from_secs(5), "断られたと数えない");
@@ -1090,7 +1091,7 @@ fn a_refused_listing_retries_after_a_growing_delay_and_a_full_list_is_given_up()
         2,
         "2 回目の失敗の後に 30 秒で入り直した（60 秒に倍になるはず）"
     );
-    // 偽サーバーの一覧の断りを止めると次の入り直しで載る。
+    // 偽サーバーが断るのをやめると次に載せ直したときに載る。
     srv.knobs.list_bad.store(false, Ordering::Release);
     now = failed2_at + 2 * RELIST_FIRST_MS;
     r.step(now, 0);
@@ -1104,7 +1105,7 @@ fn a_refused_listing_retries_after_a_growing_delay_and_a_full_list_is_given_up()
         r.step(now, 0);
         std::thread::sleep(Duration::from_millis(10));
     }
-    // 載った通知は次のポーリングで届く。
+    // 載った通知は後の`step`で届く。
     while shared.get().offer.listed < 1 {
         assert!(t0.elapsed() < Duration::from_secs(5), "載ったと数えない");
         now += 10;
@@ -1126,6 +1127,26 @@ fn the_relist_delay_doubles_from_thirty_seconds_up_to_five_minutes() {
     );
     assert_eq!(relist_delay(0), RELIST_FIRST_MS);
     assert_eq!(relist_delay(u32::MAX), RELIST_MAX_MS);
+}
+
+#[test]
+fn a_failed_listing_waits_longer_each_time_or_as_long_as_the_server_says() {
+    let mut r = Relist::default();
+    assert!(!r.connect(0, 0, || None), "接続できなかったと返さない");
+    assert_eq!(r.retry_at_ms, RELIST_FIRST_MS);
+    assert!(r.connect(RELIST_FIRST_MS - 1, 0, || panic!("時刻の前に接続した")));
+    r.failed(100, Failure::PeerLeft);
+    assert_eq!(r.retry_at_ms, 100 + 2 * RELIST_FIRST_MS);
+    r.failed(
+        200,
+        Failure::RateLimited {
+            retry_after_secs: 7,
+        },
+    );
+    assert_eq!(r.retry_at_ms, 200 + 7_000);
+    r.listed();
+    r.failed(300, Failure::PeerLeft);
+    assert_eq!(r.retry_at_ms, 300 + RELIST_FIRST_MS);
 }
 
 #[test]
@@ -1160,7 +1181,7 @@ fn an_offer_that_cannot_be_sent_ends_the_entry_and_the_caster_enters_again_later
     r.close();
 }
 
-/// 開発用の`[spectate] fake_uplink`はゲーム内のメニューの経路の観戦のホストにも届く（書かなければ無し）。
+/// 開発用の`[spectate] fake_uplink`はゲーム内のメニューの経路の`SpectateSender`にも届く。書かなければ`None`。
 #[test]
 fn the_dev_fake_uplink_reaches_the_sender_of_the_in_game_path() {
     let with = crate::net_config::from_text(
@@ -1172,9 +1193,9 @@ fn the_dev_fake_uplink_reaches_the_sender_of_the_in_game_path() {
     assert_eq!(armed(&settings(""), None).parts.sender.fake_uplink(), None);
 }
 
-// ---------------- 席のチケット ----------------
+// ---------------- チケット ----------------
 
-/// 配布側を役hostの席に着かせる（サーバーに接続しない。`make_offer`は接続が無ければ何も送らない）。
+/// 配信側を`host`の役で入った状態にする。サーバーには接続しない（`make_offer`は接続がなければ何も送らない）。
 fn seat(r: &mut Runner, now: u64) {
     assert_eq!(r.caster.poll(now), Some(CasterAction::Connect));
     r.on_event(
@@ -1204,7 +1225,7 @@ fn a_caster_that_loses_its_seat_counts_it_once_and_waits_five_minutes_as_a_guest
     assert_eq!(s.last_wait, Some(WaitReason::Evicted));
     assert_eq!(s.next_entry_at, Some(100 + CASTER_EVICTED_MS));
     assert_eq!(r.caster.poll(100 + CASTER_WRONG_ROLE_MS), None);
-    // 入り直しても新しいチケットの配布側がいる（役guest）場合: 5秒でなく5分ごと。席を譲った数は増やさない。
+    // 入り直しても新しいチケットの配信側がいて役が`guest`だったときは5秒ではなくまた5分待つ。役を取られた数は増やさない。
     let t = 100 + CASTER_EVICTED_MS;
     assert_eq!(r.caster.poll(t), Some(CasterAction::Connect));
     r.on_event(
@@ -1251,20 +1272,20 @@ fn a_caster_whose_ticket_is_refused_stops_entering_and_listing() {
     assert!(
         r.listing
             .as_ref()
-            .is_some_and(|l| l.gave_up && l.conn.is_none())
+            .is_some_and(|l| l.gave_up && l.relist.conn.is_none())
     );
     for t in [10, 60_000, 3_600_000] {
         assert_eq!(r.caster.poll(t), None, "{t}");
     }
 }
 
-/// 対戦をせずにチケットだけで入る観戦者の真似ができないこと（別のルームのチケット・チケットなし）と、より新しいチケットの配布側が席を取った後の配布側。
+/// 別のルームのチケットでは入れない。より新しいチケットの配信側に役を取られた後は5秒ごとに入り直さない。
 #[test]
 #[ignore = "偽サーバー・本物の WinHTTP（loopback）で実時間に回す（数秒）。全件の回（build.bat）で --ignored で走る"]
 fn a_caster_with_another_rooms_ticket_gives_up_and_an_evicted_one_does_not_rejoin_every_five_seconds()
  {
     use higanr_core::spectate_room::{CASTER_EVICTED_MS, CasterPhase};
-    // 別のルームのチケット: 400 bad_ticketで止まり、入り直さない。
+    // 別のルームのチケットは400 bad_ticketで断られ、入り直さない。
     let srv = FakeServer::start();
     let base = srv.base();
     let mk = |port: u16| {
@@ -1307,7 +1328,7 @@ fn a_caster_with_another_rooms_ticket_gives_up_and_an_evicted_one_does_not_rejoi
     assert_eq!(srv.seen.paths.lock().unwrap().len(), paths, "入り直した");
     r.close();
 
-    // 正しいチケットで席に着いた後に、同じルーム名で後から成立した対戦のチケット（より新しい発行）に席を取られる。
+    // 正しいチケットで入った後に同じルーム名で後から成立した対戦のチケット（より新しい発行）に役を取られる。
     let spec_room = room.spectate_of();
     let a = mk(47_007);
     let shared = Arc::clone(a.kit.shared());
@@ -1344,7 +1365,7 @@ fn a_caster_with_another_rooms_ticket_gives_up_and_an_evicted_one_does_not_rejoi
         std::thread::sleep(Duration::from_millis(10));
     }
     assert!(r.told_evicted);
-    // 5秒・1分経っても入り直さない。5分後に入ると役guestになり、また5分待つ。
+    // 1分経っても入り直さない。5分後に入ると役は`guest`でまた5分待つ。
     let ups = srv.seen.upgrades.load(Ordering::Acquire);
     for dt in [5_000, 6_000, 60_000] {
         r.step(now + dt, crate::net_udp::now_unix());
@@ -1394,7 +1415,7 @@ fn the_post_carries_the_ticket_and_a_server_without_a_seat_key_does_not_list() {
         "{posts:?}"
     );
     r.close();
-    // 別のルームのチケット・鍵の無いサーバーでは載らない。
+    // 別のルームのチケットか鍵のないサーバーでは載らない。
     for keyed in [true, false] {
         let srv = FakeServer::start();
         srv.knobs.no_seat_key.store(!keyed, Ordering::Release);

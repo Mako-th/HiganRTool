@@ -1,10 +1,12 @@
-//! メニューで決めた設定（プレイヤー名・ルーム名・同期方式・ディレイ・サイド）を`HiganRTool.ini`の該当の1行へ書き戻す（unsafe無し）。
+//! メニューで決めた設定（プレイヤー名・ルーム名・同期方式・ディレイ・サイド・LANのホストのアドレス）を`HiganRTool.ini`の該当する行へ書く。
+//! 設定を保存する場所はこのiniだけ。決めるたびに書くのでiniとメニューのどちらを優先するかを決めなくてよい。
 //!
-//! - 設定の原本はini 1つ。決まった時点で書くのでiniとメニューはいつも同じ値になる。「どちらが優先」の規則は無い。
-//! - 書くのは決めたtickで作った別のスレッド。ゲームのスレッドはスレッドを1本作るだけ。確保・ファイルのI/Oは足さない。
-//! - 続けて決めたときに古い頼みが新しい値を上書きしないよう、頼みごとに番号を振って書く直前（iniのロックの中）で最新かどうかをチェックする。
-//! - 行の書き換えは`higanr_core::ini_edit`。ファイルの出し入れは`ini_store`。サイドの「おまかせ」は`host_seat`の行を消す（読み手は行が無ければおまかせ）。
-//! - 以前のバージョンが別ファイルに覚えていた名前・ルーム名は、起動時に`migrate_legacy`がiniへ移して消す。
+//! 1. ゲームのスレッドが依頼に番号を振り、書くためのスレッドを1本作る（`ask`）。ファイルには触らない
+//! 2. 作ったスレッドがiniのロックの中で番号を調べ、最新の依頼のときだけ書く。続けて決めたときに古い値で上書きしないため
+//!
+//! 行の書き換え方は`higanr_core::ini_edit`、ファイルの読み書きは`ini_store`にある。
+//! サイドの「おまかせ」は`host_seat`の行を消す。読む側は行がなければおまかせにする。
+//! 以前のバージョンが別のファイルに保存した名前とルーム名は起動時に`migrate_legacy`がiniへ移す。
 
 #![forbid(unsafe_code)]
 
@@ -23,14 +25,14 @@ use higanr_core::wire::SeatWish;
 
 use crate::net_config::{DEFAULT_NAME, SECTION};
 
-/// 起動時に読んだiniのパス（メニューを組み込むときに1回だけ設定する）。無ければ（iniなしの実行）書かずに本ログへ出す。
+/// 書き込むini。起動時に読んだもの。メニューを組み込むときに1回だけ設定する。`None` = iniなしの実行（書かずに本ログへ出す）
 static TARGET: OnceLock<Option<PathBuf>> = OnceLock::new();
 
 pub fn set_target(path: Option<PathBuf>) {
     let _ = TARGET.set(path);
 }
 
-/// 頼みの番号。取るのはゲームのスレッド。見るのは書くスレッドのiniのロックの中。
+/// 最後の依頼の番号。依頼するたびに進め、書くスレッドがiniのロックの中で比べる。
 struct Seq(AtomicU32);
 
 impl Seq {
@@ -53,19 +55,20 @@ static SHAPE_SEQ: Seq = Seq::new();
 static SEAT_SEQ: Seq = Seq::new();
 static LAN_SEQ: Seq = Seq::new();
 
-/// 失敗の文には値（名前・ルーム名）を含めない。
+/// 書けなかったときだけ本ログに出す。文に値（名前・ルーム名）は含めない。
 fn report(what: &str, r: Result<bool, String>) {
     if let Err(e) = r {
         crate::main_log::push(format!("設定: {what}を ini へ書けませんでした（{e}）。"));
     }
 }
 
-/// 頼みに番号を振って別のスレッドで書く。`target`が無ければ書かずに本ログへ出す。
+/// 別のスレッドを作って`work`で書く。`target`が`None`なら書かずに本ログへ出す。
+/// `work`の2つ目の引数: この依頼がまだ最新かどうかを返す関数
 fn ask(
     what: &'static str,
     target: Option<PathBuf>,
     seq: &'static Seq,
-    work: impl FnOnce(&Path, u32) -> Result<bool, String> + Send + 'static,
+    work: impl FnOnce(&Path, &dyn Fn() -> bool) -> Result<bool, String> + Send + 'static,
 ) -> Option<std::thread::JoinHandle<()>> {
     let Some(path) = target else {
         crate::main_log::push(format!(
@@ -73,10 +76,10 @@ fn ask(
         ));
         return None;
     };
-    let seq = seq.next();
+    let n = seq.next();
     let spawned = std::thread::Builder::new()
         .name("higanr-ini".into())
-        .spawn(move || report(what, work(&path, seq)));
+        .spawn(move || report(what, work(&path, &|| seq.is_latest(n))));
     match spawned {
         Ok(h) => Some(h),
         Err(e) => {
@@ -90,29 +93,24 @@ fn target() -> Option<PathBuf> {
     TARGET.get().cloned().flatten()
 }
 
-/// プレイヤー名を決めた（ゲームのスレッド）。
+// 下の`save_*`はメニューで決めたときにゲームのスレッドから呼ぶ。
 pub fn save_name(n: NameBuf) {
     name_job(target(), n);
 }
 
 fn name_job(t: Option<PathBuf>, n: NameBuf) -> Option<std::thread::JoinHandle<()>> {
-    ask("名前", t, &NAME_SEQ, move |p, seq| {
-        write_name(p, &n, || NAME_SEQ.is_latest(seq))
+    ask("名前", t, &NAME_SEQ, move |p, latest| {
+        write_name(p, &n, latest)
     })
 }
 
-/// 設定の「ルーム名」を決めた（ゲームのスレッド）。
 pub fn save_room(n: RoomBuf) {
-    room_job(target(), n);
+    ask("ルーム名", target(), &ROOM_SEQ, move |p, latest| {
+        write_room(p, &n, latest)
+    });
 }
 
-fn room_job(t: Option<PathBuf>, n: RoomBuf) -> Option<std::thread::JoinHandle<()>> {
-    ask("ルーム名", t, &ROOM_SEQ, move |p, seq| {
-        write_room(p, &n, || ROOM_SEQ.is_latest(seq))
-    })
-}
-
-/// 同期方式かディレイを替えた（ゲームのスレッド）。どちらを替えても2行とも書く。
+/// 同期方式とディレイ。どちらを変えても2行とも書く。
 pub fn save_shape(pick: Pick, delay: DelayChoice) {
     shape_job(target(), pick, delay);
 }
@@ -126,67 +124,54 @@ fn shape_job(
         "同期方式とディレイ",
         t,
         &SHAPE_SEQ,
-        move |p, seq| write_shape(p, pick, delay, || SHAPE_SEQ.is_latest(seq)),
+        move |p, latest| write_shape(p, pick, delay, latest),
     )
 }
 
-/// サイドを替えた（ゲームのスレッド）。
 pub fn save_seat(wish: SeatWish) {
     seat_job(target(), wish);
 }
 
 fn seat_job(t: Option<PathBuf>, wish: SeatWish) -> Option<std::thread::JoinHandle<()>> {
-    ask("サイド", t, &SEAT_SEQ, move |p, seq| {
-        write_seat(p, wish, || SEAT_SEQ.is_latest(seq))
+    ask("サイド", t, &SEAT_SEQ, move |p, latest| {
+        write_seat(p, wish, latest)
     })
 }
 
-/// LANのホストのアドレスを決めた（ゲームのスレッド）。
 pub fn save_lan_host(a: LanAddr) {
-    lan_host_job(target(), a);
-}
-
-fn lan_host_job(t: Option<PathBuf>, a: LanAddr) -> Option<std::thread::JoinHandle<()>> {
     ask(
         "LAN のホストのアドレス",
-        t,
+        target(),
         &LAN_SEQ,
-        move |p, seq| write_lan_host(p, a, || LAN_SEQ.is_latest(seq)),
-    )
+        move |p, latest| write_lan_host(p, a, latest),
+    );
 }
 
-/// 以下の`write_*`は`is_latest`が真のときだけ書く（偽なら`Ok(false)`）。
+/// `[netplay]`の1行を書き換える指示を作る。
+fn set<'a>(key: &'a str, value: &'a str) -> Edit<'a> {
+    Edit::Set {
+        section: SECTION,
+        key,
+        value,
+    }
+}
+
+// 下の`write_*`は`is_latest`がtrueのときだけ書く。falseなら書かずに`Ok(false)`を返す。
 pub fn write_name(
     path: &Path,
     n: &NameBuf,
     is_latest: impl FnOnce() -> bool,
 ) -> Result<bool, String> {
-    ini_store::update_if(
-        path,
-        &[Edit::Set {
-            section: SECTION,
-            key: "name",
-            value: n.as_str(),
-        }],
-        is_latest,
-    )
+    ini_store::update_if(path, &[set("name", n.as_str())], is_latest)
 }
 
-/// `lan_host`の行（ポートが既定なら省いた形）。
+/// ポートが既定なら省いて書く。
 pub fn write_lan_host(
     path: &Path,
     a: LanAddr,
     is_latest: impl FnOnce() -> bool,
 ) -> Result<bool, String> {
-    ini_store::update_if(
-        path,
-        &[Edit::Set {
-            section: SECTION,
-            key: "lan_host",
-            value: a.to_buf().as_str(),
-        }],
-        is_latest,
-    )
+    ini_store::update_if(path, &[set("lan_host", a.to_buf().as_str())], is_latest)
 }
 
 pub fn write_room(
@@ -194,18 +179,10 @@ pub fn write_room(
     n: &RoomBuf,
     is_latest: impl FnOnce() -> bool,
 ) -> Result<bool, String> {
-    ini_store::update_if(
-        path,
-        &[Edit::Set {
-            section: SECTION,
-            key: "room",
-            value: n.as_str(),
-        }],
-        is_latest,
-    )
+    ini_store::update_if(path, &[set("room", n.as_str())], is_latest)
 }
 
-/// ルームへ入った名を`room`に書く（監視のスレッドから。その場で書く）。これより前に頼んだ書き込みは捨てる。
+/// 入ったルームの名前を書く。監視のスレッドから呼び、その場で書く。番号も進めるのでまだ書いていない前の依頼は書かれない。
 pub fn remember_room(path: &Path, n: &RoomBuf) -> Result<bool, String> {
     ROOM_SEQ.next();
     write_room(path, n, || true)
@@ -225,22 +202,7 @@ pub fn write_shape(
         DelayChoice::Auto => "auto".to_string(),
         DelayChoice::Fixed(d) => d.to_string(),
     };
-    ini_store::update_if(
-        path,
-        &[
-            Edit::Set {
-                section: SECTION,
-                key: "mode",
-                value: mode,
-            },
-            Edit::Set {
-                section: SECTION,
-                key: "delay",
-                value: &delay,
-            },
-        ],
-        is_latest,
-    )
+    ini_store::update_if(path, &[set("mode", mode), set("delay", &delay)], is_latest)
 }
 
 pub fn write_seat(
@@ -253,16 +215,8 @@ pub fn write_seat(
             section: SECTION,
             key: "host_seat",
         },
-        SeatWish::P1 => Edit::Set {
-            section: SECTION,
-            key: "host_seat",
-            value: "1",
-        },
-        SeatWish::P2 => Edit::Set {
-            section: SECTION,
-            key: "host_seat",
-            value: "2",
-        },
+        SeatWish::P1 => set("host_seat", "1"),
+        SeatWish::P2 => set("host_seat", "2"),
     };
     ini_store::update_if(path, &[edit], is_latest)
 }
@@ -275,17 +229,18 @@ fn legacy_room(text: &str) -> Option<String> {
     room_input::parse_last(text).map(|r| r.as_str().to_string())
 }
 
-/// 配布用のiniの`name`のまま（利用者がまだ決めていない）なら名前のファイルの値を移す。
+/// 配布用のiniの名前のままかどうか。ままなら利用者がまだ決めていないので以前のバージョンの値を移す。
 fn name_is_default(v: &str) -> bool {
     v == DEFAULT_NAME
 }
 
+/// ルーム名には既定の値がない。空の行は`ini_store::migrate`が未設定とみなす。
 fn room_is_default(_v: &str) -> bool {
     false
 }
 
-/// 以前のバージョンが保存先（`code_dir`）に覚えていた名前とルーム名をiniへ移す（起動時にiniを読む前に1回）。
-/// 返すのは本ログ用の文。
+/// 以前のバージョンが`code_dir`のファイルに保存した名前とルーム名をiniへ移す。起動時にiniを読む前に1回呼ぶ。
+/// 戻り値: 本ログに出す文
 pub fn migrate_legacy(ini_path: &Path, code_dir: &Path) -> Vec<String> {
     ini_store::migrate(
         ini_path,
@@ -318,15 +273,7 @@ mod tests {
 
     impl Tmp {
         fn new(tag: &str) -> Tmp {
-            let d = std::env::temp_dir().join(format!(
-                "higanr_ini_save_{tag}_{}_{}",
-                std::process::id(),
-                std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .map_or(0, |d| d.as_nanos())
-            ));
-            std::fs::create_dir_all(&d).unwrap();
-            Tmp(d)
+            Tmp(crate::test_dir::temp_dir(tag))
         }
 
         fn ini(&self, text: &str) -> PathBuf {
@@ -496,6 +443,23 @@ mod tests {
             Ok(false)
         );
         assert_eq!(settings(&p).name, "newer", "古い頼みが上書きした");
+    }
+
+    #[test]
+    fn a_job_is_told_when_a_newer_request_was_made() {
+        static SEQ: Seq = Seq::new();
+        let (go, wait) = std::sync::mpsc::channel::<()>();
+        let (tell, told) = std::sync::mpsc::channel();
+        let job = ask("x", Some(PathBuf::new()), &SEQ, move |_, latest| {
+            let _ = wait.recv();
+            let _ = tell.send(latest());
+            Ok(false)
+        })
+        .unwrap();
+        SEQ.next();
+        go.send(()).unwrap();
+        job.join().unwrap();
+        assert_eq!(told.recv(), Ok(false));
     }
 
     #[test]

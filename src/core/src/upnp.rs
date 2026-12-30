@@ -1,12 +1,13 @@
-//! UPnPのIGD（家のルーター）にポートの割り当てを頼むときの文面の読み書き（pure。通信はdllの`upnp.rs`）。
+//! 家のルーターにポートの割り当てを頼むとき（UPnPのIGD）に送る文面を作り、返事を読む。通信はDLLの`upnp.rs`がする。
+//! 1. SSDPのM-SEARCHをLANへ送ってルーターを探す
+//! 2. 返事のLOCATIONが指すURLから機器の記述（XML）を取る
+//! 3. 記述からWANIPConnectionかWANPPPConnectionの制御URLを選ぶ
+//! 4. 制御URLへSOAPを送る（AddPortMapping / GetSpecificPortMappingEntry / DeletePortMappingなど）
 //!
-//! 流れ: SSDPのM-SEARCHをLANへ送る → 返事のLOCATIONから機器の記述（XML）を取る → その中のWANIPConnectionか
-//! WANPPPConnectionの制御URLへSOAPを送る（AddPortMapping / GetSpecificPortMappingEntry / DeletePortMapping）。
-//! ここは流れの各段階の文面を作り、返事を読むだけ。
-//!
-//! 外へ出さないための守り: 読むURLは`http://IPv4のアドレス[:ポート]/…`だけで、アドレスはLANの中（private / link-local / loopback）。
-//! 名前は解決しない。
-//! LOCATIONが外のアドレスを指していても、制御URLが別のアドレスを指していても断る（LANの機器の返事に釣られて外へ送らないため）。
+//! LANの機器の返事に誘導されて外へ送らないための制限:
+//! - 受けるURLは`http://IPv4のアドレス[:ポート]/…`だけで、アドレスはLANの中（private / link-local / loopback）に限る。名前は解決しない
+//! - LOCATIONがLANの外を指していれば断る
+//! - 制御URLが機器と別のアドレスを指していれば断る
 
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 
@@ -19,20 +20,20 @@ pub const SEARCH_TARGETS: [&str; 2] = [
     "urn:schemas-upnp-org:device:InternetGatewayDevice:1",
     "urn:schemas-upnp-org:device:InternetGatewayDevice:2",
 ];
-/// 割り当ての説明（ルーターの管理画面に出る）。
+/// 割り当てに付ける説明。ルーターの管理画面に出る。DLLはこの説明を見て前の起動が消し残した期限なしの割り当てを見分ける。
 pub const MAPPING_DESCRIPTION: &str = "HiganRTool";
-/// 読む返事の上限（B）。機器の記述は 数KB。
+/// 読む返事の上限（バイト）。機器の記述は数KB。
 pub const MAX_RESPONSE: usize = 64 * 1024;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum UpnpError {
-    /// 文面が読めない（中は理由の固定の語）。
+    /// 返事の形が違って読めない。中は理由。
     Malformed(&'static str),
-    /// 読まない・送らないURL（LANの外・名前・httpでない）。
+    /// 使わないURL（LANの外・ホスト名・httpでない）。中は理由。
     Refused(&'static str),
-    /// 機器が断った（HTTPの状態と、SOAPのerrorCodeが読めればその数）。
+    /// 機器が断った。`status`はHTTPの状態、`code`はSOAPのerrorCode（読めなければ`None`）。
     Fault { status: u16, code: Option<u32> },
-    /// 通信の誤り（接続できない・時間切れ。中はOSの誤りの文）。
+    /// 通信の失敗（接続できない・時間切れ）。中はOSのエラーの文。
     Io(String),
 }
 
@@ -62,11 +63,11 @@ impl UpnpError {
     }
 }
 
-/// 外側のポートがほかの割り当てと重なった（別のポートで頼み直せる）。
+/// errorCode: 外側のポートがほかの割り当てと重なった。別のポートなら頼み直せる。
 pub const FAULT_CONFLICT: u32 = 718;
-/// 指定の割り当てが無い（Get / Deleteで消えているのをチェックするときの答え）。
+/// errorCode: 指定した割り当てがない。GetやDeleteを送った割り当てがもう消えている。
 pub const FAULT_NO_SUCH_ENTRY: u32 = 714;
-/// 期限なしの割り当てしか受けない（期限つきで頼んだら断られた）。
+/// errorCode: 期限なしの割り当てしか受けない機器に期限つきで頼んだ。
 pub const FAULT_ONLY_PERMANENT: u32 = 725;
 
 // ---------------- URL ----------------
@@ -79,7 +80,7 @@ pub struct Url {
     pub path: String,
 }
 
-/// 空白と制御文字（改行を含む）を含む文字列はHTTPの要求行・Hostにコピーできない。
+/// 空白か制御文字（改行を含む）がある文字列を断る。HTTPの要求行と`Host`にそのまま書くので改行があると別のヘッダを足されてしまう。
 fn check_plain(s: &str) -> Result<(), UpnpError> {
     if s.chars().any(|c| c.is_control() || c == ' ') {
         return Err(UpnpError::Malformed("URL に空白か制御文字がある"));
@@ -88,8 +89,8 @@ fn check_plain(s: &str) -> Result<(), UpnpError> {
 }
 
 impl Url {
-    /// `http://IPv4[:ポート]/道`だけを読む。名前・https・LANの外のアドレスは断る。
-    /// アドレスは`guard::is_home_v4`（loopbackも通す。検査の偽の機器が127.0.0.1で待つため。実際の機器の返事の送り手はLANのアドレス）。
+    /// `http://IPv4[:ポート]/パス`だけを読む。ホスト名・https・LANの外のアドレスは断る。
+    /// `guard::is_home_v4`はloopbackも通す。検査の偽の機器が127.0.0.1で待つため。実際の機器の返事はLANのアドレスから届く。
     pub fn parse(s: &str) -> Result<Url, UpnpError> {
         let s = s.trim();
         let head = s
@@ -128,12 +129,13 @@ impl Url {
         })
     }
 
-    /// `Host`のフィールドの値。
+    /// `Host`ヘッダの値。
     pub fn host_header(&self) -> String {
         format!("{}:{}", self.host, self.port)
     }
 
-    /// 相対の指定`rel`（絶対URL・`/`で始まるパス・今のパスの隣）をこのURLを基に解く。解いた先のアドレスがこのURLと違えば断る。
+    /// `rel`をこのURLを基に完全なURLにする。`rel`は絶対URL・`/`で始まるパス・今のパスの隣を指す相対パスのどれか。
+    /// できたURLのアドレスがこのURLと違えば断る。
     pub fn join(&self, rel: &str) -> Result<Url, UpnpError> {
         let rel = decode_entities(rel.trim());
         let url = if rel
@@ -167,7 +169,7 @@ impl Url {
 
 // ---------------- SSDP ----------------
 
-/// M-SEARCHの本文。`MX`は1秒（返事は0〜MX秒のうちのどこかで来る）。
+/// M-SEARCHの文面。機器は`MX`（1秒）までのどこかで返事をする。
 pub fn search_request(target: &str) -> Vec<u8> {
     format!(
         "M-SEARCH * HTTP/1.1\r\nHOST: {SSDP_ADDR}:{SSDP_PORT}\r\nMAN: \"ssdp:discover\"\r\nMX: 1\r\nST: {target}\r\n\r\n"
@@ -175,7 +177,7 @@ pub fn search_request(target: &str) -> Vec<u8> {
     .into_bytes()
 }
 
-/// M-SEARCHへの返事1通から機器の記述のURLを読む。`HTTP/1.1 200`でLOCATIONがLANの中のIPv4のhttpのものだけ通す。
+/// M-SEARCHへの返事1通のLOCATIONから機器の記述のURLを読む。状態が200でLOCATIONが[`Url::parse`]の受けるURLのときだけ通す。
 pub fn parse_search_reply(bytes: &[u8]) -> Result<Url, UpnpError> {
     let text = std::str::from_utf8(bytes).map_err(|_| UpnpError::Malformed("UTF-8 でない"))?;
     let mut lines = text.split("\r\n");
@@ -193,8 +195,7 @@ pub fn parse_search_reply(bytes: &[u8]) -> Result<Url, UpnpError> {
     Err(UpnpError::Malformed("LOCATION が無い"))
 }
 
-/// `parse_search_reply`に返事の送信元`from`とLOCATIONのアドレスが同じという条件を足したもの。
-/// 違う返事は別の機器へ誘導する形なので使わない。
+/// [`parse_search_reply`]と同じように読み、LOCATIONのアドレスが返事の送信元`from`と違えば断る。違う返事は別の機器へ誘導するものなので使わない。
 pub fn parse_search_reply_from(bytes: &[u8], from: IpAddr) -> Result<Url, UpnpError> {
     let url = parse_search_reply(bytes)?;
     if from != IpAddr::V4(url.host) {
@@ -213,7 +214,6 @@ pub struct HttpResponse {
     pub body: String,
 }
 
-/// GETの本文。
 pub fn get_request(url: &Url) -> Vec<u8> {
     format!(
         "GET {} HTTP/1.1\r\nHOST: {}\r\nConnection: close\r\n\r\n",
@@ -251,7 +251,7 @@ fn decode_chunked(mut b: &[u8]) -> Result<Vec<u8>, UpnpError> {
     }
 }
 
-/// HTTPの返事を読む（接続を閉じるまで読んだ全部）。chunkedとContent-Lengthに従う。本文が足りなければ断る。
+/// HTTPの返事を読む。`bytes`は接続が閉じるまでに受けた全部。chunkedとContent-Lengthに従い、本文が足りなければ断る。
 pub fn parse_http_response(bytes: &[u8]) -> Result<HttpResponse, UpnpError> {
     if bytes.len() > MAX_RESPONSE + 4096 {
         return Err(UpnpError::Malformed("返事が大きすぎる"));
@@ -319,7 +319,7 @@ fn escape(s: &str) -> String {
         .replace('>', "&gt;")
 }
 
-/// `<tag>…</tag>`の最初の1つの中身と、その後ろの残り。
+/// 最初の`<tag>…</tag>`の中身とその後ろの残りを返す。属性が付いたタグは見つけられない。
 fn element<'a>(s: &'a str, tag: &str) -> Option<(&'a str, &'a str)> {
     let open = format!("<{tag}>");
     let close = format!("</{tag}>");
@@ -336,13 +336,13 @@ fn text_of(s: &str, tag: &str) -> Option<String> {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Service {
-    /// `urn:schemas-upnp-org:service:WANIPConnection:1`など（SOAPの名前空間とSOAPACTIONに使う）。
+    /// サービスの型（`urn:schemas-upnp-org:service:WANIPConnection:1`など）。SOAPの名前空間とSOAPACTIONに使う。
     pub service_type: String,
     pub control: Url,
 }
 
-/// 機器の記述（XML）からWANの接続のサービスを選ぶ。WANIPConnectionを先に、無ければWANPPPConnection。
-/// 制御URLは`<URLBase>`（あれば）か記述のURL `location`を基に解く。
+/// 機器の記述（XML）からWANの接続のサービスを選ぶ。WANIPConnectionを優先し、なければWANPPPConnectionにする。
+/// 制御URLは`<URLBase>`を基に完全なURLにする。`<URLBase>`がなければ記述を取ったURL（`location`）を基にする。
 pub fn find_wan_service(xml: &str, location: &Url) -> Result<Service, UpnpError> {
     let base = match text_of(xml, "URLBase") {
         Some(b) if !b.is_empty() => Url::parse(&b)?,
@@ -381,7 +381,7 @@ pub fn find_wan_service(xml: &str, location: &Url) -> Result<Service, UpnpError>
 
 // ---------------- SOAP ----------------
 
-/// SOAPのPOST 1本（本文込み）。`args`は引数の名前と値（仕様の順で渡す）。
+/// SOAPのPOSTを1回分作る（ヘッダと本文）。`args`は引数の名前と値でUPnPの仕様の順に並べる。
 pub fn soap_request(service: &Service, action: &str, args: &[(&str, String)]) -> Vec<u8> {
     let mut inner = String::new();
     for (k, v) in args {
@@ -401,7 +401,7 @@ pub fn soap_request(service: &Service, action: &str, args: &[(&str, String)]) ->
     .into_bytes()
 }
 
-/// AddPortMappingの引数（UDP。外側と内側のポートは同じ値で頼む機器が多い）。`lease_secs`が0なら期限なし。
+/// AddPortMappingの引数（UDP）。外側と内側に同じポートを求める機器があるので、呼び手はまず同じ値で頼む。`lease_secs`が0なら期限なし。
 pub fn add_mapping_args(
     external: u16,
     internal: u16,
@@ -429,7 +429,7 @@ pub fn mapping_key_args(external: u16) -> Vec<(&'static str, String)> {
     ]
 }
 
-/// SOAPの返事の判定。状態200でerrorCodeが無ければ本文を返す。それ以外は`Fault`（errorCodeが読めればその数）。
+/// SOAPの返事が成功なら本文を返す。成功は状態が200でerrorCodeがないとき。ほかは`Fault`。
 pub fn soap_result(r: &HttpResponse) -> Result<&str, UpnpError> {
     let code = text_of(&r.body, "errorCode").and_then(|c| c.trim().parse::<u32>().ok());
     if r.status == 200 && !r.body.contains("<errorCode>") {
@@ -441,27 +441,27 @@ pub fn soap_result(r: &HttpResponse) -> Result<&str, UpnpError> {
     })
 }
 
-/// GetExternalIPAddressの答えから、ルーターの外側のアドレスを読む。
+/// GetExternalIPAddressの返事からルーターの外側のアドレスを読む。
 pub fn parse_external_ip(body: &str) -> Result<Ipv4Addr, UpnpError> {
     text_of(body, "NewExternalIPAddress")
         .and_then(|t| t.trim().parse().ok())
         .ok_or(UpnpError::Malformed("NewExternalIPAddress が読めない"))
 }
 
-/// ルーターの外側のアドレスと、STUNで見えた自分のアドレスの突き合わせの結果。
+/// ルーターが答えた外側のアドレスとSTUNで見えた自分のアドレスを比べた結果。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum OuterCheck {
-    /// ルーターの外側のアドレスと自分のアドレスが同じ（世界に通じるアドレス）。割り当てたポートは外から届く。
+    /// 同じアドレスで、インターネット上で通じる。割り当てたポートは外から届く。
     Match,
-    /// STUNで見えたIPv4のアドレスが無い（突き合わせる相手が無い）。
+    /// STUNで見えたIPv4のアドレスがないので比べられない。
     NoStun,
     /// ルーターが外側のアドレスを答えなかった。
     Unknown,
-    /// 違う、または世界に通じないアドレス。ルーターの外側にさらにNATがある（二重NAT・DS-Liteなど）見込み。
+    /// 違うか、インターネット上で通じないアドレス。ルーターの外側にさらにNATがある（二重NAT・DS-Liteなど）見込み。
     Behind,
 }
 
-/// UPnPで割り当てたポートが外から届くかの見立て。同じアドレスがSTUNにも見えていて、それが世界に通じるアドレスのときだけ`Match`。
+/// UPnPで割り当てたポートが外から届くかどうかの見立て。比べるのはアドレスだけでポートは見ない。
 pub fn check_outer(stun: Option<SocketAddr>, router: Option<Ipv4Addr>) -> OuterCheck {
     let Some(SocketAddr::V4(stun)) = stun else {
         return OuterCheck::NoStun;
@@ -481,10 +481,11 @@ pub fn check_outer(stun: Option<SocketAddr>, router: Option<Ipv4Addr>) -> OuterC
 pub struct Entry {
     pub internal_port: u16,
     pub internal_client: String,
+    /// 有効かどうか。返事に載っていなければ有効とみなす。
     pub enabled: bool,
-    /// 割り当ての説明（無ければ空）。
+    /// 割り当ての説明。返事に載っていなければ空。
     pub description: String,
-    /// 残りの期限（秒。0は期限なし）。
+    /// 残りの期限（秒）。0 = 期限なし。返事に載っていないか読めないときも0になる。
     pub lease_secs: u32,
 }
 

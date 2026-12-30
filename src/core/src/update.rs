@@ -1,58 +1,60 @@
-//! 起動前の更新の確認のうち、ネットから来るバイト列を読む部分（pure）。
+//! 自動更新のうち通信もファイル操作もしない部分。検査を本物の通信なしで回すために分けてある。
+//! - 目録（新しいバージョンのファイルの一覧）の署名の検証と読み取り
+//! - 置き換えてよいファイル名の判断
+//! - ビルド番号と、接続のときに相手へ伝えるビルドの識別
+//! - 更新のURLの組み立てとiniの`update_check`の読み取り
 //!
-//! 配布するバージョンの`HiganRTool.exe`は花映塚を起動する前に「更新の目録」を1つ取り、署名を検証し、今より新しいバージョンならウィンドウで尋ねる（流れは`src/loader/src/update.rs`）。
-//! ここは目録の形・署名・バージョンの比べ・置き換えてよいファイル名・URL・設定の読みだけを持つ。
-//! ファイルを書く・通信する層は持たない（検査を本物の通信なしに回すため）。
-//! 目録はUTF-8・LF・1つの空白区切りの行（`HiganRTool-manifest 1` / `version` / `display` / `file <名前> <大きさ> <SHA-256>` / `signature <Ed25519 の署名>`）。
-//! 署名は最後の`signature`の行を除いた本文の前に[`SIGN_CONTEXT`]を付けたものに対して付ける。
-//! 読むときは署名を検証してから本文を読む。
-//! `version`と[`BUILD_NUMBER`]は同じ数（単調に増えるu32）。
-//! 配布するバージョンのビルド時だけ`tools/make_dist.py`が環境変数`HIGANR_BUILD_NUMBER`で渡す: **2026-01-01 00:00 UTCからの経過分**。
-//! 開発用のビルドは0。0のときローダーはチェックに行かない。
-//! 公開鍵は[`UPDATE_PUBLIC_KEY_HEX`]、目録のURLは[`UPDATE_SERVER`] ＋ [`MANIFEST_PATH`]。
-//! 検査用の鍵（[`TEST_PUBLIC_KEY_HEX`]）は秘密の種が公開なので、これを載せたexeには誰でも更新を署名できる。
-//! `tools/make_dist.py`は検査用の鍵に戻っていると止まる。
+//! 花映塚を起動する前の更新の流れは`src/loader/src/update.rs`、遊んでいる間の知らせは`update_notice.rs`にある。
+//!
+//! 目録の形（UTF-8、改行はLF、項目の区切りは空白1つ）:
+//! 1. `HiganRTool-manifest 1`
+//! 2. `version <ビルド番号>`。今より新しいかどうかはこの数で比べる
+//! 3. `display <画面に出すバージョン名>`
+//! 4. `file <名前> <大きさ> <SHA-256>`をファイルの数だけ
+//! 5. `signature <Ed25519 の署名>`。署名するのは4までの本文の前に[`SIGN_CONTEXT`]を付けたもの
+//!
+//! 偽の目録の中身を読まないよう署名を検証してから本文を読む。
 
 use ed25519_dalek::{Signature, VerifyingKey};
 use sha2::{Digest, Sha256};
 
 // ---- 差し替える定数 ----
 
-/// 更新のURLを持つサーバー（ルームサーバーと同じホスト）。配布したexeはこのホストへ問い合わせるので、変えるなら再配布になる。
+/// 更新を問い合わせるサーバー（ルームサーバーと同じホスト）。配布したexeはこのホストへ問い合わせ続けるので変えるなら再配布になる。
 pub const UPDATE_SERVER: &str = "https://higanr-rooms.higan-re-room.workers.dev";
-/// 目録のURL（サーバーが配布場所の最新の目録へ302でリダイレクトする）。
+/// 目録のURLのパス。サーバーは配布場所にある最新の目録へ302でリダイレクトする。
 pub const MANIFEST_PATH: &str = "/update/manifest";
-/// ファイルのURLの先頭（この後ろに名前を付ける。サーバーが配布場所の同名のファイルへ302でリダイレクトする）。
+/// ファイルのURLのパスの先頭。この後ろにファイル名を付ける。サーバーは配布場所にある同じ名前のファイルへ302でリダイレクトする。
 pub const FILES_PATH: &str = "/update/files/";
 
-/// 配布するバージョンが信頼する公開鍵（Ed25519の32バイトの小文字の16進）。秘密の鍵はリポジトリの外。
+/// 配布するバージョンが信頼する公開鍵（Ed25519の32バイトを小文字の16進で書いたもの）。秘密の鍵はリポジトリの外に置く。
 pub const UPDATE_PUBLIC_KEY_HEX: &str =
     "5e817e7227e26e6514b4a3a1e0e9d8ff85af5a357a617083a015fee4609623b2";
-/// 検査用の鍵の公開鍵（秘密の種は`test_key::SEED`）。`UPDATE_PUBLIC_KEY_HEX`がこれと同じならまだ本物の鍵に替えていない。
+/// 検査用の公開鍵。秘密の鍵の種（`test_key::SEED`）が公開されているのでこれを載せたexeには誰でも更新を署名できる。
+/// `UPDATE_PUBLIC_KEY_HEX`がこれと同じなら`tools/make_dist.py`は配布用のビルドを止める。
 pub const TEST_PUBLIC_KEY_HEX: &str =
     "02937f57dd46ff2563d4ecedad0546da0ec561ad38c3d316ab016de447d74fb4";
 
-/// 署名のときに本文の前に付ける文字列（この署名を別の用途に使い回せないようにする区切り）。
+/// 署名するときに本文の前に付ける文字列。目録の署名を別の用途の署名として使い回せないようにする。
 pub const SIGN_CONTEXT: &[u8] = b"HiganRTool update manifest v1\n";
 pub const MANIFEST_MAGIC: &str = "HiganRTool-manifest 1";
 
-/// 目録の大きさの上限（バイト）。ネットから来る長さなので上を決める。
+/// 目録の大きさの上限（バイト）。ネットから来るものなので上限を決める。
 pub const MAX_MANIFEST_BYTES: usize = 8 * 1024;
-/// 1ファイルの大きさの上限（バイト）。目録の`size`はこれ以下だけ受ける（署名つきでも）。
+/// 1ファイルの大きさの上限（バイト）。署名が正しくても目録の大きさがこれを越えていれば断る。
 pub const MAX_FILE_BYTES: u64 = 64 * 1024 * 1024;
 
-/// ローダーが目録の取得で待つ上限（ミリ秒。名前の解決から本文の受信まで）。ネットに出られないときも花映塚の起動をこれ以上遅らせない。
+/// ローダーが目録の取得を待つ上限（ms。名前の解決から本文の受信まで）。ネットに出られないときも花映塚の起動をこれ以上遅らせない。
 pub const CHECK_DEADLINE_MS: u64 = 2000;
 
-/// 更新の直後にローダーが起動し直した新しいexeへ渡す環境変数の名前。
-/// あればチェックに行かない（更新が終わらずに起動し直しが続く事故を止める歯止め）。
+/// 更新の直後に起動し直した新しいexeへローダーが渡す環境変数の名前。
+/// あれば更新を確認しない。更新が終わらないまま起動し直しを繰り返すのを防ぐ。
 pub const JUST_UPDATED_ENV: &str = "HIGANRTOOL_JUST_UPDATED";
 
 // ---- 置き換えてよいファイル ----
 
-/// このバージョンが配布するファイル名（配布するzipの中身のうち利用者の設定でないもの）。
-/// 更新の後始末（`.old` / `.new`）はこの名前だけを見る。
-/// 置き換えてよい名前は[`is_allowed_name`]の規則で決まり、この表には縛られない（目録は署名で守られている）。
+/// このバージョンが配布するファイルの名前（利用者の設定は除く）。更新で残った`.old`と`.new`を消すときはこの名前だけを見る。
+/// 更新で置き換えてよい名前はこの表でなく[`is_allowed_name`]で決める。目録は署名で守られているのでこの表にない名前も受ける。
 pub const SHIPPED_FILES: [&str; 7] = [
     "HiganRTool.exe",
     "HiganRTool.dll",
@@ -62,15 +64,15 @@ pub const SHIPPED_FILES: [&str; 7] = [
     "LICENSE.txt",
     "THIRD_PARTY_LICENSES.txt",
 ];
-/// 目録に必ず載るファイル（exeだけ・dllだけの更新で組み合わせの違う2つが並ぶのを断る）。
+/// 目録に必ず載っていなければならないファイル。片方だけ更新すると組み合わせの違うexeとDLLが並ぶため。
 pub const REQUIRED_FILES: [&str; 2] = ["HiganRTool.exe", "HiganRTool.dll"];
-/// 動いている自分自身（最後に置き換える）。
+/// 動いている自分のexe。最後に置き換える。
 pub const SELF_EXE: &str = "HiganRTool.exe";
 
-/// 名前の長さの上限（文字）。サーバーの`isUpdatableFileName`（`src/server/src/update.ts`）と同じ規則。
+/// 名前の長さの上限（文字）。名前の規則はサーバーの`isUpdatableFileName`（`src/server/src/update.ts`）とそろえる。
 pub const MAX_NAME_LEN: usize = 64;
-/// 更新が置き換えない名前（利用者のもの・ツールが自分で作るもの・ゲームのexe）。大文字小文字を区別せずに比べる。
-/// 目録の名前2つは配布場所の側の名前（`tools/make_dist.py`の`MANIFEST_ASSET` / `UNSIGNED_MANIFEST`）。
+/// 更新で置き換えない名前。利用者のファイル・ツールが自分で作るもの・ゲームのexe。大文字と小文字は区別しない。
+/// `manifest.txt`と`manifest.unsigned.txt`は配布する側が使う目録の名前（`tools/make_dist.py`の`MANIFEST_ASSET`と`UNSIGNED_MANIFEST`）。
 const RESERVED_NAMES: [&str; 8] = [
     "HiganRTool.ini",
     "game_path.txt",
@@ -81,14 +83,17 @@ const RESERVED_NAMES: [&str; 8] = [
     "logs",
     "code",
 ];
-/// 置き換えの途中でツールが作る名前の語尾。
+/// 置き換えの最中だけあるファイル。中身は1行目がビルド番号、2行目から置き換えるファイルの名前（1行に1つ）。
+pub const REPLACING_MARK: &str = "update_replacing.new";
+/// 置き換えのときにツールが作るファイルの語尾。`.old` = 置き換える前のファイル、`.new` = ダウンロードしたファイル。
 const TEMP_SUFFIXES: [&str; 2] = [".old", ".new"];
 
-/// 更新が置き換えてよいファイル名かどうか。次が全部揃ったときだけ真。
-/// - 普通のファイル名（ASCIIの英数字と`.` `_` `-`だけ・1〜[`MAX_NAME_LEN`]文字）。
-/// - `.`で始まらず終わらず`..`を含まず`.old` / `.new`で終わらない。
-/// - 利用者のもの（[`RESERVED_NAMES`]）でない。
-/// - Windowsのデバイス名（`CON`・`NUL`・`COM1`など。拡張子が付いてもデバイス）でない。
+/// 更新で置き換えてよいファイル名かどうか。次を全部満たす名前だけを許す。
+/// - ASCIIの英数字と`.` `_` `-`だけで1〜[`MAX_NAME_LEN`]文字
+/// - `.`で始まらず終わらず`..`を含まない
+/// - `.old`でも`.new`でも終わらない
+/// - [`RESERVED_NAMES`]にない
+/// - Windowsのデバイス名（`CON`・`NUL`・`COM1`など）でない
 pub fn is_allowed_name(name: &str) -> bool {
     let plain = (1..=MAX_NAME_LEN).contains(&name.len())
         && name
@@ -108,7 +113,8 @@ fn ends_with_ignore_case(name: &str, suffix: &str) -> bool {
         && name.as_bytes()[name.len() - suffix.len()..].eq_ignore_ascii_case(suffix.as_bytes())
 }
 
-/// `CON` `PRN` `AUX` `NUL` `COM0`〜`COM9` `LPT0`〜`LPT9`（最初の`.`より前。Windowsは拡張子が付いてもデバイスとして開く）。
+/// Windowsのデバイス名（`CON` `PRN` `AUX` `NUL` `COM0`〜`COM9` `LPT0`〜`LPT9`）かどうか。
+/// Windowsは`NUL.txt`のように拡張子が付いてもデバイスとして開くので最初の`.`より前だけを見る。
 fn is_device_name(name: &str) -> bool {
     let stem = name.split('.').next().unwrap_or(name);
     let up = stem.to_ascii_uppercase();
@@ -130,21 +136,23 @@ pub fn new_name(name: &str) -> String {
 
 // ---- ビルド番号 ----
 
-/// このビルド番号。配布するバージョンのビルド時だけ環境変数`HIGANR_BUILD_NUMBER`から入る。無い・読めない値は0。
+/// このビルドの番号。目録の`version`と同じ数で新しいビルドほど大きい。
+/// 配布用: 2026-01-01 00:00 UTCからの経過分。`tools/make_dist.py`が環境変数`HIGANR_BUILD_NUMBER`で渡す
+/// 開発用: 0（環境変数がないか読めない）。更新を確認しない
 pub const BUILD_NUMBER: u32 = parse_build_number(option_env!("HIGANR_BUILD_NUMBER"));
 
-// ビルドの識別は上位24ビットに番号を載せるので番号が2^24以上のビルドは作らせない。
+// ビルドの識別は番号を上位24ビットに入れるので2^24以上の番号ではコンパイルを止める。
 const _: () = assert!(BUILD_NUMBER < (1 << 24), "HIGANR_BUILD_NUMBER が 2^24 以上");
 
 /// DLLのファイルを読めないときのビルドの識別。どの配布版の値とも一致しない（上位24ビットが番号でなく全部1）。
 pub const WIRE_BUILD_UNKNOWN: u32 = 0xFFFF_FFFF;
-/// ハッシュの用途を分けるための固定の文字列。
+/// ビルドの識別のハッシュだけに付ける文字列。ほかの用途のハッシュと同じ値にならないようにする。
 const WIRE_BUILD_CONTEXT: &[u8] = b"HiganRTool wire build v1\n";
 
 static WIRE_BUILD: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
 
-/// ビルドの識別（接続のときに相手へ伝える数）。番号が0（開発用）なら0。
-/// 配布のビルドは`(番号 << 8) | DLLのファイルのハッシュの先頭1バイト`。改造したDLLは番号を同じに書いても識別が一致しない。
+/// ビルドの識別。接続のときに相手へ伝え、同じビルドかどうかを見分ける。開発用（番号0）は0。
+/// 配布のビルドは`(番号 << 8) | DLLのファイルのハッシュの先頭1バイト`。改造したDLLは番号を同じに書いてもほとんどの場合に識別が違う（ハッシュは1バイトだけなので1/256で一致する）。
 pub fn wire_build_of(build: u32, dll_sha256: &[u8; 32]) -> u32 {
     if build == 0 {
         return 0;
@@ -162,14 +170,15 @@ pub const fn wire_build_number(wire: u32) -> u32 {
     wire >> 8
 }
 
-/// 起動時に1回だけDLLのファイルから計算したビルドの識別を設定する。2回目以降は無視して`false`。
-/// 番号が0のビルドは何を渡しても[`wire_build`]は0のまま。
+/// ビルドの識別を設定する。起動時に1回だけDLLのファイルから計算した値を渡す。
+/// 戻り値: 設定できたかどうか。2回目からは何もしない。
+/// 開発用（番号0）のビルドでは何を渡しても[`wire_build`]は0のまま。
 pub fn set_wire_build(wire: u32) -> bool {
     WIRE_BUILD.set(wire).is_ok()
 }
 
-/// このプロセスのビルドの識別。
-/// 未設定のとき番号が0のビルドは0。配布のビルドは[`WIRE_BUILD_UNKNOWN`]（計算し忘れで配布版の値を伝えない）。
+/// このプロセスのビルドの識別。開発用（番号0）は0。
+/// 配布用で未設定なら[`WIRE_BUILD_UNKNOWN`]にする。計算し忘れたときに配布版の値を相手へ伝えないため。
 pub fn wire_build() -> u32 {
     resolve_wire_build(BUILD_NUMBER, WIRE_BUILD.get().copied())
 }
@@ -181,18 +190,19 @@ fn resolve_wire_build(build: u32, set: Option<u32>) -> u32 {
     set.unwrap_or(WIRE_BUILD_UNKNOWN)
 }
 
-/// DLLのファイルのハッシュが未設定の配布のビルドが鍵に混ぜる値（計算し忘れで配布版と同じ鍵を作らない）。
+/// 配布用のビルドでDLLのハッシュが未設定のときに鍵へ混ぜる値。計算し忘れたときに配布版と同じ鍵を作らないため。
 const KEY_MIX_UNKNOWN: [u8; 32] = [0xFF; 32];
 
 static DLL_DIGEST: std::sync::OnceLock<[u8; 32]> = std::sync::OnceLock::new();
 
-/// 起動時に1回だけ自分のDLLのファイルのSHA-256を設定する。2回目以降は無視して`false`。
+/// 自分のDLLのファイルのSHA-256を設定する。起動時に1回だけ呼ぶ。
+/// 戻り値: 設定できたかどうか。2回目からは何もしない。
 pub fn set_dll_digest(digest: [u8; 32]) -> bool {
     DLL_DIGEST.set(digest).is_ok()
 }
 
-/// 相手との向きごとの鍵に混ぜる値（`seal::Ephemeral::dir_keys`）。DLLのファイルが違う相手とは鍵が合わなくなる。
-/// 番号が0（開発用）のビルドは混ぜない。確保しない。
+/// 通信を暗号化する鍵に混ぜる値（`seal::Ephemeral::dir_keys`が使う）。DLLのファイルが違う相手とは鍵が合わなくなる。
+/// 開発用（番号0）のビルドは混ぜない。メモリを確保しない。
 pub fn key_mix() -> Option<[u8; 32]> {
     resolve_key_mix(BUILD_NUMBER, DLL_DIGEST.get().copied())
 }
@@ -204,7 +214,7 @@ fn resolve_key_mix(build: u32, set: Option<[u8; 32]>) -> Option<[u8; 32]> {
     Some(set.unwrap_or(KEY_MIX_UNKNOWN))
 }
 
-/// 10進の数字だけの文字列をu32にする（空・数字以外・u32を越える値は0）。constで`BUILD_NUMBER`を作るための関数。
+/// 10進の数字だけの文字列をu32にする。空・数字以外・u32を越える値は0。`BUILD_NUMBER`をコンパイル時に計算するのでconstにしてある。
 pub const fn parse_build_number(s: Option<&str>) -> u32 {
     let Some(s) = s else { return 0 };
     let mut rest = s.as_bytes();
@@ -225,14 +235,12 @@ pub const fn parse_build_number(s: Option<&str>) -> u32 {
     n as u32
 }
 
-/// ビルド番号の起点（2026-01-01 00:00 UTC）の、1970-01-01からの日数。
+/// ビルド番号の起点（2026-01-01 00:00 UTC）。1970-01-01からの日数。
 const BUILD_EPOCH_DAYS: i64 = 20_454;
-/// ビルド番号を画面に出すときの時差（分）。配布するzipの名と更新のウィンドウのバージョンの名は日本の時刻なのでUTC+9。
+/// ビルド番号を画面に出すときの時差（分）。配布するzipと更新のウィンドウのバージョン名が日本の時刻なのでそれに合わせる。
 const BUILD_SHOWN_OFFSET_MIN: i64 = 9 * 60;
 
-/// ビルド番号を日本の時刻の（年, 月, 日, 時, 分）にする。0（開発用のビルド）はNone。
-/// 日本の時刻にするのは、更新のウィンドウが見せるバージョンの名と同じ日付で書くため。
-/// 確保しない。
+/// ビルド番号を日本の時刻の（年, 月, 日, 時, 分）に戻す。開発用（0）は`None`。メモリを確保しない。
 pub fn build_stamp(n: u32) -> Option<(u32, u32, u32, u32, u32)> {
     if n == 0 {
         return None;
@@ -240,42 +248,34 @@ pub fn build_stamp(n: u32) -> Option<(u32, u32, u32, u32, u32)> {
     let minutes = i64::from(n) + BUILD_SHOWN_OFFSET_MIN;
     let days = BUILD_EPOCH_DAYS + minutes.div_euclid(24 * 60);
     let in_day = minutes.rem_euclid(24 * 60);
-    // 1970-01-01からの日数 → 年月日（グレゴリオ暦。civil_from_daysの式）。
-    let z = days + 719_468;
-    let era = z.div_euclid(146_097);
-    let doe = z - era * 146_097;
-    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let d = doy - (153 * mp + 2) / 5 + 1;
-    let m = if mp < 10 { mp + 3 } else { mp - 9 };
-    let y = yoe + era * 400 + i64::from(m <= 2);
+    let (year, month, day) = crate::log_days::date_of(days);
     Some((
-        u32::try_from(y).unwrap_or(0),
-        m as u32,
-        d as u32,
+        u32::try_from(year).unwrap_or(0),
+        month,
+        day,
         (in_day / 60) as u32,
         (in_day % 60) as u32,
     ))
 }
 
-/// 目録のバージョンがいまのバージョンより新しいかどうか。**同じ・古いは使わない**（古いバージョンへ戻す攻撃と、同じバージョンの再配布を断る）。
+/// 目録のバージョンが今のバージョンより新しいかどうか。
+/// 同じか古ければ更新しない。署名の正しい古い目録を使って古いバージョンへ戻す攻撃と、同じバージョンの再配布を断るため。
 pub fn is_newer(current: u32, offered: u32) -> bool {
     offered > current
 }
 
 // ---- 起動できた印 ----
 
-/// 新しいバージョンが花映塚を起動できたときに書く印の名前（ローダーのexeのフォルダ）。中身はビルド番号（10進1行）。
-/// 一つ前のバージョンの`.old`はこの印が今のバージョンと同じになった次の起動で消す。
-/// 起動する前に消すと、起動できなかった新しいバージョンから元のバージョンへ戻せなくなる。
+/// 新しいバージョンで花映塚を起動できたことを残すファイルの名前。ローダーのexeのフォルダに書く。中身はビルド番号（10進で1行）。
+/// 前のバージョンの`.old`は中身が今のビルド番号と同じになった次の起動で消す。
+/// 起動できる前に消すと新しいバージョンが起動できなかったときに元のバージョンへ戻せない。
 pub const LAUNCHED_MARK: &str = "update_launched.txt";
 
 pub fn launched_mark_text(build: u32) -> String {
     format!("{build}\n")
 }
 
-/// 印の中身が今のビルド番号と同じかどうか。読めない中身・ビルド番号0（開発のビルド）・別のバージョンの印はfalse（`.old`を消さない側へ倒す）。
+/// [`LAUNCHED_MARK`]の中身が今のビルド番号と同じかどうか。読めない中身と開発用のビルド（番号0）ではfalseにして`.old`を残す。
 pub fn launched_mark_matches(text: Option<&str>, build: u32) -> bool {
     build != 0 && text.and_then(|t| t.trim().parse::<u32>().ok()) == Some(build)
 }
@@ -292,7 +292,7 @@ pub struct FileEntry {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Manifest {
     pub version: u32,
-    /// ウィンドウに出すバージョンの名（`[0-9A-Za-z._-]`の1〜32文字）。
+    /// 画面に出すバージョン名（`[0-9A-Za-z._-]`の1〜32文字）。
     pub display: String,
     pub files: Vec<FileEntry>,
 }
@@ -300,14 +300,14 @@ pub struct Manifest {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ManifestError {
     TooLarge,
-    /// 最後の行が`signature <128 文字の 16 進>`の形でない（署名が無い・欠けた）。
+    /// 最後の行が`signature <128 文字の 16 進>`の形でない。署名がないか途中で欠けている。
     NoSignature,
     /// 公開鍵が使えない（定数の誤り）。
     BadPublicKey,
     /// 署名が合わない（書き換えられた・別の鍵）。
     SignatureMismatch,
     NotUtf8,
-    /// 本文の形が違う。`line`は1から、`why`は直し方が分かる短い文。
+    /// 本文の形が違う。`line`は行番号（1から）、`why`は直し方が分かる短い文。
     BadBody {
         line: usize,
         why: String,
@@ -343,7 +343,7 @@ pub fn signing_message(body: &[u8]) -> Vec<u8> {
     m
 }
 
-/// 本文（LFで終わる）に署名の行を足した配布する目録の全体。署名ツールが使う。
+/// 本文に署名の行を足して配布する目録を作る。署名ツールが使う。本文はLFで終わること。
 pub fn compose_signed(body: &str, signature: &[u8; 64]) -> Result<String, ManifestError> {
     if !body.ends_with('\n') {
         return Err(bad(1, "本文が LF で終わっていない"));
@@ -351,7 +351,7 @@ pub fn compose_signed(body: &str, signature: &[u8; 64]) -> Result<String, Manife
     Ok(format!("{body}signature {}\n", to_hex(signature)))
 }
 
-/// 目録の全体を（本文, 署名）に分ける。署名の行が最後の1行で、その前までが本文。
+/// 目録を（本文, 署名）に分ける。最後の1行が署名でその前までが本文。
 fn split_signed(bytes: &[u8]) -> Result<(&[u8], [u8; 64]), ManifestError> {
     let without_last_lf = bytes
         .strip_suffix(b"\n")
@@ -371,27 +371,27 @@ fn split_signed(bytes: &[u8]) -> Result<(&[u8], [u8; 64]), ManifestError> {
     Ok((body, sig))
 }
 
-/// 署名を検証してから本文を読む。`public_key`は32バイトのEd25519の公開鍵。検証に通らなければ本文は読まない。
+/// 署名を検証してから本文を読む。検証に通らなければ本文は読まない。`public_key`はEd25519の公開鍵。
 pub fn verify_and_parse(bytes: &[u8], public_key: &[u8; 32]) -> Result<Manifest, ManifestError> {
     if bytes.len() > MAX_MANIFEST_BYTES {
         return Err(ManifestError::TooLarge);
     }
     let (body, sig) = split_signed(bytes)?;
     let key = VerifyingKey::from_bytes(public_key).map_err(|_| ManifestError::BadPublicKey)?;
-    // verify_strict: 署名の形の揺れ（同じ中身の別の署名）と小さい位数の点を断る。
+    // verify_strictは同じ中身に対する別の形の署名と位数の小さい点を断る。
     key.verify_strict(&signing_message(body), &Signature::from_bytes(&sig))
         .map_err(|_| ManifestError::SignatureMismatch)?;
     let text = std::str::from_utf8(body).map_err(|_| ManifestError::NotUtf8)?;
     parse_body(text)
 }
 
-/// 本文（署名の行を除いたもの）の形を検証して読む。署名ツールは署名の前にこれを通す（壊れた目録に署名しない）。
+/// 署名の行を除いた本文を読む。形が違えば断る。署名ツールも署名の前に呼び、壊れた目録に署名しないようにする。
 pub fn parse_body(text: &str) -> Result<Manifest, ManifestError> {
     if !text.ends_with('\n') {
         return Err(bad(1, "本文が LF で終わっていない"));
     }
     let mut lines = text.split('\n');
-    // 末尾のLFのあとの空要素は、ここで捨てる（それ以外の空行は下で断る）。
+    // 最後のLFの後にできる空の要素を捨てる。ほかの空行は下で断る。
     let mut all: Vec<&str> = lines.by_ref().collect();
     all.pop();
     let mut it = all.into_iter().enumerate().map(|(i, l)| (i + 1, l));
@@ -429,7 +429,7 @@ pub fn parse_body(text: &str) -> Result<Manifest, ManifestError> {
         if !is_allowed_name(name) {
             return Err(bad(n, "置き換えてよいファイル名でない"));
         }
-        // Windowsは大文字小文字を区別しないので綴りの違うだけの名前も同じファイルとして2回と数える。
+        // Windowsは大文字と小文字を区別しないのでその違いしかない名前は同じファイルとみなす。
         if files.iter().any(|f| f.name.eq_ignore_ascii_case(name)) {
             return Err(bad(n, "同じファイルが 2 回ある"));
         }
@@ -463,7 +463,7 @@ fn is_display_text(s: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
 }
 
-/// 先頭が0でない10進の数字だけ（`+`・空白・先頭の0を断る。0も断る）。
+/// 先頭が0でない10進の整数だけを読む。0・先頭の0・`+`・空白は断る。
 fn parse_decimal_u32(s: &str) -> Option<u32> {
     parse_decimal_u64(s).and_then(|v| u32::try_from(v).ok())
 }
@@ -478,7 +478,6 @@ fn parse_decimal_u64(s: &str) -> Option<u64> {
 
 // ---- ハッシュと16進 ----
 
-/// SHA-256（パッケージ`sha2`）。ローダーはこれでダウンロードしたファイルを目録と照らす。
 pub fn sha256(data: &[u8]) -> [u8; 32] {
     Sha256::digest(data).into()
 }
@@ -493,7 +492,7 @@ pub fn to_hex(bytes: &[u8]) -> String {
     s
 }
 
-/// 小文字の16進を`out`の長さちょうどに読む（長さ違い・大文字・16進でない文字はNone）。
+/// 小文字の16進を`out`の長さちょうどに読む。長さ違い・大文字・16進でない文字は`None`。
 pub fn from_hex_exact(s: &str, out: &mut [u8]) -> Option<()> {
     let b = s.as_bytes();
     if b.len() != out.len() * 2 {
@@ -504,7 +503,7 @@ pub fn from_hex_exact(s: &str, out: &mut [u8]) -> Option<()> {
         b'a'..=b'f' => Some(c - b'a' + 10),
         _ => None,
     };
-    // 長さは上で偶数と検証してある（端数`_`は空）。
+    // 長さは上で調べてあるので端数（`_`）は空。
     let (pairs, _) = b.as_chunks::<2>();
     for (o, [hi, lo]) in out.iter_mut().zip(pairs) {
         *o = (val(*hi)? << 4) | val(*lo)?;
@@ -512,15 +511,11 @@ pub fn from_hex_exact(s: &str, out: &mut [u8]) -> Option<()> {
     Some(())
 }
 
-/// 配布するバージョンが信頼する公開鍵（32バイト）。定数が16進として読めなければNone（検査が落とす）。
+/// 配布するバージョンが信頼する公開鍵。定数が16進として読めなければ`None`（検査で見つかる）。
 pub fn update_public_key() -> Option<[u8; 32]> {
     let mut k = [0u8; 32];
     from_hex_exact(UPDATE_PUBLIC_KEY_HEX, &mut k)?;
     Some(k)
-}
-
-pub fn uses_test_key() -> bool {
-    UPDATE_PUBLIC_KEY_HEX == TEST_PUBLIC_KEY_HEX
 }
 
 // ---- URL ----
@@ -533,8 +528,8 @@ pub struct Endpoint {
     pub path: String,
 }
 
-/// `http://宿[:ポート]/道`か`https://…`を分ける。ホストはASCIIの文字・数字・`.`・`-`だけ（括弧つきのIPv6は使わない）。
-/// 製品のURLは定数で検査のURLはloopbackなので、ネットから来る文字列には使わない。
+/// `http://ホスト[:ポート]/パス`か`https://…`を分ける。ホストはASCIIの英数字と`.`・`-`だけ（括弧つきのIPv6は使わない）。
+/// 渡すのは定数のURLと検査のloopbackのURLだけ。ネットから来る文字列には使わない。
 pub fn parse_url(url: &str) -> Option<Endpoint> {
     let (secure, rest) = if let Some(r) = url.strip_prefix("https://") {
         (true, r)
@@ -561,21 +556,20 @@ pub fn parse_url(url: &str) -> Option<Endpoint> {
     })
 }
 
-/// 目録のURL。`server`は`UPDATE_SERVER`の形（末尾の`/`は付けても付けなくてもよい）。
+/// 目録のURL。`server`の末尾の`/`はあってもなくてもよい。
 pub fn manifest_url(server: &str) -> String {
     format!("{}{MANIFEST_PATH}", server.trim_end_matches('/'))
 }
 
-/// ファイルのURL。置き換えてよい名前以外はNone（呼ぶ側が名前の検査を忘れてもURLの段階で止める）。
+/// ファイルのURL。置き換えてよい名前でなければ`None`。呼ぶ側が名前を調べ忘れても取りに行かないようにする。
 pub fn file_url(server: &str, name: &str) -> Option<String> {
     is_allowed_name(name).then(|| format!("{}{FILES_PATH}{name}", server.trim_end_matches('/')))
 }
 
 // ---- 設定（HiganRTool.iniの[loader] update_check）----
 
-/// iniの`[loader]`の`update_check`。`0`でチェックしない。`1`か無記入でチェックする。
-/// それ以外の値・読めないiniは`Err`になる。呼ぶ側はチェックする側に倒す（書き損じで更新が黙って止まらないように）。
-/// iniが無ければチェックする。
+/// iniの`[loader]`の`update_check`を読む。0 = 確認しない、1か無記入 = 確認する。iniがなければ確認する。
+/// 解釈できないiniとほかの値は`Err`。このとき呼ぶ側は確認する。書き損じたせいで更新が黙って止まるのを防ぐため。
 pub fn update_check_enabled(ini_text: Option<&str>) -> Result<bool, String> {
     let Some(text) = ini_text else {
         return Ok(true);
@@ -590,7 +584,7 @@ pub fn update_check_enabled(ini_text: Option<&str>) -> Result<bool, String> {
     }
 }
 
-/// 検査用の鍵（公開の種）。署名を作る側の部品。cargoの機能`test_key`を有効にした検査とcore自身の検査でだけ含まれる。
+/// 検査用の鍵で目録に署名する。coreの検査と、cargoの機能`test_key`を有効にした検査にだけ含まれる。
 #[cfg(any(test, feature = "test_key"))]
 pub mod test_key {
     use super::*;
@@ -612,7 +606,7 @@ pub mod test_key {
         sign_with(&SEED, body)
     }
 
-    /// 合成の本文（バージョン`version`、exeとdllとREADME.txt）。ファイルの中身は`file_bytes`で作る。
+    /// 合成の目録の本文。ファイルはexe・DLL・README.txtの3つで中身は`file_bytes`で作る。
     pub fn sample_body(version: u32) -> String {
         let mut s = format!("{MANIFEST_MAGIC}\nversion {version}\ndisplay 20261008-abcdef0\n");
         for name in ["HiganRTool.exe", "HiganRTool.dll", "README.txt"] {
@@ -910,7 +904,7 @@ mod tests {
                 verify_and_parse(signed.as_bytes(), &key())
             );
         }
-        // 比べ用: 上のhead ＋ exe ＋ dllは通る（誤りの印が別の所から来ていない）。
+        // 上の誤りがheadやexe・dllの行のせいでないことを見る。
         assert!(verify_and_parse(sign(&format!("{head}{exe}{dll}")).as_bytes(), &key()).is_ok());
     }
 
@@ -927,7 +921,7 @@ mod tests {
         };
         for ok in NAME_RULE_ACCEPT {
             assert!(is_allowed_name(ok), "{ok:?}");
-            // 配布する表に無い名前（NOTICE.txtなど）も署名つきの目録なら受ける。
+            // 配布する表にない名前（NOTICE.txtなど）も署名つきの目録なら受ける。
             let m = manifest_with(ok);
             if ok == "HiganRTool.exe" || ok == "HiganRTool.dll" {
                 assert!(m.is_err(), "{ok}: 同じ名前が 2 回あるのに通した");

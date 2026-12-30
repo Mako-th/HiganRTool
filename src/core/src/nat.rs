@@ -1,10 +1,10 @@
-//! ネットワーク種別のフラグ（接続コードに1 Bで載せる）と接続できなかったときの文の選び分け（pure）。
+//! 自分と相手のルーターの様子を表すフラグ（接続コードに1バイトで載せる）と、接続できなかったときに出す文の選び方。
+//! - シンメトリックNATかどうか: 通信の相手ごとに外側のポートを変える型。2つのSTUNサーバーから見たポートを比べて調べる
+//! - UPnPで待ち受けのポートを開けられたかどうか
 //!
-//! フラグは2つ。宛先ごとに外側のポートが変わる型（シンメトリックNAT）かどうか（2か所目のSTUNとの比較）と、UPnPで待ち受けのポートを割り当てられたかどうか。
-//! 相手のフラグは相手のコードから読む。
-//! 自分のフラグは開くときに決めて自分のコードに載せる。
+//! 自分のフラグは通信のポートを開くときに決めて自分のコードに載せる。相手のフラグは相手のコードから読む。
 
-/// 宛先ごとに外側のポートが変わる型かどうか。比較できなかった（STUNの応答が無いなど）ときは`Unknown`。
+/// シンメトリックNAT（通信の相手ごとに外側のポートが変わる型）かどうか。STUNの応答がないなどで比べられなければ`Unknown`。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum Symmetry {
     #[default]
@@ -14,7 +14,7 @@ pub enum Symmetry {
 }
 
 impl Symmetry {
-    /// 2か所目のSTUNとの比較（`stun::Mapping::depends_on_destination`。比較できていなければ`None`）から。
+    /// 2つ目のSTUNサーバーとの比較の結果（`stun::Mapping::depends_on_destination`）から作る。比べられていなければ`None`。
     pub fn from_depends(v: Option<bool>) -> Symmetry {
         match v {
             None => Symmetry::Unknown,
@@ -41,12 +41,14 @@ impl Symmetry {
     }
 }
 
-/// 接続コードに載せるネットワーク種別のフラグ。コード中の1 B: 下位2 bit = `Symmetry`（3は未定義）、bit 2 = UPnP で割り当てられた。
-/// 残りのbitは0でなければ断る（同じ中身に2通りの文字を許さない）。
+/// ルーターの様子を表すフラグ。接続コードの中では1バイト:
+/// - 下位2 bit: `Symmetry`（0 = 不明、1 = いいえ、2 = はい。3は未定義）
+/// - bit2: `upnp`
+/// - 残り: 0。0でなければ断る。同じ中身を表すコードが2通りできるのを防ぐ
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct NatMark {
     pub symmetry: Symmetry,
-    /// UPnPで待ち受けのポートを割り当てられた（自分の候補に割り当てた外側のポートが載っている）。
+    /// UPnPで待ち受けのポートを開けられたかどうか。trueなら開けた外側のポートが自分の候補に入っている。
     pub upnp: bool,
 }
 
@@ -54,7 +56,7 @@ const UPNP_BIT: u8 = 0b100;
 const SYMMETRY_MASK: u8 = 0b011;
 
 impl NatMark {
-    /// 型が分からずUPnPも使っていない。
+    /// 型が分からずUPnPでポートを開けてもいない。
     pub const UNKNOWN: NatMark = NatMark {
         symmetry: Symmetry::Unknown,
         upnp: false,
@@ -64,7 +66,7 @@ impl NatMark {
         self.symmetry.bits() | if self.upnp { UPNP_BIT } else { 0 }
     }
 
-    /// 定義の外のbitが立っていれば`None`。
+    /// 1バイトから読む。未定義の値やbitがあれば`None`。
     pub fn from_byte(b: u8) -> Option<NatMark> {
         if b & !(SYMMETRY_MASK | UPNP_BIT) != 0 {
             return None;
@@ -75,7 +77,7 @@ impl NatMark {
         })
     }
 
-    /// ログに出す句（アドレス・ポートの値は含まない）。
+    /// ログに出す文。アドレスとポートの値は含めない。
     pub fn text(self) -> String {
         format!(
             "宛先ごとに外側のポートが変わる型: {} / UPnP で割り当て: {}",
@@ -88,13 +90,13 @@ impl NatMark {
         )
     }
 
-    /// 直接接続する経路が塞がっている型かどうか。シンメトリックでもUPnPでポートを開けていれば相手のHELLOはそのポートに届くので塞がっていない。
+    /// 相手からの通信が届かない型かどうか。シンメトリックNATでもUPnPでポートを開けていれば相手のHELLOが届くのでfalse。
     fn blocked(self) -> bool {
         self.reachable() == Some(false)
     }
 
-    /// 相手から届くかどうか（ホストの決め方`host_pick::decide`と`blocked`が使う）。UPnPでポートを開けていれば型に依らず届く。
-    /// 型が分からずUPnPも使っていなければ`None`。
+    /// 相手からの通信が届くかどうか。UPnPでポートを開けていれば型によらず届く。
+    /// 型が分からずUPnPでポートを開けてもいなければ`None`。ホストを決めるとき（`host_pick::decide`）にも使う。
     pub fn reachable(self) -> Option<bool> {
         if self.upnp {
             return Some(true);
@@ -107,25 +109,24 @@ impl NatMark {
     }
 }
 
-/// 接続できなかったときに出す文の種類（番号はREADME「接続できないとき」の項と同じ）。
+/// 接続できなかったときに出す文の種類。番号はREADMEの「接続できないとき」の項目と同じ。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FailKind {
-    /// 1: 型が分からない（下の3つに当たらない）。
+    /// 1: ルーターの型からは原因が分からない。下の3つのどれでもない。
     Unknown = 1,
-    /// 2: 相手がシンメトリックNATで、こちらはUPnPを使えていない。
+    /// 2: 相手がシンメトリックNATで、こちらはUPnPでポートを開けられていない。
     PeerSymmetricNoUpnp = 2,
-    /// 3: こちらがシンメトリックNAT（相手は違う・不明・UPnPで開けている）。
+    /// 3: こちらがシンメトリックNAT。相手は違う・不明・UPnPでポートを開けているのどれか。
     OwnSymmetric = 3,
-    /// 4: 両方がシンメトリックNAT。
+    /// 4: 両方がシンメトリックNATで、どちらもUPnPでポートを開けられていない。
     BothSymmetric = 4,
 }
 
-/// 文を選ぶ。
-/// `own`は自分の今のフラグ（シンメトリックかどうかは2か所目のSTUNの今の結果。`upnp`は割り当てられているかどうか）。
-/// `peer`は相手のコードのフラグ（まだ読んでいなければ`None`）。
+/// 接続できなかったときに出す文を選ぶ。
+/// `own`: 自分の今のフラグ / `peer`: 相手のコードのフラグ（まだ読んでいなければ`None`）
 ///
-/// 自分か相手がUPnPでポートを開けているなら、そちら側はシンメトリックでも塞がっているとは見なさない。
-/// 開けたポートへは相手から届くので、それでも接続できないなら原因は型でなく不明。
+/// UPnPでポートを開けている側はシンメトリックNATでも原因とはみなさない。
+/// 開けたポートには相手から届く。それでも接続できないなら原因は型ではない。
 pub fn choose(own: NatMark, peer: Option<NatMark>) -> FailKind {
     let peer = peer.unwrap_or(NatMark::UNKNOWN);
     match (own.blocked(), peer.blocked()) {
@@ -158,7 +159,7 @@ mod tests {
         }
         assert_eq!(NatMark::UNKNOWN.to_byte(), 0);
         assert_eq!(mark(Symmetry::Yes, true).to_byte(), 0b110);
-        // 型の値3と定義の外のbitは断る。256通りのうち読めるのは6通りだけ。
+        // 型の値3と未定義のbitは断る。256通りのうち読めるのは6通りだけ。
         let readable = (0..=255u8)
             .filter(|&b| NatMark::from_byte(b).is_some())
             .count();
@@ -187,8 +188,8 @@ mod tests {
         assert_eq!(Symmetry::from_depends(Some(true)), Symmetry::Yes);
     }
 
-    /// 自分 × 相手 × UPnP の可否の主な組み合わせを手で書いた答えで検証する。
-    /// 全部の組み合わせ（3 × 2 × 3 × 2 = 36通り）と相手を読んでいない6通りも、別の書き方の規則と突き合わせる。
+    /// 主な組み合わせは手で書いた答えと比べる。
+    /// 全部の組み合わせ（36通り）と相手のコードを読んでいない6通りは`choose`とは別の書き方をした規則と比べる。
     #[test]
     fn the_failure_kind_table() {
         use FailKind::{BothSymmetric, OwnSymmetric, PeerSymmetricNoUpnp};
@@ -197,22 +198,22 @@ mod tests {
         const UNK: FailKind = FailKind::Unknown;
         // (自分の型, 自分のUPnP, 相手の型, 相手のUPnP, 答え)
         let table = [
-            // 両方が塞がっている型 → 4（UPnPを使えていない同士）
+            // 両方がシンメトリックで、どちらもUPnPを使えていない → 4
             (Yes, false, Yes, false, BothSymmetric),
-            // 相手だけシンメトリック: こちらがUPnPを使えていなければ2
+            // 相手だけがシンメトリックで、こちらがUPnPを使えていない → 2
             (No, false, Yes, false, PeerSymmetricNoUpnp),
             (U, false, Yes, false, PeerSymmetricNoUpnp),
-            // こちらがUPnPを使えていれば、型が原因とは言えない → 1
+            // 相手だけがシンメトリックでも、こちらがUPnPを使えていれば型が原因とは言えない → 1
             (No, true, Yes, false, UNK),
             (U, true, Yes, false, UNK),
-            // 相手がUPnPでポートを開けていれば、相手は塞がっていない
+            // 相手がUPnPでポートを開けていれば相手の型は原因にしない
             (No, false, Yes, true, UNK),
             (Yes, false, Yes, true, OwnSymmetric),
-            // こちらだけシンメトリック → 3
+            // こちらだけがシンメトリック → 3
             (Yes, false, No, false, OwnSymmetric),
             (Yes, false, U, false, OwnSymmetric),
             (Yes, false, No, true, OwnSymmetric),
-            // こちらがUPnPでポートを開けていれば、こちらは塞がっていない
+            // こちらがUPnPでポートを開けていればこちらの型は原因にしない
             (Yes, true, No, false, UNK),
             (Yes, true, Yes, false, UNK),
             (Yes, true, Yes, true, UNK),
@@ -228,7 +229,7 @@ mod tests {
                 "自分 {os:?} upnp={ou} / 相手 {ps:?} upnp={pu}"
             );
         }
-        // 全部の組み合わせを表の規則と別の書き方（塞がり方の真偽）で突き合わせる。
+        // 全部の組み合わせを、別の書き方をした規則と比べる。
         for os in ALL_SYM {
             for ou in [false, true] {
                 for ps in ALL_SYM {
@@ -249,7 +250,7 @@ mod tests {
                 }
             }
         }
-        // 相手のコードをまだ読んでいない: 相手は不明として扱う。
+        // 相手のコードをまだ読んでいなければ相手の型は不明として扱う。
         for os in ALL_SYM {
             for ou in [false, true] {
                 let want = if os == Yes && !ou { OwnSymmetric } else { UNK };

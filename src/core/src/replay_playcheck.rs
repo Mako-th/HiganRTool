@@ -1,31 +1,30 @@
-//! 素の花映塚でリプレイを再生したとき生きた試合どおりに再生できたかどうかを突き合わせる。
-//! 印（`HGRT`）の`rN`と再生中に読んだ同じtickの値を比べる（pure。ツールは`src/bin/replay_playcheck.rs`。再生中の値を積む側はdllの`replay_watch`）。
+//! 素の花映塚でリプレイを再生したとき試合中と同じ結果になったかどうかを調べる。ツールの本体は`src/bin/replay_playcheck.rs`。
+//! 1. 試合中: ラウンドが終わったtick（`completed_rounds`が増えたtick）の値を集め、保存時に印（`HGRT`）の`rN`へ書く
+//! 2. 再生中: DLLの`replay_watch`が同じ読み方（`MatchLog`）で値を集め、再生を出たときにログへ1行書く（`format_line`）
+//! 3. ツール: 印とログの行を項目ごとに比べる（`run`）
 //!
-//! 再生の側は各ラウンドの決着のtick（`completed_rounds`が増えたtick）の値を生きた試合と同じ読み方（`MatchLog`）で積む。
-//! 再生を出たときにログへ1行を書く（`format_line`）。
-//! 書式は印の`rN`の値と同じ12フィールド（`replay_detail::RoundRec`）を並べた次の形。
+//! ログの行の形。`r1`などの値は印の`rN`と同じ12フィールド（`replay_detail::RoundRec`）:
 //! `再生の照合: 最後まで再生 end=complete date=26/10/14 name=12:34:56 rounds=2 r1=<12 欄> r2=<12 欄>`
-//! 行ごとにまとまっているので別のスレッドの行が間に入っても読める。
-//! `date` / `name`は再生したヘッダ（`+0xC4` / `+0xCE`）の文字。読み取れなかったときは書かない。
+//! `date`と`name`は再生したリプレイのヘッダ（`+0xC4`と`+0xCE`）の文字。読み取れなかったときは書かない。
+//! 1回の再生が1行にまとまっているので別のスレッドの行が間に入っても読める。
 #![forbid(unsafe_code)]
 
 use std::fmt::Write as _;
 
 use crate::replay_decode;
 use crate::replay_detail::{MAX_ROUND_KEYS, RoundRec, Winner};
-use crate::replay_mark_cmp;
+use crate::replay_mark_cmp::{self, differing_items};
 
 /// 再生の行の目印。ログの行の先頭に別の文字（時刻など）が付いてもこの語から後ろを読む。
 pub const PLAY_MARK: &str = "再生の照合:";
-/// 展開した本体（`replay_decode::decode_image`）の中のヘッダの日付（`yy/mm/dd` + NUL の9バイト）と名前（9バイト）の位置。
-/// 形式は保存関数（th09.exe）が書くもの。
+/// 展開した本体（`replay_decode::decode_image`）の中のヘッダの日付と名前の位置。
+/// どちらも9バイトでゲームの保存関数が書く。日付は`yy/mm/dd`とNUL。
 pub const HEADER_DATE_OFFSET: usize = 0xC4;
 pub const HEADER_NAME_OFFSET: usize = 0xCE;
 pub const HEADER_FIELD_LEN: usize = 9;
 
-/// ヘッダの9バイトのフィールドを行に書き込める文字にする。
-/// NULで終わる1〜8文字のASCIIの見える文字（空白は`_`）だけを受け付ける。
-/// NULが無い・空・見えない文字やASCII以外（Shift-JISの名前）を含むものは`None`。
+/// ヘッダの9バイトのフィールドをログの行に書ける文字にする。空白は項目の区切りと紛れるので`_`にする。
+/// 受け付けるのはNULで終わる1〜8文字の見えるASCII文字だけ。空・NULがない・それ以外の文字（Shift-JISの名前など）を含むものは`None`。
 pub fn header_field(raw: &[u8]) -> Option<String> {
     let end = raw.iter().position(|&b| b == 0)?;
     if end == 0 || end >= HEADER_FIELD_LEN {
@@ -68,7 +67,7 @@ pub struct PlayBlock {
     /// 何行目か（1から）。
     pub line: usize,
     pub ident: Ident,
-    /// 勝ちに要る数に届くまで再生した（falseは途中で抜けた）。
+    /// 勝ちに要るラウンド数に届くまで再生したかどうか。falseなら途中で再生を出た。
     pub complete: bool,
     pub rounds: Vec<RoundRec>,
     pub rounds_dropped: u32,
@@ -168,7 +167,7 @@ fn parse_line(line_no: usize, rest: &str) -> Result<PlayBlock, String> {
     })
 }
 
-/// ログの全文から再生の行を集める。目印の無い行は読み飛ばす。
+/// ログの全文から再生の行を集める。目印のない行は読み飛ばす。
 pub fn parse_log(text: &str) -> ParsedLog {
     let mut out = ParsedLog::default();
     for (i, line) in text.lines().enumerate() {
@@ -193,8 +192,9 @@ pub struct RefReplay {
     pub rounds_dropped: u32,
 }
 
-/// リプレイのバイト列から比べる材料を作る。印が無い・読み取れない・ラウンドの記録が0件のときは理由を返す（0件どうしを黙って一致にしない）。
-/// ヘッダが復号できないときはヘッダの文字だけ無しにする（印があれば比べられる）。
+/// リプレイのバイト列から比べる材料を作る。
+/// 印がない・読み取れない・ラウンドの記録が0件のときは理由を返す。0件どうしが一致になるのを防ぐため。
+/// ヘッダを復号できなくても印があれば比べられるので`ident`を空にして続ける。
 pub fn ref_from_bytes(file: &str, bytes: &[u8]) -> Result<RefReplay, String> {
     let e = replay_mark_cmp::entry_from_bytes(file, bytes, false)?;
     if e.rounds.is_empty() {
@@ -241,7 +241,7 @@ impl PickBy {
     }
 }
 
-/// 比べるブロックを選ぶ。各段階で複数あれば最後（一番新しい再生）。ブロックが無ければ`None`。
+/// 比べるブロックを選ぶ。`PickBy`の上から順に試し、合うものが複数あれば最後（一番新しい再生）にする。ブロックがなければ`None`。
 pub fn pick(r: &RefReplay, blocks: &[PlayBlock]) -> Option<(usize, PickBy)> {
     if r.ident.is_known()
         && let Some(i) = blocks.iter().rposition(|b| b.ident == r.ident)
@@ -274,14 +274,6 @@ pub struct Diff {
 /// 1ラウンドで比べる項目の数（長さ・勝者・ライフ・C2+C3・ボス・リバーサル・スコアの1P / 2P）。
 pub const ITEMS_PER_ROUND: usize = 12;
 
-fn opt32(v: Option<u32>) -> String {
-    v.map_or_else(|| "-".to_string(), |x| x.to_string())
-}
-
-fn opt64(v: Option<u64>) -> String {
-    v.map_or_else(|| "-".to_string(), |x| x.to_string())
-}
-
 fn winner_text(w: Winner) -> &'static str {
     match w {
         Winner::P1 => "1P",
@@ -290,48 +282,7 @@ fn winner_text(w: Winner) -> &'static str {
     }
 }
 
-fn round_diffs(n: usize, x: &RoundRec, y: &RoundRec, out: &mut Vec<Diff>) {
-    let mut put = |item: String, e: String, a: String| {
-        if e != a {
-            out.push(Diff {
-                round: n,
-                item,
-                expected: e,
-                actual: a,
-            });
-        }
-    };
-    put("長さ".into(), x.frames.to_string(), y.frames.to_string());
-    put(
-        "勝者".into(),
-        winner_text(x.winner).into(),
-        winner_text(y.winner).into(),
-    );
-    let pairs = [
-        ("ライフ", x.life, y.life),
-        ("C2+C3", x.c23, y.c23),
-        ("ボス", x.boss, y.boss),
-        ("リバーサル", x.rev, y.rev),
-    ];
-    for (name, xs, ys) in pairs {
-        for side in 0..2 {
-            put(
-                format!("{name} {}P", side + 1),
-                opt32(xs[side]),
-                opt32(ys[side]),
-            );
-        }
-    }
-    for side in 0..2 {
-        put(
-            format!("スコア {}P", side + 1),
-            opt64(x.score[side]),
-            opt64(y.score[side]),
-        );
-    }
-}
-
-/// 比べた結果。`items`は比べた項目の数（共通のラウンド × `ITEMS_PER_ROUND`）。
+/// 比べた結果。`items`は比べた項目の数（両方にあるラウンドの数 × `ITEMS_PER_ROUND`）。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Comparison {
     pub items: usize,
@@ -344,7 +295,8 @@ impl Comparison {
     }
 }
 
-/// 印と再生のブロックを項目ごとに比べる。ラウンド数が違えば共通のラウンドだけ項目を比べ、数の違いも1項目として足す。
+/// 印と再生のブロックを項目ごとに比べる。
+/// ラウンド数が違えば両方にあるラウンドだけ項目を比べ、ラウンド数の違いも`diffs`に1つ足す。
 pub fn compare(r: &RefReplay, b: &PlayBlock) -> Comparison {
     let mut diffs = Vec::new();
     if r.rounds.len() != b.rounds.len() {
@@ -357,7 +309,13 @@ pub fn compare(r: &RefReplay, b: &PlayBlock) -> Comparison {
     }
     let common = r.rounds.len().min(b.rounds.len());
     for (i, (x, y)) in r.rounds.iter().zip(&b.rounds).enumerate() {
-        round_diffs(i + 1, x, y, &mut diffs);
+        let items = differing_items(x, y, winner_text);
+        diffs.extend(items.into_iter().map(|(item, expected, actual)| Diff {
+            round: i + 1,
+            item,
+            expected,
+            actual,
+        }));
     }
     if r.rounds_dropped != b.rounds_dropped {
         diffs.push(Diff {
@@ -376,11 +334,12 @@ pub fn compare(r: &RefReplay, b: &PlayBlock) -> Comparison {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Report {
     pub text: String,
-    /// 比べられて、全部一致した。
+    /// 全部一致したかどうか。
     pub equal: bool,
 }
 
-/// ツールの本体: ログの全文とリプレイから選んで・比べて・文にする。再生の行が1つも読み取れなければ`Err`（測れていない）。
+/// リプレイの印とログの全文を比べ、結果を文にする。
+/// 再生の行が1つも読み取れなければ`Err`。比べていないのに一致と報告しないため。
 pub fn run(r: &RefReplay, log: &str) -> Result<Report, String> {
     let parsed = parse_log(log);
     let mut text = String::new();
@@ -393,7 +352,7 @@ pub fn run(r: &RefReplay, log: &str) -> Result<Report, String> {
     let Some((idx, by)) = pick(r, &parsed.blocks) else {
         return Err(if parsed.bad.is_empty() {
             format!(
-                "ログに再生の行（{PLAY_MARK}）が無い（再生の見張りが入っていない版か、最初のラウンドが決着する前に再生を出た）。比べられない"
+                "ログに再生の行（{PLAY_MARK}）が無い（再生の監視が入っていない版か、最初のラウンドが決着する前に再生を出た）。比べられない"
             )
         } else {
             format!("{text}ログの再生の行がどれも読めない。比べられない")
@@ -418,7 +377,7 @@ pub fn run(r: &RefReplay, log: &str) -> Result<Report, String> {
     if !b.complete {
         let _ = writeln!(
             text,
-            "この再生は途中で終わった（勝ちに要る数に届く前に試合の場面を出た）。ラウンドが足りないのは当然の可能性がある"
+            "この再生は途中で終わった（勝ちに要る数に届く前にマッチの場面を出た）。ラウンドが足りないのは当然の可能性がある"
         );
     }
     if c.is_equal() {
@@ -682,7 +641,7 @@ mod tests {
         let rep = run(&r, &log).unwrap();
         assert!(rep.equal, "{}", rep.text);
         assert!(rep.text.contains("3 件のうち 1 件目"), "{}", rep.text);
-        // 同じ見出しが2回あれば最後（一番新しい再生）。
+        // 同じヘッダの行が2回あれば最後（一番新しい再生）。
         let log = [
             block(&ident("26/01/01", "NO_NAME"), true, &other),
             block(&ident("26/01/01", "NO_NAME"), true, &two_rounds()),
@@ -708,7 +667,7 @@ mod tests {
         )
         .blocks;
         assert_eq!(pick(&r, &blocks), Some((0, PickBy::RoundLengths)));
-        // ヘッダが合わない（別の日）ブロックしか無くても長さが合えば長さで選ぶ。
+        // ヘッダが合わない（別の日）ブロックしかなくても長さが合えば長さで選ぶ。
         let blocks = parse_log(&block(&ident("25/01/01", "00:00:00"), true, &two_rounds())).blocks;
         assert_eq!(pick(&r, &blocks), Some((0, PickBy::RoundLengths)));
         // どれも合わなければ最後。選び方の文に「疑い」が出る。
@@ -732,7 +691,7 @@ mod tests {
         // 印のラウンドが0件のリプレイは材料にしない。
         let e = ref_from_bytes("z.rpy", &replay_bytes(Vec::new())).unwrap_err();
         assert!(e.contains("0 件"), "{e}");
-        // 印の無いリプレイ。
+        // 印のないリプレイ。
         let plain = build_replay(&BuildSpec::match_replay(0x52, vec![1], vec![2]));
         assert!(ref_from_bytes("p.rpy", &plain).is_err());
     }

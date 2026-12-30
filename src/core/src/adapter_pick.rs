@@ -1,23 +1,23 @@
-//! ネットワークアダプターの一覧からLANで使う自分のIPv4アドレスを選ぶ（pure）。
+//! ネットワークアダプターの一覧からLAN対戦に使う自分のIPv4アドレスを選ぶ。
+//! - `choose`: `bind = auto:ポート`で使うアドレスを1つ選ぶ。ふだんは外へ出る経路の送信元（`net_udp::probe_route_ip`）を使う。デフォルト経路のないPC（ルーターなしの直結・169.254だけ）では取得できないのでそのときだけ呼ばれる
+//! - `host_addresses`: LANのホストが申し込みを待つ自分のアドレスを全部並べる
+//! - `vpn_links`: VPNのアドレスのうち私設でないもの。申し込む側が利用者の打ったアドレスへ申し込んでよいかの判断に使う
 //!
-//! `bind = auto:ポート`は外へ出る経路の送信元を取得する（`net_udp::probe_route_ip`）。
-//! デフォルト経路の無いPC（ルーターなしの直結・169.254だけ）ではそれを取得できない。そのときだけ一覧から選ぶ。
-//! LANのホストが「自分のアドレスを全部見せる」ときも同じ一覧を使う。
-//! 一覧を取得するのはdllのWin32の層（`adapters_win`）。ここは決まった入力から選ぶ判断だけを持つ。
+//! 一覧を取得するのはDLLの`adapters_win`。
 
 use std::net::{IpAddr, Ipv4Addr};
 
 use crate::guard::{self, Scope};
 use crate::vpn_net::{Net4, VpnSet, VpnTool};
 
-/// `IP_ADAPTER_ADDRESSES`の`IfType`のうち物理のアダプター（有線・無線）として扱うもの。
-/// 6 = Ethernet、62 = Fast Ethernet、69 = Fibre Ethernet、71 = IEEE 802.11（無線）、117 = Gigabit Ethernet（IANA ifType）。
-/// それ以外（24 = loopback、23 = PPP、131 = トンネル、53 = 仮想など）は仮想として外す。
+/// 物理のアダプター（有線・無線）として扱う`IfType`（`IP_ADAPTER_ADDRESSES`の値。番号はIANAのifType）。
+/// 6 = Ethernet、62 = Fast Ethernet、69 = Fibre Ethernet、71 = IEEE 802.11（無線）、117 = Gigabit Ethernet。
+/// ほかは仮想として外す（24 = loopback、23 = PPP、131 = トンネル、53 = 仮想など）。
 const PHYSICAL_IF_TYPES: [u32; 5] = [6, 62, 69, 71, 117];
 
 /// 仮想のアダプターの説明に含まれる語（小文字で比べる）。
-/// 有線に見える仮想のアダプター（Hyper-VのvEthernet・VMware・VirtualBox・VPNのTAPなど）は`IfType`がEthernetなので説明でも見分ける。
-/// 一覧は推定（OSの説明の文字列は製品ごとに違うため漏れうる）。
+/// Hyper-VのvEthernet・VMware・VirtualBox・VPNのTAPなどは`IfType`がEthernetなので説明でも見分ける。
+/// 一覧は推定。OSの説明の文字列は製品ごとに違うため漏れうる。
 const VIRTUAL_WORDS: [&str; 18] = [
     "virtual",
     "vmware",
@@ -39,7 +39,7 @@ const VIRTUAL_WORDS: [&str; 18] = [
     "bluetooth",
 ];
 
-/// Hyper-Vのホストの仮想NICの説明に含まれる語（`VIRTUAL_WORDS`の一部。ゲートウェイがあれば仮想と見なさない）。
+/// Hyper-Vのホストの仮想NICの説明に含まれる語（`VIRTUAL_WORDS`の一部）。ゲートウェイがあれば本物のLANとみなす（`is_virtual`）。
 const HYPERV_WORDS: [&str; 2] = ["hyper-v", "vethernet"];
 
 /// 仮想マシンの製品が割り当てるMACアドレスの上位3バイト（OUI）。
@@ -54,7 +54,7 @@ const VIRTUAL_OUIS: [[u8; 3]; 7] = [
     [0x00, 0x16, 0x3E],
 ];
 
-/// アダプターのIPv4アドレス1つぶんの材料（アドレスごとに1つ。同じアダプターのアドレスが2つなら2つ）。
+/// アダプターが持つIPv4アドレス1つ。1つのアダプターにアドレスが2つあれば2つ作る。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Adapter {
     /// 説明（`Description`）。仮想かどうかの見分けにだけ使う。画面にもログにも出さない。
@@ -65,12 +65,12 @@ pub struct Adapter {
     pub prefix: u8,
     /// `IfType`。
     pub if_type: u32,
-    /// MACアドレスの上位3バイト（無ければ0）。
+    /// MACアドレスの上位3バイト（なければ0）。
     pub oui: [u8; 3],
     /// 動作状態がUpかどうか。
     pub up: bool,
-    /// アドレスの重複検出が済んで使える状態（Preferred）かどうか。
-    /// 重複検出の途中（Tentative。直結で169.254を自分に割り当てている間）・重複・非推奨のアドレスは偽。
+    /// アドレスが使える状態（Preferred）かどうか。
+    /// 重複検出の途中（Tentative。直結で169.254を自分に割り当てている間）・重複・非推奨のアドレスはfalse。
     pub preferred: bool,
     pub ip: Ipv4Addr,
     /// ゲートウェイを持つかどうか。
@@ -98,7 +98,7 @@ impl Adapter {
         VIRTUAL_WORDS.iter().any(|w| d.contains(w))
     }
 
-    /// LANで使える候補かどうか: Up・アドレスが使える状態・仮想でない・LANの範囲（私設かリンクローカル。`guard::is_lan_v4`）。
+    /// LANで使える候補かどうか。Upで、アドレスが使える状態で、仮想でなく、LANの範囲（私設かリンクローカル。`guard::is_lan_v4`）にあること。
     pub fn is_lan_candidate(&self) -> bool {
         self.usable_lan() && !self.is_virtual()
     }
@@ -108,8 +108,8 @@ impl Adapter {
         VpnTool::of_names(&self.description, &self.name)
     }
 
-    /// VPNのツールのアダプターにある私設でない（インターネットの範囲の）アドレスのネットワーク。長さが`vpn_net::PREFIX_MIN..=PREFIX_MAX`の外なら無し。
-    /// 私設のアドレスは範囲lanに入るので追加する必要が無い。そのため無しにする。
+    /// VPNのツールのアダプターにある私設でない（インターネットの範囲の）アドレスのネットワーク。
+    /// 私設のアドレスは範囲lanに入っていて足す必要がないので`None`。ネットワークの長さが`vpn_net::PREFIX_MIN..=PREFIX_MAX`の外のときも`None`。
     fn vpn_net(&self) -> Option<Net4> {
         self.vpn_tool()?;
         if guard::reach(IpAddr::V4(self.ip)) != Some(Scope::Internet) {
@@ -123,7 +123,7 @@ impl Adapter {
         self.up && self.preferred && guard::is_lan_v4(self.ip)
     }
 
-    /// LANのホストが受付用受信ソケットを開けるアドレスかどうか: 使えるLANのアドレス、またはVPNのツールの私設でないアドレス（ネットワークが取れるもの）。
+    /// LANのホストが受付用受信ソケットを開けるアドレスかどうか。使えるLANのアドレスか、VPNのツールの私設でないアドレス（ネットワークが取れるもの）。
     fn listable(&self) -> bool {
         self.usable_lan() || (self.up && self.preferred && self.vpn_net().is_some())
     }
@@ -139,7 +139,7 @@ impl Adapter {
         }
     }
 
-    /// 優先の高さ（大きいほど優先）: ゲートウェイがあるものが先。次にメトリックが小さいもの。
+    /// 優先の高さ（大きいほど優先）。ゲートウェイがあるものが先。同じならメトリックが小さいものが先。
     fn rank(&self) -> (bool, std::cmp::Reverse<u32>) {
         (self.gateway, std::cmp::Reverse(self.metric))
     }
@@ -149,15 +149,15 @@ impl Adapter {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct HostAddr {
     pub ip: Ipv4Addr,
-    /// VPNのツールのアダプターのアドレスならそのツール（ホストの待機の画面でアドレスに名前を添える）。
+    /// VPNのツールのアダプターのアドレスならそのツール。ホストの待機の画面でアドレスに名前を添える。
     pub tool: Option<VpnTool>,
-    /// 私設でないVPNのアドレスならそのネットワーク。
-    /// 受付用受信ソケットは同じネットワークから来た申し込みだけを読む。ゲームのネットワークはこれを足した範囲で開く。
-    /// 私設のアドレスは`None`。今までどおり範囲lanの送信元を読む。
+    /// 私設でないVPNのアドレスならそのネットワーク。私設のアドレスは`None`。
+    /// 受付用受信ソケットは`None`なら範囲lanからの申し込みを読み、ネットワークがあればそこからの申し込みだけを読む。
+    /// ゲームのネットワークはこのネットワークを足した範囲で開く。
     pub net: Option<Net4>,
 }
 
-/// 自分のPCの私設でないVPNのアドレス1つ（申し込む側が利用者の打ったアドレスに申し込んでよいかを決める材料）。
+/// 自分のPCの私設でないVPNのアドレス1つ。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct VpnLink {
     pub ip: Ipv4Addr,
@@ -185,9 +185,9 @@ pub fn vpn_links(all: &[Adapter]) -> Vec<VpnLink> {
 /// 選べなかった理由。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Refusal {
-    /// LANで使えるアドレスが1つも無い。
+    /// LANで使えるアドレスが1つもない。
     NoCandidate,
-    /// いちばん優先のアドレスが複数あってどれか決められない（直結の相手が違う・メトリックが同じ有線と無線など）。
+    /// いちばん優先のアドレスが複数あって決められない（直結の相手が違う・メトリックが同じ有線と無線など）。
     Tie(Vec<Ipv4Addr>),
 }
 
@@ -209,16 +209,16 @@ impl Refusal {
     }
 }
 
-/// `vpn_links`のネットワークをアドレスの入力の判定に渡す形にする。
+/// `vpn_links`のネットワークを打たれたアドレスの判定に渡す形にする。
 pub fn vpn_set(links: &[VpnLink]) -> VpnSet {
     VpnSet::from_nets(links.iter().map(|l| l.net))
 }
 
-/// LANのホストが受付用受信ソケットを開く自分のアドレスを並べて返す（同じアドレスは1つ）。
-/// LANのホストが自分のアドレスを全部見せるときに使う。
-/// 並びは本物のLAN → VPNのツール（Radmin VPN・Hamachi・ZeroTier）→ ほかの仮想の順で、それぞれ優先の高い順。
-/// ほかの仮想は仮想マシンの中のNIC・ホストのVMnetなど（同じPCの仮想マシンとLANで対戦できるように含める）。
-/// VPNのツールの私設でないアドレスはネットワークの長さが取れるものだけ追加する。
+/// LANのホストが受付用受信ソケットを開く自分のアドレスを並べる（同じアドレスは1つ）。ホストの画面にもこの順で出る。
+/// 並びは次の順。同じ種類の中では優先の高い順。
+/// 1. 本物のLAN
+/// 2. VPNのツール（Radmin VPN・Hamachi・ZeroTier）。私設でないアドレスはネットワークが取れるものだけ
+/// 3. ほかの仮想（仮想マシンの中のNIC・ホストのVMnetなど）。同じPCの仮想マシンとLANで対戦できるように含める
 pub fn host_addresses(all: &[Adapter]) -> Vec<HostAddr> {
     let mut c: Vec<&Adapter> = all.iter().filter(|a| a.listable()).collect();
     c.sort_by_key(|a| (a.class(), std::cmp::Reverse(a.rank())));
@@ -235,9 +235,9 @@ pub fn host_addresses(all: &[Adapter]) -> Vec<HostAddr> {
     out
 }
 
-/// `bind = auto`が経路を取得できないときのLANで使う自分のアドレスの選び方。
-/// ゲートウェイを持つものを先にして次にメトリックの小さいものを選ぶ。
-/// いちばん優先のものが複数あれば選ばない（間違ったアドレスで待ち受けるより利用者に手で書いてもらう）。
+/// `bind = auto`で経路を取得できないときに使う自分のアドレスを選ぶ。
+/// ゲートウェイを持つものが先。同じならメトリックの小さいものが先。
+/// いちばん優先のものが複数あれば選ばない。間違ったアドレスで待ち受けるより利用者に手で書いてもらう。
 pub fn choose(all: &[Adapter]) -> Result<Ipv4Addr, Refusal> {
     let mut c: Vec<&Adapter> = all.iter().filter(|a| a.is_lan_candidate()).collect();
     let Some(best) = c.iter().map(|a| a.rank()).max() else {
@@ -269,12 +269,12 @@ mod tests {
         s.parse().unwrap()
     }
 
-    /// 物理の有線で、Up・使える状態・ゲートウェイあり・メトリック25の見本。
-    /// 一覧の並び（ホストの画面に出る順）のアドレスだけ。
+    /// 一覧のアドレスだけをホストの画面に出る順で返す。
     fn lan_addresses(all: &[Adapter]) -> Vec<Ipv4Addr> {
         host_addresses(all).iter().map(|h| h.ip).collect()
     }
 
+    /// 物理の有線の見本。Up・使える状態・ゲートウェイあり・メトリック25。
     fn wired(addr: &str) -> Adapter {
         Adapter {
             description: "Realtek PCIe GbE Family Controller".to_string(),
@@ -300,7 +300,7 @@ mod tests {
         }
     }
 
-    /// 直結（ルーターなし）: ゲートウェイは無い。169.254を自分に割り当てている。
+    /// 直結（ルーターなし）: ゲートウェイはない。169.254を自分に割り当てている。
     fn direct(addr: &str) -> Adapter {
         Adapter {
             gateway: false,
@@ -536,7 +536,7 @@ mod tests {
         );
     }
 
-    /// VPNのツールのアダプター（有線に見えるEthernet・ゲートウェイ無し・メトリックは小さい）。
+    /// VPNのツールのアダプター（有線に見えるEthernet・ゲートウェイなし・メトリックは小さい）。
     fn vpn_adapter(description: &str, name: &str, addr: &str, prefix: u8, metric: u32) -> Adapter {
         Adapter {
             description: description.to_string(),
@@ -583,7 +583,7 @@ mod tests {
         Net4::new(ip(addr), prefix).unwrap()
     }
 
-    /// VMnetがVPNより前に出ると上限の8個からVPNが落ちる。
+    /// VMnetがVPNより前に出ると上限の8個からVPNが漏れる。
     #[test]
     fn vpn_tools_are_listed_with_their_network_between_the_real_lan_and_other_virtual_adapters() {
         let vmnet = Adapter {
@@ -631,7 +631,7 @@ mod tests {
                 },
             ]
         );
-        // ツール自体は仮想として扱う（`choose`の bind = auto の代わりに選ばれない）。
+        // ツール自体は仮想として扱うので`bind = auto`では選ばれない。
         for a in [
             radmin("26.1.1.1"),
             hamachi("25.1.1.1"),
@@ -642,7 +642,7 @@ mod tests {
         }
     }
 
-    /// Tailscale・Down・重複検出の途中・物理の世界のアドレスは使わない。
+    /// 名前の合わないVPN（社内VPN・Tailscale）・Down・重複検出の途中・物理のアダプターにある私設でないアドレスは使わない。
     #[test]
     fn only_named_vpn_tools_with_a_usable_network_are_listed_outside_the_private_ranges() {
         let corp = vpn_adapter(
@@ -697,7 +697,7 @@ mod tests {
         }
     }
 
-    /// 私設のアドレスにネットワークが付くと受付用受信ソケットがlan全体でなく狭い送信元だけを読む。今までの振る舞いが変わる。
+    /// 私設のアドレスにネットワークが付くと受付用受信ソケットが範囲lanの全体でなくそのネットワークからの申し込みしか読まなくなる。
     #[test]
     fn a_private_vpn_address_keeps_its_tool_name_but_no_network() {
         let got = host_addresses(&[zerotier("10.147.17.5", 24), wired("192.168.0.10")]);
@@ -716,7 +716,7 @@ mod tests {
                 },
             ]
         );
-        // 長さが取れなくても私設のアドレスは今までどおり出る。
+        // 長さが取れなくても私設のアドレスは出る。
         let odd = Adapter {
             prefix: 0,
             ..zerotier("10.147.17.5", 24)
@@ -728,7 +728,7 @@ mod tests {
     #[test]
     fn vpn_links_are_the_up_non_private_tool_addresses_and_make_the_set() {
         let corp = vpn_adapter("Acme Corporate VPN", "Acme", "25.1.2.3", 8, 1);
-        // 使えない状態のものはほかの項目と同じアドレスにせず別のアドレスにする（重なりの除外に紛れないように）。
+        // 使えない状態のものはほかの項目と別のアドレスにする。同じにすると重なりとして除かれたのか使えないから除かれたのかを見分けられない。
         let down = Adapter {
             up: false,
             ..hamachi("25.8.8.8")

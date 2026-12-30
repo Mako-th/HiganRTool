@@ -1,128 +1,30 @@
-//! 検査用の書き込み側: 合成のリプレイ（`T9RP`）を組む。`replay_decode`の往復と`replay_inputs`の検査が使う。
-//! 書くのは配列A / B / C（とD）とゲームが検査するヘッダだけ。実在の値は書き込まない（名前は既定の`NO NAME`）。
-//! 読み側と同じ思い違いをしていると往復は通るので読み側には仕様から手で組んだサンプルの検査もある。
+//! 検査に使う合成のリプレイ（`.rpy`）を組み立てる。
+//! 書くのは入力の配列A・B・C、FPS表のD、ゲームが検査するヘッダだけ。名前は既定の`NO NAME`にし、実在の値は入れない。
+//! 組み立てる側と読む側（`replay_decode`）が同じ思い違いをしていると往復の検査は通ってしまう。そのため読む側には仕様から手で組んだサンプルの検査もある。
 
+use crate::replay::put_u32;
 use crate::replay_decode::{
-    BLOCKS_START, BODY_START, CHECKSUM_SEED, CHUNK_FRAMES, ENC_START, FPS_EVERY,
-    LZSS_INITIAL_WRITE, SLOTS, STAGE_HEADER_LEN, encrypt_in_place, expected_fps_len,
+    BLOCKS_START, BODY_START, CHECKSUM_SEED, CHUNK_FRAMES, ENC_START, FPS_EVERY, SLOTS,
+    STAGE_HEADER_LEN, encrypt_in_place, expected_fps_len, lzss_compress,
 };
 
-/// 履歴のリングバッファ。`replay_decode`と同じ値だが片方だけの修正に気づけるよう別に持つ。
-const WINDOW: usize = 8192;
-const WINDOW_MASK: usize = WINDOW - 1;
-const MAX_MATCH: usize = 18;
-const MIN_MATCH: usize = 3;
-
-/// 上位ビットから書くビット列。バイトにそろった分だけ出し、端数は捨てる（`0x0043421B`〜）。
-struct BitWriter {
-    out: Vec<u8>,
-    cur: u8,
-    n: u32,
-}
-
-impl BitWriter {
-    fn put(&mut self, bit: bool) {
-        self.cur = (self.cur << 1) | u8::from(bit);
-        self.n += 1;
-        if self.n == 8 {
-            self.out.push(self.cur);
-            self.cur = 0;
-            self.n = 0;
-        }
-    }
-
-    fn put_bits(&mut self, value: u32, width: u32) {
-        for i in (0..width).rev() {
-            self.put((value >> i) & 1 == 1);
-        }
-    }
-}
-
-/// 展開の逆（ゲームの圧縮`0x00434020`と同じ形式）。履歴は8192バイトのリングバッファ。書き込み位置は1から。
-/// 位置0は終わりの印なので一致には使わない。
-/// まだ書いていない位置も使わない。ゲームの展開は履歴を0で埋めておらず、ゲーム自身の圧縮もそこを指さない（指したリプレイはゲームの一覧で読めない枠になった）。
-pub fn lzss_compress(data: &[u8]) -> Vec<u8> {
-    let mut w = BitWriter {
-        out: Vec::new(),
-        cur: 0,
-        n: 0,
-    };
-    let mut history = vec![0u8; WINDOW];
-    let mut filled = vec![false; WINDOW];
-    let mut write = LZSS_INITIAL_WRITE;
-    let mut i = 0usize;
-    while i < data.len() {
-        // 一致の途中でリングバッファへ書かれる分（重なり）も見る。
-        let mut best_len = 0usize;
-        let mut best_pos = 0usize;
-        let max = MAX_MATCH.min(data.len() - i);
-        if max >= MIN_MATCH {
-            for pos in 1..WINDOW {
-                let mut len = 0usize;
-                while len < max {
-                    let q = (pos + len) & WINDOW_MASK;
-                    // qが一致の中で既に書いた位置なら、その値はデータの側。
-                    let back = (q + WINDOW - write) & WINDOW_MASK;
-                    let src = if back < len {
-                        data[i + back]
-                    } else if filled[q] {
-                        history[q]
-                    } else {
-                        break;
-                    };
-                    if src != data[i + len] {
-                        break;
-                    }
-                    len += 1;
-                }
-                if len > best_len {
-                    best_len = len;
-                    best_pos = pos;
-                    if len == max {
-                        break;
-                    }
-                }
-            }
-        }
-        if best_len >= MIN_MATCH {
-            w.put(false);
-            w.put_bits(best_pos as u32, 13);
-            w.put_bits((best_len - MIN_MATCH) as u32, 4);
-            for k in 0..best_len {
-                history[write] = data[i + k];
-                filled[write] = true;
-                write = (write + 1) & WINDOW_MASK;
-            }
-            i += best_len;
-        } else {
-            w.put(true);
-            w.put_bits(u32::from(data[i]), 8);
-            history[write] = data[i];
-            filled[write] = true;
-            write = (write + 1) & WINDOW_MASK;
-            i += 1;
-        }
-    }
-    // 終わりの印: フラグ0と13 bitの0。端数は書かない。
-    w.put(false);
-    w.put_bits(0, 13);
-    w.out
-}
-
+/// 1つの枠（ステージ）の中身。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StageSpec {
+    /// 枠の番号（0〜9）。9 = Match
     pub slot: u8,
     pub rng_seed: u16,
     pub p1_character: u8,
     pub p2_character: u8,
+    /// 0 = 人間、1 = CPU
     pub p1_human_cpu: u8,
     pub p2_human_cpu: u8,
     pub p2_cpu_level: u16,
     pub p1_inputs: Vec<u16>,
     pub p2_inputs: Vec<u16>,
-    /// `None`なら`A | B`（実データの姿）。
+    /// 配列C（1Pと2Pを合わせた入力）。`None`なら`A | B`。実際のリプレイもこの形。
     pub p3_inputs: Option<Vec<u16>>,
-    /// `None`ならフレーム数から決まる長さで全部60。
+    /// 配列D（FPS表）。`None`ならフレーム数から決まる長さで全部60。
     pub fps: Option<Vec<u8>>,
 }
 
@@ -148,8 +50,9 @@ impl StageSpec {
 pub struct BuildSpec {
     /// 暗号の鍵（`+0x15`）。
     pub key: u8,
-    /// `+0x14`の乱数のゴミ。
+    /// `+0x14`の値。ゲームは意味のない乱数を入れる。
     pub junk: u8,
+    /// 0 = Story、1 = Extra、2 = Match
     pub game_mode: u8,
     pub difficulty: u8,
     pub stages: Vec<StageSpec>,
@@ -171,11 +74,7 @@ impl BuildSpec {
     }
 }
 
-fn put_u32(v: &mut [u8], off: usize, x: u32) {
-    v[off..off + 4].copy_from_slice(&x.to_le_bytes());
-}
-
-/// A / B / Cのブロック（先頭の0x20バイトの構造体 ＋ 1フレームu16）。
+/// 配列A・B・Cのブロック。先頭に0x20バイトの構造体があり、その後ろに1フレームにつきu16を1つ並べる。
 fn stage_block(spec: &StageSpec, side: u8, words: &[u16]) -> Vec<u8> {
     let mut b = vec![0u8; STAGE_HEADER_LEN];
     if side < 2 {
@@ -200,7 +99,7 @@ fn stage_block(spec: &StageSpec, side: u8, words: &[u16]) -> Vec<u8> {
     b
 }
 
-/// 合成のリプレイ（末尾にUSERチャンク1つ）。`slot`（0〜9）が枠で重ならないのは呼ぶ側の責任。
+/// 合成のリプレイを組み立てる。末尾にUSERチャンクを1つ付ける。`slot`（0〜9）が重ならないようにするのは呼び手の責任。
 pub fn build_replay(spec: &BuildSpec) -> Vec<u8> {
     // 本体: `0xC0`以降。ヘッダ部（`0xC0`〜`0x1EC`）→ 配列A・B・C・Dの順に使う枠だけ。
     let mut body = vec![0u8; BLOCKS_START - BODY_START];
@@ -279,7 +178,7 @@ pub fn build_replay(spec: &BuildSpec) -> Vec<u8> {
     let mut file = plain;
     encrypt_in_place(&mut file[ENC_START..comp_size], spec.key);
 
-    // USERチャンク（ゲームと同じ: 全長 = 本文 + 13 を偶数へ、`+0x08`は残り物）。
+    // USERチャンク。全長は本文 + 13 を偶数へ切り上げる（ゲームと同じ）。`+0x08`はゲームが初期化しない4バイト。
     let total = (spec.user_text.len() + 13 + 1) & !1;
     file.extend_from_slice(b"USER");
     file.extend_from_slice(&(total as u32).to_le_bytes());
@@ -290,7 +189,7 @@ pub fn build_replay(spec: &BuildSpec) -> Vec<u8> {
     file
 }
 
-/// 読み側の`CHUNK_FRAMES` / `FPS_EVERY`をコピーした定数。検査が食い違いを見る場所。
+/// 読む側の`CHUNK_FRAMES`と`FPS_EVERY`。検査が期待する値と比べる。
 pub fn chunk_constants() -> (usize, usize) {
     (CHUNK_FRAMES, FPS_EVERY)
 }
@@ -307,66 +206,5 @@ mod tests {
         assert_eq!(layout.chunks.len(), 1);
         assert_eq!(read_mark(&f).unwrap(), MarkRead::Absent);
         assert_eq!(chunk_constants(), (3598, 30));
-    }
-
-    /// 履歴を`fill`で埋めて展開する（ゲームの展開は履歴を0で埋めない）。終わりの印で止まる。
-    fn unlzss_with_fill(data: &[u8], fill: u8) -> Vec<u8> {
-        let bit = |p: usize| (data[p / 8] >> (7 - p % 8)) & 1;
-        let take = |p: &mut usize, n: usize| {
-            let mut v = 0usize;
-            for _ in 0..n {
-                v = (v << 1) | usize::from(bit(*p));
-                *p += 1;
-            }
-            v
-        };
-        let mut history = vec![fill; WINDOW];
-        let mut write = LZSS_INITIAL_WRITE;
-        let mut out = Vec::new();
-        let mut p = 0usize;
-        while p + 14 <= data.len() * 8 {
-            if take(&mut p, 1) == 1 {
-                let b = take(&mut p, 8) as u8;
-                out.push(b);
-                history[write] = b;
-                write = (write + 1) & WINDOW_MASK;
-                continue;
-            }
-            let mut from = take(&mut p, 13);
-            if from == 0 {
-                break;
-            }
-            for _ in 0..take(&mut p, 4) + MIN_MATCH {
-                let b = history[from];
-                out.push(b);
-                history[write] = b;
-                write = (write + 1) & WINDOW_MASK;
-                from = (from + 1) & WINDOW_MASK;
-            }
-        }
-        out
-    }
-
-    #[test]
-    fn compress_never_reads_unwritten_history() {
-        // 先頭が0の並びだと0のまま書いていない履歴の位置に一致してしまう。
-        let mut data = vec![0x77u8, 0x61, 0x50, 0x01];
-        data.extend(std::iter::repeat_n(0u8, 40));
-        data.extend((0..3000u32).map(|i| (i % 13) as u8));
-        data.extend(std::iter::repeat_n(0u8, 100));
-        let c = lzss_compress(&data);
-        assert_eq!(unlzss_with_fill(&c, 0x00), data);
-        assert_eq!(
-            unlzss_with_fill(&c, 0xAA),
-            data,
-            "書いていない履歴の位置を指す一致がある"
-        );
-    }
-
-    #[test]
-    fn compress_ends_with_dropped_partial_byte() {
-        // 空は14 bitで1バイト、リテラル1つは 9 + 14 = 23 bitで2バイト。
-        assert_eq!(lzss_compress(&[]), vec![0x00]);
-        assert_eq!(lzss_compress(&[0xFF]), vec![0xFF, 0x80]);
     }
 }

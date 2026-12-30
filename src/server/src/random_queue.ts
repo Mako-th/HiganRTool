@@ -1,10 +1,10 @@
-// ランダム対戦の待ち列 = Durable Object（ビルド番号ごとに1つ。idFromName("b<番号>")）。
+// ランダムマッチの待ち列。ビルド番号ごとにDurable Object（`b<ビルド番号>`）を1つ使う。
+// 1. 2人目が来たらすぐペアにする。そのため待っている人は多くても1人
+// 2. 推測できない新しいルーム名（`newRandomRoomName`）を2人へ送り、接続を閉じる
+// 3. 2人はそのルーム（room.ts）へ入り直し、接続コードを渡し合う
 //
-// 来た順に2人ずつペアにする。ペアごとに推測できない新しいルーム名（rules.tsのnewRandomRoomName）を2人へ返して閉じる。
-// 2人目が来た時点でペアにするので、待っている人は同じビルドにつき高々1人。
-// ペアになった2人は返されたルーム名で今までのルーム（room.ts。/v0/rooms/<名>）へ入り直し、そこで接続コードを渡し合う。
-//
-// 状態はroom.tsと同じくWebSocketのattachmentにだけ保存する。ログ（console）には何も書かない（ルーム名・IP・cidを出さない）。
+// 状態はroom.tsと同じくWebSocketのattachmentにだけ持つ。
+// ログ（console）には何も書かない。ルーム名・IPアドレス・cidを出さないため。
 
 import { DurableObject } from "cloudflare:workers";
 import {
@@ -20,7 +20,7 @@ import {
 } from "./rules";
 
 interface QueueAtt {
-  /** 並び（待ち列に入った順。生きている接続の最大 + 1）。先に入った人がfirst。 */
+  /** 待ち列に入った順の番号（待っている接続の最大 + 1）。小さい方がfirstになる。 */
   seq: number;
   deadline: number;
   cid: string | null;
@@ -39,7 +39,7 @@ export class RandomQueue extends DurableObject<Env> {
     const now = Date.now();
     this.expireIfDue(now);
 
-    // 同じ利用者の入り直し: 届かなかった前の入室が残っていても自分自身とペアにしない。
+    // 同じ人が入り直したら前の接続を閉じる。閉じないと自分自身とペアになることがある。
     const cid = parseClientId(new URL(req.url).searchParams.get(CLIENT_ID_PARAM));
     if (cid !== null) {
       for (const w of this.live()) {
@@ -62,7 +62,7 @@ export class RandomQueue extends DurableObject<Env> {
     return new Response(null, { status: 101, webSocket: client });
   }
 
-  /** 待ち列の人はping以外を送らない。 */
+  /** 待っている人が送ってよいのはpingだけ。pingは自動で返答するのでここへは来ない。ほかが来たら閉じる。 */
   async webSocketMessage(ws: WebSocket, _message: string | ArrayBuffer): Promise<void> {
     if (att(ws).done) return;
     closeWith(ws, Close.BadMessage, true);
@@ -106,7 +106,7 @@ export class RandomQueue extends DurableObject<Env> {
     }
   }
 
-  /** 書き込めなくても入室は失敗にしない（無料枠の使い切りなど）。期限は次の入室のexpireIfDueか掛け直されたアラームで後始末される。 */
+  /** 次に期限が来る時刻にアラームを掛ける。失敗しても（無料枠の使い切りなど）入室は断らない。期限の過ぎた接続は次の入室か次のアラームで閉じる。 */
   private async scheduleAlarm(): Promise<void> {
     try {
       const live = this.live();
@@ -116,7 +116,7 @@ export class RandomQueue extends DurableObject<Env> {
       }
       await this.ctx.storage.setAlarm(Math.min(...live.map((w) => att(w).deadline)));
     } catch {
-      // 受け付けたソケットを占有者のまま500で捨てるより、期限が遅れる方を取る。
+      // ここで例外を出すと受け付けたWebSocketが待ち列に残ったまま500を返すことになる。期限が遅れる方がよい。
     }
   }
 
@@ -142,7 +142,7 @@ function trySerialize(ws: WebSocket, a: QueueAtt): void {
   try {
     ws.serializeAttachment(a);
   } catch {
-    // 閉じたWebSocketには書き込めないことがある。doneはlive()のreadyStateでも落ちる。
+    // 閉じたWebSocketには書けないことがある。その接続はlive()がreadyStateで除く。
   }
 }
 

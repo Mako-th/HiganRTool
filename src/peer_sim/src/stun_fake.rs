@@ -1,37 +1,42 @@
-//! 偽のSTUNの応答役（検査のツール）。本物のSTUNサーバーへの問い合わせは外へ出る通信なので、検査はloopbackに立てたこれでdllとpeer_simの「STUNのBindingを送って受ける処理」を見る。
-//! 受けたBinding Requestに送り元のアドレスをXOR-MAPPED-ADDRESSに載せたSuccess Responseを返す（本物と同じ答え方。loopbackなので答えは127.0.0.1:ポート）。組み立ては`higanr_core::stun::encode_binding_success`。既定は受信ソケットも相手もloopbackだけ。
-//! ネットワークの範囲を広げる形（`spawn_in`）では、問い合わせの送り元のガードを`guard::allows(scope, 送り元)`にする。
-//! 受信ソケットは`127.0.0.1`のままにできる。`bind = auto`のdllはLANのアドレスから送るので送り元はLANのアドレスになるが、宛先は同じPCの127.0.0.1なのでWindowsのファイアウォールの確認ダイアログは出ない。
-//! 受信ソケット自体も範囲のガード（`guard::check_bind`）を通せばLANのアドレスに開ける（範囲を広げた引数のときだけ）。
+//! 偽のSTUNサーバー。本物へ問い合わせると外へ出る通信になるので検査ではloopbackに立てたこれを使う。
+//! 本物と同じように、Binding Requestの送信元のアドレスをXOR-MAPPED-ADDRESSに載せて返す。
+//! 既定では受信ソケットも答える相手もloopbackだけ。
+//!
+//! LANの検証では`spawn_in`で範囲を広げる。答える相手は`guard::allows`、受信ソケットは`guard::check_bind`で調べる。
+//! 範囲を広げても受信ソケットは`127.0.0.1`のままでよい。`bind = auto`のDLLはLANのアドレスから送るので送信元だけがLANのアドレスになる。
+//! 宛先は同じPCの`127.0.0.1`なのでWindowsのファイアウォールの確認ダイアログは出ない。
 
 use std::net::{SocketAddr, UdpSocket};
 use std::sync::Arc;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU32, Ordering};
 use std::thread::JoinHandle;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use higanr_core::guard::{self, Scope};
 use higanr_core::stun::{self, MAX_SUCCESS_LEN};
 
-/// 単体で起動する形（`peer_sim --stun-fake ADDR`。LANの検証で手で起動して止める）の引数。
+/// 単体で起動するとき（`peer_sim --stun-fake ADDR`）の引数。LANの検証で手で起動して止める。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Args {
     pub bind: SocketAddr,
     pub scope: Scope,
-    /// 自分で終わる秒数（止め忘れて受信ソケットが残らないための上限）。
+    /// 自動で終わるまでの秒数。止め忘れても受信ソケットが残らないようにする。
     pub max_sec: u32,
 }
 
-/// `Args::max_sec`の既定（30分。実機の検証の`limit_min`は最長60分でSTUNは接続の始めに1回聞かれるだけなので足りる）。
+/// `Args::max_sec`の既定（30分）。STUNへの問い合わせは接続の始めの1回だけなので最長60分の実機の検証でも足りる。
 pub const DEFAULT_MAX_SEC: u32 = 1_800;
 
 pub const MAX_MAX_SEC: u32 = 7_200;
 
-/// 走っている間に検査が回せるつまみ（聞き直しの検査が「答えのポートを途中で変える」「答えを止める」のに使う）。
+/// `Drop`が受信スレッドの終わりを待つ上限。
+const STOP_LIMIT: Duration = Duration::from_secs(5);
+
+/// 実行中に検査が変える設定。問い合わせ直しの検査が、答えのポートを途中で変えたり答えを止めたりする。
 struct Dials {
     shift: AtomicU16,
-    /// trueの間は、問い合わせを数えるだけで答えない（答えの返らないSTUN）。
+    /// trueなら問い合わせを数えるだけで答えない。
     silent: AtomicBool,
     received: AtomicU32,
 }
@@ -46,13 +51,13 @@ pub struct StunFake {
 }
 
 impl StunFake {
-    /// `127.0.0.1`の空いたポートに立てる。見えたアドレスは送り元のまま（宛先に依らない割り当てのルーターの形）。
+    /// `127.0.0.1`の空いたポートに立てる。送信元のアドレスをそのまま答える（宛先によらず外側のポートが同じルーターの形）。
     pub fn spawn() -> Result<StunFake, String> {
         Self::spawn_shifted(0)
     }
 
-    /// `spawn`と同じで、答えに載せるポートを送り元のポート + `shift` にする（65535を越えたら回り、0になれば1）。
-    /// 宛先に依って外側のポートが変わるルーター（RFC 4787のendpoint-dependent mapping）を模す検査用（`--stun-probe`の「ポートが違う」の形）。
+    /// 答えに載せるポートを送信元のポート + `shift`にする（`shifted_port`）。
+    /// 宛先によって外側のポートが変わるルーター（RFC 4787のendpoint-dependent mapping）の代わり。
     pub fn spawn_shifted(shift: u16) -> Result<StunFake, String> {
         Self::spawn_in(
             SocketAddr::from(([127, 0, 0, 1], 0)),
@@ -61,16 +66,14 @@ impl StunFake {
         )
     }
 
-    /// `bind`に立て、`scope`の範囲の相手だけに答える（`spawn`は`127.0.0.1:0`と`Scope::Loopback`）。
-    /// 受信ソケットは開く前に範囲のガード（`guard::check_bind`。0.0.0.0など未指定アドレスも断る）を通す。
+    /// `bind`に立て、`scope`の範囲の相手にだけ答える。
+    /// ソケットを開く前に`guard::check_bind`で調べる。範囲の外と未指定アドレス（0.0.0.0など）は断る。
     pub fn spawn_in(bind: SocketAddr, scope: Scope, shift: u16) -> Result<StunFake, String> {
         guard::check_bind(bind, scope, "受信ソケット")?;
         let sock = UdpSocket::bind(bind).map_err(|e| format!("{bind} で待てない: {e}"))?;
         let addr = sock
             .local_addr()
             .map_err(|e| format!("受信ソケットが分からない: {e}"))?;
-        sock.set_read_timeout(Some(Duration::from_millis(20)))
-            .map_err(|e| format!("受信の待ちの上限を置けない: {e}"))?;
         let stop = Arc::new(AtomicBool::new(false));
         let answered = Arc::new(AtomicU32::new(0));
         let last_from = Arc::new(Mutex::new(None));
@@ -111,17 +114,17 @@ impl StunFake {
         self.last_from.lock().ok().and_then(|g| *g)
     }
 
-    /// 以後の答えに載せるポートのずれを変える（走っている間に外側のポートが付け替わる形を作る。検査用）。
+    /// これ以後の答えに載せるポートのずれを変える。途中で外側のポートが変わった形を作る。
     pub fn set_shift(&self, shift: u16) {
         self.dials.shift.store(shift, Ordering::Relaxed);
     }
 
-    /// trueの間は答えない（問い合わせは`received`に数える。検査用）。
+    /// 答えを止めるかどうかを変える。止めている間も`received`は数える。
     pub fn set_silent(&self, silent: bool) {
         self.dials.silent.store(silent, Ordering::Relaxed);
     }
 
-    /// 受けたBinding Requestの数（答えなかったものを含む）。`answered`は答えた数。
+    /// 受けたBinding Requestの数。答えなかったものも含む。
     pub fn received(&self) -> u32 {
         self.dials.received.load(Ordering::Relaxed)
     }
@@ -137,10 +140,14 @@ fn serve(
 ) {
     let mut buf = [0u8; 1500];
     let mut out = [0u8; MAX_SUCCESS_LEN];
-    while !stop.load(Ordering::Relaxed) {
+    // 受信の待ちに上限を付けない。上限つきの`recv_from`は、打ち切りと同時に届いた1通を失う。終わるときは`Drop`が1通送って待ちを終わらせる。
+    while !stop.load(Ordering::Acquire) {
         let Ok((n, from)) = sock.recv_from(&mut buf) else {
             continue;
         };
+        if stop.load(Ordering::Acquire) {
+            return;
+        }
         let shift = dials.shift.load(Ordering::Relaxed);
         let Some(len) = reply_for(scope, from, buf.get(..n).unwrap_or(&[]), shift, &mut out) else {
             continue;
@@ -149,8 +156,8 @@ fn serve(
         if dials.silent.load(Ordering::Relaxed) {
             continue;
         }
-        // 送る前に数える。送った後に数えると、クライアントが答えを受けて`answered()`を見る方が先になり「答えを受けたのに0」と読める。
-        // 送信に失敗したらカウントと送り元を元に戻す。
+        // 送る前に数える。後で数えると答えを受けたクライアントが`answered()`を見たときにまだ増えていないことがある。
+        // 送信に失敗したら数と送信元を元に戻す。
         let prev = last_from.lock().ok().and_then(|g| *g);
         if let Ok(mut g) = last_from.lock() {
             *g = Some(from);
@@ -165,8 +172,8 @@ fn serve(
     }
 }
 
-/// 受けた1通への答え（`out`に書いた長さ）。範囲の外の送り元とBinding Requestでないものには答えない（None）。
-/// 送り元のアドレスを持たない検査でもガードを見られるよう、socketから切り離してある。
+/// 受けた1通への答えを`out`に書き、長さを返す。範囲の外の送信元とBinding Requestでないものには答えない（None）。
+/// 範囲のチェックを実際には作れない送信元でも検査できるよう、ソケットから切り離した。
 fn reply_for(
     scope: Scope,
     from: SocketAddr,
@@ -182,7 +189,7 @@ fn reply_for(
     Some(stun::encode_binding_success(txn, seen, out))
 }
 
-/// 答えに載せるポート（0はアドレスとして使えないので1に）。検査が「見えるはずのアドレス」を作るのに使う。
+/// 答えに載せるポート。65535を越えたら0から数え直し、0はアドレスに使えないので1にする。検査が期待値を作るのにも使う。
 pub fn shifted_port(port: u16, shift: u16) -> u16 {
     match port.wrapping_add(shift) {
         0 => 1,
@@ -192,10 +199,28 @@ pub fn shifted_port(port: u16, shift: u16) -> u16 {
 
 impl Drop for StunFake {
     fn drop(&mut self) {
-        self.stop.store(true, Ordering::Relaxed);
-        if let Some(j) = self.join.take() {
-            let _ = j.join();
+        self.stop.store(true, Ordering::Release);
+        let Some(j) = self.join.take() else {
+            return;
+        };
+        // 待ちを終わらせる1通は失われうるのでスレッドが終わるまで送り続ける。
+        let t0 = Instant::now();
+        while !j.is_finished() {
+            // スレッドが終わらなくても呼び手を止めない。dropの中なのでパニックもしない。
+            if t0.elapsed() >= STOP_LIMIT {
+                eprintln!(
+                    "stun-fake {}: 受信スレッドが{}秒で終わらないので待たずに抜ける",
+                    self.addr,
+                    STOP_LIMIT.as_secs()
+                );
+                return;
+            }
+            if let Ok(s) = UdpSocket::bind(SocketAddr::new(self.addr.ip(), 0)) {
+                let _ = s.send_to(&[0], self.addr);
+            }
+            std::thread::sleep(Duration::from_millis(1));
         }
+        let _ = j.join();
     }
 }
 
@@ -217,7 +242,7 @@ mod tests {
         let (n, from) = c.recv_from(&mut buf).unwrap();
         assert_eq!(from, f.addr());
         assert_eq!(stun::decode_binding_response(&buf[..n], &txn), Ok(me));
-        // 応答役は送ってから数を足すので受けた直後はまだ0のことがある。少し待って見る。
+        // 応答役は送る前に数を足すので、受けた時点で1になっている。待つのは念のため。
         let t0 = std::time::Instant::now();
         while f.answered() == 0 && t0.elapsed() < Duration::from_secs(2) {
             std::thread::sleep(Duration::from_millis(1));

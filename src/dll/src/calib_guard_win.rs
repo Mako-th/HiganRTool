@@ -1,14 +1,16 @@
-//! 起動直後のリフレッシュレートの計測（`0x42F1A0`）がBeginSceneを呼ぶ箇所の差し替え。
-//! 計測はPresentが失敗するとResetの戻り値を見ずに次のBeginSceneへ進む。そのためフルスクリーンでデバイスが失われるとsystemのd3d8.dllの中でNULLを読んで落ちる。
-//! 差し替えた入口はTestCooperativeLevelがD3D_OKでないときBeginSceneを呼ばずに計測の終わりの判定（`0x42F2A8`）へ抜ける。
-//! サンプル不足の扱いはゲーム自身に任せる。
-//! アドレスと期待バイト列は`th09_addr.rs`の「起動の計測の守り」の節。
+//! フルスクリーンの起動時にデバイスが失われるとゲームが落ちるのを防ぐ。
 //!
-//! **時期**: 書くのはDllMainの中（`win::on_process_attach`）。
-//! ローダーは`CREATE_SUSPENDED`で作ったゲームに`LoadLibraryW`を呼ばせてから主スレッドを走らせる。そのため計測まで誰もこの14バイトを実行していない。
-//! iniは読まない（ローダーロック）。
-//! 書く前に14バイトを実バイトで照合し、1バイトでも違えば何も書かない。
-//! デバイスが正常なときの入口の仕事はvtable 2回の読みとTestCooperativeLevelの1回だけ。計測の間（起動の約1秒）にしか走らない。
+//! 花映塚は起動直後にリフレッシュレートを計測する（`0x42F1A0`）。
+//! 計測はPresentが失敗するとResetの戻り値を見ずに次のBeginSceneへ進むのでデバイスが失われているとsystemのd3d8.dllの中でNULLを読んで落ちる。
+//! そこでBeginSceneを呼ぶ所の14バイトを差し替え、先にTestCooperativeLevelでデバイスの状態を聞く。
+//! - 正常: 元のとおりBeginSceneを呼ぶ
+//! - 失われている: BeginSceneを呼ばずに計測の終わりの判定（`0x42F2A8`）へ抜ける。サンプルが足りないときの扱いはゲームに任せる
+//!
+//! 書くのはDllMainの中（`win::on_process_attach`）。
+//! ローダーは`CREATE_SUSPENDED`で作ったゲームに`LoadLibraryW`を呼ばせてから主スレッドを動かすのでこのときはまだ誰も14バイトを実行していない。
+//! ローダーロックの下なのでiniは読まない。
+//! 14バイトが1つでも期待と違えば何も書かない。アドレスと期待するバイト列は`th09_addr.rs`の「起動の計測の守り」にある。
+//! 差し替えた入口が走るのは計測の間（起動の約1秒）だけ。
 
 #[cfg(not(target_arch = "x86"))]
 compile_error!(
@@ -20,26 +22,27 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 
 use higanr_core::patch;
 
-use crate::hook::HookEnv;
 use crate::hook_win::RealHook;
 use crate::sites::SiteDef;
+use crate::startup_patch::{self, CodeMem};
 use crate::th09_addr::{
     CALIB_ABORT_TARGET, CALIB_GUARD_LEN, CALIB_GUARD_SITES, D3D8_BEGINSCENE_SLOT,
     D3D8_TESTCOOP_SLOT,
 };
+use crate::win::read_u32;
 
 /// デバイス（IDirect3DDevice8）のCOMメソッド（TestCooperativeLevel / BeginScene）はstdcallで引数はthisだけ。
 type DeviceFn = unsafe extern "system" fn(u32) -> i32;
 
-/// 打ち切りの行を出したかどうか。打ち切りは計測の終わりなので何度も起きないが、行は1回だけにする。
+/// 打ち切りの行を出したかどうか。本ログに出すのは1回だけにする。
 static LOGGED: AtomicBool = AtomicBool::new(false);
 
 #[cfg(test)]
 thread_local! {
-    /// 検査だけ: この検査のスレッドが頼んだ行（本ログの待ち行列は全検査で1つなので、行の中身はこちらで見る）。
+    /// 検査用。この検査のスレッドが出した行。本ログの待ち行列は全部の検査で共有するので行の中身はここで見る。
     static TEST_LINES: std::cell::RefCell<Vec<String>> = const { std::cell::RefCell::new(Vec::new()) };
 }
-/// 検査だけ: `[0x4B3108]`の代わりの置き場のアドレス。
+/// 検査用。`[0x4B3108]`の代わりの置き場のアドレス。
 #[cfg(test)]
 static TEST_CELL: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
 
@@ -71,29 +74,19 @@ fn device_cell() -> u32 {
     }
 }
 
-/// 計測のBeginSceneの呼びを自前の入口へ向ける。**DllMainから呼ぶ**（ローダーロックの下）。
-/// 失敗してもロードは止めない（計測が今のままなだけ）。
+/// 計測がBeginSceneを呼ぶ所を自前の入口へ差し替える。DllMainから呼ぶ（ローダーロックの下）。
+/// 失敗してもDLLの読み込みは止めない。計測がゲームのままになるだけ。
 pub fn install() {
     let site = CALIB_GUARD_SITES[0];
     let r = catch_unwind(AssertUnwindSafe(|| {
-        // 他のスレッドを止めずに書く。そのため主スレッドが計測へ入る前（デバイスがまだ無い）でなければ書かない（動いているゲームへの注入）。
-        let mut cell = [0u8; 4];
+        // ほかのスレッドを止めずに書くので主スレッドが計測に入る前でなければ書けない。デバイスがもうあれば動いているゲームへの注入なので書かない。
         let mut env = RealHook::new();
-        if !env.read_code(device_cell(), &mut cell) {
-            return Err(format!("{:#010X} が読み取り不能", device_cell()));
-        }
-        if u32::from_le_bytes(cell) != 0 {
-            return Err("デバイスが既に存在（ゲームの実行後の注入）".to_string());
-        }
+        startup_patch::require_no_device(&mut env, device_cell())?;
         install_at(&mut env, &site, entry_address())
     }));
-    match r {
-        Ok(Ok(s)) => log_detail(format!("設置: {s}")),
-        Ok(Err(why)) => log(format!("設置: 非差し替え（計測は今のまま）: {why}")),
-        Err(_) => log(
-            "設置: パニックを受けました（計測は今のまま。書いたかどうかは分からない）。"
-                .to_string(),
-        ),
+    match startup_patch::report(r, "計測は今のまま") {
+        (true, line) => log_detail(line),
+        (false, line) => log(line),
     }
 }
 
@@ -101,7 +94,8 @@ fn entry_address() -> u32 {
     calib_guard_entry as *const () as usize as u32
 }
 
-/// 書く14バイト: `call entry` / `test eax,eax` / `jnz abort` / `nop`。`call`のrel32は`at + 5`から、`jnz`のrel32は`at + 13`からの相対。
+/// 書く14バイト: `call entry` / `test eax,eax` / `jnz abort` / `nop`。
+/// rel32は次の命令からの相対なので`call`は`at + 5`、`jnz`は`at + 13`から数える。
 fn guard_patch_to(at: u32, entry: u32, abort: u32) -> [u8; CALIB_GUARD_LEN] {
     let c = patch::call_rel32(at, entry);
     let rel = abort.wrapping_sub(at.wrapping_add(13)).to_le_bytes();
@@ -110,51 +104,30 @@ fn guard_patch_to(at: u32, entry: u32, abort: u32) -> [u8; CALIB_GUARD_LEN] {
     ]
 }
 
-/// `site`の14バイトを読んで期待バイト列と照合し、全部合ったときだけ書く。書いた後に読み直して検証する。
-/// 書かなかったときは理由を`Err`で返す。
-fn install_at(env: &mut dyn HookEnv, site: &SiteDef, entry: u32) -> Result<String, String> {
-    let mut seen = [0u8; CALIB_GUARD_LEN];
-    if site.expected.len() != CALIB_GUARD_LEN || !env.read_code(site.addr, &mut seen) {
-        return Err(format!(
-            "{:#010X} から {} バイトの読み取り不能（th09.exe のないプロセスの可能性）",
-            site.addr, CALIB_GUARD_LEN
-        ));
-    }
-    patch::verify(&seen, site.expected).map_err(|e| {
-        format!(
-            "{:#010X} の命令が期待と不一致（{e:?}）。別のバージョンの th09.exe か、このフック地点を書き換えるツールがあります",
-            site.addr
-        )
-    })?;
+/// `site`の14バイトを照合し、全部合ったときだけ書く。書かなかったときは理由を`Err`で返す。
+fn install_at(
+    env: &mut dyn CodeMem,
+    site: &SiteDef,
+    entry: u32,
+) -> Result<String, startup_patch::Fail> {
     let new = guard_patch_to(site.addr, entry, CALIB_ABORT_TARGET);
-    let done = env.write_code(site.addr, &new).map_err(|code| {
-        format!(
-            "{:#010X} へ書き込み不能（GetLastError = {code}）",
-            site.addr
-        )
-    })?;
-    let mut back = [0u8; CALIB_GUARD_LEN];
-    if !env.read_code(site.addr, &mut back) || back != new {
-        return Err(format!(
-            "{:#010X} へ書いた後の読み直しが不一致: {back:02X?}",
-            site.addr
-        ));
-    }
+    let done = startup_patch::replace(env, site, site.addr, &new, startup_patch::OTHER_TOOL)?;
     Ok(format!(
-        "{:#010X} の BeginScene の呼びを入口 {entry:#010X} への call に差し替えました（保護を戻せた: {}、命令キャッシュを流せた: {}）",
-        site.addr, done.protect_restored, done.flushed
+        "{:#010X} の BeginScene の呼びを入口 {entry:#010X} への call に差し替えました（{}）",
+        site.addr,
+        startup_patch::done_text(&done)
     ))
 }
 
 /// 計測を打ち切る理由。
 enum Lost {
     NoDevice,
-    /// TestCooperativeLevelがD3D_OK以外を返した（`0x88760868` DEVICELOST・`0x88760869` DEVICENOTRESETなど）。
+    /// TestCooperativeLevelが返した失敗の値（`0x88760868` = DEVICELOST、`0x88760869` = DEVICENOTRESETなど）。
     Hr(i32),
 }
 
-/// 打ち切りの行を1回だけ頼む。
-/// ゲームの主スレッドから呼ばれるが計測の終わりの1回だけ。ヒープの確保とキューのロックは他のフック（ウィンドウの作成の失敗の行）と同じ。
+/// 打ち切った理由を本ログに1回だけ出す。
+/// ゲームの主スレッドで走り、ヒープの確保とキューのロックをする。計測の終わりの1回だけなので許す（ウィンドウの作成の失敗の行も同じ）。
 /// パニックはここで受け、入口の戻り値を変えない。
 fn note_lost(why: &Lost) {
     if LOGGED.swap(true, Ordering::Relaxed) {
@@ -173,18 +146,10 @@ fn note_lost(why: &Lost) {
     }));
 }
 
-/// # Safety
-/// `addr`は読み取り可能な4バイト（呼び出し元はデバイスのポインタの置き場・生きたデバイスとそのvtableの中だけを渡す）。
-unsafe fn read_u32(addr: u32) -> u32 {
-    // SAFETY: 呼び出し元の約束（読み取り可能な4バイト）。
-    unsafe { core::ptr::read_volatile(addr as usize as *const u32) }
-}
-
-/// 差し替えた呼びの入口（cdeclで引数なし）。
-/// 0を返したときはBeginSceneを呼んだ後で、ゲームはそのままEndSceneへ進む。
-/// 1を返したときは呼んでいない。
-/// ebx・esi・edi・ebpはcdeclの約束で保たれるので、抜け先のesi（サンプルの数）が変わらない。
-/// 判断の部分（ポインタの読みとvtable越しの2回の呼び）にパニックしうる処理は無い。パニックしうるのはログだけ（`note_lost`が受ける）。
+/// 差し替えた`call`の入口（cdeclで引数なし）。
+/// 戻り値: 0 = BeginSceneを呼んだ。ゲームはそのままEndSceneへ進む / 1 = 呼んでいない。計測の終わりの判定へ抜ける
+/// 抜けた先はesi（取れたサンプルの数）を読む。cdeclの約束でebx・esi・edi・ebpは変わらないのでそのまま渡せる。
+/// パニックしうるのはログだけで、`note_lost`が受ける。
 extern "C" fn calib_guard_entry() -> u32 {
     // SAFETY: 置き場は`[0x4B3108]`（.data。読み取り可能）。値はゲームがデバイスを作った後はデバイスのアドレス。作る前と失敗の後は0。
     let dev = unsafe { read_u32(device_cell()) };
@@ -211,7 +176,7 @@ extern "C" fn calib_guard_entry() -> u32 {
     }
     // SAFETY: `tcl`は0でないTestCooperativeLevel（ゲームのメインループ`0x0042E69A`が同じ呼びをする）。stdcall・引数はthisだけ。
     let hr = unsafe { core::mem::transmute::<usize, DeviceFn>(tcl as usize)(dev) };
-    // 成功の正の値では打ち切らない（計測のPresentの判定`0x42F21F jge`と同じ向き）。
+    // 正の値も成功なので打ち切らない。計測がPresentの戻り値を見る`0x42F21F jge`と同じ。
     if hr < 0 {
         note_lost(&Lost::Hr(hr));
         return 1;
@@ -226,85 +191,33 @@ mod tests {
     //! 組み上がりの検査（花映塚は使わない）。
     //! 偽のCOM（vtableを持つ静的な偽のデバイス）に入口を向け、書き換えた機械語を実際に呼んで抜け先・esi・スタックまで見る。
     use super::*;
-    use crate::hook::tests::FakeHook;
-    use crate::stub::testkit::{
-        AFTER, PRE_ESP, REAL_HOOK_TESTS, REG_EBP, REG_EBX, REG_EDI, call_with_regs, fake_this_addr,
-        load,
-    };
+    use crate::stub::testkit::{AFTER, REAL_HOOK_TESTS, call_with_regs, load};
+    use crate::test_code::fake_d3d::{BAD_ARGS, N_TCL, assert_callee_saved, note_this};
+    use crate::test_code::{Page, fake_d3d, hook_holding, refuses_every_changed_byte};
     use core::sync::atomic::AtomicU32;
-    use windows_sys::Win32::System::Memory::{
-        MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_EXECUTE_READWRITE, VirtualAlloc, VirtualFree,
-    };
 
     const DEVICELOST: i32 = 0x8876_0868_u32 as i32;
     const DEVICENOTRESET: i32 = 0x8876_0869_u32 as i32;
 
-    #[repr(C)]
-    struct Obj(AtomicU32);
-    static FAKE_DEVICE: Obj = Obj(AtomicU32::new(0));
-    static DEV_VTBL: [AtomicU32; 64] = [const { AtomicU32::new(0) }; 64];
-    /// `[0x4B3108]`の代わり（中身は偽のデバイスのアドレスか0）。
-    static FAKE_DEVICE_PTR: AtomicU32 = AtomicU32::new(0);
-    static TCL_HR: AtomicU32 = AtomicU32::new(0);
-    static N_TCL: AtomicU32 = AtomicU32::new(0);
     static N_BEGIN: AtomicU32 = AtomicU32::new(0);
-    static BAD_ARGS: AtomicU32 = AtomicU32::new(0);
 
-    fn addr_of<T>(x: &'static T) -> u32 {
-        x as *const T as usize as u32
-    }
-
-    extern "system" fn fake_tcl(this: u32) -> i32 {
-        N_TCL.fetch_add(1, Ordering::SeqCst);
-        if this != addr_of(&FAKE_DEVICE) {
-            BAD_ARGS.fetch_add(1, Ordering::SeqCst);
-        }
-        TCL_HR.load(Ordering::SeqCst) as i32
-    }
     extern "system" fn fake_begin(this: u32) -> i32 {
         N_BEGIN.fetch_add(1, Ordering::SeqCst);
-        if this != addr_of(&FAKE_DEVICE) {
-            BAD_ARGS.fetch_add(1, Ordering::SeqCst);
-        }
+        note_this(this);
         0
     }
 
     /// 偽のデバイスを用意する（呼び出しの数・直前の行・一度だけのフラグも戻す）。
     fn setup(hr: i32, device: bool) {
-        for w in DEV_VTBL.iter() {
-            w.store(0, Ordering::SeqCst);
-        }
-        for (slot, f) in [
-            (D3D8_TESTCOOP_SLOT, fake_tcl as *const () as usize),
-            (D3D8_BEGINSCENE_SLOT, fake_begin as *const () as usize),
-        ] {
-            DEV_VTBL[(slot / 4) as usize].store(f as u32, Ordering::SeqCst);
-        }
-        FAKE_DEVICE.0.store(addr_of(&DEV_VTBL), Ordering::SeqCst);
-        FAKE_DEVICE_PTR.store(
-            if device { addr_of(&FAKE_DEVICE) } else { 0 },
-            Ordering::SeqCst,
-        );
-        TEST_CELL.store(addr_of(&FAKE_DEVICE_PTR), Ordering::SeqCst);
-        TCL_HR.store(hr as u32, Ordering::SeqCst);
-        for n in [&N_TCL, &N_BEGIN, &BAD_ARGS] {
-            n.store(0, Ordering::SeqCst);
-        }
+        let begin = (D3D8_BEGINSCENE_SLOT, fake_begin as *const () as usize);
+        TEST_CELL.store(fake_d3d::setup(hr, device, &[begin]), Ordering::SeqCst);
+        N_BEGIN.store(0, Ordering::SeqCst);
         LOGGED.store(false, Ordering::SeqCst);
         TEST_LINES.with(|l| l.borrow_mut().clear());
     }
 
     fn lines() -> Vec<String> {
         TEST_LINES.with(|l| l.borrow().clone())
-    }
-
-    fn assert_callee_saved(label: &str) {
-        let a = load(&AFTER);
-        assert_eq!(a[3], REG_EBX, "{label}: ebx");
-        assert_eq!(a[4], fake_this_addr(), "{label}: esi");
-        assert_eq!(a[5], REG_EDI, "{label}: edi");
-        assert_eq!(a[6], REG_EBP, "{label}: ebp");
-        assert_eq!(a[7], PRE_ESP.load(Ordering::SeqCst), "{label}: esp");
     }
 
     /// ebx / esi / edi / ebp / espが変わらないことも見る。
@@ -380,20 +293,8 @@ mod tests {
     fn install_writes_only_when_all_14_bytes_match() {
         let site = CALIB_GUARD_SITES[0];
         let entry = 0x1000_2000;
-        for i in 0..CALIB_GUARD_LEN {
-            let mut f = FakeHook::new(0);
-            f.mem_base = site.addr;
-            f.mem[..CALIB_GUARD_LEN].copy_from_slice(site.expected);
-            f.mem[i] ^= 0xFF;
-            let before = f.mem;
-            let r = install_at(&mut f, &site, entry);
-            assert!(r.is_err(), "バイト {i} が違うのに書いた");
-            assert_eq!(f.writes, 0, "バイト {i}");
-            assert_eq!(f.mem, before, "バイト {i} が違うのに中身が変わった");
-        }
-        let mut f = FakeHook::new(0);
-        f.mem_base = site.addr;
-        f.mem[..CALIB_GUARD_LEN].copy_from_slice(site.expected);
+        refuses_every_changed_byte(&site, |f| install_at(f, &site, entry));
+        let mut f = hook_holding(&site);
         let msg = install_at(&mut f, &site, entry).expect("全部合えば書く");
         assert!(msg.contains("差し替えました"), "{msg}");
         assert_eq!(f.writes, 1);
@@ -402,45 +303,13 @@ mod tests {
             f.mem[..CALIB_GUARD_LEN],
             guard_patch_to(site.addr, entry, CALIB_ABORT_TARGET)
         );
-        let mut nowhere = FakeHook::new(0);
+        let mut nowhere = hook_holding(&site);
         nowhere.mem_base = 0x10;
         assert!(install_at(&mut nowhere, &site, entry).is_err());
         assert_eq!(nowhere.writes, 0);
-        let mut failing = FakeHook::new(0);
-        failing.mem_base = site.addr;
-        failing.mem[..CALIB_GUARD_LEN].copy_from_slice(site.expected);
+        let mut failing = hook_holding(&site);
         failing.write_fail = Some(5);
         assert!(install_at(&mut failing, &site, entry).is_err());
-    }
-
-    struct Page(*mut u8);
-    impl Page {
-        fn new() -> Page {
-            // SAFETY: 新しいページを1つ確保するだけ（アドレスはOSが選ぶ）。
-            let p = unsafe {
-                VirtualAlloc(
-                    core::ptr::null(),
-                    4096,
-                    MEM_COMMIT | MEM_RESERVE,
-                    PAGE_EXECUTE_READWRITE,
-                )
-            };
-            assert!(!p.is_null(), "VirtualAlloc");
-            Page(p.cast())
-        }
-        fn addr(&self) -> u32 {
-            self.0 as usize as u32
-        }
-        fn put(&self, at: usize, b: &[u8]) {
-            // SAFETY: 確保した4096バイトのページの中（呼び出し元が at + len <= 4096 を守る）。
-            unsafe { core::ptr::copy_nonoverlapping(b.as_ptr(), self.0.add(at), b.len()) };
-        }
-    }
-    impl Drop for Page {
-        fn drop(&mut self) {
-            // SAFETY: `new`で確保したページを、確保した側が解放する。
-            unsafe { VirtualFree(self.0.cast(), 0, MEM_RELEASE) };
-        }
     }
 
     /// ゲームの`0x42F1D9`の前後の形（esi = サンプルの数）を真似る。
@@ -473,7 +342,7 @@ mod tests {
         page.put(0, &code);
         let run = || {
             // SAFETY: 上で書いた機械語（cdeclの引数なし関数と同じ形で、戻り値はeax）。esiは入口で保存して出口で戻す。
-            let f: extern "C" fn() -> u32 = unsafe { core::mem::transmute(page.0) };
+            let f: extern "C" fn() -> u32 = unsafe { core::mem::transmute(page.ptr()) };
             f()
         };
         setup(0, true);

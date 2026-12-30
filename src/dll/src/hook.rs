@@ -1,13 +1,15 @@
-//! 自分のプロセスのコードを書き換える手順（pure。unsafe無し）。
-//! call先の差し替え（1地点）とinline detour（`detour.rs`）が共に使う手順は「止める → EIPを見る → 止めたまま読み直す → 書く → 再開する」。
+//! 動いているゲームのコードを書き換える手順。callの飛び先の差し替えはこのファイル、inline detourは`detour.rs`にある。どちらも`run_attempts`で書く。
 //!
-//! Win32（スレッドの一覧・停止・EIP・コードの読み書き・時計）は`HookEnv`の向こう側にある（本物は`hook_win::RealHook`。検査では偽物）。
-//! ここは順番と判定だけを持つ。
+//! 1回の試み:
+//! 1. 自分以外のスレッドを全部止める
+//! 2. 書き換える命令の中にいるスレッドがないかをEIPで見る。いれば全部再開し、少し待ってからやり直す
+//! 3. 止めたまま読み直し、期待どおりのときだけ書く
+//! 4. 全部再開する。`Stopped`の`Drop`がするのでパニックしても止めたままにならない
 //!
-//! 止めている間はヒープを使わない（止めたスレッドがヒープのロックを持っていると自分が止まる）。
-//! この間の経路は固定長の配列（`CodeBytes`）と数だけで書く。`format!`・`Vec`の伸長・`unwrap`・範囲外になりうる添字は使わない。
-//! 止めたスレッドの再開は`Stopped`の`Drop`で行う。パニックでも戻す。
-//! 全スレッドを止めてEIPをチェックしてから書く作りはMinHookなど一般のフックのツールと同じ仕組みを参考にした（コードはコピーしていない）。
+//! 止めている間はヒープを使わない。止めたスレッドがヒープのロックを持っていると自分も止まってしまうため。
+//! この間のコードは固定長の配列（`CodeBytes`）と数だけで書き、`format!`・`Vec`の伸長・`unwrap`・範囲外になりうる添字を使わない。
+//!
+//! このファイルが持つのは順番と判定だけ。スレッドの停止やコードの読み書きなどのWin32は`HookEnv`の先（`hook_win::RealHook`）にある。
 #![forbid(unsafe_code)]
 
 use std::io::Write;
@@ -17,24 +19,24 @@ use higanr_core::patch::{self, MAX_PATCH_LEN};
 use crate::sites::{SiteDef, Use, hex_bytes};
 use crate::ticks::CopyRow;
 
-/// EIPが書き換える範囲にあったときの試みの上限。
+/// 試みの上限。書き換える命令の中にスレッドがいたときと止められないスレッドがあったときにやり直す。
 pub const RETRY_LIMIT: u32 = 50;
-/// EIPが範囲にあったとき全部再開してから次の試みまで待つ時間。
-/// 本物は`Sleep`なのでOSのタイマーの間隔（既定で約15.6 ms）まで延びうる。
+/// 全部再開してから次の試みまで待つ時間。実際はOSのタイマーの間隔（既定で約15.6 ms）まで延びることがある。
 pub const RETRY_WAIT_MS: u32 = 2;
 
-/// スレッドのハンドル。中身は数として持つだけ。ここでは参照しない。
+/// スレッドのハンドル。数として持つだけ。中身を使うのは`HookEnv`の実装。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ThreadRef(pub usize);
 
+/// 書いた後の後始末の結果。ページの保護を戻せたかどうかと命令キャッシュをフラッシュできたかどうか。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct WriteDone {
     pub protect_restored: bool,
     pub flushed: bool,
 }
 
-/// コードのバイト列（最大 `MAX_PATCH_LEN` = 16バイト。書き換える命令の全長・書く中身・読み直した中身）。
-/// 固定長の配列なので止めている間に作ってもヒープを使わない。比べるのは有効な長さの分だけ。
+/// コードのバイト列（最大16バイト）。書き換える命令・書く中身・読み直した中身に使う。
+/// 固定長の配列なので止めている間に作ってもヒープを使わない。
 #[derive(Clone, Copy)]
 pub struct CodeBytes {
     buf: [u8; MAX_PATCH_LEN],
@@ -69,7 +71,7 @@ impl CodeBytes {
         self.len == 0
     }
 
-    /// 先頭の5バイト（`E8` / `E9`のrel32を読み戻すため）。5バイトに満たなければ`None`。
+    /// 先頭の5バイト（`E8 rel32`か`E9 rel32`）。5バイトに満たなければ`None`。
     pub fn head5(&self) -> Option<[u8; 5]> {
         self.as_slice().get(..5)?.try_into().ok()
     }
@@ -77,7 +79,7 @@ impl CodeBytes {
 
 impl<const N: usize> From<[u8; N]> for CodeBytes {
     fn from(b: [u8; N]) -> Self {
-        // 長さは建てるときに決まる（16を越える配列からは作れない）。
+        // 長さはコンパイル時に決まる。16を超える配列からは作れない。
         const { assert!(N <= MAX_PATCH_LEN) };
         let mut buf = [0u8; MAX_PATCH_LEN];
         buf[..N].copy_from_slice(&b);
@@ -98,54 +100,56 @@ impl core::fmt::Debug for CodeBytes {
     }
 }
 
-/// フックの設置が外から得るもの。本物は`hook_win::RealHook`。
-/// 止めている間に呼ばれるもの（`suspend` / `resume` / `eip` / `read_code` / `write_code`）は本物でも偽物でもヒープを使ってはいけない。
+/// フックの設置に要る操作。本物は`hook_win::RealHook`。
+/// `suspend`・`resume`・`eip`・`read_code`・`write_code`はほかのスレッドを止めている間に呼ばれる。実装はヒープを使ってはいけない。
 pub trait HookEnv {
-    /// 自分以外のスレッドの一覧を取って開く。開くのは止める・再開する・EIPを読むため。止める前に呼ぶ（ヒープを使ってよい）。
-    /// 失敗したら`GetLastError`の値。開いたハンドルは`close`で閉じる。
+    /// 自分以外のスレッドを列挙し、停止・再開・EIPの読み取りができるハンドルを開く。ヒープを使うので止める前に呼ぶ。
+    /// 開いたハンドルは`close`で閉じる。失敗したら`GetLastError`の値を返す。
     fn open_other_threads(&mut self) -> Result<Vec<ThreadRef>, u32>;
     fn suspend(&mut self, t: ThreadRef) -> bool;
     fn resume(&mut self, t: ThreadRef) -> bool;
     fn close(&mut self, t: ThreadRef);
-    /// 止めたスレッドのEIP。取れなければ`None`。
+    /// 止めたスレッドのEIP（次に実行する命令のアドレス）。取れなければ`None`。
     fn eip(&mut self, t: ThreadRef) -> Option<u32>;
-    /// 自分のプロセスのコード`[addr, addr + buf.len())`を`buf`に読む（ヒープを使わない）。
-    /// コミット済みで読み取り可能なページでなければfalse（`buf`の中身は当てにしない）。
+    /// 自分のプロセスのコードを`addr`から`buf`に読む。
+    /// 戻り値: 読めたかどうか。コミット済みで読み取り可能なページでなければfalse。そのときの`buf`の中身は使わない
     fn read_code(&mut self, addr: u32, buf: &mut [u8]) -> bool;
-    /// コード`[addr, addr + bytes.len())`に書く。手順は次の順: ページの保護を一時的に書き込み可能にする・書く・保護を戻す・命令キャッシュをフラッシュする。
-    /// 保護を変えられなければ1バイトも書かずに`Err(GetLastError)`を返す。
+    /// コードを書く。ページの保護を書き込み可能にする → 書く → 保護を戻す → 命令キャッシュをフラッシュする の順。
+    /// 保護を変えられなければ1バイトも書かずに`GetLastError`の値を返す。
     fn write_code(&mut self, addr: u32, bytes: &[u8]) -> Result<WriteDone, u32>;
-    /// 入口が飛ぶ先（元の飛び先）を設定する。rel32を書く前に呼ぶ。
+    // 下の4つは入口（`stub.rs`）が読む値を設定する。入口へ向くcallを書く前に呼ぶ。
+    /// 元の飛び先。入口は処理の後ここへ`jmp`する。
     fn set_original_target(&mut self, target: u32);
-    /// 入口がtickごとの記録で読むウィンドウのアドレスを設定する（0なら入口はウィンドウを読まない）。rel32を書く前に呼ぶ。
+    /// tickごとの記録で読むウィンドウの構造体のアドレス。0 = 読まない
     fn set_window(&mut self, addr: u32);
-    /// 入口が枠の先頭の後ろへコピーする表を設定する（0行なら入口はコピーしない）。rel32を書く前に呼ぶ。
-    /// 元が読み取り可能かどうかは呼び出し側（`session`）が先にチェックする。
+    /// tickごとの記録にコピーするメモリの表。0行 = コピーしない
+    /// 元が読み取り可能かどうかは呼び手（`session`）が先に調べる。
     fn set_copy_table(&mut self, rows: &[CopyRow]);
-    /// 描画だけのフレームの出口（花映塚では`0x00431259`）を設定する（0なら入口は分岐を通らない）。rel32を書く前に呼ぶ。
-    /// 呼び出し側は14地点の照合で`render_only_exit`行が一致したときだけそのアドレスを渡す。
+    /// 描画だけのフレームの出口（花映塚では`0x00431259`）。0 = 入口は戻りアドレスを替えない
+    /// 呼び手は`render_only_exit`の行の照合が一致したときだけアドレスを渡す。
     fn set_render_only_exit(&mut self, addr: u32);
     fn entry_address(&self) -> u32;
-    /// 開始のフック（`0x0041AB2B`）の差し替え先のアドレス。
+    /// マッチの開始のcall（`0x0041AB2B`）を向ける入口のアドレス。
     fn match_entry_address(&self) -> u32;
     fn set_match_original(&mut self, target: u32);
     fn sleep_ms(&mut self, ms: u32);
     fn now_ms(&self) -> u64;
+    /// tickの入口を通った回数。
     fn counter(&self) -> u32;
 }
 
-/// 止める前に分かる「書き込めない」理由（表の行の形・飛び先）。
+/// 書く中身を作れない理由。表の行か入口のアドレスの誤りで起きる。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PlanError {
     /// 表の行がcall先の差し替え（`Use::CallRel32`）でない。
     NotCallRow,
     /// 期待バイト列が`E8 rel32`の5バイトでない。
     Shape,
-    /// 期待バイト列のrel32から計算した飛び先が、表の元の飛び先と食い違う。
+    /// 期待バイト列から計算した飛び先が表にある元の飛び先と違う。
     TableTarget { computed: u32, table: u32 },
-    /// 新しいrel32を読み戻した飛び先が入口にならない（計算の誤りの守り）。
+    /// 作ったrel32から計算し直した飛び先が入口にならない。計算の誤りを見つけるための検算。
     Encode { computed: u32, entry: u32 },
-    /// 差し替え先のアドレスが0（入口が無い）。
+    /// 入口のアドレスが0。
     NoEntry,
 }
 
@@ -155,7 +159,7 @@ pub struct CallPlan {
     pub expected: [u8; 5],
     pub original_target: u32,
     pub entry: u32,
-    /// 書いた後の5バイト（`E8` ＋ 入口へのrel32）。書くのは`[1..5]`の4バイトだけ。
+    /// 書いた後の5バイト（`E8` ＋ 入口へのrel32）。実際に書くのは後ろの4バイトだけ。
     pub patched: [u8; 5],
 }
 
@@ -165,7 +169,7 @@ impl CallPlan {
         (self.addr.wrapping_add(1), [p[1], p[2], p[3], p[4]])
     }
 
-    /// 止めている間の手順に渡す形（EIPを見る範囲と読み直す範囲は命令の全長の5バイト。書くのはrel32の4バイト）。
+    /// スレッドを止めている間の手順へ渡す形。EIPを見る範囲と読み直す範囲は命令の全長の5バイト、書くのはrel32の4バイト。
     pub fn rewrite(&self) -> Rewrite {
         let (at, rel32) = self.rel32_write();
         Rewrite {
@@ -177,7 +181,7 @@ impl CallPlan {
     }
 }
 
-/// 表の行と入口のアドレスから書く中身を決める（`higanr_core::patch`の`call_target` / `call_rel32`を使う）。
+/// 表の行と入口のアドレスから書く中身を作る。ゲームのメモリには触らない。
 pub fn plan_call_patch(def: &SiteDef, entry: u32) -> Result<CallPlan, PlanError> {
     let Use::CallRel32 { original_target } = def.kind else {
         return Err(PlanError::NotCallRow);
@@ -210,23 +214,23 @@ pub fn plan_call_patch(def: &SiteDef, entry: u32) -> Result<CallPlan, PlanError>
     })
 }
 
-/// 書き換え1回ぶん（止めている間の手順が使う。固定長でヒープを使わない）。
+/// 書き換え1回ぶんの指示。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Rewrite {
     pub addr: u32,
-    /// いまあるはずの書き換える命令の全長のバイト列。EIPを見る範囲と止めた後に読み直す範囲はこの長さ。
+    /// いまあるはずのバイト列（書き換える命令の全長）。EIPを見る範囲と止めた後に読み直す範囲もこの長さ。
     pub expected: CodeBytes,
-    /// 書く位置と中身（call先の差し替えは`addr + 1`のrel32の4バイト。inline detourは`addr`から全長）。
+    /// 書く位置と中身。callの差し替えは`addr + 1`からrel32の4バイト、inline detourは`addr`から全長。
     pub write_at: u32,
     pub write: CodeBytes,
 }
 
-/// EIPが書き換える命令の全長`[addr, addr + len)`の中かどうか（端で回り込まない書き方）。
+/// EIPが命令`[addr, addr + len)`の中かどうか。`addr + len`を計算しないので32ビットの端でも回り込まない。
 pub fn eip_in_range(eip: u32, addr: u32, len: usize) -> bool {
     eip >= addr && ((eip - addr) as usize) < len
 }
 
-/// 止める前に断った理由（スレッドを1本も止めていない。1バイトも書いていない）。
+/// スレッドを止める前に断った理由。1バイトも書いていない。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Refusal {
     Plan(PlanError),
@@ -235,27 +239,27 @@ pub enum Refusal {
     Mismatch(CodeBytes),
 }
 
-/// 試みの途中でやめた理由（止めたスレッドは全部再開した。1バイトも書いていない）。
+/// 試みの途中でやめた理由。止めたスレッドは再開してある。1バイトも書いていない。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Abort {
     /// スレッドの一覧が取れない（`GetLastError`）。
     ListFailed(u32),
-    /// 何本目（0始まり）のスレッドを止められなかったか。
+    /// 止められないスレッドがあった。`index`は何本目か（0始まり）。
     SuspendFailed { index: usize },
-    /// EIPが取れないスレッドがあった（何本目か）。
+    /// EIPを取れないスレッドがあった。`index`は何本目か（0始まり）。
     EipUnavailable { index: usize },
-    /// 止めた後の読み直しが読めない。
+    /// 止めた後に読み直せない。
     RereadUnreadable,
-    /// 止めた後の読み直しが期待と違う（止める前の照合との間に誰かが書いた）。
+    /// 止めた後に読み直したら期待と違う。止める前の照合との間に誰かが書いた。
     RereadMismatch(CodeBytes),
-    /// 保護を変えられなかった（`GetLastError`）。
+    /// ページの保護を変えられない（`GetLastError`）。
     WriteFailed(u32),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Tried {
     Aborted(Abort),
-    /// `RETRY_LIMIT`回ともどれかのスレッドのEIPが範囲にあった（最後に見たEIP）。
+    /// 最後の試みでも書き換える命令の中にスレッドがいた。`last_eip`はそのEIP。
     GaveUp {
         last_eip: u32,
     },
@@ -266,7 +270,7 @@ pub enum Tried {
 pub enum Outcome {
     Refused(Refusal),
     Aborted(Abort),
-    /// `RETRY_LIMIT`回ともどれかのスレッドのEIPが範囲にあった（最後に見たEIP）。
+    /// 最後の試みでも書き換える命令の中にスレッドがいた。`last_eip`はそのEIP。
     GaveUp {
         last_eip: u32,
     },
@@ -286,10 +290,10 @@ impl From<Tried> for Outcome {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct Tries {
     pub attempts: u32,
-    /// EIPが範囲にあって見送った回数。
+    /// 書き換える命令の中にスレッドがいてやり直した回数。
     pub in_range: u32,
     pub threads: usize,
-    /// 全部の試みを通して止めたのべ数と再開したのべ数（同じでなければならない）。
+    /// 全部の試みで止めたのべ数と再開したのべ数。必ず同じになる。
     pub suspended_total: u32,
     pub resumed_total: u32,
     pub resume_failures: u32,
@@ -309,11 +313,11 @@ impl InstallReport {
     }
 }
 
-/// 止めたスレッドの束。`Drop`では止めたものを全部再開してからハンドルを全部閉じる（パニックで巻き戻るときも通る）。
+/// 止めたスレッドの一覧。`Drop`で全部再開してからハンドルを閉じる。パニックで抜けるときも通る。
 struct Stopped<'a> {
     env: &'a mut dyn HookEnv,
     threads: Vec<ThreadRef>,
-    /// `threads[..suspended]`を止めた（先頭から順に止めるので止めたものは常に先頭の連続）。
+    /// 止めた数。先頭から順に止めるので`threads[..suspended]`が止めたスレッド。
     suspended: usize,
     suspended_total: u32,
     resumed_total: u32,
@@ -332,7 +336,7 @@ impl<'a> Stopped<'a> {
         }
     }
 
-    /// 先頭から順に止める。止められないスレッドがあればその番号を返す。
+    /// 先頭から順に止める。`Err`は止められなかったスレッドの番号。
     fn suspend_all(&mut self) -> Result<(), usize> {
         for &t in &self.threads {
             if !self.env.suspend(t) {
@@ -377,7 +381,7 @@ impl<'a> Stopped<'a> {
 
 impl Drop for Stopped<'_> {
     fn drop(&mut self) {
-        // 先に再開して後で閉じる（閉じたハンドルでは再開できない）。`finish`の後なら何もしない。
+        // 閉じたハンドルでは再開できないので先に再開する。`finish`の後なら何もしない。
         self.resume_all();
         self.close_all();
     }
@@ -389,15 +393,14 @@ enum Attempt {
     Wrote(WriteDone),
 }
 
-/// 止めている間の手順。ここから`Stopped`を手放すまでヒープを使わない。
+/// 1回の試みのうちスレッドを止めて書くまで。呼び手が`Stopped`を手放すまでヒープを使わない。
 fn attempt_while_stopped(s: &mut Stopped<'_>, rw: &Rewrite) -> Attempt {
     if let Err(index) = s.suspend_all() {
         return Attempt::Stop(Abort::SuspendFailed { index });
     }
     let len = rw.expected.len();
-    // SuspendThreadは相手が本当に止まるのを待たずに戻る。
-    // GetThreadContextは相手が止まってから文脈を返す。
-    // そのため全部のスレッドのEIPを読むことが「全部止まった」のチェックも兼ねる。
+    // SuspendThreadは相手が止まるのを待たずに戻る。GetThreadContextは相手が止まってから戻る。
+    // 全部のスレッドのEIPを読めば全部止まったことも分かる。
     for (index, &t) in s.threads.iter().enumerate() {
         match s.env.eip(t) {
             None => return Attempt::Stop(Abort::EipUnavailable { index }),
@@ -405,7 +408,7 @@ fn attempt_while_stopped(s: &mut Stopped<'_>, rw: &Rewrite) -> Attempt {
             Some(_) => {}
         }
     }
-    // 読み直しは固定長の配列に（`CodeBytes`はヒープを使わない）。`len`は`CodeBytes`の長さなので16以下。
+    // `len`は`CodeBytes`の長さなので16以下。
     let mut now = CodeBytes {
         buf: [0u8; MAX_PATCH_LEN],
         len: rw.expected.len,
@@ -422,9 +425,8 @@ fn attempt_while_stopped(s: &mut Stopped<'_>, rw: &Rewrite) -> Attempt {
     }
 }
 
-/// 止めて書く試みを最大`RETRY_LIMIT`回行う。
-/// 止める前のチェック（表の形・いまのバイト列・入口の静的変数）は呼び出し側が済ませてから呼ぶ（call先の差し替えとinline detourで共通）。
-/// 回数は`tries`に足す。
+/// スレッドを止めて書く。最大`RETRY_LIMIT`回試す。1回の手順はファイルの先頭にある。
+/// 表の形の照合・いまのバイト列の照合・入口が読む値の設定は呼び手が先に済ませる。回数は`tries`に足す。
 pub fn run_attempts(env: &mut dyn HookEnv, rw: &Rewrite, tries: &mut Tries) -> Tried {
     let mut last_eip = 0;
     for attempt in 1..=RETRY_LIMIT {
@@ -448,8 +450,8 @@ pub fn run_attempts(env: &mut dyn HookEnv, rw: &Rewrite, tries: &mut Tries) -> T
                     env.sleep_ms(RETRY_WAIT_MS);
                 }
             }
-            // 止められない・文脈が読めないスレッドは一覧を取った後に終わったスレッドのことがある。
-            // 止めた分は再開してあるので一覧を取り直して試し直す（最後の試みでも同じなら諦める）。
+            // 止められない・EIPを取れないスレッドは一覧を取った後に終わったのかもしれない。一覧を取り直してやり直す。
+            // 最後の試みでも同じなら諦める。
             Attempt::Stop(Abort::SuspendFailed { .. } | Abort::EipUnavailable { .. })
                 if attempt < RETRY_LIMIT =>
             {
@@ -462,11 +464,9 @@ pub fn run_attempts(env: &mut dyn HookEnv, rw: &Rewrite, tries: &mut Tries) -> T
     Tried::GaveUp { last_eip }
 }
 
-/// call先の差し替えを1地点に設置する。
-/// 条件（同定・image base・表・全地点の照合）は呼び出し側が先にチェックする（`session::ready_to_install`）。
-/// `window`は入口がtickごとの記録で読むウィンドウのアドレス。`copies`は入口が枠へコピーする表。
-/// `render_only_exit`は描画だけのフレームの出口（0なら分岐を通らない）。
-/// どれも元の飛び先と一緒にrel32を書く前に設定する。
+/// callの飛び先を入口`HookEnv::entry_address`へ変える。
+/// exeの同定・image base・表・全地点の照合は呼び手が先に済ませる（`session::ready_to_install`）。
+/// `window`・`copies`・`render_only_exit`: 入口が読む値。意味は`HookEnv`の`set_window`・`set_copy_table`・`set_render_only_exit`
 pub fn install_call_hook(
     env: &mut dyn HookEnv,
     def: &SiteDef,
@@ -475,8 +475,7 @@ pub fn install_call_hook(
     render_only_exit: u32,
 ) -> InstallReport {
     let entry = env.entry_address();
-    // 元の飛び先・ウィンドウのアドレス・コピーの表・出口はこの入口へ向くcallを書くより前に設定する。
-    // 設定する前に入口へ来ると次のどれかになる: 0アドレスへ飛ぶ・前のウィンドウを読む・前の表でコピーする・前の出口へ戻る。
+    // 設定する前に入口へ来ると0アドレスへ飛ぶか前のウィンドウ・表・出口で動いてしまう。callを書く前に全部設定する。
     install_call_hook_at(env, def, entry, &mut |e, original| {
         e.set_original_target(original);
         e.set_window(window);
@@ -485,8 +484,8 @@ pub fn install_call_hook(
     })
 }
 
-/// 開始のフック（`0x0041AB2B`）を設置する。手順は`install_call_hook`と同じ。
-/// 差し替え先は`HookEnv::match_entry_address`。書く前に設定するのは元の飛び先だけ。
+/// マッチの開始のcall（`0x0041AB2B`）の飛び先を`HookEnv::match_entry_address`へ変える。手順は`install_call_hook`と同じ。
+/// この入口が読む値は元の飛び先だけ。
 pub fn install_match_hook(env: &mut dyn HookEnv, def: &SiteDef) -> InstallReport {
     let entry = env.match_entry_address();
     install_call_hook_at(env, def, entry, &mut |e, original| {
@@ -494,8 +493,8 @@ pub fn install_match_hook(env: &mut dyn HookEnv, def: &SiteDef) -> InstallReport
     })
 }
 
-/// call先の差し替えを1地点に設置する共通の手順。
-/// `prepare`は止める前・書く前に入口が読む静的変数（少なくとも元の飛び先）を設定する。
+/// callの飛び先を1地点で変える共通の手順。
+/// `prepare`: 入口が読む値（少なくとも元の飛び先）を設定する。照合してからスレッドを止めるまでの間に呼ばれる
 pub fn install_call_hook_at(
     env: &mut dyn HookEnv,
     def: &SiteDef,
@@ -525,7 +524,7 @@ pub fn install_call_hook_at(
         report.outcome = Outcome::Refused(Refusal::Mismatch(CodeBytes::from(now)));
         return report;
     }
-    // 入口が読む静的変数はこの入口へ向くcallを書くより前に設定する。止める前に設定するのは止めている間の手順を増やさないため。
+    // スレッドを止める前に設定する。止めている間の処理を増やさないため。
     prepare(env, plan.original_target);
 
     let tried = run_attempts(env, &plan.rewrite(), &mut report.tries);
@@ -581,9 +580,11 @@ pub fn abort_text(a: &Abort, expected: &[u8]) -> String {
     }
 }
 
-pub fn gave_up_text(last_eip: u32) -> String {
+/// 残りの回は、スレッドを止められなかったかEIPを取れなかったのでやり直した回。
+pub fn gave_up_text(last_eip: u32, tries: &Tries) -> String {
     format!(
-        "書きません（{RETRY_LIMIT} 回とも EIP が書き換える範囲にあった。最後の EIP = 0x{last_eip:08X}）"
+        "書きません（{} 回のうち {} 回は EIP が書き換える範囲にあった。最後の EIP = 0x{last_eip:08X}）",
+        tries.attempts, tries.in_range
     )
 }
 
@@ -611,9 +612,68 @@ pub fn tries_line(label: &str, t: &Tries) -> String {
     )
 }
 
-/// 設置の報告をログに書く（再開の後に呼ぶ。ヒープを使ってよい）。
-/// 何も問題なく書けたときは詳細だけ書く。
-/// 次のときは簡潔にも残す: 断ったとき・保護の戻しや命令キャッシュのフラッシュに失敗したとき・再開に失敗したとき・読み返しが入口と合わないとき。
+/// フック地点の名前・アドレス・用途の文。
+pub fn site_text(def: &SiteDef) -> String {
+    format!(
+        "フック地点 {} 0x{:08X}（{}）",
+        def.name,
+        def.addr,
+        def.use_label()
+    )
+}
+
+/// 書いた後に読み返した先頭の5バイトとその飛び先。
+pub struct ReadBack {
+    head: Option<[u8; 5]>,
+    target: Option<u32>,
+    entry: u32,
+}
+
+impl ReadBack {
+    /// `target_of`は書いた地点`addr`の5バイトから飛び先を求める関数。`entry`は差し替え先の入口。
+    pub fn new(
+        bytes: Option<CodeBytes>,
+        addr: u32,
+        entry: u32,
+        target_of: fn(u32, &[u8; 5]) -> Option<u32>,
+    ) -> Self {
+        let head = bytes.and_then(|b| b.head5());
+        ReadBack {
+            head,
+            target: head.and_then(|b| target_of(addr, &b)),
+            entry,
+        }
+    }
+
+    fn is_entry(&self) -> bool {
+        self.target == Some(self.entry)
+    }
+
+    /// `opcode`は書いた命令の先頭のバイト。`to`は飛び先の呼び名。
+    pub fn text(&self, opcode: &str, to: &str) -> String {
+        let Some(head) = self.head else {
+            return "読み返し: 読み取り不能".to_string();
+        };
+        let bytes = hex_bytes(&head);
+        let verdict = if self.is_entry() {
+            "入口と一致"
+        } else {
+            "入口と不一致"
+        };
+        match self.target {
+            Some(t) => format!("読み返し: {bytes} → {to} 0x{t:08X}（{verdict}）"),
+            None => format!("読み返し: {bytes}（{opcode} で始まらない。{verdict}）"),
+        }
+    }
+}
+
+/// 書き込みと後始末が全部済み、読み返した飛び先も入口になっているかどうか。
+pub fn wrote_cleanly(done: &WriteDone, tries: &Tries, back: &ReadBack) -> bool {
+    done.protect_restored && done.flushed && tries.resume_failures == 0 && back.is_entry()
+}
+
+/// 設置の結果をログに書く。ヒープを使うのでスレッドを再開した後に呼ぶ。
+/// 問題なく書けたときは詳細のログだけに書く。断ったとき・後始末や再開に失敗したとき・読み返しが入口と合わないときは簡潔なログにも残す。
 pub fn write_report(out: &mut dyn Write, def: &SiteDef, r: &InstallReport) {
     if report_is_clean(r) {
         write_report_all(&mut crate::log_mode::detail_out(out), def, r);
@@ -622,36 +682,26 @@ pub fn write_report(out: &mut dyn Write, def: &SiteDef, r: &InstallReport) {
     }
 }
 
+fn read_back(r: &InstallReport, p: &CallPlan) -> ReadBack {
+    ReadBack::new(r.readback, p.addr, p.entry, patch::call_target)
+}
+
 fn report_is_clean(r: &InstallReport) -> bool {
-    let (Outcome::Written(done), Some(p)) = (r.outcome, &r.plan) else {
-        return false;
-    };
-    let readback_ok = r
-        .readback
-        .and_then(|b| b.head5())
-        .and_then(|b| patch::call_target(p.addr, &b))
-        == Some(p.entry);
-    done.protect_restored && done.flushed && r.tries.resume_failures == 0 && readback_ok
+    match (&r.outcome, &r.plan) {
+        (Outcome::Written(done), Some(p)) => wrote_cleanly(done, &r.tries, &read_back(r, p)),
+        _ => false,
+    }
 }
 
 fn write_report_all(out: &mut dyn Write, def: &SiteDef, r: &InstallReport) {
+    let site = site_text(def);
     let _ = match &r.plan {
         Some(p) => writeln!(
             out,
-            "フックの設置: フック地点 {} 0x{:08X}（{}）の call の飛び先を 0x{:08X} から入口 0x{:08X} へ向けました。",
-            def.name,
-            def.addr,
-            def.use_label(),
-            p.original_target,
-            p.entry
+            "フックの設置: {site}の call の飛び先を 0x{:08X} から入口 0x{:08X} へ向けました。",
+            p.original_target, p.entry
         ),
-        None => writeln!(
-            out,
-            "フックの設置: フック地点 {} 0x{:08X}（{}）",
-            def.name,
-            def.addr,
-            def.use_label()
-        ),
+        None => writeln!(out, "フックの設置: {site}"),
     };
     let head = match &r.outcome {
         Outcome::Refused(Refusal::Plan(e)) => {
@@ -666,35 +716,13 @@ fn write_report_all(out: &mut dyn Write, def: &SiteDef, r: &InstallReport) {
             hex_bytes(def.expected)
         ),
         Outcome::Aborted(a) => abort_text(a, def.expected),
-        Outcome::GaveUp { last_eip } => gave_up_text(*last_eip),
+        Outcome::GaveUp { last_eip } => gave_up_text(*last_eip, &r.tries),
         Outcome::Written(done) => written_text(done, "rel32 の 4 バイト"),
     };
     let _ = writeln!(out, "フックの設置: {head}");
     let _ = writeln!(out, "{}", tries_line("フックの設置", &r.tries));
-    if let (Outcome::Written(_), Some(p)) = (r.outcome, &r.plan) {
-        let _ = match r.readback {
-            None => writeln!(out, "読み返し: 読み取り不能"),
-            Some(back) => {
-                let target = back.head5().and_then(|b| patch::call_target(p.addr, &b));
-                let verdict = if target == Some(p.entry) {
-                    "入口と一致"
-                } else {
-                    "入口と不一致"
-                };
-                match target {
-                    Some(t) => writeln!(
-                        out,
-                        "読み返し: {} → 飛び先 0x{t:08X}（{verdict}）",
-                        hex_bytes(back.as_slice())
-                    ),
-                    None => writeln!(
-                        out,
-                        "読み返し: {}（E8 で始まらない。{verdict}）",
-                        hex_bytes(back.as_slice())
-                    ),
-                }
-            }
-        };
+    if let (Outcome::Written(_), Some(p)) = (&r.outcome, &r.plan) {
+        let _ = writeln!(out, "{}", read_back(r, p).text("E8", "飛び先"));
     }
 }
 
@@ -747,10 +775,10 @@ pub(crate) mod tests {
     pub(crate) struct FakeHook {
         pub mem_base: u32,
         pub mem: [u8; 16],
-        /// 2つ目のウィンドウ。call先の差し替えとinline detourを1回の実行で両方書く検査用。
+        /// 偽のメモリの2つ目の範囲。callの差し替えとinline detourを1回の実行で両方書く検査用。
         pub mem2_base: u32,
         pub mem2: [u8; 16],
-        /// 3つ目のウィンドウ。開始のフックを同じ実行で書く検査用。ここへの4バイトの書き込みは元の飛び先（`set_match`）を設定した後でなければならない。
+        /// 偽のメモリの3つ目の範囲。マッチの開始のフックも同じ実行で書く検査用。ここへの4バイトの書き込みは元の飛び先（`set_match`）を設定した後でなければならない。
         pub mem3_base: u32,
         pub mem3: [u8; 16],
         pub match_entry: u32,
@@ -758,10 +786,12 @@ pub(crate) mod tests {
         pub threads: usize,
         pub eip: EipScript,
         pub suspend_fail: Option<(u32, usize)>,
-        /// 最初に止めたときウィンドウの中身をこれに替える（止める前の照合と止めた後の間に誰かが書いた形）。
+        /// 最初に止めたとき`mem`の中身をこれに替える。止める前の照合と止めた後の間に誰かが書いた場合を作る。
         pub mutate_on_first_suspend: Option<[u8; 5]>,
         pub panic_in_eip: bool,
         pub write_fail: Option<u32>,
+        /// 書けたときに返す保護の戻しと命令キャッシュのフラッシュの結果。
+        pub write_done: WriteDone,
         pub entry: u32,
         pub now: u64,
         pub counter_fn: fn(u64) -> u32,
@@ -822,6 +852,10 @@ pub(crate) mod tests {
                 mutate_on_first_suspend: None,
                 panic_in_eip: false,
                 write_fail: None,
+                write_done: WriteDone {
+                    protect_restored: true,
+                    flushed: true,
+                },
                 entry: ENTRY,
                 now: 1_000_000,
                 counter_fn: |_| 0,
@@ -878,7 +912,7 @@ pub(crate) mod tests {
             None
         }
 
-        /// 書く前に設定すべき入口の静的変数が設定されているかどうか（`bytes_len`が4ならcall先の差し替え。5以上ならinline detour。3つ目のウィンドウは開始のフック）。
+        /// 書く前に設定すべき値が設定されているかどうか。`bytes_len`が4ならcallの差し替え、5以上ならinline detour。`mem3`の範囲は開始のフック。
         fn setup_done(&self, addr: u32, bytes_len: usize) -> bool {
             if self.mem3_base != 0 && addr.wrapping_sub(self.mem3_base) < 16 {
                 self.set_match.is_some()
@@ -988,10 +1022,7 @@ pub(crate) mod tests {
                 .copy_from_slice(bytes);
             self.writes += 1;
             self.written_at = Some(addr);
-            Ok(WriteDone {
-                protect_restored: true,
-                flushed: true,
-            })
+            Ok(self.write_done)
         }
         fn set_original_target(&mut self, target: u32) {
             self.called_any += 1;
@@ -1051,6 +1082,57 @@ pub(crate) mod tests {
             f.writes_before_setup, 0,
             "窓のアドレス・元の飛び先・コピーの表・出口を置く前に書いた"
         );
+    }
+
+    #[test]
+    fn read_back_text_and_the_clean_check_follow_the_five_bytes() {
+        let back = |b: Option<CodeBytes>| ReadBack::new(b, SITE_ADDR, ENTRY, patch::call_target);
+        let ok = CodeBytes::from(patch::call_rel32(SITE_ADDR, ENTRY));
+        let other = CodeBytes::from(patch::call_rel32(SITE_ADDR, ORIGINAL));
+        let not_call = CodeBytes::from([0xE9, 0, 0, 0, 0]);
+        let text = |b| back(b).text("E8", "飛び先");
+        assert_eq!(
+            text(Some(ok)),
+            format!(
+                "読み返し: {} → 飛び先 0x10002000（入口と一致）",
+                hex_bytes(ok.as_slice())
+            )
+        );
+        assert_eq!(
+            text(Some(other)),
+            format!(
+                "読み返し: {} → 飛び先 0x00600800（入口と不一致）",
+                hex_bytes(other.as_slice())
+            )
+        );
+        assert_eq!(
+            text(Some(not_call)),
+            format!(
+                "読み返し: {}（E8 で始まらない。入口と不一致）",
+                hex_bytes(not_call.as_slice())
+            )
+        );
+        assert_eq!(text(None), "読み返し: 読み取り不能");
+
+        let done = |protect_restored, flushed| WriteDone {
+            protect_restored,
+            flushed,
+        };
+        let failed_resume = Tries {
+            resume_failures: 1,
+            ..Tries::default()
+        };
+        let t = Tries::default();
+        assert!(wrote_cleanly(&done(true, true), &t, &back(Some(ok))));
+        assert!(!wrote_cleanly(&done(false, true), &t, &back(Some(ok))));
+        assert!(!wrote_cleanly(&done(true, false), &t, &back(Some(ok))));
+        assert!(!wrote_cleanly(
+            &done(true, true),
+            &failed_resume,
+            &back(Some(ok))
+        ));
+        assert!(!wrote_cleanly(&done(true, true), &t, &back(Some(other))));
+        assert!(!wrote_cleanly(&done(true, true), &t, &back(None)));
     }
 
     #[test]
@@ -1238,7 +1320,7 @@ pub(crate) mod tests {
         assert_eq!(f.mem[..5], *def.expected);
         assert_balanced(&f, &r);
         assert!(log_of(&def, &r).contains(&format!(
-            "書きません（50 回とも EIP が書き換える範囲にあった。最後の EIP = 0x{SITE_ADDR:08X}）"
+            "書きません（50 回のうち 50 回は EIP が書き換える範囲にあった。最後の EIP = 0x{SITE_ADDR:08X}）"
         )));
     }
 

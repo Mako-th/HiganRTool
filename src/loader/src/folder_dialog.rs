@@ -1,9 +1,9 @@
-//! Windows標準のフォルダ選択のウィンドウ（`IFileOpenDialog`に`FOS_PICKFOLDERS`）とメッセージボックス。`game_pick::Host`の本物。
+//! Windows標準のフォルダ選択のウィンドウとメッセージボックス。`game_pick::Host`の本物が使う。どちらも親のウィンドウを指定しない（前面を奪わない）。
 //!
-//! `windows-sys`はCOMのインターフェースの呼び出しの型を持たないので使うvtableを自分で宣言する。
-//! 並びはWindows SDK 10.0.26100.0の`shobjidl_core.h`。
-//! 0始まりでIUnknownが0〜2、`IModalWindow::Show`が3、`IFileDialog`は4から。
-//! 間の使わない行は`usize`で埋める。x86のCOMはstdcall。親のウィンドウは無し（前面を奪わない）。
+//! フォルダ選択はCOMの`IFileOpenDialog`に`FOS_PICKFOLDERS`を付けて使う。
+//! `windows-sys`にはCOMのメソッドを呼ぶ型がないので使うvtableを自分で宣言する。
+//! 並びはWindows SDK 10.0.26100.0の`shobjidl_core.h`と同じ。番号は0から数え、`IUnknown`が0〜2、`IModalWindow::Show`が3、`IFileDialog`が4から。
+//! 使わないメソッドは`usize`で埋めて場所だけ取る。x86のCOMの呼び出しはstdcall。
 
 use core::ffi::c_void;
 use std::ffi::OsString;
@@ -20,7 +20,8 @@ use windows_sys::Win32::UI::Shell::{
     SIGDN_FILESYSPATH,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    IDYES, MB_DEFBUTTON1, MB_ICONQUESTION, MB_ICONWARNING, MB_OK, MB_YESNO, MessageBoxW,
+    IDYES, MB_DEFBUTTON1, MB_ICONQUESTION, MB_ICONWARNING, MB_OK, MB_YESNO, MESSAGEBOX_RESULT,
+    MESSAGEBOX_STYLE, MessageBoxW,
 };
 use windows_sys::core::GUID;
 
@@ -35,9 +36,9 @@ const IID_IFILE_OPEN_DIALOG: GUID = GUID::from_u128(0xD57C7288_D4AD_4768_BE02_9D
 /// `IID_IShellItem`。
 const IID_ISHELL_ITEM: GUID = GUID::from_u128(0x43826D1E_E718_42EE_BC55_A1E261C37BFE);
 
-/// ウィンドウでキャンセルするとこの値（`HRESULT_FROM_WIN32(ERROR_CANCELLED)`）が返る。
+/// ウィンドウでキャンセルしたときに`Show`が返す値（`HRESULT_FROM_WIN32(ERROR_CANCELLED)`）。
 const HRESULT_CANCELLED: Hresult = 0x8007_04C7_u32 as i32;
-/// このスレッドのCOMが別の方式で初期化済み（そのまま使える）。
+/// このスレッドのCOMがもう別の方式で初期化されている。そのまま使える。
 const RPC_E_CHANGED_MODE: Hresult = 0x8001_0106_u32 as i32;
 
 #[repr(C)]
@@ -113,6 +114,7 @@ fn wide_nul(s: &std::ffi::OsStr) -> Vec<u16> {
     s.encode_wide().chain(std::iter::once(0)).collect()
 }
 
+/// このスレッドのCOMを使う間だけ持つ。`uninit`は手放すときに`CoUninitialize`を呼ぶかどうか。自分で初期化したときだけtrue。
 struct ComScope {
     uninit: bool,
 }
@@ -149,7 +151,7 @@ fn hr_text(what: &str, hr: Hresult) -> String {
     format!("{what}、HRESULT 0x{:08X}", hr as u32)
 }
 
-/// ウィンドウの用意まで。出さない（検査が出さずにvtableの並びをチェックするため）。
+/// フォルダ選択のウィンドウを用意する。画面にはまだ出さない。出さずにvtableの並びを検査できるように分けてある。
 fn make_dialog(title: &str, initial: Option<&Path>) -> Result<Com<DialogVtbl>, String> {
     let mut raw: *mut c_void = ptr::null_mut();
     // SAFETY: CLSIDとIIDは定数。`raw`は書き込み可能な1ワード。成功すれば参照を1つ得る。
@@ -198,7 +200,7 @@ fn make_dialog(title: &str, initial: Option<&Path>) -> Result<Com<DialogVtbl>, S
                 &mut item,
             )
         };
-        // 初めの場所が使えなくてもウィンドウは出せる（ウィンドウの既定の場所で開く）ので失敗は捨てる。
+        // 最初に開く場所を設定できなくてもWindowsの既定の場所で開けるので失敗は無視する。
         if hr >= 0 && !item.is_null() {
             // SAFETY: 上で得たIShellItemの参照1つ。`Com`がReleaseする。
             let item: Com<ItemVtbl> = unsafe { Com::from_raw(item) };
@@ -218,7 +220,7 @@ pub fn choose_folder(title: &str, initial: Option<&Path>) -> Answer {
         Ok(d) => d,
         Err(e) => return Answer::Failed(e),
     };
-    // SAFETY: 親のウィンドウは無し（null）。`dlg`は生きている。Showは人が閉じるまで戻らない。
+    // SAFETY: 親のウィンドウはなし（null）。`dlg`は生きている。Showは人が閉じるまで戻らない。
     let hr = unsafe { (dlg.vtbl().show)(dlg.raw, ptr::null_mut()) };
     if hr == HRESULT_CANCELLED {
         return Answer::Cancelled;
@@ -253,41 +255,22 @@ pub fn choose_folder(title: &str, initial: Option<&Path>) -> Answer {
     Answer::Folder(path)
 }
 
-/// 説明のウィンドウ。黒いウィンドウにも出すので失敗は捨てる。
-pub fn message_box(text: &str) {
-    let text_w: Vec<u16> = text.encode_utf16().chain(std::iter::once(0)).collect();
-    let caption: Vec<u16> = "HiganRTool"
-        .encode_utf16()
-        .chain(std::iter::once(0))
-        .collect();
-    // SAFETY: 2つの文字列とも終端0つきで呼び出しの間生きている。親のウィンドウは無し（null）。
-    unsafe {
-        MessageBoxW(
-            ptr::null_mut(),
-            text_w.as_ptr(),
-            caption.as_ptr(),
-            MB_OK | MB_ICONWARNING,
-        )
-    };
+/// メッセージボックスを出し、押されたボタンを返す。出せなければ0。
+fn show_box(text: &str, style: MESSAGEBOX_STYLE) -> MESSAGEBOX_RESULT {
+    let wide = |s: &str| s.encode_utf16().chain(Some(0)).collect::<Vec<u16>>();
+    let (text, caption) = (wide(text), wide("HiganRTool"));
+    // SAFETY: 2つの文字列とも終端0つきで呼び出しの間生きている。親のウィンドウはなし（null）。
+    unsafe { MessageBoxW(ptr::null_mut(), text.as_ptr(), caption.as_ptr(), style) }
 }
 
-/// 「はい」だけがtrue（閉じる・Escは「いいえ」）。ウィンドウが出せなかったときもfalse: 利用者の許しなしに更新しない。
+/// 警告のメッセージボックス。同じ文をコンソールにも出すので出せなくても無視する。
+pub fn message_box(text: &str) {
+    show_box(text, MB_OK | MB_ICONWARNING);
+}
+
+/// 「はい」が押されたかどうか。ウィンドウを出せなかったときもfalse。利用者の許しなしに更新しないため。
 pub fn ask_yes_no(text: &str) -> bool {
-    let text_w: Vec<u16> = text.encode_utf16().chain(std::iter::once(0)).collect();
-    let caption: Vec<u16> = "HiganRTool"
-        .encode_utf16()
-        .chain(std::iter::once(0))
-        .collect();
-    // SAFETY: 2つの文字列とも終端0つきで呼び出しの間生きている。親のウィンドウは無し（null）。
-    let r = unsafe {
-        MessageBoxW(
-            ptr::null_mut(),
-            text_w.as_ptr(),
-            caption.as_ptr(),
-            MB_YESNO | MB_ICONQUESTION | MB_DEFBUTTON1,
-        )
-    };
-    r == IDYES
+    show_box(text, MB_YESNO | MB_ICONQUESTION | MB_DEFBUTTON1) == IDYES
 }
 
 #[cfg(test)]

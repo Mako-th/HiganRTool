@@ -1,12 +1,15 @@
-//! 候補に無い送り元を学ぶ経路（NAT越えの対策。ルーターが外側のポートを付け替えた相手に接続する）の検査。
-//! 公開のAPI（`Link`と`PongResponder`）だけを使う。
+//! 接続コードの候補にない送信元を学ぶ処理の検査。公開のAPI（`Link`と`PongResponder`）だけを使う。
+//! 相手のルーターが外側のポートを付け替えると相手のパケットはコードにないアドレスから届く。そのアドレスを学んで接続する（NAT越えの対策）。
 //!
-//! 前半は1つの`Link`（A。ゲスト側のnonce 1）に相手Bのつもりの1通ずつを手で渡し、学ぶ・学ばないのゲートを1つずつ見る。
-//! 後半は2つの`Link`を偽のネットワーク（1 msごとに進む固定の模型。coreはpureなので実際のUDP・時計は使わない）で接続する。
-//! 組み上がりで接続できることを見る。
+//! - 前半: `Link`を1つ（A）だけ作り、相手Bが送ったことにしたパケットを1通ずつ渡す。学ぶ条件を1つずつ見る
+//! - 後半: 2つの`Link`を1 msごとに進む偽のネットワークで接続する。実際のUDPと時計は使わない
 //!
-//! アドレス: `B_CODE`はAが持つ接続コードの中のBのアドレス（候補）。`B_REAL`はBのルーターが付け替えた実際の送り元（コードに無い）。
-//! `A_ADDR`はAのアドレス（Bのコードの中のAの候補と実際が同じ）。
+//! Bのnonceは2。Aのnonceが1ならAがゲスト、3か9ならAがホストになる。
+//!
+//! アドレス:
+//! - `B_CODE`: Aが持つ接続コードに入っているBのアドレス（候補）
+//! - `B_REAL`: Bのルーターがポートを付け替えた後の実際の送信元。コードにない
+//! - `A_ADDR`: Aのアドレス。Bの持つ候補と実際の送信元が同じ
 
 use std::net::SocketAddr;
 
@@ -49,7 +52,7 @@ fn hs_cfg(nonce: u64) -> handshake::Config {
     }
 }
 
-/// 相手の候補が`peer`だけのセッション。使い捨ての鍵の種はnonceから決める（本物はdllがOSの乱数で生成する）。
+/// 相手の候補が`peer`だけのセッション。使い捨ての鍵の種はnonceから決める（本物はDLLがOSの乱数で作る）。
 fn link(peer: SocketAddr, nonce: u64) -> Link {
     Link::new(
         Config::single(hs_cfg(nonce), SECRET, peer, seed_of(nonce)),
@@ -65,7 +68,8 @@ fn public_of(nonce: u64) -> [u8; PUBLIC_LEN] {
     Ephemeral::from_seed(&seed_of(nonce)).public()
 }
 
-/// 相手B（nonce 2）の側から見た向きごとの鍵（送る = B → A、受ける = A → B）。Aはnonce 1（Bの方が大きいので並びはBが前）。
+/// 相手B（nonce 2）から見た向きごとの鍵。送る鍵はB → A、受ける鍵はA → B。
+/// Aはnonce 1。鍵を作るときの並びはnonceの大きいBが前。
 fn b_keys() -> DirKeys {
     b_keys_for(1)
 }
@@ -86,7 +90,7 @@ fn enc_with(key: &AuthKey, sid: u32, msg: &Message) -> Vec<u8> {
     buf[..n].to_vec()
 }
 
-/// B（nonce 2）がAへ送る1通（HELLO・HELLO_ACKはHMACのタグ、ほかはBの鍵で封じる）。
+/// B（nonce 2）がAへ送る1通。HELLOとHELLO_ACKにはHMACのタグを付け、ほかはBの鍵で暗号化する。
 fn enc(msg: &Message) -> Vec<u8> {
     if wire::is_signed(msg) {
         return enc_with(&key(), SID, msg);
@@ -103,7 +107,7 @@ fn enc(msg: &Message) -> Vec<u8> {
     buf[..n].to_vec()
 }
 
-/// AがBへ送った1通を読む（Bの受ける向きの鍵で開く。Aのnonceは1・3・9のどれか）。
+/// AがBへ送った1通をBの受ける向きの鍵で開く。Aのnonceは1・3・9のどれかなので順に試す。
 fn dec(b: &[u8]) -> Result<wire::Packet, wire::DecodeError> {
     let mut last = wire::decode(&key(), None, b);
     if last != Err(wire::DecodeError::NotKeyed) {
@@ -140,12 +144,12 @@ fn hello(nonce: u64) -> Message {
     })
 }
 
-/// `role`の相手がnonce `echo`のHELLO（公開鍵は`public_of(echo)`）へ返すHELLO_ACK。
+/// `role`の相手が返すHELLO_ACK。nonceが`echo`で公開鍵が`public_of(echo)`のHELLOへの返答。
 fn ack(echo: u64, role: u64) -> Message {
     ack_to_key(echo, role, public_of(echo))
 }
 
-/// `echo_public`を指定する形（前のセッションの公開鍵への返答を作る）。
+/// 返答先の公開鍵を指定できる`ack`。前のセッションの公開鍵への返答を作るのに使う。
 fn ack_to_key(echo: u64, role: u64, echo_public: [u8; PUBLIC_LEN]) -> Message {
     Message::HelloAck {
         echo_nonce: echo,
@@ -174,7 +178,7 @@ impl Outlet for Q {
 }
 
 impl Q {
-    /// 溜まったものを（宛先・解いた中身）にして取り出す。解けないものがあれば落ちる。
+    /// 溜まったパケットを(宛先, 解いた中身)にして取り出す。解けないものがあれば検査が失敗する。
     fn take(&mut self) -> Vec<(SocketAddr, Message)> {
         std::mem::take(&mut self.0)
             .into_iter()
@@ -246,8 +250,8 @@ fn a_hello_from_an_unlisted_source_is_answered_once_and_learned_only_from_a_curr
     );
 }
 
-/// 今のセッションの自分のHELLOへの返答でないHELLO_ACK（echoが自分のnonceでない・自分の今の公開鍵でない）は、経路を決めず学ばない。
-/// そのときHELLOも止めない。
+/// 今の自分のHELLOへの返答でないHELLO_ACKでは経路を決めない。送信元を学ばず、HELLOの送信も止めない。
+/// 返答でないとみなすのは、echoが自分のnonceと違うときか自分の今の公開鍵と違うとき。
 #[test]
 fn only_a_current_hello_ack_from_an_unlisted_source_decides_the_path_there() {
     let mut a = link(B_CODE, 1);
@@ -272,7 +276,8 @@ fn only_a_current_hello_ack_from_an_unlisted_source_decides_the_path_there() {
     assert_eq!(a.path(), Some(B_REAL));
     assert!(a.path_is_learned());
     assert_eq!(a.recv_counts().learned, 1);
-    // 経路が決まった後のHELLOは経路へだけ（空でもよい。コードのアドレス・別の学んだアドレスへ送り続けないことを見る）。
+    // 経路が決まった後のHELLOは経路だけへ送る。1通も送らなくてもよい。
+    // コードのアドレスや学んだ別のアドレスへ送り続けないことを見る。
     q.take();
     for t in 31..=100 {
         a.poll(t, &mut q);
@@ -287,9 +292,8 @@ fn an_agree_from_an_unlisted_source_decides_the_path_there() {
     let mut a = link(B_CODE, 1);
     let mut q = Q::default();
     a.poll(1, &mut q);
-    // HELLO_ACKは渡さない。渡すと経路が決まってしまう。
-    // HELLOもコードの候補から届くと学んだ送り元に経路を決めない。
-    // そこでルーターがポートを付け替えた相手と同じく、AGREEと同じ送り元から渡す。
+    // HELLO_ACKを渡すと経路が決まってしまうので渡さない。
+    // HELLOがコードの候補から届くと学んだ送信元に経路が決まらないのでAGREEと同じ送信元から渡す（ポートを付け替えられた相手と同じ形）。
     a.on_datagram(B_REAL, &enc(&hello(2)), 2, &mut q);
     assert_eq!(a.path(), None);
     a.on_datagram(B_REAL, &enc(&agree()), 3, &mut q);
@@ -303,10 +307,9 @@ fn an_agree_from_an_unlisted_source_decides_the_path_there() {
     );
 }
 
-/// 学ぶゲートを1つずつ見る。各行は「この1つだけが違う」サンプル。
-/// 違いは次のとおり: タグの誤り・別の秘密の乱数・別のsession・バージョン違い（タグは合う）・手順の外の型・自分の跳ね返り・今の公開鍵への返答でないHELLO_ACK・STUN・でたらめ。
-/// これらは学ばず「候補に無い送り元」として数えて捨てる。
-/// 隣に、同じ送り元からの今のセッションのHELLO_ACKは学ぶことを見る対照を並べる。
+/// 正しくないパケットからは送信元を学ばずに捨てる。
+/// `poisons`の各行は正しくない所が1つだけのパケット（タグの誤り・別の秘密の乱数・別のsession・タグの合うバージョン違い・手順の外の型・自分の跳ね返りなど）とSTUNとでたらめ。
+/// 最後に同じ送信元からでも今のセッションのHELLO_ACKなら学ぶことを見る。
 #[test]
 fn only_a_well_formed_handshake_packet_with_a_good_tag_is_learned() {
     let from = B_REAL;
@@ -379,14 +382,14 @@ fn only_a_well_formed_handshake_packet_with_a_good_tag_is_learned() {
         assert_eq!(r, Recv::Nothing, "{what}");
         let c = a.recv_counts();
         assert_eq!(c.learned, 0, "{what}: 学んだ（{c:?}）");
-        // STUN・でたらめ（HGRTで始まらない）は受信側の手前のゲートで別に数える（`stun` / `decode_errors`）。
+        // 捨てたものは「候補にない送信元」に数える。STUNと`HGRT`で始まらないものだけは受信側の手前のゲートで別に数える（`stun`・`decode_errors`）。
         if !matches!(*what, "STUN" | "でたらめ") {
             foreign_expected += 1;
             assert_eq!(c.foreign, foreign_expected, "{what}: {c:?}");
         }
         assert!(q.0.is_empty(), "{what}: 捨てたものに返した {:?}", q.take());
     }
-    // タグの合うバージョン違いは止めずに数える。ほかの不正な入力はバージョン違いに数えない。
+    // タグの合うバージョン違いは接続をやめずに数える。ほかの不正なパケットはバージョン違いに数えない。
     assert_eq!(a.recv_counts().other_version, 1, "{:?}", a.recv_counts());
     assert_eq!(a.handshake_state(), State::Connecting);
     assert!(
@@ -438,7 +441,7 @@ fn learning_stops_at_the_cap_and_counts_the_refusals() {
     a.set_retry_window(60_000);
     let mut q = Q::default();
     a.poll(1, &mut q);
-    // 相手のHELLOはコードの候補でない送り元から（コードの候補から届くと、学んだ送り元には経路を決めない）。
+    // 相手のHELLOはコードの候補でない送信元から渡す。コードの候補から届くと学んだ送信元に経路が決まらないため。
     a.on_datagram(B_REAL, &enc(&hello(2)), 2, &mut q);
     q.take();
     let extra = 2usize;
@@ -461,7 +464,7 @@ fn learning_stops_at_the_cap_and_counts_the_refusals() {
     a.on_datagram(sa(ports[0]), &enc(&ack(1, 2)), 30, &mut q);
     let c2 = a.recv_counts();
     assert_eq!((c2.learned, c2.foreign), (c.learned, c.foreign));
-    // 作り直し（引き継ぐ形）で経路の選択を戻すとHELLOはコードの候補と学んだ送り元の全部へ出る。
+    // 引き継ぐ作り直し（Resume）で経路の選択を戻すとHELLOはコードの候補と学んだ送信元の全部へ出る。
     for t in (31..=10_100).step_by(4) {
         a.poll(t, &mut q);
     }
@@ -588,7 +591,7 @@ fn a_resume_forgets_a_learned_path_but_keeps_the_learned_list() {
     );
 }
 
-/// 上の検査はゲストの側でAGREEを送らないのでAGREEの宛先は見ていない。ここはホストの側。
+/// 上の検査はゲストの側でAGREEを送らない。AGREEの宛先はホストの側のこの検査で見る。
 #[test]
 fn a_resume_on_the_host_side_sends_agree_to_the_new_port_not_the_dead_learned_one() {
     let mut a = link(B_CODE, 3);
@@ -652,7 +655,7 @@ fn the_pong_responder_answers_pings_from_a_learned_address() {
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Route {
     Straight,
-    /// Bのルーターが外側のポートを付け替えた（B → Aの送り元は`B_REAL`。コードの`B_CODE`へ送ると捨てられる）。
+    /// Bのルーターが外側のポートを付け替えた。B → Aの送信元は`B_REAL`になり、コードの`B_CODE`へ送ったパケットは捨てられる。
     PeerBehindMovedPort,
 }
 
@@ -663,9 +666,9 @@ struct Net {
     qb: Q,
     now: u32,
     route: Route,
-    /// ネットワークが捨てた通数（コードのアドレス`B_CODE`宛て）。対照の実験で「捨てられていた」ことを見せる。
+    /// ネットワークが捨てた`B_CODE`宛てのパケットの数。0なら付け替えを再現できていない。
     dropped_to_stale: u32,
-    /// B → Aを全部捨てる（片方向の途絶）。捨てた便は`cut_log`に残す（盗み見た人が持つ写し）。
+    /// B → Aを全部捨てるかどうか（片方向の途絶）。捨てたパケットは`cut_log`に残し、盗み見た人が持つコピーとして使う。
     cut_b_to_a: bool,
     cut_log: Vec<Vec<u8>>,
 }
@@ -732,10 +735,9 @@ impl Net {
     }
 }
 
-/// 組み上がり: Aの候補が全部外れても（コードのアドレスへ送っても届かない）どちらの役割でも接続できる。
-/// そのときHELLO・HELLO_ACK・AGREEの全部が学んだアドレスから来る。
-/// 経路は学んだアドレスになり、PONGでRTTが測れる。
-/// 対照: 「候補に無い送り元を捨てる」ゲートをネットワーク側に追加すると接続できない（セッションの側の変異は変異検査で見る）。
+/// Aの持つ候補が全部外れていてコードのアドレスへ送っても届かないときも接続できる。Aがゲストでもホストでも同じ。
+/// HELLO・HELLO_ACK・AGREEは全部学んだアドレスから届き、経路もそのアドレスになる。PONGでRTTも測れる。
+/// 対照として候補にない送信元を捨てるゲートを足すと接続できないことも見る（`OldGate`）。
 #[test]
 fn two_links_connect_when_one_side_candidates_are_all_wrong() {
     for (a_nonce, b_nonce) in [(1u64, 2u64), (9, 2)] {
@@ -785,7 +787,7 @@ fn two_links_connect_when_one_side_candidates_are_all_wrong() {
     assert!(old.refused_by_gate > 0, "A へ 1 通も着いていない");
 }
 
-/// `Route::PeerBehindMovedPort`のネットワークでAの受信側の手前に「候補に無い送り元は捨てる」ゲートを追加した対照。セッションは学べない。
+/// 対照。`Route::PeerBehindMovedPort`と同じネットワークでAの手前に候補にない送信元を捨てるゲートを足す。Aは学べない。
 struct OldGate {
     a: Link,
     b: Link,
@@ -837,8 +839,8 @@ fn hello_keyed(nonce: u64, public: [u8; PUBLIC_LEN]) -> Message {
     Message::Hello(h)
 }
 
-/// 盗み見た前のセッションのHELLO（Bがメニューを開き直す前のnonce 7か同じnonceの古い公開鍵）を送り元を偽って何度再送しても、Aは今のBと接続する。
-/// Aの時間切れの作り直しは待たない。
+/// 盗み見た前のセッションのHELLOを送信元を偽って何度再送してもAは時間切れの作り直しを待たずに今のBと接続する。
+/// 前のセッションのHELLOは2種類: Bがメニューを開き直す前の別のnonce（7）のものと、同じnonceで公開鍵が古いもの。
 #[test]
 fn replayed_hellos_of_an_earlier_session_do_not_keep_the_live_peer_out() {
     let other_nonce = enc(&hello(7));
@@ -896,8 +898,8 @@ fn replayed_hellos_of_an_earlier_session_do_not_keep_the_live_peer_out() {
     }
 }
 
-/// 次の場合でもAは時間切れを待たずに接続する。
-/// Bの今のセッションのHELLO_ACKだけがAへ届き（BのHELLOは落ちた）、その直後にBが取りやめて同じコードを貼り直した（同じnonce・新しい公開鍵）。
+/// Bが途中で取りやめて同じコードを貼り直してもAは時間切れを待たずに接続する。
+/// 貼り直す前のBからAへ届いたのはHELLO_ACKだけで、HELLOは落ちた。貼り直したBはnonceが同じで公開鍵が新しい。
 #[test]
 fn a_peer_that_restarts_right_after_only_its_ack_arrived_still_connects_at_once() {
     let mut net = Net::new(1, 2, Route::Straight);
@@ -942,8 +944,8 @@ fn a_peer_that_restarts_right_after_only_its_ack_arrived_still_connects_at_once(
     );
 }
 
-/// 今のBのHELLOを盗み見て送り元を偽って再送しても、Aは偽の送り元を学ばない。
-/// 1通につき1回だけ返し、その後は送らない。
+/// 今のBのHELLOを盗み見て送信元を偽って再送してもAは偽の送信元を学ばない。
+/// 返すのは再送1通につき1回だけ。その後は送らない。
 #[test]
 fn a_replayed_hello_from_spoofed_sources_gets_one_answer_each_and_is_never_learned() {
     for (a_nonce, per_replay) in [(1u64, 1usize), (3, 2)] {
@@ -987,7 +989,7 @@ fn a_replayed_hello_from_spoofed_sources_gets_one_answer_each_and_is_never_learn
     }
 }
 
-/// 盗み見たBの便を送り直す人のアドレス（候補にもBの実際の送り元にも無い）。
+/// 盗み見たBのパケットを再送する人（X）のアドレス。候補にもBの実際の送信元にもない。
 const X_ADDR: SocketAddr = SocketAddr::new(
     std::net::IpAddr::V4(std::net::Ipv4Addr::new(127, 0, 0, 1)),
     41_900,
@@ -1000,12 +1002,12 @@ fn is_ack_bytes(b: &[u8]) -> bool {
     )
 }
 
-/// 封じた便（ホストの決め方を使わない接続の前ではAGREEだけ）。
+/// 暗号化したパケットかどうか。ホストの決め方を使わない接続では接続する前に暗号化するのはAGREEだけ。
 fn is_sealed_bytes(b: &[u8]) -> bool {
     wire::decode(&key(), None, b) == Err(wire::DecodeError::NotKeyed)
 }
 
-/// Aの送った便のうちBのコードのアドレス宛てをBへ渡す（X宛ては捨てる）。
+/// Aの送ったパケットのうちBのコードのアドレス宛てをBへ渡す。X宛ては捨てる。
 fn deliver_a(net: &mut Net, t: u32) {
     for (to, b) in std::mem::take(&mut net.qa.0) {
         if to == B_CODE {
@@ -1014,8 +1016,9 @@ fn deliver_a(net: &mut Net, t: u32) {
     }
 }
 
-/// Bの送った便をBの送った順にAへ渡す。`relay`に当たる便は本物の直前にXからも渡す。`lose`に当たる本物は落とす。
-/// Xから渡した通数を返す。
+/// Bの送ったパケットを送った順にAへ渡す。戻り値: Xから渡した数。
+/// - `relay`がtrueのパケット: 本物の直前にXからも渡す
+/// - `lose`がtrueのパケット: 本物を落とす
 fn deliver_b(net: &mut Net, t: u32, relay: fn(&[u8]) -> bool, lose: fn(&[u8]) -> bool) -> usize {
     let mut relayed = 0;
     for (to, b) in std::mem::take(&mut net.qb.0) {
@@ -1033,7 +1036,7 @@ fn deliver_b(net: &mut Net, t: u32, relay: fn(&[u8]) -> bool, lose: fn(&[u8]) ->
     relayed
 }
 
-/// 両者が接続し、Aの経路・受信スレッドのPONGの宛先がBのコードのアドレスで、その後のAの送信がXへ向かない。
+/// 両者が接続していて、Aの経路とPONGの宛先がBのコードのアドレスで、その後のAの送信がXへ向かないことを見る。
 fn assert_on_code_path(net: &mut Net, what: &str) {
     assert!(
         net.a.connected().is_some() && net.b.connected().is_some(),
@@ -1084,7 +1087,7 @@ fn a_current_ack_relayed_from_another_address_before_the_real_one_does_not_take_
     }
 }
 
-/// BのHELLOはまだ届かず、HELLO_ACKの写しがXから先に、本物がコードの候補から後に届く。
+/// HELLO_ACKのコピーがXから先に届き、本物がコードの候補から後に届く。BのHELLOはまだ届いていない。
 #[test]
 fn a_current_ack_from_the_code_takes_the_path_back_from_a_learned_relay_before_connecting() {
     let mut a = link(B_CODE, 1);
@@ -1099,7 +1102,8 @@ fn a_current_ack_from_the_code_takes_the_path_back_from_a_learned_relay_before_c
     assert_eq!(a.path(), Some(B_CODE), "X が経路を取り返した");
 }
 
-/// XがBのHELLO_ACKとHELLOを先に再送して経路とAGREEの宛先を取っても、BのHELLOがコードの候補から届いたらホストのAはAGREEを候補へ送る。
+/// Xが先にBのHELLO_ACKとHELLOを再送すると経路とAGREEの宛先がXになる。
+/// その後でBのHELLOがコードの候補から届いたらホストのAはAGREEを候補へ送る。
 #[test]
 fn a_hello_from_the_code_takes_the_agree_back_from_a_learned_relay() {
     let mut a = link(B_CODE, 3);
@@ -1123,7 +1127,7 @@ fn a_hello_from_the_code_takes_the_agree_back_from_a_learned_relay() {
     assert!(later.iter().all(|d| *d == B_CODE), "{later:?}");
 }
 
-/// BのHELLO_ACKは落ち、Bの封じたAGREE（ホストのAGREEかゲストの返答）の写しがXから本物より先に届く。
+/// Bの暗号化したAGREE（ホストのAGREEかゲストの返答）のコピーがXから本物より先に届く。BのHELLO_ACKは落ちている。
 #[test]
 fn a_sealed_agree_relayed_from_another_address_before_the_real_one_does_not_take_the_path() {
     for (a_nonce, b_nonce) in [(1u64, 2u64), (3, 2)] {
@@ -1157,7 +1161,7 @@ fn a_sealed_agree_relayed_from_another_address_before_the_real_one_does_not_take
     }
 }
 
-/// 最初の回はB → Aが途絶えてAが最初から作り直し（Fresh）、その直後からXが盗み見たBのHELLO_ACKを再送し続ける。
+/// B → Aが途絶えてAが最初から作り直す（Fresh）。その直後からXが盗み見たBのHELLO_ACKを再送し続ける。
 #[test]
 fn a_stored_ack_resent_from_another_address_after_a_fresh_restart_does_not_keep_the_path() {
     for (a_nonce, b_nonce) in [(1u64, 2u64), (3, 2)] {
@@ -1200,7 +1204,7 @@ fn a_stored_ack_resent_from_another_address_after_a_fresh_restart_does_not_keep_
     }
 }
 
-/// Xを学んだまま引き継ぐ作り直し（Resume）になっても、Xから再送し続ける今のセッションのHELLO_ACKで経路を取り直させない。
+/// Xを学んだまま引き継ぐ作り直し（Resume）になった後でXが今のセッションのHELLO_ACKを再送し続けても経路はXにならない。
 #[test]
 fn a_learned_relay_address_does_not_retake_the_path_after_a_resume() {
     let mut a = link(B_CODE, 1);

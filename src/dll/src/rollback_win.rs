@@ -1,17 +1,17 @@
-//! rollbackのWin32とゲームのメモリと入口のアセンブリの層。判断は`rollback_probe.rs`（pure）。
+//! rollbackのうちゲームのコードから直接呼ばれる入口（アセンブリ）と、状態のコピーと書き戻し。いつ何をするかは`rollback_play.rs`、設置は`rollback_play_win.rs`。
 //!
-//! - 確保・解放の入口3つ（`rb_malloc_entry` / `rb_new_entry` / `rb_free_entry`）。`ALLOC_SITES`の2・3・4行（CRTのmalloc `0x47B151`・operator new `0x47B24E`・free `0x47B163`）に`alloc_count::install_all`でdetourを書く。
-//!   同じ地点を使うので数える入口とはiniで排他。
-//! - `RealProbeIo`: `ProbeIo`の本物。設置（`arm`）と終わり（`finish`）は`alloc_win::on_step`から、入力の地点からは`on_tick` / `after_feed`。
+//! 入口:
+//! - 確保と解放（`rb_malloc_entry`・`rb_new_entry`・`rb_free_entry`・`rb_calloc_entry`）: CRTのmalloc`0x47B151`・operator new`0x47B24E`・free`0x47B163`とcalloc（`CALLOC_SITES`）の先頭から飛んでくる
+//! - 更新の走査（`rb_scan_entry`）: do_frameが走査を呼ぶcall`0x0042DCA9`の差し替え先。先にフック（`set_scan_handler`）に聞き、引き受けなければ元の走査を1回呼ぶ
 //!
-//! 確保をDLLの領域へ向ける条件（全部満たすときだけ。外れたら元のCRTへ素通し）: `REDIRECT`が1・ゲームのスレッド（`ALLOC_MAIN_TID`）・呼び出し元がゲームのコード`GAME_CODE_START..GAME_CODE_END`の中で`ROLLBACK_EXCLUDED_CALLERS`の外（確保の包みの中からなら包みを呼んだ所で見る）。
-//! 解放はポインタが領域の中なら領域へ返す（別のスレッドからなら返さずに数えるだけ）。
-//! 領域の外はCRTへ素通し（監視の間は数える）。
-//! ブロックの先頭には呼び出し元をタグとして書き、比べるときに記録の処理のfpsのブロックを見分ける。
-//! フレームの形（iniの`resim = frame`）: do_frameの走査のcall（`0x0042DCA9`）も`rb_scan_entry`へ向ける（配布バージョンでは書かない）。
-//! 書き戻しのあったフレームだけ走査をk回呼ぶ（`rollback_resim::run_scan`）。
-//! 途中の回が積んだSE・BGM・文字の数は進め直しの前にバックアップして最後の回の前に戻す（`RawOutputs`）。
-//! 書くのはプロセスのメモリ（detourの5地点とコピーした範囲の書き戻し）だけ。
+//! 確保は次を全部満たすときだけDLLの領域に向ける。まとめてコピーして書き戻せるようにするため。1つでも外れたら元のCRTで確保する:
+//! - `RB_REDIRECT`が1
+//! - ゲームのスレッド（`ALLOC_MAIN_TID`）
+//! - 呼び出し元がゲームのコード（`GAME_CODE_START..GAME_CODE_END`）の中で`ROLLBACK_EXCLUDED_CALLERS`の外。確保のラッパーの中からの呼び出しはラッパーを呼んだ所で見る
+//!
+//! 解放はポインタが領域の中なら領域へ返す（別のスレッドからなら返さずに数えるだけ）。領域の外ならCRTへ渡す。
+//! `RB_WATCH`が1の間（監視の間）は領域の外の確保と解放も記録し、書き戻しに要るブロックの解放はCRTへ渡さない（`RB_HOLD_FREES`）。
+//! 書くのは自分のプロセスのメモリ（入口の地点とコピーした範囲の書き戻し）だけ。
 
 #[cfg(not(target_arch = "x86"))]
 compile_error!(
@@ -20,7 +20,6 @@ compile_error!(
 
 use core::cell::UnsafeCell;
 use core::sync::atomic::{AtomicU32, Ordering};
-use std::io::Write;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 
 use higanr_core::arena::{ArenaMem, ArenaState, STATE_WORDS};
@@ -28,80 +27,70 @@ use windows_sys::Win32::System::Memory::{
     MEM_COMMIT, MEM_RESERVE, MEMORY_BASIC_INFORMATION, PAGE_EXECUTE_READWRITE,
     PAGE_EXECUTE_WRITECOPY, PAGE_READWRITE, PAGE_WRITECOPY, VirtualAlloc, VirtualQuery,
 };
-use windows_sys::Win32::System::Performance::{QueryPerformanceCounter, QueryPerformanceFrequency};
+use windows_sys::Win32::System::Performance::QueryPerformanceCounter;
 
-use crate::alloc_count::{
-    self, ALLOC_MAIN_TID, ALLOC_TRAMPS, AllocHost, AllocSettings, SITE_COUNT, SiteDetourEnv,
+use crate::alloc_sites::{ALLOC_MAIN_TID, ALLOC_TRAMPS, SITE_COUNT};
+use crate::rollback_layout::{BornSet, Layout, MAX_REGIONS, RegionKind, STATE_BYTES};
+use crate::rollback_play::{
+    ArenaUse, OUTSIDE_BODIES_CAP, OUTSIDE_NODES_CAP, STRAY_REC_CAP, StrayRec, scene_pending_with,
 };
-use crate::detour::DetourEnv;
-use crate::hook::{self, HookEnv};
-use crate::menu::MemRead;
-use crate::menu_win::OwnProcess;
-use crate::rollback_draw::{
-    self, DrawDiag, SkipDraw, arena_row, compare_arena, compare_region_slots,
-};
-use crate::rollback_play::{OUTSIDE_BODIES_CAP, OUTSIDE_NODES_CAP, STRAY_REC_CAP, StrayRec};
-use crate::rollback_probe::{
-    BornSet, Buf, Counters, Layout, MAX_RECORDS, MAX_REGIONS, Marks, Probe, ProbeIo, RegionKind,
-    RegionResult, STATE_BYTES, Settings, Tables, TrialRecord, region_name, region_skips,
-};
-use crate::rollback_resim::{
-    self, MAX_SAMPLES, OUTPUT_RANGES, OutputMem, ResimMode, SavedOutputs, ScanAbort, ScanIo,
-};
-use crate::sites::check_table;
+use crate::rollback_resim::{self, OUTPUT_RANGES, OutputMem};
 use crate::stub::TEB_THREAD_ID;
 use crate::th09_addr::{
-    ALLOC_SITES, ALLOC_WRAP_OUTER, ALLOC_WRAP_RET, ASCII_COUNT, CALLOC_SITES, GAME_CODE_END,
-    GAME_CODE_START, LOADING, MATCH_END_MENU, PAUSE, RESIM_SCAN_SITE, RESIM_SITES,
-    ROLLBACK_ARENA_VM_TAGS, ROLLBACK_EXCLUDED_CALLERS, ROLLBACK_SLOT_ARRAYS, SUP_SCENE_CUR,
-    SUP_SCENE_REQ, SUPERVISOR,
+    ALLOC_WRAP_OUTER, ALLOC_WRAP_RET, ASCII_COUNT, GAME_CODE_END, GAME_CODE_START,
+    ROLLBACK_EXCLUDED_CALLERS,
 };
-use higanr_core::patch::AddrRange;
 
+/// ゲームの確保をDLLの領域に向けるかどうか（1 = 向ける）。rollback方式でマッチを動かしている間だけ1。
 pub static RB_REDIRECT: AtomicU32 = AtomicU32::new(0);
+/// 監視の間かどうか（1 = 監視の間）。確定していないtickを走らせている間だけ1（`GameWindow::tick`）。
 pub static RB_WATCH: AtomicU32 = AtomicU32::new(0);
+/// DLLの領域の先頭と終わりのアドレス。領域を確保するまでは0。
 pub static RB_BASE: AtomicU32 = AtomicU32::new(0);
 pub static RB_END: AtomicU32 = AtomicU32::new(0);
+/// 監視の間にゲームのスレッドがした確保のうちDLLの領域に向けなかった数。
 pub static RB_OUT_ALLOCS: AtomicU32 = AtomicU32::new(0);
+/// 監視の間の領域の外の解放のうち前からあるブロックの数。
 pub static RB_OUT_FREES: AtomicU32 = AtomicU32::new(0);
-/// 領域の外の解放のうち、同じ監視の間にCRTへ回した確保で生まれたブロック（`OUT_BORN`で検索できた）。
+/// 監視の間の領域の外の解放のうち監視の間に生まれたブロック（`OUT_BORN`にあるもの）の数。
 pub static RB_OUT_FREES_BORN: AtomicU32 = AtomicU32::new(0);
-/// 監視の間にCRTへ回した確保のうち`OUT_BORN`が満杯でアドレスをバックアップできなかったもの。
+/// `OUT_BORN`が満杯でアドレスを記録できなかった確保の数。
 pub static RB_OUT_UNTRACKED: AtomicU32 = AtomicU32::new(0);
-/// 監視の間にCRTへ回した確保のアドレス（`set_watch(true)`のたびに空にする）。ゲームのスレッドだけが触る。
+/// 監視の間にCRTで確保したブロックのアドレス。コピーと書き戻しのたびに空にする（`clear_out_born`）。ゲームのスレッドだけが触る。
 static OUT_BORN: BornSet = BornSet::new();
-/// `OUT_BORN`が同時にバックアップした数の最大（枠`BORN_CAP`の余裕を数字で見る）。
-pub static RB_OUT_BORN_MAX: AtomicU32 = AtomicU32::new(0);
-/// 1なら監視の間の前からある領域の外のブロックの解放をCRTへ渡さない（製品の経路の予測のtickだけ）。
-/// 予測のtickは書き戻されて確定のワードで進め直され、同じ解放がそこで本当に行われる。
+/// 監視の間に前からある領域の外のブロックの解放をCRTへ渡さないかどうか（1 = 渡さない）。確定していないtickの間だけ1。
+/// 確定していないtickは後で書き戻す。CRTへ渡すと書き戻す先のブロックがもうないことになる。本当に要る解放は確定の入力で進め直すときにもう一度起きる。
 pub static RB_HOLD_FREES: AtomicU32 = AtomicU32::new(0);
-/// CRTへ渡さなかった解放の数・そのアドレスをバックアップできなかった数（`HELD`が満杯になった）。
+/// CRTへ渡さなかった解放の数。
 pub static RB_OUT_FREES_HELD: AtomicU32 = AtomicU32::new(0);
+/// `HELD`が満杯でアドレスを記録できなかった数。
 pub static RB_HELD_UNTRACKED: AtomicU32 = AtomicU32::new(0);
-/// コピーの後にCRTへ渡さなかった解放のアドレス（コピー・書き戻しのたびに空にする）。ゲームのスレッドだけが触る。
+/// CRTへ渡さなかった解放のアドレス。コピーと書き戻しのたびに空にする。ゲームのスレッドだけが触る。
 static HELD: BornSet = BornSet::new();
-/// 1ならコピーの後に確定していないtickを走らせていて、まだ書き戻していない。
-/// この間に監視の外で起きた領域の外の解放を`RB_STRAY_FREES`に数える（書き戻すブロック・節が本当に解放されていないかの実測）。
+/// 書き戻し待ちかどうか（1 = コピーの後に確定していないtickを走らせ、まだ書き戻していない）。
+/// この間に監視の外で起きた領域の外の解放を`RB_STRAY_FREES`に数える。書き戻す先のブロックやノードが本当に解放されていないかを実機で調べるため。
 pub static RB_PENDING: AtomicU32 = AtomicU32::new(0);
 pub static RB_STRAY_FREES: AtomicU32 = AtomicU32::new(0);
+/// 領域の中のブロックを別のスレッドが解放しようとした数。領域へは返していない。
 pub static RB_FOREIGN_FREES: AtomicU32 = AtomicU32::new(0);
+/// 領域へ返せなかった解放の数（二重の解放やブロックの先頭でないポインタなど）。
 pub static RB_BAD_FREES: AtomicU32 = AtomicU32::new(0);
-/// 解放で中身を0で埋められなかった回数（`RawMem::zero`の範囲が領域を越えた）。届くと「印は空き・中身は古い」ブロックができるので数える。
+/// 解放するブロックの中身を0にできなかった回数（範囲が領域を越えた）。空きなのに古い中身が残ったブロックができるので数える。
 pub static RB_UNZEROED: AtomicU32 = AtomicU32::new(0);
+/// 領域に入らずCRTへ回した確保の数。
 pub static RB_ARENA_FULL: AtomicU32 = AtomicU32::new(0);
-static ARMED: AtomicU32 = AtomicU32::new(0);
-static STOP: AtomicU32 = AtomicU32::new(0);
-static RESULT_COUNT: AtomicU32 = AtomicU32::new(0);
+/// 領域の使った量（`top`）の最大（バイト）。書き戻しで`top`が戻っても下げない。書くのはゲームのスレッドだけ。
+static RB_ARENA_TOP_MAX: AtomicU32 = AtomicU32::new(0);
 
-// SAFETY（`#[unsafe(naked)]`。3つの入口に共通）: 本体は`naked_asm!`だけ。関数の先頭（`[esp]`が戻りアドレス、`[esp + 4]`がcdeclの引数1つ）に書いた`E9`から飛んでくる。
-// - 素通しの経路: eax・ecx・edxをpush / popで戻し、espを入った時と同じにしてトランポリンへ`jmp`。ebx・esi・edi・ebpには書かない。
-// - 割り当てた経路（malloc / new）と領域へ返した経路（free）: eaxに戻り値を書き込み、ecx・edxを戻して`ret`（cdeclなので引数は呼んだ側が後始末する）。元の関数もeax・ecx・edxを壊してよい。
+// SAFETY（`#[unsafe(naked)]`。malloc・operator new・freeの3つの入口に共通）: 本体は`naked_asm!`だけ。関数の先頭に書いた`E9`から飛んでくる。`[esp]`が戻りアドレス、`[esp + 4]`がcdeclの引数1つ。
+// - CRTへ素通しする経路: eax・ecx・edxをpush / popで戻し、espを入った時と同じにしてトランポリンへ`jmp`する。ebx・esi・edi・ebpには書かない。
+// - 領域から割り当てた経路（malloc / new）と領域へ返した経路（free）: eaxに戻り値を書き込み、ecx・edxを戻して`ret`する。cdeclなので引数は呼んだ側が後始末する。元の関数もeax・ecx・edxを壊してよい。
 //   フラグは戻さない（呼び出し規約で当てにされない。DFは変えない）。
-// - バックアップする経路（ゲームのスレッド・`rb_alloc`が0・監視が1）: 大きさを積み直してトランポリンを`call`し、戻り値を`rb_out_alloc`に渡してからeaxに書き込んで`ret`。
-//   operator newが例外を投げたらこの入口の枠はSEHの鎖に載っていないので飛び越され、捕まえた側がスタックを戻す。
+// - 記録する経路（ゲームのスレッドで`rb_alloc`が0を返し、監視が1）: 大きさを積み直してトランポリンを`call`し、戻り値を`rb_out_alloc`に渡してからeaxに書き込んで`ret`する。
+//   operator newが例外を投げるとSEHの鎖に載っていないこの入口の枠は飛び越され、例外を捕まえた側がスタックを戻す。
 // - 呼ぶRustの関数はcdeclでebx・esi・edi・ebpを保つ。読むのは自分のスタック・TEB（`fs:[0x24]`）・DLLの静的変数だけ。
-//   `[esp + … + ALLOC_WRAP_OUTER]`は確保の包みの中から呼ばれたときの包みの呼び出し元。自分のスレッドのスタックの中を読むだけ。
-// - ラベルは2〜6（0と1だけの名前は2進の数と紛れる）。
+//   `[esp + … + ALLOC_WRAP_OUTER]`は確保のラッパーの中から呼ばれたときのラッパーの戻りアドレス。自分のスレッドのスタックの中なので読める。
+// - ラベルは2から使う（0と1だけの名前は2進の数と紛れる）。
 macro_rules! rb_alloc_entry {
     ($name:ident, $site:expr) => {
         /// 確保の入口（`ALLOC_SITES`の`$site`行）。Rustからは呼ばない（アドレスを取るだけ）。
@@ -113,7 +102,7 @@ macro_rules! rb_alloc_entry {
                 "push eax",
                 "push ecx",
                 "push edx",
-                // ここのespをEとする: [E+12]戻りアドレス、[E+16]大きさ、包みの呼び出し元は[E+12+OUTER]。
+                // ここのespをEとする: [E+12] = 戻りアドレス、[E+16] = 大きさ、[E+12+OUTER] = ラッパーの戻りアドレス。
                 "mov eax, dword ptr fs:[{teb_tid}]",
                 "cmp eax, dword ptr [{main_tid}]",
                 "jne 3f",
@@ -129,13 +118,13 @@ macro_rules! rb_alloc_entry {
                 "add esp, 4",
                 "ret",
                 "7:",
-                // CRTへ回す確保（ゲームのスレッド）。監視の間だけ元の関数をトランポリン越しに呼び、戻り値のアドレスをバックアップしてから返す（監視の外は下の素通しのまま）。
+                // CRTへ回す確保（ゲームのスレッド）。監視の間は元の関数をトランポリンからcallし、確保したアドレスを記録してから返す。監視の外なら下の素通し。
                 "cmp dword ptr [{watch}], 0",
                 "je 3f",
                 "pop edx",
                 "pop ecx",
                 "pop eax",
-                // ここのespは入った時と同じ。大きさを積み直して呼ぶ（元の関数から見た[esp]と[esp+4]は呼ばれた時と同じ形）。
+                // ここのespは入った時と同じ。大きさを積み直してcallすると元の関数から見た[esp]と[esp+4]は直接呼ばれたときと同じ形になる。
                 "push dword ptr [esp + 4]",
                 "call dword ptr [{tramps} + {toff}]",
                 "add esp, 4",
@@ -197,10 +186,10 @@ pub extern "C" fn rb_free_entry() {
         "5:",
         "cmp dword ptr [{watch}], 0",
         "jne 7f",
-        // 監視の外でも予測のtickの後・書き戻しの前（`RB_PENDING`）なら、ゲームのスレッドのNULLでない解放を数えて素通しする。
+        // 監視の外でも書き戻し待ち（`RB_PENDING`）ならゲームのスレッドのNULLでない解放を記録してからCRTへ渡す。
         "cmp dword ptr [{pending}], 0",
         "jne 8f",
-        // コピーの後・最初の予測のtickの前でも、バックアップしたScreenEffectの本体があればその解放に印だけ立てる（数えない）。
+        // 書き戻し待ちでなくてもコピーのときに記録したScreenEffectの本体があれば本体の解放かどうかだけを調べる（数えない）。
         "cmp dword ptr [{body_n}], 0",
         "je 6f",
         "test eax, eax",
@@ -218,7 +207,7 @@ pub extern "C" fn rb_free_entry() {
         "mov edx, dword ptr fs:[{teb_tid}]",
         "cmp edx, dword ptr [{main_tid}]",
         "jne 6f",
-        // 誰が何を解放したかをバックアップする（診断）。rb_stray_free(ptr, 呼び手の戻りアドレス)。cdecl。eax・ecx・edxは壊れるが6で戻す。
+        // 診断のために誰が何を解放したかを記録する。rb_stray_free(ptr, 呼び手の戻りアドレス)。cdecl。eax・ecx・edxは壊れるが6で戻す。
         "push dword ptr [esp + 12]",
         "push eax",
         "call {stray}",
@@ -230,11 +219,11 @@ pub extern "C" fn rb_free_entry() {
         "mov edx, dword ptr fs:[{teb_tid}]",
         "cmp edx, dword ptr [{main_tid}]",
         "jne 6f",
-        // 期間の中で生まれたブロックか前からあるブロックかをアドレスで分けて数える（eax・ecx・edxは下で戻す）。
+        // 監視の間に生まれたブロックか前からあるブロックかを分けて数える。eax・ecx・edxは下で戻す。
         "push eax",
         "call {rb_out_free}",
         "add esp, 4",
-        // 1が返ったら（製品の経路の予測のtickの前からあるブロック）CRTへ渡さずに呼び手へ戻る。解放は確定のワードの進め直しがもう一度行う。
+        // 1が返ったらCRTへ渡さずに呼び手へ戻る（`RB_HOLD_FREES`）。
         "test eax, eax",
         "jz 6f",
         "pop edx",
@@ -262,23 +251,25 @@ pub extern "C" fn rb_free_entry() {
     )
 }
 
-/// `ALLOC_SITES`の行の番号（0包み・1包み・2 malloc・3 operator new・4 free）。`rollback_play::SITE_*`と同じ番号。
+/// `ALLOC_SITES`の行の番号（0 = 確保のラッパー、1 = 解放のラッパー、2 = malloc、3 = operator new、4 = free）。`rollback_play::SITE_*`と同じ番号。
 const SITE_MALLOC: usize = crate::rollback_play::SITE_MALLOC;
 const SITE_NEW: usize = crate::rollback_play::SITE_NEW;
 const SITE_FREE: usize = crate::rollback_play::SITE_FREE;
 const _: () = assert!(SITE_COUNT == 5 && SITE_MALLOC == 2 && SITE_NEW == 3 && SITE_FREE == 4);
 
 // ---- callocの監視（`th09_addr::CALLOC_SITES`）----
-/// callocの入口のトランポリン（`install_detour`がJMPを書く前に設定する。0の間はこの入口へ向くJMPは無い）。
+/// callocの入口のトランポリンのアドレス。`install_detour`がJMPを書く前に設定する。0の間はこの入口へ飛んでくるJMPはない。
 pub static RB_CALLOC_TRAMP: AtomicU32 = AtomicU32::new(0);
-/// 監視の間にゲームのスレッドでcallocを通った確保の数（`RB_OUT_ALLOCS`にも数える。内訳を見るため別にも持つ）。
+/// 監視の間にゲームのスレッドがcallocの入口を通った数（`RB_OUT_ALLOCS`にも数える）。入口を通ったことを検査が見る。
+#[cfg(test)]
 pub static RB_OUT_CALLOCS: AtomicU32 = AtomicU32::new(0);
 
-// SAFETY（`#[unsafe(naked)]`）: calloc `0x0047DE66`の先頭（`[esp]`が戻りアドレス、`[esp + 4]`が個数、`[esp + 8]`が大きさ。cdecl）に書いた`E9`から飛んでくる。
-// - 素通しの経路（監視の外・別のスレッド）: espとeax・ecx・edxを入った時と同じにしてトランポリンへ`jmp`（盗んだ2命令は即値のpush）。
-// - 監視の経路（`RB_WATCH`が1でゲームのスレッド）: 引数を積み直してトランポリンを`call`し、戻り値を`rb_out_calloc`に渡してからeaxに書き込んで`ret`。ecx・edxは元の関数と`rb_out_calloc`が壊したまま（どちらもcdeclでebx・esi・edi・ebpを保つ）。
-// - 読むのは自分のスタック・TEB・DLLの静的変数だけ。DLLの領域へは向けない（呼ぶ所8か所はどれも`GAME_CODE_END`の外）。ラベルは4だけ。
-/// callocの入口（`CALLOC_SITES`の行）。Rustからは呼ばない（アドレスを取るだけ）。
+// SAFETY（`#[unsafe(naked)]`）: calloc `0x0047DE66`の先頭に書いた`E9`から飛んでくる。`[esp]`が戻りアドレス、`[esp + 4]`が個数、`[esp + 8]`が大きさ（cdecl）。
+// - 素通しの経路（監視の外・別のスレッド）: espとeax・ecx・edxを入った時と同じにしてトランポリンへ`jmp`する。トランポリンに移した2命令は即値のpush。
+// - 監視の経路（`RB_WATCH`が1でゲームのスレッド）: 引数を積み直してトランポリンを`call`し、戻り値を`rb_out_calloc`に渡してからeaxに書き込んで`ret`する。
+//   ecx・edxは元の関数と`rb_out_calloc`が壊したまま。どちらもcdeclなのでebx・esi・edi・ebpは保つ。
+// - 読むのは自分のスタック・TEB・DLLの静的変数だけ。ラベルは4だけ。
+/// callocの入口。監視の間の確保を記録するだけでDLLの領域へは向けない（呼び出し元の8か所がどれも`GAME_CODE_END`の外なため）。Rustからは呼ばない（アドレスを取るだけ）。
 #[unsafe(naked)]
 pub extern "C" fn rb_calloc_entry() {
     core::arch::naked_asm!(
@@ -313,11 +304,11 @@ pub extern "C" fn rb_calloc_entry() {
 extern "C" fn rb_out_calloc(ptr: u32) {
     let _ = catch_unwind(AssertUnwindSafe(|| {
         RB_OUT_ALLOCS.fetch_add(1, Ordering::Relaxed);
+        #[cfg(test)]
         RB_OUT_CALLOCS.fetch_add(1, Ordering::Relaxed);
         if !OUT_BORN.add(ptr) {
             RB_OUT_UNTRACKED.fetch_add(1, Ordering::Relaxed);
         }
-        RB_OUT_BORN_MAX.fetch_max(OUT_BORN.len() as u32, Ordering::Relaxed);
     }));
 }
 
@@ -330,21 +321,35 @@ pub(crate) fn clear_out_born() {
 }
 
 pub(crate) fn arena_top() -> u32 {
-    // SAFETY: ゲームのスレッドだけが触るコンテナ（`GameCell`のSyncの注）。読むだけ。参照はこの式の中で終わる。
+    // SAFETY: `ARENA`はゲームのスレッドだけが触る（`GameCell`のSyncの注）。読むだけで参照はこの式の中で終わる。
     unsafe { (*ARENA.0.get()).as_ref() }.map_or(0, |a| a.state.top)
+}
+
+/// 領域の使用量と失敗の数。読み取りのスレッドから呼ぶので`ARENA`の中身には触らない。
+pub(crate) fn arena_use() -> ArenaUse {
+    let l = |a: &AtomicU32| a.load(Ordering::Relaxed);
+    ArenaUse {
+        top_max: l(&RB_ARENA_TOP_MAX),
+        size: l(&RB_END).saturating_sub(l(&RB_BASE)),
+        full: l(&RB_ARENA_FULL),
+        foreign_frees: l(&RB_FOREIGN_FREES),
+        bad_frees: l(&RB_BAD_FREES),
+        unzeroed: l(&RB_UNZEROED),
+    }
 }
 
 pub(crate) fn in_arena(addr: u32) -> bool {
     (RB_BASE.load(Ordering::Relaxed)..RB_END.load(Ordering::Relaxed)).contains(&addr)
 }
 
-/// 領域を確保して設定する（読み取りのスレッドで1回。巻き戻しの実験がもう設定していたら設定しない）。設定できたら領域の先頭。
+/// DLLの領域を確保する。読み取りのスレッドで1回だけ使える。
+/// 戻り値: 領域の先頭のアドレス。確保できないときとすでに確保してあるときは`None`。
 pub(crate) fn place_play_arena(bytes: u32) -> Option<u32> {
-    if armed() || RB_BASE.load(Ordering::SeqCst) != 0 {
+    if RB_BASE.load(Ordering::SeqCst) != 0 {
         return None;
     }
     let base = virtual_alloc(bytes)?;
-    // SAFETY: 設定するのは読み取りのスレッドの1回だけ。まだ`RB_BASE`を立てておらず入口のdetourも書いていないので、ゲームのスレッドはコンテナに触らない。
+    // SAFETY: 設定するのは読み取りのスレッドの1回だけ。まだ`RB_BASE`が0で入口のdetourも書いていないのでゲームのスレッドは`ARENA`に触らない。
     unsafe {
         *ARENA.0.get() = Some(Arena {
             state: ArenaState::new(),
@@ -371,7 +376,7 @@ impl ArenaMem for RawMem {
         self.len
     }
     fn read(&self, off: u32) -> u32 {
-        // SAFETY: `off`はアロケータが渡す`len`未満の4の倍数。`[base, base + len)`は`arm`がVirtualAllocで確保した領域で、プロセスが終わるまで返さない。
+        // SAFETY: `off`はアロケータが渡す`len`未満の4の倍数。`[base, base + len)`は`place_play_arena`がVirtualAllocで確保した領域で、プロセスが終わるまで返さない。
         unsafe { ((self.base + off) as usize as *const u32).read() }
     }
     fn write(&mut self, off: u32, v: u32) {
@@ -379,12 +384,12 @@ impl ArenaMem for RawMem {
         unsafe { ((self.base + off) as usize as *mut u32).write(v) }
     }
     fn zero(&mut self, off: u32, len: u32) {
-        // 解放のたびにブロックの中身（676 B〜8 KiB）を埋めるので、ワードごとの`write`でなく1回のmemsetで埋める。範囲が領域を越えるなら何も書かずに数える。
+        // 解放のたびにブロックの中身（676 B〜8 KiB）を埋めるのでワードごとの`write`でなく1回のmemsetにする。範囲が領域を越えるなら何も書かずに数える。
         if off.checked_add(len).is_none_or(|e| e > self.len) {
             RB_UNZEROED.fetch_add(1, Ordering::Relaxed);
             return;
         }
-        // SAFETY: `[base + off, base + off + len)`は上で検証したとおり領域の中。u8の書きなので境界の制約は無い。領域は`arm`がVirtualAllocで確保し、プロセスが終わるまで返さない。
+        // SAFETY: `[base + off, base + off + len)`は上で検証したとおり領域の中。u8の書きなので境界の制約はない。領域は`place_play_arena`がVirtualAllocで確保し、プロセスが終わるまで返さない。
         unsafe { core::ptr::write_bytes((self.base + off) as usize as *mut u8, 0, len as usize) }
     }
 }
@@ -394,23 +399,15 @@ struct Arena {
     mem: RawMem,
 }
 
-/// ゲームのスレッドだけが触るコンテナ。`arm`が読み取りのスレッドで1回だけ設定する。以後は入口と入力の地点だけが触る。
+/// ゲームのスレッドだけが触る変数。設置のときに読み取りのスレッドが1回だけ設定し、その後は入口と入力の地点だけが触る。
 pub(crate) struct GameCell<T>(pub(crate) UnsafeCell<Option<T>>);
-// SAFETY: 中身に触るのは設定する前の1回とその後のゲームのスレッドだけ。ゲームのスレッドは1本（実測）。別のスレッドの解放は中身に触らず数える。
+// SAFETY: 中身に触るのは設定するときの1回とその後のゲームのスレッドだけ。ゲームのスレッドは1本（実測）。別のスレッドの解放は中身に触らず数えるだけ。
 unsafe impl<T> Sync for GameCell<T> {}
 
 static ARENA: GameCell<Arena> = GameCell(UnsafeCell::new(None));
-static PROBE: GameCell<ProbeBox> = GameCell(UnsafeCell::new(None));
-/// 回ごとの記録。`TrialRecord`が診断の表（約2 KB）を持ち120件で0.6 MBを越える。そのため`arm`のスタックに一時の配列を作らないようヒープのブロックにした。
-static RESULTS: GameCell<Box<[TrialRecord]>> = GameCell(UnsafeCell::new(None));
 
-struct ProbeBox {
-    probe: Probe,
-    snap: u32,
-    d1: u32,
-    qpf: u64,
-}
-
+/// 確保の本当の呼び出し元。`ret`はmallocなどの戻りアドレス、`outer`はその`ALLOC_WRAP_OUTER`バイト先のワード。
+/// 確保のラッパーの中からの呼び出しなら`outer`にラッパーの戻りアドレスが入っている。
 fn caller_of(ret: u32, outer: u32) -> u32 {
     if ret == ALLOC_WRAP_RET { outer } else { ret }
 }
@@ -423,7 +420,8 @@ pub fn redirectable(ret: u32, outer: u32) -> bool {
             .any(|c| (c.start..c.end).contains(&caller))
 }
 
-/// 確保の入口から（ゲームのスレッド・`RB_REDIRECT`が1のときだけ）。領域から割り当てられたらアドレスを返し、割り当てないなら0を返す（入口はCRTへ素通し）。
+/// 確保の入口から呼ぶ（ゲームのスレッドで`RB_REDIRECT`が1のときだけ）。
+/// 戻り値: 領域から割り当てたアドレス。0なら入口がCRTで確保する。
 extern "C" fn rb_alloc(ret: u32, outer: u32, size: u32) -> u32 {
     catch_unwind(AssertUnwindSafe(|| alloc_inner(ret, outer, size))).unwrap_or(0)
 }
@@ -435,16 +433,22 @@ fn alloc_inner(ret: u32, outer: u32, size: u32) -> u32 {
         }
         return 0;
     }
-    // SAFETY: ゲームのスレッド（入口が検証した）。`ARENA`を設定した後にしか`RB_REDIRECT`は1にならない。
+    // SAFETY: ゲームのスレッド（入口が検証した）。`RB_REDIRECT`が1になるのは`ARENA`を設定した後だけ。
     let Some(a) = (unsafe { (*ARENA.0.get()).as_mut() }) else {
         return 0;
     };
-    // ブロックの先頭に呼び出し元をタグとして書く（比べるときに記録の処理のfpsのブロックを見分ける）。
+    // ブロックの先頭に呼び出し元を書く。メモリを見て誰の確保かを見分けるためで読むコードはない。
     match a
         .state
         .alloc_tagged(&mut a.mem, size, caller_of(ret, outer))
     {
-        Some(off) => a.mem.base + off,
+        Some(off) => {
+            // 書くのは1スレッドだけなので`fetch_max`は要らない。
+            if a.state.top > RB_ARENA_TOP_MAX.load(Ordering::Relaxed) {
+                RB_ARENA_TOP_MAX.store(a.state.top, Ordering::Relaxed);
+            }
+            a.mem.base + off
+        }
         None => {
             RB_ARENA_FULL.fetch_add(1, Ordering::Relaxed);
             0
@@ -477,12 +481,11 @@ extern "C" fn rb_out_alloc(ptr: u32) {
         if !OUT_BORN.add(ptr) {
             RB_OUT_UNTRACKED.fetch_add(1, Ordering::Relaxed);
         }
-        RB_OUT_BORN_MAX.fetch_max(OUT_BORN.len() as u32, Ordering::Relaxed);
     }));
 }
 
-/// 解放の入口から（ゲームのスレッド・監視の間・領域の外のNULLでないブロック）。
-/// 監視の間に生まれたブロックかどうかで分けて数え、製品の経路の予測のtickの前からあるブロックなら1を返す（入口はCRTへ渡さずに戻る）。
+/// 解放の入口から呼ぶ（ゲームのスレッドで監視の間の領域の外のNULLでないブロック）。
+/// 戻り値: 1 = CRTへ渡さずに戻る、0 = CRTへ渡す
 extern "C" fn rb_out_free(ptr: u32) -> u32 {
     catch_unwind(AssertUnwindSafe(|| {
         if OUT_BORN.take(ptr) {
@@ -502,25 +505,31 @@ extern "C" fn rb_out_free(ptr: u32) -> u32 {
     .unwrap_or(0)
 }
 
-/// 監視の外の解放のバックアップ（ゲームのスレッドだけが書き、読み取りのスレッドが読む）。`RB_STRAY_FREES`が上限を越えたら数だけ進める。
+/// 書き戻し待ちの間に監視の外で起きた解放の記録（診断）。残すのは最初の`STRAY_REC_CAP`件で総数は`RB_STRAY_FREES`。
+/// 1件の並びは呼び手の戻りアドレス・ポインタ・種類のビット（`StrayRec`）・コピーのフレーム。ゲームのスレッドだけが書き、読み取りのスレッドが読む。
 static STRAY_REC: [[AtomicU32; 4]; STRAY_REC_CAP] =
     [const { [const { AtomicU32::new(0) }; 4] }; STRAY_REC_CAP];
-/// コピーのときのバックアップ: 確定したフレーム・範囲の外の節のアドレス・コピーの表のブロックのアドレス（`set_stray_refs`）。
+// 解放されたブロックが何かを見分ける表。コピーのたびに`set_stray_refs`が作り直す。
+/// コピーしたフレーム（この前までが確定している）。
 static STRAY_FRAME: AtomicU32 = AtomicU32::new(0);
+/// コピーの範囲の外にあるノードの数とアドレス。
 static STRAY_NODE_N: AtomicU32 = AtomicU32::new(0);
 static STRAY_NODES: [AtomicU32; OUTSIDE_NODES_CAP] =
     [const { AtomicU32::new(0) }; OUTSIDE_NODES_CAP];
+/// コピーの表に載っているブロックの数とアドレス。
 static STRAY_BLOCK_N: AtomicU32 = AtomicU32::new(0);
 static STRAY_BLOCKS: [AtomicU32; MAX_REGIONS] = [const { AtomicU32::new(0) }; MAX_REGIONS];
-/// コピーのときにバックアップしたScreenEffectの本体のアドレスと、コピーの後に監視の外でCRTへ解放が渡った本体の印（第iビット = `STRAY_BODIES[i]`）。印はコピーのたびに消す。
+/// コピーのときに記録したScreenEffectの本体の数とアドレス。
 static STRAY_BODY_N: AtomicU32 = AtomicU32::new(0);
 static STRAY_BODIES: [AtomicU32; OUTSIDE_BODIES_CAP] =
     [const { AtomicU32::new(0) }; OUTSIDE_BODIES_CAP];
+/// コピーの後に監視の外で解放がCRTへ渡った本体（ビットi = `STRAY_BODIES[i]`）。コピーのたびに0にする。
 static STRAY_BODY_HIT: AtomicU32 = AtomicU32::new(0);
-// 印は1つのAtomicU32のビットで持つ（本体の枠が32を越えたらビットが足りない）。
+// `STRAY_BODY_HIT`は32ビットなので本体は32個まで。
 const _: () = assert!(OUTSIDE_BODIES_CAP <= 32);
 
-/// コピーのたびに監視の外の解放がだれのものかを見分ける表を作り直す。表より長い分は切る。`bodies`はバックアップしたScreenEffectの本体のアドレス（印を消してから設定する）。
+/// 解放されたブロックが何かを見分ける表を作り直す。コピーのたびに呼ぶ。表に入りきらない分は捨てる。
+/// `nodes`: 範囲の外のノード / `blocks`: コピーの表のブロック / `bodies`: ScreenEffectの本体（解放の印も消す）
 pub(crate) fn set_stray_refs(frame: u32, nodes: &[u32], blocks: &[u32], bodies: &[u32]) {
     STRAY_BODY_HIT.store(0, Ordering::Relaxed);
     let nb = bodies.len().min(STRAY_BODIES.len());
@@ -559,7 +568,8 @@ fn mark_body_freed(ptr: u32) -> bool {
     true
 }
 
-/// コピーのときにバックアップしたScreenEffectの本体`ptr`が、コピーの後に監視の外でCRTへ解放を渡されたかどうか。表に無いアドレスは真。
+/// コピーのときに記録したScreenEffectの本体`ptr`が、コピーの後に監視の外でCRTへ解放を渡されたかどうか。
+/// 表にないアドレスは解放されていないと言い切れないのでtrue（呼び手は書き戻さない）。
 pub(crate) fn body_freed(ptr: u32) -> bool {
     let n = (STRAY_BODY_N.load(Ordering::Relaxed) as usize).min(STRAY_BODIES.len());
     match STRAY_BODIES
@@ -572,20 +582,20 @@ pub(crate) fn body_freed(ptr: u32) -> bool {
     }
 }
 
-/// 解放の入口から（監視の外・書き戻し待ちでない・バックアップした本体の表が空でない）。バックアップした本体がCRTへ渡ったら印を立てる（数えない）。
+/// 解放の入口から呼ぶ（監視の外で書き戻し待ちでもなく、本体の表が空でないとき）。記録した本体の解放なら印を付ける。数えない。
 extern "C" fn rb_body_free(ptr: u32) {
     let _ = catch_unwind(AssertUnwindSafe(|| {
         mark_body_freed(ptr);
     }));
 }
 
-/// マッチを動かさなくなったときにバックアップした本体の表を空にする（マッチの外の解放が`rb_body_free`を通らないように）。
+/// ScreenEffectの本体の表を空にする。rollbackでマッチを動かさなくなったときに呼ぶ。空にしないとマッチの外の解放も毎回`rb_body_free`を通る。
 pub(crate) fn clear_stray_bodies() {
     STRAY_BODY_N.store(0, Ordering::Relaxed);
     STRAY_BODY_HIT.store(0, Ordering::Relaxed);
 }
 
-/// 解放の入口から（監視の外・書き戻し待ち）。数えて最初の`STRAY_REC_CAP`件まで呼び手・ポインタ・どの表に載っているか・コピーのフレームをバックアップする。確保も待ちもしない。
+/// 解放の入口から呼ぶ（監視の外で書き戻し待ちのとき）。解放を数え、最初の`STRAY_REC_CAP`件は呼び手とポインタの種類も記録する。確保も待ちもしない。
 extern "C" fn rb_stray_free(ptr: u32, ret: u32) {
     let _ = catch_unwind(AssertUnwindSafe(|| {
         let is_body = mark_body_freed(ptr);
@@ -653,7 +663,7 @@ pub(crate) fn is_rw(addr: u32, len: u32) -> bool {
     let mut p = addr;
     while p < end {
         let mut mbi = MEMORY_BASIC_INFORMATION::default();
-        // SAFETY: 自分のプロセスのアドレスの問い合わせだけ。書く先は自分の構造体で、大きさを渡す。
+        // SAFETY: 自分のプロセスのアドレスを問い合わせるだけ。書く先は自分の構造体でその大きさを渡す。
         let n = unsafe {
             VirtualQuery(
                 p as usize as *const core::ffi::c_void,
@@ -681,137 +691,10 @@ pub(crate) fn is_rw(addr: u32, len: u32) -> bool {
     true
 }
 
-fn current_len(r_kind: RegionKind, r_len: u32, arena: &Arena) -> u32 {
-    match r_kind {
-        RegionKind::Arena => arena.state.top,
-        RegionKind::ArenaState => STATE_BYTES,
-        _ => r_len,
-    }
-}
-
-struct RealProbeIo<'a> {
-    feed: &'a mut dyn FnMut(u16, u16),
-    snap: u32,
-    d1: u32,
-    qpf: u64,
-}
-
-impl RealProbeIo<'_> {
-    fn arena(&mut self) -> Option<&'static mut Arena> {
-        // SAFETY: 入力の地点（ゲームのスレッド）から。確保の入口も同じスレッドなので、この参照と重ならない。
-        unsafe { (*ARENA.0.get()).as_mut() }
-    }
-    fn buf(&self, b: Buf) -> u32 {
-        match b {
-            Buf::Snapshot => self.snap,
-            Buf::D1 => self.d1,
-        }
-    }
-}
-
-impl ProbeIo for RealProbeIo<'_> {
-    fn in_match(&mut self) -> bool {
-        let mut m = OwnProcess;
-        let scene = m.u32_at(SUPERVISOR + SUP_SCENE_CUR);
-        let loading = m.u32_at(LOADING);
-        let menu = m.u32_at(MATCH_END_MENU).map(|v| v & 0xFF);
-        let pause = m.u32_at(PAUSE).map(|v| v & 0xFF);
-        scene == Some(2) && loading == Some(0) && menu == Some(0) && pause == Some(0)
-    }
-    fn read_u32(&mut self, addr: u32) -> Option<u32> {
-        OwnProcess.u32_at(addr)
-    }
-    fn check_rw(&mut self, addr: u32, len: u32) -> bool {
-        is_rw(addr, len)
-    }
-    fn list_signature(&mut self) -> u64 {
-        let mut m = OwnProcess;
-        crate::rollback_play::list_signature_with(&mut |a| m.u32_at(a))
-    }
-    fn arena_top(&mut self) -> u32 {
-        self.arena().map_or(0, |a| a.state.top)
-    }
-    fn set_redirect(&mut self, on: bool) {
-        RB_REDIRECT.store(u32::from(on), Ordering::SeqCst);
-    }
-    fn set_watch(&mut self, on: bool) {
-        if on {
-            OUT_BORN.clear();
-        }
-        RB_WATCH.store(u32::from(on), Ordering::SeqCst);
-    }
-    fn counters(&mut self) -> Counters {
-        let l = |a: &AtomicU32| a.load(Ordering::Relaxed);
-        let (allocs, frees) = self
-            .arena()
-            .map_or((0, 0), |a| (a.state.allocs, a.state.frees));
-        Counters {
-            out_allocs: l(&RB_OUT_ALLOCS),
-            out_frees: l(&RB_OUT_FREES),
-            out_frees_born: l(&RB_OUT_FREES_BORN),
-            out_untracked: l(&RB_OUT_UNTRACKED),
-            foreign_frees: l(&RB_FOREIGN_FREES),
-            bad_frees: l(&RB_BAD_FREES),
-            arena_full: l(&RB_ARENA_FULL),
-            arena_allocs: allocs,
-            arena_frees: frees,
-        }
-    }
-    fn save(&mut self, l: &Layout, to: Buf) {
-        save_regions(l, self.buf(to));
-    }
-    fn restore(&mut self, l: &Layout) {
-        restore_regions(l, self.snap);
-    }
-    fn compare(&mut self, t: &Tables, l: &Layout, marks: &Marks, out: &mut [RegionResult]) {
-        self.compare_impl(t, l, marks, out, SkipDraw::None, None);
-    }
-    fn compare_draw(
-        &mut self,
-        t: &Tables,
-        l: &Layout,
-        marks: &Marks,
-        out: &mut [RegionResult],
-        skip: SkipDraw,
-        diag: &mut DrawDiag,
-    ) {
-        self.compare_impl(t, l, marks, out, skip, Some(diag));
-    }
-    fn feed(&mut self, p1: u16, p2: u16) {
-        (self.feed)(p1, p2);
-    }
-    fn now_us(&mut self) -> u64 {
-        if self.qpf == 0 {
-            return 0;
-        }
-        (qpc() as u128 * 1_000_000 / self.qpf as u128) as u64
-    }
-    fn stop_requested(&mut self) -> bool {
-        STOP.load(Ordering::Acquire) != 0
-    }
-    fn publish(&mut self, rec: &TrialRecord) {
-        let n = RESULT_COUNT.load(Ordering::Relaxed) as usize;
-        // SAFETY: 書くのはゲームのスレッドだけ。`[0, n)`は読み取りのスレッドが読むので触らず、`n`番目に書いてからReleaseで数を進める。
-        if let Some(rs) = unsafe { (*RESULTS.0.get()).as_mut() }
-            && n < rs.len()
-        {
-            rs[n] = *rec;
-            RESULT_COUNT.store(n as u32 + 1, Ordering::Release);
-        }
-    }
-    fn scene_request_pending(&mut self) -> bool {
-        scene_request_pending_now()
-    }
-    fn capture_outputs(&mut self) {
-        // SAFETY: ゲームのスレッドだけが触る（`SavedCell`のSyncの注）。バックアップできなければ`valid = false`のままなので最後の回の前の`apply_outputs`は何も書かない。
-        let saved = unsafe { &mut *SAVED.0.get() };
-        let _ = rollback_resim::capture_outputs(&mut RawOutputs, saved);
-    }
-}
-
-/// 範囲をバッファ`buf`へコピーする（アロケータの状態を含む）。`l`が書き込み可能な頁と検証した表で、`buf`が`l.buffer_bytes()`バイト以上のコピーのバッファのときだけ呼ぶ。
+/// `l`の範囲とアロケータの状態をバッファ`buf`へコピーする。
+/// `l`は書き込み可能なページだと検証した表、`buf`は`l.buffer_bytes()`バイト以上のコピーのバッファであること。
 pub(crate) fn save_regions(l: &Layout, buf: u32) {
-    // SAFETY: ゲームのスレッドだけが触るコンテナ（`GameCell`のSyncの注）。確保の入口も同じスレッドなので、この参照と重ならない（コピーしている間はゲームは動かない）。
+    // SAFETY: `ARENA`はゲームのスレッドだけが触る（`GameCell`のSyncの注）。確保の入口も同じスレッドなのでこの参照と重ならない（コピーしている間はゲームは動かない）。
     let Some(a) = (unsafe { (*ARENA.0.get()).as_mut() }) else {
         return;
     };
@@ -820,7 +703,7 @@ pub(crate) fn save_regions(l: &Layout, buf: u32) {
         match r.kind {
             RegionKind::ArenaState => {
                 let w = a.state.to_words();
-                // SAFETY: バッファの`[buf_off, buf_off + cap)`は呼び手が確保したコピーのバッファの中（cap = STATE_BYTES）。元はスタックで、重ならない。
+                // SAFETY: 書く先の`[buf_off, buf_off + cap)`は呼び手が確保したコピーのバッファの中（cap = STATE_BYTES）。元はスタックなので重ならない。
                 unsafe {
                     core::ptr::copy_nonoverlapping(
                         w.as_ptr().cast::<u8>(),
@@ -831,18 +714,19 @@ pub(crate) fn save_regions(l: &Layout, buf: u32) {
             }
             _ => {
                 let n = r.len.min(r.cap) as usize;
-                // 長さ0の範囲（コピーしないVMの配列。アドレスも0）は触らない（0バイトでも空のポインタを渡さない）。
+                // コピーしないVMの配列は長さもアドレスも0。0バイトでもヌルポインタは渡さない。
                 if n == 0 {
                     continue;
                 }
-                // SAFETY: 元の`[addr, addr + len)`は`fill`が書き込み可能な頁と検証した範囲かDLLの領域の`[base, base + top)`。先はバッファの中（len ≤ cap）。ゲームは動かない。
+                // SAFETY: 元の`[addr, addr + len)`は`fill_layout`が書き込み可能なページだと検証した範囲か、DLLの領域の`[base, base + top)`。先はバッファの中（len ≤ cap）。ゲームは動かない。
                 unsafe { core::ptr::copy_nonoverlapping(r.addr as usize as *const u8, dst, n) };
             }
         }
     }
 }
 
-/// バッファ`buf`から書き戻す（領域は`[0, コピーしたときの top)`を戻し、`[コピーしたときの top, 今の top)`を0にし、アロケータの状態を戻す）。`l`はコピーしたときの表（アドレスが変わっていないことを検証してから呼ぶ）。
+/// バッファ`buf`から範囲とアロケータの状態を書き戻す。`l`はコピーしたときの表。呼び手はアドレスが変わっていないことを検証してから呼ぶ。
+/// DLLの領域はコピーしたときの`top`までを戻し、そこから今の`top`までは割り当てていない所に戻るので0にする。
 pub(crate) fn restore_regions(l: &Layout, buf: u32) {
     // SAFETY: `save_regions`と同じ。
     let Some(a) = (unsafe { (*ARENA.0.get()).as_mut() }) else {
@@ -855,7 +739,7 @@ pub(crate) fn restore_regions(l: &Layout, buf: u32) {
         match r.kind {
             RegionKind::ArenaState => {
                 let mut w = [0u32; STATE_WORDS];
-                // SAFETY: バッファの中のSTATE_BYTESバイトを、スタックの語の配列へコピーするだけ。
+                // SAFETY: バッファの中のSTATE_BYTESバイトをスタックの配列へコピーするだけ。
                 unsafe {
                     core::ptr::copy_nonoverlapping(
                         src,
@@ -867,12 +751,12 @@ pub(crate) fn restore_regions(l: &Layout, buf: u32) {
             }
             RegionKind::Arena => {
                 let n = r.len.min(r.cap);
-                // SAFETY: 先はDLLの領域の`[base, base + n)`（nはコピーしたときのtop ≤ 領域の長さ）。元はバッファの中。
+                // SAFETY: 先はDLLの領域の`[base, base + n)`（nはコピーしたときのtopで領域の長さ以下）。元はバッファの中。
                 unsafe {
                     core::ptr::copy_nonoverlapping(src, r.addr as usize as *mut u8, n as usize)
                 };
                 if cur_top > n {
-                    // SAFETY: `[base + n, base + cur_top)`は領域の中（cur_top ≤ 領域の長さ）。割り当てていない所を0に戻す。
+                    // SAFETY: `[base + n, base + cur_top)`は領域の中（cur_top ≤ 領域の長さ）。
                     unsafe {
                         core::ptr::write_bytes(
                             (r.addr + n) as usize as *mut u8,
@@ -887,7 +771,7 @@ pub(crate) fn restore_regions(l: &Layout, buf: u32) {
                 if n == 0 {
                     continue;
                 }
-                // SAFETY: 先は`fill`が書き込み可能な頁と検証した範囲（コピーしたときと同じアドレスと長さ。呼び手がアドレスが変わっていないことを検証してから書き戻す）。元はバッファの中。ゲームは動いていない。
+                // SAFETY: 先は`fill_layout`が書き込み可能なページだと検証した範囲。アドレスと長さはコピーしたときと同じ（呼び手がアドレスの変わっていないことを検証してから呼ぶ）。元はバッファの中。ゲームは動いていない。
                 unsafe { core::ptr::copy_nonoverlapping(src, r.addr as usize as *mut u8, n) };
             }
         }
@@ -897,142 +781,14 @@ pub(crate) fn restore_regions(l: &Layout, buf: u32) {
     }
 }
 
-impl RealProbeIo<'_> {
-    /// D1のバッファと今の状態を範囲ごとに比べる。`diag`が`Some`なら診断を数え、`skip`が`Dead`なら描画用のフィールドを外す（純粋な判断は`rollback_draw`）。
-    fn compare_impl(
-        &mut self,
-        t: &Tables,
-        l: &Layout,
-        marks: &Marks,
-        out: &mut [RegionResult],
-        skip: SkipDraw,
-        mut diag: Option<&mut DrawDiag>,
-    ) {
-        let buf = self.d1;
-        let Some(a) = self.arena() else { return };
-        let cur_words = a.state.to_words();
-        if let Some(d) = diag.as_deref_mut() {
-            d.begin(ROLLBACK_SLOT_ARRAYS, skip);
-        }
-        let d1_state = l
-            .regions()
-            .iter()
-            .find(|r| r.kind == RegionKind::ArenaState)
-            .map_or_else(ArenaState::new, |r| {
-                let mut w = [0u32; STATE_WORDS];
-                // SAFETY: バッファの`[buf_off, buf_off + STATE_BYTES)`は`arm`が確保したコピーのバッファの中。先はスタックの語の配列。重ならない。
-                unsafe {
-                    core::ptr::copy_nonoverlapping(
-                        (buf + r.buf_off) as usize as *const u8,
-                        w.as_mut_ptr().cast::<u8>(),
-                        STATE_BYTES as usize,
-                    )
-                };
-                ArenaState::from_words(&w)
-            });
-        for (r, o) in l.regions().iter().zip(out.iter_mut()) {
-            let len1 = r.len.min(r.cap);
-            let len2 = current_len(r.kind, r.len, a);
-            // SAFETY: `a1`はバッファの中の`[buf_off, buf_off + len1)`。`a2`は今の状態（アロケータの状態はスタック、領域は`[base, base + top)`、ほかはD1と同じ範囲）。ゲームは動いていない（別のスレッドが .dataを書く所はコピーする範囲に含めていない）。
-            let a1 = unsafe {
-                core::slice::from_raw_parts((buf + r.buf_off) as usize as *const u8, len1 as usize)
-            };
-            let a2: &[u8] = match r.kind {
-                // SAFETY: `cur_words`はこの関数のスタックの語の配列で、`STATE_BYTES`はその大きさ。以下の借用の間、書き換えない。
-                RegionKind::ArenaState => unsafe {
-                    core::slice::from_raw_parts(
-                        cur_words.as_ptr().cast::<u8>(),
-                        STATE_BYTES as usize,
-                    )
-                },
-                // SAFETY: 上の`a2`の説明どおり、今の状態の範囲`[addr, addr + len2)`（`current_len`がアロケータの今の状態から出した長さ）。ゲームは動いていない。
-                _ => unsafe {
-                    core::slice::from_raw_parts(r.addr as usize as *const u8, len2 as usize)
-                },
-            };
-            // 比べない所（`th09_addr::ROLLBACK_COMPARE_SKIPS`）: fpsの計測のワード、fpsの位置にある文字の枠の文字のフィールド、領域の中は記録の処理のブロックのうち書き位置が進んだバイト。
-            // 領域は今（D2）のアロケータを歩く。
-            let skips = region_skips(t, r, a1, a2, (&a.state, &a.mem), marks);
-            // 診断のフックが無いときは今までの比較。有るときは範囲が枠の配列かarenaなら診断を数え、`skip`が`Dead`なら死んでいる枠・ブロックの描画用のフィールドを外す。
-            *o = match diag.as_deref_mut() {
-                Some(d) if r.kind == RegionKind::Arena => match arena_row(d) {
-                    Some((row, walk)) => compare_arena(
-                        r,
-                        ROLLBACK_ARENA_VM_TAGS,
-                        (a1, a2),
-                        &skips,
-                        skip,
-                        (&d1_state, &a.state, &a.mem),
-                        (row, walk),
-                    ),
-                    None => RegionResult::of(r, a1, a2, &skips),
-                },
-                Some(d) => {
-                    let name = region_name(t, r.kind);
-                    compare_region_slots(r, (name, ROLLBACK_SLOT_ARRAYS), (a1, a2), &skips, skip, d)
-                        .unwrap_or_else(|| RegionResult::of(r, a1, a2, &skips))
-                }
-                None => RegionResult::of(r, a1, a2, &skips),
-            };
-        }
-    }
-}
+// ---- 走査の入口 ----
 
-pub fn armed() -> bool {
-    ARMED.load(Ordering::Acquire) != 0
-}
-
-/// 入力の地点（台本の経路の先頭。ゲームのスレッド）。`Some(r)`なら入口へ`r`を返す（記録したワードをfeedした）。`feed`は「ローカル入力を1回読み、InputManagerの3本（1P・2P・合成）へfeed」。
-pub fn on_tick(feed: &mut dyn FnMut(u16, u16)) -> Option<u32> {
-    if !armed() {
-        return None;
-    }
-    // SAFETY: `ARMED`をAcquireで1と読んだので、`arm`が設定した入れ物が見える。触るのはゲームのスレッドだけ。
-    let pb = unsafe { (*PROBE.0.get()).as_mut() }?;
-    let mut io = RealProbeIo {
-        feed,
-        snap: pb.snap,
-        d1: pb.d1,
-        qpf: pb.qpf,
-    };
-    match catch_unwind(AssertUnwindSafe(|| pb.probe.on_tick(&mut io))) {
-        Ok(r) => r,
-        Err(_) => {
-            // パニック: 確保の向け先を戻して、以後は何もしない（ゲームは元のまま続く）。
-            RB_REDIRECT.store(0, Ordering::SeqCst);
-            RB_WATCH.store(0, Ordering::SeqCst);
-            ARMED.store(0, Ordering::SeqCst);
-            None
-        }
-    }
-}
-
-pub fn after_feed(p1: u16, p2: u16) {
-    if !armed() {
-        return;
-    }
-    // SAFETY: `on_tick`と同じ。
-    if let Some(pb) = unsafe { (*PROBE.0.get()).as_mut() } {
-        pb.probe.after_feed(p1, p2);
-    }
-}
-
-// ---- 走査の入口（判断は`rollback_resim.rs`）----
-/// 元の走査（`RESIM_SITES`の行の元の飛び先`0x0042C700`）。この入口へ向くcallを書く前に`install_call_hook_at`の`prepare`が設定する。
+/// 元の走査（`0x0042C700`）のアドレス。0 = 走査のcallをまだ書き換えていない。callを書き換える前に`install_call_hook_at`の`prepare`が設定する。
 static SCAN_ORIGINAL: AtomicU32 = AtomicU32::new(0);
-/// 追加の走査1回ごとの時間（マイクロ秒）のサンプル。書き手はゲームのスレッドだけ。サンプルを書いてからReleaseで数を進める。
-static SAMPLES: [AtomicU32; MAX_SAMPLES] = [const { AtomicU32::new(0) }; MAX_SAMPLES];
-static SAMPLE_COUNT: AtomicU32 = AtomicU32::new(0);
-static SAMPLE_DROPPED: AtomicU32 = AtomicU32::new(0);
 
-struct SavedCell(UnsafeCell<SavedOutputs>);
-// SAFETY: 触るのはゲームのスレッドだけ（入力の地点の`capture_outputs`と、走査の入口の`before_last_call`）。読み取りのスレッドは触らない。
-unsafe impl Sync for SavedCell {}
-static SAVED: SavedCell = SavedCell(UnsafeCell::new(SavedOutputs::EMPTY));
-
-// SAFETY（`#[unsafe(naked)]`）: `0x0042DCA9`の`call 0x42c700`の差し替え先。入った時は ecx = 更新の列のレジストリ`0x4ACFC8`（thiscallのthis）、引数は無く、元の走査は`ret`。
-// ecxを積んでRustの`rb_scan_wrapper`（cdecl、引数1つ、戻り値eax）を呼び、`add esp, 4`で後始末して`ret`。
-// ebx・esi・edi・ebpとespはcdeclの決まりで保たれる（do_frameは esi = ウィンドウ・ediを走査をまたいで使う）。
+// SAFETY（`#[unsafe(naked)]`）: `0x0042DCA9`の`call 0x42c700`の差し替え先。入った時は ecx = 更新のリストのレジストリ`0x4ACFC8`（thiscallのthis）でスタックの引数はない。元の走査も`ret`で戻る。
+// ecxを積んでRustの`rb_scan_wrapper`（cdecl、引数1つ、戻り値eax）を呼び、`add esp, 4`で後始末して`ret`する。
+// ebx・esi・edi・ebpとespはcdeclの決まりで保たれる（do_frameは esi = ウィンドウ とediを走査をまたいで使う）。
 // eax・ecx・edxは壊れてよい（呼ぶ側は戻り値のeaxだけを読み、ecxは`0x0042DCAE`で設定し直す）。
 // DFは`cld`で0。x87のスタックはcallの境目で空。制御ワードは変えない。読むのは自分のスタックだけ。
 /// 走査のcall（`0x0042DCA9`）の差し替え先。Rustからは呼ばない（アドレスを取るだけ）。
@@ -1050,29 +806,29 @@ pub extern "C" fn rb_scan_entry() {
 
 fn call_original(this: u32) -> i32 {
     let f = SCAN_ORIGINAL.load(Ordering::Relaxed);
-    // SAFETY: `f`は`RESIM_SITES`の行の元の飛び先`0x0042C700`（thiscall）で、この入口へ向くcallを書く前に設定されるので、呼ばれるときは0でない。
+    // SAFETY: `f`は元の走査`0x0042C700`（thiscall）。この入口へ向くcallを書く前に設定されるので呼ばれるときは0でない。
     let f: unsafe extern "thiscall" fn(u32) -> i32 = unsafe { core::mem::transmute(f as usize) };
-    // SAFETY: 上と同じ。走査の中のパニックはゲームのコード（Rustではない）の外へは出ない。
+    // SAFETY: 上と同じ。走査の中はゲームのコードなのでRustのパニックは出てこない。
     unsafe { f(this) }
 }
 
-/// 走査の包みで先に聞くフック（rollbackのモードの配線が設定する）。`Some(ret)`ならそのフックが走査を呼び終えて`ret`をdo_frameへ返す。0は未設定。
+/// 走査の入口が先に呼ぶフック（`ScanHandler`のアドレス）。0 = 未設定。
 static SCAN_HANDLER: AtomicU32 = AtomicU32::new(0);
 
-/// 走査の包みで先に聞くフックの型（ゲームのスレッドで呼ばれる。`this`は走査の this = 更新の列のレジストリ）。
+/// 走査の入口が先に呼ぶフックの型。ゲームのスレッドで呼ばれる。`this`は更新のリストのレジストリ。
+/// `Some(ret)`はフックが走査を呼び終えたという意味で`ret`をそのままdo_frameへ返す。`None`なら入口が元の走査を1回呼ぶ。
 pub type ScanHandler = fn(this: u32) -> Option<i32>;
 
-/// 走査の包みで先に聞くフックを設定する・外す（`script_win::install_rollback_wiring`が呼ぶ。`None`で外す）。
+/// フックを設定する。`None`で外す。
 pub fn set_scan_handler(h: Option<ScanHandler>) {
     SCAN_HANDLER.store(h.map_or(0, |f| f as usize as u32), Ordering::Release);
 }
 
-/// 走査の包みのフックが設定されているかどうか。
 pub(crate) fn scan_handler_is_set() -> bool {
     SCAN_HANDLER.load(Ordering::Acquire) != 0
 }
 
-/// 元の走査を1回呼ぶ（走査のcallを書く前は呼ばない —— `scan_hooked`を先に見る）。
+/// 元の走査を1回呼ぶ。走査のcallを書き換える前は呼べないので先に`scan_hooked`を見る。
 pub(crate) fn call_scan(this: u32) -> i32 {
     call_original(this)
 }
@@ -1081,7 +837,7 @@ pub(crate) fn scan_hooked() -> bool {
     SCAN_ORIGINAL.load(Ordering::Acquire) != 0
 }
 
-/// 走査の元の飛び先を設定する（設置が、走査のcallを書く前に呼ぶ —— `install_call_hook_at`の`prepare`）。
+/// 元の走査のアドレスを設定する。設置が走査のcallを書き換える前に呼ぶ。
 pub(crate) fn set_scan_original(addr: u32) {
     SCAN_ORIGINAL.store(addr, Ordering::SeqCst);
 }
@@ -1093,94 +849,42 @@ pub(crate) fn scan_entry_address() -> u32 {
 extern "C" fn rb_scan_wrapper(this: u32) -> i32 {
     let h = SCAN_HANDLER.load(Ordering::Acquire);
     if h != 0 {
-        // SAFETY: `h`は`set_scan_handler`が`ScanHandler`のアドレスを32ビットにして保存した値で、0でない。関数のアドレスと整数は32ビットで同じ大きさ。
+        // SAFETY: `h`は`set_scan_handler`が保存した`ScanHandler`のアドレスで0でない。関数のアドレスと整数は32ビットで同じ大きさ。
         let f: ScanHandler = unsafe { core::mem::transmute::<usize, ScanHandler>(h as usize) };
         match catch_unwind(AssertUnwindSafe(|| f(this))) {
             Ok(Some(r)) => return r,
             Ok(None) => {}
             Err(_) => {
-                // パニック: フックを外す。フックの中で走査を呼び終えていたかは分からないので走査を呼び直さず1（描画へ進む値）を返す（同じフレームで2回更新しない）。
+                // フックが走査を呼び終えていたかは分からない。呼び直すと同じフレームで2回更新しうるので呼ばずに1（描画へ進む値）を返す。
                 SCAN_HANDLER.store(0, Ordering::SeqCst);
                 RB_REDIRECT.store(0, Ordering::SeqCst);
-                // フックを外したまま対戦を続けると相手だけが先へ進むのでネットワークを閉じ、相手にBYEを出す。
+                // フックを外したまま対戦を続けると相手だけが先へ進む。ネットワークを閉じて相手にBYEを送る。
                 crate::script_win::net_panicked();
                 return 1;
             }
         }
     }
-    if !armed() {
-        return call_original(this);
-    }
-    // SAFETY: `ARMED`をAcquireで1と読んだので、`arm`が設定した入れ物が見える。触るのはゲームのスレッド（ここ）だけ。
-    let Some(qpf) = (unsafe { (*PROBE.0.get()).as_ref() }).map(|pb| pb.qpf) else {
-        return call_original(this);
-    };
-    let mut io = RealScan {
-        this,
-        qpf,
-        last_us: 0,
-        // 走査を1回も呼ぶ前にパニックしたときの戻り値（2 = ノードを通った。do_frameは描画へ進む）。
-        last_ret: 2,
-    };
-    match catch_unwind(AssertUnwindSafe(|| rollback_resim::run_scan(&mut io))) {
-        Ok(r) => r,
-        Err(_) => {
-            // パニック: 確保の向け先を戻して、以後は何もしない（ゲームは元のまま続く）。最後に受けた戻り値を返す。
-            RB_REDIRECT.store(0, Ordering::SeqCst);
-            RB_WATCH.store(0, Ordering::SeqCst);
-            ARMED.store(0, Ordering::SeqCst);
-            io.last_ret
-        }
-    }
+    call_original(this)
 }
 
-pub(crate) fn scene_request_pending_now() -> bool {
-    let mut m = OwnProcess;
-    match (
-        m.u32_at(SUPERVISOR + SUP_SCENE_REQ),
-        m.u32_at(SUPERVISOR + SUP_SCENE_CUR),
-    ) {
-        (Some(req), Some(cur)) => req != cur,
-        _ => true,
-    }
-}
-
-/// `scene_request_pending_now`の直読みバージョン（観戦者の早送り用）。余分な走査ごとに見るので`ReadProcessMemory`のsyscallを避け、`rollback_play_win::read_fast`で直に読む。読めなければtrue。
+/// 次の場面の要求が立っているかどうか。余分な更新のたびに見るのでシステムコールを使わない`read_fast`で読む。
 pub(crate) fn scene_request_pending_fast() -> bool {
-    use crate::rollback_play_win::read_fast;
-    match (
-        read_fast(SUPERVISOR + SUP_SCENE_REQ),
-        read_fast(SUPERVISOR + SUP_SCENE_CUR),
-    ) {
-        (Some(req), Some(cur)) => req != cur,
-        _ => true,
-    }
+    scene_pending_with(&mut crate::rollback_play_win::read_fast)
 }
 
-fn push_sample(us: u32) {
-    let n = SAMPLE_COUNT.load(Ordering::Relaxed) as usize;
-    match SAMPLES.get(n) {
-        Some(slot) => {
-            slot.store(us, Ordering::Relaxed);
-            SAMPLE_COUNT.store(n as u32 + 1, Ordering::Release);
-        }
-        None => {
-            SAMPLE_DROPPED.fetch_add(1, Ordering::Relaxed);
-        }
-    }
-}
-
-/// 観戦者の早送り（`spectate_watch/ff.rs`）が最初の走査の前に文字の数をバックアップする。読めなければ`None`（その表示では早送りしない）。
+/// 描画を待っている文字の数を読む。余分な更新をする前に取っておく。読めなければ`None`（その表示では余分に更新しない）。
 pub(crate) fn ff_read_ascii() -> Option<u32> {
     RawOutputs.read_u32(ASCII_COUNT)
 }
 
-/// 観戦者の早送りが余分な走査の前に呼ぶ。文字の数を`ascii0`へ戻す。書き込めたら真。SEとBGMの待ち行列は触らない（余分な回のSEはゲームが積んだとおり待ち行列に残る）。
+/// 文字の数を`ascii0`へ戻す。余分な更新の前に呼ぶ。戻さないと描画しない更新の分だけ文字が溜まる。
+/// SEとBGMの待ち行列は触らない（余分な更新の音も、ゲームが追加したとおりに待ち行列に残る）。
+/// 戻り値: 書き込めたかどうか。
 pub(crate) fn ff_drop_outputs(ascii0: u32) -> bool {
     RawOutputs.write_u32(ASCII_COUNT, ascii0)
 }
 
-/// 出力（SE・BGM・文字の数）をワード単位で読み書きする本物。`OUTPUT_RANGES`の外は断る（`arm`がその3つの範囲を書き込み可能な頁と検証した）。
+/// SE・BGM・文字の数の読み書き。`OUTPUT_RANGES`の外は断る。その3つの範囲が書き込み可能なページなことは設置が`output_ranges_rw`で検証した。
 struct RawOutputs;
 
 impl OutputMem for RawOutputs {
@@ -1188,7 +892,7 @@ impl OutputMem for RawOutputs {
         if !rollback_resim::output_addr_allowed(addr) {
             return None;
         }
-        // SAFETY: `addr`は`OUTPUT_RANGES`の中の4バイト境界のワードで、`arm`が読み書きできる頁と検証した。ゲームのスレッドで、ゲームは動いていない（入力の地点か走査の間）。
+        // SAFETY: `addr`は`OUTPUT_RANGES`の中の4バイト境界のワード。設置が`output_ranges_rw`で読み書き可能なページだと検証した。ゲームのスレッドで呼び、ゲームは動いていない（入力の地点か走査の間）。
         Some(unsafe { (addr as usize as *const u32).read() })
     }
     fn write_u32(&mut self, addr: u32, v: u32) -> bool {
@@ -1201,17 +905,17 @@ impl OutputMem for RawOutputs {
     }
 }
 
-/// 検査の入口（`output_ranges_rw`を頁を見ずに真にする）。
+/// 検査用: `output_ranges_rw`にページを見ずにtrueを返させる。
 #[cfg(test)]
 pub(crate) static TEST_OUTPUT_RANGES_OK: core::sync::atomic::AtomicBool =
     core::sync::atomic::AtomicBool::new(false);
-/// 検査の入口（`output_ranges_rw`を頁を見ずに偽にする）。検査のプロセスの配置によっては同じアドレスが書き込み可能な頁に当たる。
+/// 検査用: `output_ranges_rw`にページを見ずにfalseを返させる。検査のプロセスでは同じアドレスがたまたま書き込み可能なことがあるため。
 #[cfg(test)]
 pub(crate) static TEST_OUTPUT_RANGES_NG: core::sync::atomic::AtomicBool =
     core::sync::atomic::AtomicBool::new(false);
 
 pub(crate) fn output_ranges_rw() -> bool {
-    // 検査のプロセスにはth09.exeの .dataの頁が無いので、検査が設置の配線を通すときだけ頁を見ずに決める。
+    // 検査のプロセスにはth09.exeの .dataのページがないので設置の配線を通す検査では結果を上の変数で決める。
     #[cfg(test)]
     if TEST_OUTPUT_RANGES_NG.load(Ordering::SeqCst) {
         return false;
@@ -1223,110 +927,7 @@ pub(crate) fn output_ranges_rw() -> bool {
     OUTPUT_RANGES.iter().all(|&(s, e)| is_rw(s, e - s))
 }
 
-struct RealScan {
-    this: u32,
-    qpf: u64,
-    last_us: u32,
-    last_ret: i32,
-}
-
-impl RealScan {
-    fn probe() -> Option<&'static mut ProbeBox> {
-        // SAFETY: `rb_scan_wrapper`が`ARMED`をAcquireで1と読んだ後。触るのはゲームのスレッドだけで、入力の地点の`on_tick`の借用は走査の中で終わっている。
-        unsafe { (*PROBE.0.get()).as_mut() }
-    }
-}
-
-impl ScanIo for RealScan {
-    fn call_scan(&mut self) -> i32 {
-        let t0 = qpc();
-        let r = call_original(self.this);
-        let t1 = qpc();
-        self.last_us = if self.qpf == 0 {
-            0
-        } else {
-            (u128::from(t1.saturating_sub(t0)) * 1_000_000 / u128::from(self.qpf))
-                .min(u128::from(u32::MAX)) as u32
-        };
-        self.last_ret = r;
-        r
-    }
-
-    fn take_owed(&mut self) -> Option<u32> {
-        Self::probe().and_then(|pb| pb.probe.take_owed())
-    }
-
-    fn before_last_call(&mut self) {
-        // SAFETY: ゲームのスレッドだけが触る（`SavedCell`のSyncの注）。
-        let saved = unsafe { &*SAVED.0.get() };
-        let ok = rollback_resim::apply_outputs(&mut RawOutputs, saved);
-        if let Some(pb) = Self::probe() {
-            pb.probe.note_outputs(ok);
-        }
-    }
-
-    fn after_call(&mut self, index: u32, _ret: i32) {
-        let req = scene_request_pending_now();
-        if let Some(pb) = Self::probe() {
-            pb.probe.note_scan(index, self.last_us, req);
-        }
-        if index >= 1 {
-            push_sample(self.last_us);
-        }
-    }
-
-    fn aborted(&mut self, _index: u32, why: ScanAbort) {
-        if let Some(pb) = Self::probe() {
-            pb.probe.note_abort(why);
-        }
-    }
-}
-
-/// 走査のcallをDLLの入口へ向ける（フレームの形のときだけ。書き込めたらtrue）。ここで表の検査と書く前の照合を通す。
-fn install_resim_hook(env: &mut dyn HookEnv, forbidden: &[AddrRange], out: &mut dyn Write) -> bool {
-    if cfg!(feature = "dist") {
-        let _ = writeln!(
-            out,
-            "巻き戻しの実験: resim = frame は配るバージョンでは書きません。realtime のまま動きます。"
-        );
-        return false;
-    }
-    if let Err(e) = check_table(RESIM_SITES, forbidden) {
-        let _ = writeln!(
-            out,
-            "巻き戻しの実験: 走査の call の表が検査に失敗した（{e:?}）ので書きません。realtime のまま動きます。"
-        );
-        return false;
-    }
-    let Some(def) = RESIM_SITES.iter().find(|d| d.name == RESIM_SCAN_SITE) else {
-        let _ = writeln!(
-            out,
-            "巻き戻しの実験: 表に {RESIM_SCAN_SITE} の行が無いので書きません。realtime のまま動きます。"
-        );
-        return false;
-    };
-    if !output_ranges_rw() {
-        let _ = writeln!(
-            out,
-            "巻き戻しの実験: SE・BGM・文字の数の欄が読み書きできるページでないので書きません。realtime のまま動きます。"
-        );
-        return false;
-    }
-    let entry = rb_scan_entry as *const () as usize as u32;
-    let r = hook::install_call_hook_at(env, def, entry, &mut |_, original| {
-        SCAN_ORIGINAL.store(original, Ordering::SeqCst);
-    });
-    hook::write_report(out, def, &r);
-    if !r.written() {
-        let _ = writeln!(
-            out,
-            "巻き戻しの実験: 走査の call が書けなかったので realtime のまま動きます。"
-        );
-    }
-    r.written()
-}
-
-/// 確保・解放の入口（malloc・operator new・free・calloc）のアドレス。ほかの地点は`None`（数える入口）。
+/// 確保と解放の入口のアセンブリのアドレス。`site`が`SITE_MALLOC`・`SITE_NEW`・`SITE_FREE`・`SITE_CALLOC`のどれでもなければ`None`。
 pub(crate) fn rb_entry_address(site: usize) -> Option<u32> {
     let f: extern "C" fn() = match site {
         SITE_MALLOC => rb_malloc_entry,
@@ -1346,48 +947,8 @@ pub(crate) fn set_rb_trampoline(site: usize, addr: u32) {
     }
 }
 
-/// 設置の入口（`alloc_count::install_all`へ渡すAllocHost。入口のアドレスとトランポリンの保存先だけを使う）。
-struct RbHost;
-
-impl AllocHost for RbHost {
-    fn read_ini(&mut self) -> Result<Option<String>, String> {
-        Ok(None)
-    }
-    fn game_thread_id(&mut self) -> Option<u32> {
-        None
-    }
-    fn open_outputs(&mut self) -> Result<String, String> {
-        Ok(String::new())
-    }
-    fn prepare_counters(&mut self, main_tid: u32) {
-        ALLOC_MAIN_TID.store(main_tid, Ordering::SeqCst);
-    }
-    fn entry_address(&self, site: usize) -> u32 {
-        match rb_entry_address(site) {
-            Some(a) => a,
-            None => crate::alloc_win::entry_address(site),
-        }
-    }
-    fn set_trampoline(&mut self, site: usize, addr: u32) {
-        set_rb_trampoline(site, addr);
-    }
-    fn start_writer(&mut self, _s: &AllocSettings, _i: [bool; SITE_COUNT]) -> Result<(), String> {
-        Ok(())
-    }
-    fn finish(&mut self) -> Option<Vec<String>> {
-        None
-    }
-}
-
-pub enum Armed {
-    /// iniに`[rollback_probe]`が無い（数える入口の経路へ）。
-    NotConfigured,
-    /// 扱った（設置したか、理由を書いて設置しなかった）。数える入口の経路へは進まない。
-    Handled,
-}
-
 fn virtual_alloc(bytes: u32) -> Option<u32> {
-    // SAFETY: 新しい領域を予約してコミットするだけ（読み書きできる頁。0で埋まっている）。
+    // SAFETY: 新しい領域を予約してコミットするだけ（読み書き可能なページ。0で埋まっている）。
     let p = unsafe {
         VirtualAlloc(
             core::ptr::null(),
@@ -1397,238 +958,6 @@ fn virtual_alloc(bytes: u32) -> Option<u32> {
         )
     };
     (!p.is_null()).then_some(p as usize as u32)
-}
-
-/// iniの本文を読み、`[rollback_probe]`があれば設置する（入力のフックを書いた後・台本の分岐を開く前）。
-pub fn arm(
-    text: &str,
-    hook_env: &mut dyn DetourEnv,
-    forbidden: &[AddrRange],
-    main_tid: Option<u32>,
-    out: &mut dyn Write,
-) -> Armed {
-    let s: Settings = match crate::rollback_probe::settings_from_text(text) {
-        Ok(None) => return Armed::NotConfigured,
-        Ok(Some(s)) => s,
-        Err(e) => {
-            let _ = writeln!(out, "巻き戻しの実験: ini が読めない（{e}）ので入れません");
-            return Armed::Handled;
-        }
-    };
-    if matches!(alloc_count::settings_from_text(text), Ok(Some(_))) {
-        let _ = writeln!(
-            out,
-            "巻き戻しの実験: [alloc_count] と同時には入れません（同じ 5 フック地点を使う）。どちらかを enable = 0 にしてください。"
-        );
-        return Armed::Handled;
-    }
-    if crate::rollback_play_win::armed() || RB_BASE.load(Ordering::SeqCst) != 0 {
-        let _ = writeln!(
-            out,
-            "巻き戻しの実験: rollback のモードの製品の処理フローがもう入っている（同じ入口と領域を使う）ので入れません"
-        );
-        return Armed::Handled;
-    }
-    let Some(tid) = main_tid else {
-        let _ = writeln!(
-            out,
-            "巻き戻しの実験: ゲームのスレッドの ID が取れないので入れません"
-        );
-        return Armed::Handled;
-    };
-    let Some(base) = virtual_alloc(s.arena_bytes) else {
-        let _ = writeln!(
-            out,
-            "巻き戻しの実験: 領域 {} バイトが確保できないので入れません",
-            s.arena_bytes
-        );
-        return Armed::Handled;
-    };
-    let mut probe = match Probe::new(s, Tables::th09(), base) {
-        Ok(p) => p,
-        Err(e) => {
-            let _ = writeln!(out, "巻き戻しの実験: 範囲の表の作成不能（{e}）。入れません");
-            return Armed::Handled;
-        }
-    };
-    let skip_draw = crate::rollback_probe::skip_draw_from_text(text).unwrap_or_default();
-    probe.set_skip_draw(skip_draw);
-    let buf_bytes = probe.plan().buffer_bytes();
-    let (Some(snap), Some(d1)) = (virtual_alloc(buf_bytes), virtual_alloc(buf_bytes)) else {
-        let _ = writeln!(
-            out,
-            "巻き戻しの実験: コピー用の領域 {buf_bytes} バイト × 2 が確保できないので入れません"
-        );
-        return Armed::Handled;
-    };
-    let mut qpf: i64 = 0;
-    // SAFETY: 書く先は自分の変数。
-    unsafe { QueryPerformanceFrequency(&mut qpf) };
-    // SAFETY: 設定するのは読み取りのスレッドの1回だけ。まだ`ARMED`も`RB_BASE`も立てておらず、ゲームのスレッドはコンテナに触らない。
-    unsafe {
-        *ARENA.0.get() = Some(Arena {
-            state: ArenaState::new(),
-            mem: RawMem {
-                base,
-                len: s.arena_bytes,
-            },
-        });
-        *PROBE.0.get() = Some(ProbeBox {
-            probe,
-            snap,
-            d1,
-            qpf: qpf as u64,
-        });
-        *RESULTS.0.get() = Some(vec![TrialRecord::EMPTY; MAX_RECORDS].into_boxed_slice());
-    }
-    RESULT_COUNT.store(0, Ordering::SeqCst);
-    SAMPLE_COUNT.store(0, Ordering::SeqCst);
-    SAMPLE_DROPPED.store(0, Ordering::SeqCst);
-    STOP.store(0, Ordering::SeqCst);
-    RB_BASE.store(base, Ordering::SeqCst);
-    RB_END.store(base + s.arena_bytes, Ordering::SeqCst);
-    alloc_count::reset_counters();
-    let mut host = RbHost;
-    host.prepare_counters(tid);
-    let _ = writeln!(
-        out,
-        "巻き戻しの実験: 領域 0x{base:08X}（{} MiB）、コピー用の領域 {buf_bytes} バイト × 2、範囲 {} 個、k = {:?}、各 {} 回、最初はマッチの {} tick 目、間 {} tick、進め直しの形 {}",
-        s.arena_bytes >> 20,
-        probe_regions(),
-        s.ks(),
-        s.trials_per_k,
-        s.start_ticks,
-        s.gap_ticks,
-        s.resim.name()
-    );
-    let _ = writeln!(
-        out,
-        "巻き戻しの実験: 描画用の VM の欄の除外 {}（skip_draw_fields。none は数えるだけ、dead は D1 で死んでいる枠の欄を比べから外す、all は生死に関係なく枠の配列の VM と使用中の VM の配列の欄を比べから外す。診断は比べから外す前の違いを、どれでも数える）",
-        skip_draw.name()
-    );
-    let written = alloc_count::install_all(hook_env, &mut host, ALLOC_SITES, forbidden, out);
-    if written[SITE_MALLOC] && written[SITE_NEW] && written[SITE_FREE] {
-        // フレームの形は走査のcallも書く。書き込めなければrealtimeへ戻す。
-        if s.resim == ResimMode::Frame && !install_resim_hook(hook_env, forbidden, out) {
-            // SAFETY: 設定した後・`ARMED`を立てる前なので、ゲームのスレッドはまだコンテナに触らない。
-            if let Some(pb) = unsafe { (*PROBE.0.get()).as_mut() } {
-                pb.probe.set_resim(ResimMode::Realtime);
-            }
-        }
-        let calloc = install_calloc(hook_env, forbidden, out);
-        ARMED.store(1, Ordering::Release);
-        let _ = writeln!(
-            out,
-            "巻き戻しの実験: 入れました（malloc・new・free の 3 フック地点を DLL の入口へ。包み 2 つは数えるだけ。calloc の見張り {}）。",
-            if calloc { "あり" } else { "なし" }
-        );
-    } else {
-        let _ = writeln!(
-            out,
-            "巻き戻しの実験: 3 フック地点のどれかが書けなかったので確保は向けません（{written:?}）。"
-        );
-    }
-    Armed::Handled
-}
-
-/// callocの入口を1地点だけ書く（表の検査と照合は`install_detour`の中。合わなければ書かない）。
-fn install_calloc(
-    hook_env: &mut dyn DetourEnv,
-    forbidden: &[AddrRange],
-    out: &mut dyn Write,
-) -> bool {
-    let Some(def) = CALLOC_SITES.first() else {
-        return false;
-    };
-    if let Err(e) = check_table(CALLOC_SITES, forbidden) {
-        let _ = writeln!(
-            out,
-            "巻き戻しの実験: calloc の表が検査に失敗した（{e:?}）ので書きません"
-        );
-        return false;
-    }
-    let mut host = RbHost;
-    let mut env = SiteDetourEnv {
-        inner: hook_env,
-        host: &mut host,
-        site: crate::rollback_play::SITE_CALLOC,
-    };
-    let r = crate::detour::install_detour(&mut env, def, forbidden);
-    crate::detour::write_report(out, def, &r);
-    r.written()
-}
-
-fn probe_regions() -> usize {
-    // SAFETY: `arm`の中（設定した直後、ゲームのスレッドがまだ触らない）からだけ呼ぶ。
-    unsafe { (*PROBE.0.get()).as_ref() }.map_or(0, |p| p.probe.plan().n)
-}
-
-pub fn finish(out: &mut dyn Write) {
-    // SAFETY: 読むだけ（`Probe`の設定と範囲の表は設定した後に変わらない）。
-    let Some(pb) = (unsafe { (*PROBE.0.get()).as_ref() }) else {
-        return;
-    };
-    STOP.store(1, Ordering::Release);
-    std::thread::sleep(std::time::Duration::from_millis(200));
-    let n = RESULT_COUNT.load(Ordering::Acquire) as usize;
-    let _ = writeln!(out, "==== 巻き戻しの実験 ====");
-    // SAFETY: `[0, n)`はゲームのスレッドが書き終えて数を進めた記録（Acquireで数を読んだ）。
-    let Some(rs) = (unsafe { (*RESULTS.0.get()).as_ref() }) else {
-        return;
-    };
-    let rs = &rs[..n.min(rs.len())];
-    let t = Tables::th09();
-    for r in rs {
-        for l in crate::rollback_probe::trial_lines(&t, pb.probe.plan(), r) {
-            let _ = writeln!(out, "{l}");
-        }
-        for l in rollback_draw::trial_lines(&r.draw) {
-            let _ = writeln!(out, "{l}");
-        }
-    }
-    for l in crate::rollback_probe::summary_lines(&t, pb.probe.settings(), rs) {
-        let _ = writeln!(out, "{l}");
-    }
-    for l in rollback_draw::summary_lines(rs, pb.probe.skip_draw()) {
-        let _ = writeln!(out, "{l}");
-    }
-    let ns = (SAMPLE_COUNT.load(Ordering::Acquire) as usize).min(MAX_SAMPLES);
-    let samples: Vec<u32> = SAMPLES[..ns]
-        .iter()
-        .map(|a| a.load(Ordering::Relaxed))
-        .collect();
-    let _ = writeln!(
-        out,
-        "巻き戻しの実験: 進め直しの形 {}",
-        pb.probe.settings().resim.name()
-    );
-    for l in rollback_resim::summary_lines(rs, &samples, SAMPLE_DROPPED.load(Ordering::Relaxed)) {
-        let _ = writeln!(out, "{l}");
-    }
-    let _ = writeln!(
-        out,
-        "巻き戻しの実験: 記録 {n} 件（予定の回を{}）",
-        if pb.probe.finished() {
-            "全部終えた"
-        } else {
-            "終える前に止めた"
-        }
-    );
-    let _ = writeln!(
-        out,
-        "巻き戻しの実験: 領域の外の解放（見張りの間）{} / 別のスレッドの領域の解放 {} / 断った解放 {} / 0 で埋められなかった解放 {} / 領域が足りない {} / 状態の外の確保（見張りの間）{}（うち calloc {}） / 窓の中で生まれた外の塊の解放 {} / アドレスを控えられなかった外の確保 {} / 同時に控えた外の塊の最大 {}（枠 {}）",
-        RB_OUT_FREES.load(Ordering::Relaxed),
-        RB_FOREIGN_FREES.load(Ordering::Relaxed),
-        RB_BAD_FREES.load(Ordering::Relaxed),
-        RB_UNZEROED.load(Ordering::Relaxed),
-        RB_ARENA_FULL.load(Ordering::Relaxed),
-        RB_OUT_ALLOCS.load(Ordering::Relaxed),
-        RB_OUT_CALLOCS.load(Ordering::Relaxed),
-        RB_OUT_FREES_BORN.load(Ordering::Relaxed),
-        RB_OUT_UNTRACKED.load(Ordering::Relaxed),
-        RB_OUT_BORN_MAX.load(Ordering::Relaxed),
-        crate::rollback_probe::BORN_CAP
-    );
 }
 
 #[cfg(test)]
@@ -1677,34 +1006,38 @@ mod tests {
     }
 
     static SEEN_ECX: AtomicU32 = AtomicU32::new(0);
+    static SCAN_CALLS: AtomicU32 = AtomicU32::new(0);
 
-    // SAFETY（`#[unsafe(naked)]`）: 元の走査の代わり（検査だけ）。入った時のecxを書き、eaxに0x1234を書き込み、ecx・edxを壊して`ret`する。
+    // SAFETY（`#[unsafe(naked)]`）: 元の走査の代わり（検査だけ）。入った時のecxを書き、回数を1つ足し、eaxに0x1234を書き込み、ecx・edxを壊して`ret`する。
     #[unsafe(naked)]
     extern "C" fn fake_scan() {
         core::arch::naked_asm!(
             "mov dword ptr [{seen}], ecx",
+            "inc dword ptr [{calls}]",
             "mov eax, 0x1234",
             "xor ecx, ecx",
             "xor edx, edx",
             "ret",
             seen = sym SEEN_ECX,
+            calls = sym SCAN_CALLS,
         )
     }
 
     #[test]
-    fn scan_entry_is_transparent_when_not_armed() {
+    fn scan_entry_is_transparent_without_a_handler() {
         use crate::stub::testkit::{
             AFTER, PRE_ESP, REAL_HOOK_TESTS, REG_EAX, REG_EBP, REG_EBX, REG_ECX, REG_EDI,
             call_with_regs, fake_this_addr,
         };
         let _g = REAL_HOOK_TESTS.lock().unwrap_or_else(|e| e.into_inner());
-        assert!(!armed(), "ほかの検査が ARMED を立てたまま");
         SCAN_ORIGINAL.store(fake_scan as *const () as usize as u32, Ordering::SeqCst);
         SEEN_ECX.store(0, Ordering::SeqCst);
+        SCAN_CALLS.store(0, Ordering::SeqCst);
         call_with_regs(rb_scan_entry as *const () as usize as u32);
         let after = |i: usize| AFTER[i].load(Ordering::SeqCst);
         assert_eq!(after(0), 0x1234, "元の走査の戻り値");
         assert_eq!(SEEN_ECX.load(Ordering::SeqCst), REG_ECX, "this");
+        assert_eq!(SCAN_CALLS.load(Ordering::SeqCst), 1, "元の走査の回数");
         assert_eq!(after(3), REG_EBX);
         assert_eq!(after(4), fake_this_addr());
         assert_eq!(after(5), REG_EDI);
@@ -1733,7 +1066,6 @@ mod tests {
     fn scan_entry_asks_the_play_handler_first() {
         use crate::stub::testkit::{AFTER, REAL_HOOK_TESTS, REG_ECX, call_with_regs};
         let _g = REAL_HOOK_TESTS.lock().unwrap_or_else(|e| e.into_inner());
-        assert!(!armed(), "ほかの検査が ARMED を立てたまま");
         SCAN_ORIGINAL.store(fake_scan as *const () as usize as u32, Ordering::SeqCst);
         HANDLER_HITS.store(0, Ordering::SeqCst);
         let entry = rb_scan_entry as *const () as usize as u32;
@@ -1754,6 +1086,7 @@ mod tests {
         );
 
         set_scan_handler(Some(handler_passes));
+        SCAN_CALLS.store(0, Ordering::SeqCst);
         call_with_regs(entry);
         assert_eq!(AFTER[0].load(Ordering::SeqCst), 0x1234, "元の走査の戻り値");
         assert_eq!(
@@ -1761,6 +1094,7 @@ mod tests {
             REG_ECX,
             "差し替え先が断ったのに元の走査を呼ばない"
         );
+        assert_eq!(SCAN_CALLS.load(Ordering::SeqCst), 1, "元の走査の回数");
 
         set_scan_handler(None);
         call_with_regs(entry);
@@ -1810,7 +1144,7 @@ mod tests {
         RB_END.store(0, Ordering::SeqCst);
         OUT_BORN.clear();
         HELD.clear();
-        // SAFETY: 引数の無い呼び出し。
+        // SAFETY: 引数のない呼び出し。
         let me = unsafe { GetCurrentThreadId() };
         ALLOC_MAIN_TID.store(me, Ordering::SeqCst);
         let hits = || FAKE_FREE_HITS.load(Ordering::SeqCst);
@@ -1826,7 +1160,7 @@ mod tests {
         RB_HOLD_FREES.store(0, Ordering::SeqCst);
         let (h, old) = (hits(), RB_OUT_FREES.load(Ordering::SeqCst));
         call_free_entry(0x0BAB_1050);
-        assert_eq!(hits(), h + 1, "旗 0 で止めた（E1 が変わる）");
+        assert_eq!(hits(), h + 1, "旗 0 で止めた");
         assert_eq!(RB_OUT_FREES.load(Ordering::SeqCst), old + 1);
         assert!(!freed_held(0x0BAB_1050));
 
@@ -1990,7 +1324,7 @@ mod tests {
         );
         RB_CALLOC_TRAMP.store(fake_calloc as *const () as usize as u32, Ordering::SeqCst);
         OUT_BORN.clear();
-        // SAFETY: 引数の無い呼び出し。
+        // SAFETY: 引数のない呼び出し。
         let me = unsafe { GetCurrentThreadId() };
         let counts = || {
             (
@@ -2044,6 +1378,248 @@ mod tests {
         RB_CALLOC_TRAMP.store(saved.2, Ordering::SeqCst);
     }
 
+    struct RbEntries;
+
+    impl crate::alloc_sites::EntryHost for RbEntries {
+        fn entry_address(&self, site: usize) -> u32 {
+            rb_entry_address(site).expect("入口がある")
+        }
+        fn set_trampoline(&mut self, site: usize, addr: u32) {
+            set_rb_trampoline(site, addr);
+        }
+    }
+
+    static NEW_MODE: AtomicU32 = AtomicU32::new(0x1234_5678);
+
+    #[inline(never)]
+    fn call_cdecl(addr: u32, a: u32, b: u32) -> u32 {
+        // SAFETY: 下の検査が書いた合成の関数（cdecl。引数は多くて2つ・戻り値u32）。detourの後も同じ働き。
+        let f: extern "C" fn(u32, u32) -> u32 = unsafe { core::mem::transmute(addr as usize) };
+        f(a, b)
+    }
+
+    #[test]
+    fn the_entries_keep_the_stolen_instructions_working_through_a_real_detour() {
+        use crate::alloc_sites::SiteDetourEnv;
+        use crate::hook_win::RealHook;
+        use crate::rollback_play::SITE_CALLOC;
+        use crate::sites::SiteDef;
+        use crate::stub::testkit::REAL_HOOK_TESTS;
+        use crate::th09_addr::{ALLOC_SITES, CALLOC_SITES};
+        use windows_sys::Win32::System::Memory::{
+            MEM_RELEASE, PAGE_EXECUTE_READ, VirtualFree, VirtualProtect,
+        };
+        use windows_sys::Win32::System::Threading::GetCurrentThreadId;
+        let _g = REAL_HOOK_TESTS.lock().unwrap_or_else(|e| e.into_inner());
+        let statics = [
+            &RB_REDIRECT,
+            &RB_WATCH,
+            &RB_HOLD_FREES,
+            &RB_PENDING,
+            &RB_BASE,
+            &RB_END,
+            &ALLOC_MAIN_TID,
+            &RB_CALLOC_TRAMP,
+            &ALLOC_TRAMPS[SITE_MALLOC],
+            &ALLOC_TRAMPS[SITE_NEW],
+            &ALLOC_TRAMPS[SITE_FREE],
+        ];
+        let saved = statics.map(|s| s.swap(0, Ordering::SeqCst));
+
+        // トランポリンに移す命令は表の行と同じ形にする。残りは積んだ値を戻り値にして戻る。mallocの絶対アドレスだけは検査の変数に替える。
+        let mut head = ALLOC_SITES[SITE_MALLOC].expected.to_vec();
+        head[2..6].copy_from_slice(&(NEW_MODE.as_ptr() as usize as u32).to_le_bytes());
+        let one: &[u8] = &[0x58, 0xC3]; // pop eax; ret
+        let two: &[u8] = &[0x58, 0x59, 0xC3]; // pop eax; pop ecx; ret
+        type Row<'a> = (usize, &'a SiteDef, Vec<u8>, &'a [u8], u32);
+        let rows: [Row; 4] = [
+            (
+                SITE_MALLOC,
+                &ALLOC_SITES[SITE_MALLOC],
+                head,
+                one,
+                0x1234_5678,
+            ),
+            (
+                SITE_NEW,
+                &ALLOC_SITES[SITE_NEW],
+                ALLOC_SITES[SITE_NEW].expected.to_vec(),
+                two,
+                35,
+            ),
+            (
+                SITE_FREE,
+                &ALLOC_SITES[SITE_FREE],
+                ALLOC_SITES[SITE_FREE].expected.to_vec(),
+                two,
+                0x0049_53F0,
+            ),
+            (
+                SITE_CALLOC,
+                &CALLOC_SITES[0],
+                CALLOC_SITES[0].expected.to_vec(),
+                two,
+                0x0049_5640,
+            ),
+        ];
+        let page = alloc_pages(4096).expect("検査のページ");
+        let at = |i: usize| page + i as u32 * 0x40;
+        for (i, (_, _, head, tail, _)) in rows.iter().enumerate() {
+            for (k, &b) in head.iter().chain(tail.iter()).enumerate() {
+                // SAFETY: いま確保した読み書きのできるページの中。
+                unsafe { ((at(i) as usize + k) as *mut u8).write_volatile(b) };
+            }
+        }
+        let mut old = 0;
+        // SAFETY: いま確保したページの保護を変えるだけ。
+        let ok =
+            unsafe { VirtualProtect(page as usize as *const _, 4096, PAGE_EXECUTE_READ, &mut old) };
+        assert_ne!(ok, 0);
+
+        let draw = crate::draw::DRAW_TRAMPOLINE.load(Ordering::SeqCst);
+        for (i, (site, def, head, _, want)) in rows.iter().enumerate() {
+            assert_eq!(call_cdecl(at(i), 35, 1), *want, "{}: detour の前", def.name);
+            let local = SiteDef {
+                name: def.name,
+                addr: at(i),
+                expected: Box::leak(head.clone().into_boxed_slice()),
+                kind: def.kind,
+                source: "検査の領域",
+            };
+            let mut real = RealHook::new();
+            let mut env = SiteDetourEnv {
+                inner: &mut real,
+                host: &mut RbEntries,
+                site: *site,
+            };
+            let r = crate::detour::install_detour(&mut env, &local, &[]);
+            assert!(r.written(), "{}: {r:?}", def.name);
+        }
+        assert_eq!(
+            crate::draw::DRAW_TRAMPOLINE.load(Ordering::SeqCst),
+            draw,
+            "描画の入口のトランポリンを書き換えた"
+        );
+        let tramps = [
+            ALLOC_TRAMPS[SITE_MALLOC].load(Ordering::SeqCst),
+            ALLOC_TRAMPS[SITE_NEW].load(Ordering::SeqCst),
+            ALLOC_TRAMPS[SITE_FREE].load(Ordering::SeqCst),
+            RB_CALLOC_TRAMP.load(Ordering::SeqCst),
+        ];
+        assert!(tramps.iter().all(|&t| t != 0), "{tramps:X?}");
+
+        // SAFETY: 引数のない呼び出し。
+        let me = unsafe { GetCurrentThreadId() };
+        let counts = || {
+            (
+                RB_OUT_ALLOCS.load(Ordering::SeqCst),
+                RB_OUT_FREES_BORN.load(Ordering::SeqCst),
+            )
+        };
+        // 素通し → 向け先と監視を有効にした別のスレッド → 同じくゲームのスレッド（ここはゲームのコードでないのでCRTへ回る）。
+        for (on, tid, counted) in [(0, me, 0), (1, me.wrapping_add(1), 0), (1, me, 1)] {
+            RB_REDIRECT.store(on, Ordering::SeqCst);
+            RB_WATCH.store(on, Ordering::SeqCst);
+            ALLOC_MAIN_TID.store(tid, Ordering::SeqCst);
+            OUT_BORN.clear();
+            let c0 = counts();
+            for (i, (_, def, _, _, want)) in rows.iter().enumerate() {
+                assert_eq!(
+                    call_cdecl(at(i), 35, 1),
+                    *want,
+                    "{}: 向け先 {on}・ゲームのスレッド {}",
+                    def.name,
+                    tid == me
+                );
+            }
+            let c1 = counts();
+            assert_eq!(
+                (c1.0 - c0.0, c1.1 - c0.1),
+                (3 * counted, counted),
+                "確保 3 回と、op_new が返した 35 の解放の数え"
+            );
+            for p in [0x1234_5678, 0x0049_5640] {
+                assert_eq!(OUT_BORN.contains(p), counted == 1, "{p:#x} の記録");
+            }
+        }
+
+        OUT_BORN.clear();
+        for (s, v) in statics.iter().zip(saved) {
+            s.store(v, Ordering::SeqCst);
+        }
+        for a in tramps.into_iter().chain([page]) {
+            // SAFETY: この検査が確保したページを1回ずつ返す。飛んでくる命令はこのページの中だけで、以後は呼ばない。
+            unsafe { VirtualFree(a as usize as *mut _, 0, MEM_RELEASE) };
+        }
+    }
+
+    #[test]
+    fn arena_use_follows_the_highest_top_the_full_allocs_and_the_foreign_frees() {
+        use crate::stub::testkit::REAL_HOOK_TESTS;
+        let _g = REAL_HOOK_TESTS.lock().unwrap_or_else(|e| e.into_inner());
+        const BYTES: u32 = 64 << 10;
+        let ret = GAME_CODE_START + 0x100;
+        let u0 = arena_use();
+        place_play_arena(BYTES).expect("領域を設定できる");
+        assert_eq!(arena_use().size, BYTES);
+
+        let first = rb_alloc(ret, 0, 1000);
+        assert!(in_arena(first));
+        let one = arena_use().top_max;
+        assert_eq!(one, arena_top(), "確保で進まない");
+        let second = rb_alloc(ret, 0, 5000);
+        assert!(in_arena(second));
+        let two = arena_use().top_max;
+        assert!(two > one, "2回目の確保で進まない");
+        assert_eq!(two, arena_top());
+
+        // 書き戻しと同じ形で`top`を戻す。
+        // SAFETY: 領域を設定したのはこの検査。ロックの中なのでほかのスレッドは触らない。
+        unsafe { (*ARENA.0.get()).as_mut() }.expect("ある").state = ArenaState::new();
+        assert!(in_arena(rb_alloc(ret, 0, 16)));
+        assert!(arena_top() < two);
+        assert_eq!(arena_use().top_max, two, "書き戻しで最大が下がった");
+
+        assert_eq!(rb_alloc(ret, 0, BYTES), 0, "入らない確保を割り当てた");
+        rb_free(first, 0);
+        rb_free(second, 0);
+        let u = arena_use();
+        assert_eq!(u.full, u0.full + 1);
+        assert_eq!(u.foreign_frees, u0.foreign_frees + 2);
+        assert_eq!(u.top_max, two, "断った確保で進んだ");
+
+        // SAFETY: 上と同じ。
+        unsafe { *ARENA.0.get() = None };
+        RB_BASE.store(0, Ordering::SeqCst);
+        RB_END.store(0, Ordering::SeqCst);
+        RB_ARENA_TOP_MAX.store(u0.top_max, Ordering::SeqCst);
+    }
+
+    #[test]
+    fn arena_use_carries_the_refused_and_the_unzeroed_frees() {
+        use crate::stub::testkit::REAL_HOOK_TESTS;
+        let _g = REAL_HOOK_TESTS.lock().unwrap_or_else(|e| e.into_inner());
+        const BYTES: u32 = 64 << 10;
+        let u0 = arena_use();
+        let base = place_play_arena(BYTES).expect("領域を設定できる");
+        rb_free(base + 0x100, 1);
+        {
+            // SAFETY: 領域を設定したのはこの検査。ロックの中なのでほかのスレッドは触らない。
+            let a = unsafe { (*ARENA.0.get()).as_mut() }.expect("ある");
+            a.mem.zero(BYTES - 8, 16);
+            a.mem.zero(BYTES - 8, 16);
+        }
+        let u = arena_use();
+        assert_eq!(u.bad_frees, u0.bad_frees + 1);
+        // `RawMem::zero`の検査が同時に数えうるので下限だけを見る。
+        assert!(u.unzeroed >= u0.unzeroed + 2);
+
+        // SAFETY: 上と同じ。
+        unsafe { *ARENA.0.get() = None };
+        RB_BASE.store(0, Ordering::SeqCst);
+        RB_END.store(0, Ordering::SeqCst);
+    }
+
     #[test]
     fn rw_check_accepts_heap_and_refuses_code_and_holes() {
         let v = vec![0u8; 3 * 4096];
@@ -2090,10 +1666,6 @@ mod tests {
             "ゲームのスレッドの経路（確保・解放）でヒープを確保した"
         );
         assert_eq!(st.live_blocks, 0);
-        assert!(
-            st.for_each_used(&mem, |_, _, _| panic!("使っている塊が残っている")),
-            "歩けない"
-        );
         let mut at = 0u32;
         while at < st.top {
             let c = mem.read(at + 4) as usize;
@@ -2108,8 +1680,14 @@ mod tests {
                     off - at
                 );
             }
+            assert_eq!(
+                st.free(&mut mem, at + higanr_core::arena::HEADER),
+                Err(higanr_core::arena::FreeError::NotInUse),
+                "使っている塊 {at:#x} が残っている"
+            );
             at += higanr_core::arena::HEADER + payload;
         }
+        assert_eq!(at, st.top, "塊の並びが top で終わらない");
         assert!(
             backing[..16].iter().all(|&w| w == GUARD),
             "領域の前を書いた"

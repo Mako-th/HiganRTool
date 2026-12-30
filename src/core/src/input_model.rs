@@ -1,21 +1,18 @@
-//! feed `0x0042ACE0`の模型。入力ワードをInputManagerの3本`[0]`/`[1]`/`[2]`に展開する規則（prev・リピート発火・押した瞬間・離した瞬間）。
-//! 逆アセンブル`42ace0`〜`42ad62`を読んで検証した。
-//! feed 1個ぶんのステートマシンだけを持つ。1P・2P・合成の3本の呼び分けは呼び出し側が行う。
+//! ゲームの入力の関数feed（`0x0042ACE0`）と同じ計算をする模型。
+//! ゲームは入力をInputManagerに持つ。`[0]` = 1P、`[1]` = 2P、`[2]` = 2人の合成の3本がある。
+//! feedは入力ワード（押しているキーのビットの集まり）を1本に渡し、押した瞬間・離した瞬間・リピートを計算して書く。
+//! この模型が計算するのは1本ぶん。計算の規則は逆アセンブル（`0x0042ACE0`〜`0x0042AD62`）で確認した。
 
-/// 台本のワードのうちゲームへ送ってよいビット。Z・X・Shift・Esc・方向の8ビットだけ。台本・peer_simのワードの検証が使う。
-/// ネットワークで送るワードはCtrlを足した`MATCH_SEND_MASK`（どちらもP/Homeの`0x0800`は含まない）。
+/// 台本とpeer_simのワードに書いてよいビット。Z・X・Shift・Esc・方向の8つ。
 pub const SEND_MASK: u16 = 0x00FF;
 
-/// ネットワークで送る入力ワード（選択の画面も試合も）のマスク。`SEND_MASK`にCtrl（`keys::CTRL`）を足したもの。
-/// 相手のワードのビットは自分の側でも効くのでEnterやP/Home（スクリーンショット`0x0042DBAA`）などは送らない。
-/// 送ると相手のPCにスクリーンショットを書かせてしまう。
-/// P/Homeはワードに混ぜない。
-/// 自分のPCではDLLが自分のキーボードの押した瞬間を覚える。
-/// Presentのラッパを呼ぶ間だけゲーム自身の判定のビットを立てて撮らせる（DLLの`shot_key_win`）。
+/// ネット対戦で相手へ送る入力ワードのマスク（選択の画面も試合も同じ）。`SEND_MASK`にCtrlを足したもの。
+/// 送ったビットは相手のPCのゲームでも効くので、EnterやP/Home（`keys::SHOT`）などは送らない。P/Homeを送ると相手のPCにスクリーンショットを書かせてしまう。
+/// 自分のP/Homeもワードには入れない。DLLの`shot_key_win`が自分のゲームにだけ伝える。
 pub const MATCH_SEND_MASK: u16 = SEND_MASK | keys::CTRL;
 
-/// メニューの間の自分の入力ワードのEnterを決定（Z）に読み替える。
-/// ゲームのメニューはZとEnterのどちらでも決定する（`+0x06 & 0x1001`）。Enterのビットは`MATCH_SEND_MASK`の外で送れない。
+/// メニューで押したEnterをZ（決定）に読み替える。
+/// ゲームのメニューはどちらでも決定する（`+0x06 & 0x1001`）。しかしEnterのビットは`MATCH_SEND_MASK`になく相手へ送れない。
 pub fn enter_as_decide(word: u16) -> u16 {
     if word & keys::ENTER != 0 {
         word | keys::Z
@@ -24,9 +21,8 @@ pub fn enter_as_decide(word: u16) -> u16 {
     }
 }
 
-/// 台本の`p1=`/`p2=`に名前で書けるキーの値（InputManagerの`+0x00`のワードのビット）。
-/// 方向は分岐表`0x0041C89C`をexeから読んだ値（実測の向きの一致97.80%、母数1,152,165 tick）。
-/// `ESC`は`0x0042BABC`を根拠に実測済み。`Z`・`X`・`SHIFT`は逆アセンブルの読みで実機とは未照合。
+/// 入力ワード（InputManagerの`+0x00`）のビット。台本の`p1=`/`p2=`にはこの名前で書ける。
+/// 方向はゲームの分岐表`0x0041C89C`の値で、実測した移動の向きともほぼ一致した。`ESC`は`0x0042BABC`を読み、実測でも確認した。`Z`・`X`・`SHIFT`は逆アセンブルで読んだだけ（実機では未確認）。
 pub mod keys {
     pub const Z: u16 = 0x0001;
     pub const X: u16 = 0x0002;
@@ -36,21 +32,25 @@ pub mod keys {
     pub const DOWN: u16 = 0x0020;
     pub const LEFT: u16 = 0x0040;
     pub const RIGHT: u16 = 0x0080;
-    /// キーボードのCtrl（VK_CONTROL。`0x0042BAAB`）とパッドのスキップのボタン。
+    /// キーボードのCtrl（`0x0042BAAB`）とパッドのスキップのボタン。
     pub const CTRL: u16 = 0x0100;
-    /// キーボードのQ・S・Enter・D・R（`0x0042B88F`のGetKeyboardStateの道の添字）。
+    /// `Q`・`S`・`ENTER`・`D`・`R`はキーボードの同じ名前のキー。ゲームが`0x0042B88F`のGetKeyboardStateで読むときの対応。
     pub const Q: u16 = 0x0200;
     pub const S: u16 = 0x0400;
-    /// PとHome（スクリーンショット。`0x0042DBAA`）。
+    /// PとHome。ゲームは`0x0042DBAA`でこのビットを見てスクリーンショットを保存する。
     pub const SHOT: u16 = 0x0800;
     pub const ENTER: u16 = 0x1000;
     pub const D: u16 = 0x2000;
     pub const R: u16 = 0x4000;
 }
 
-/// feedが作る1本ぶんの状態（InputManagerの`+0x00`〜`+0x29`のコピー）。
-/// フィールドはゲームのオフセットに合わせる: `cur`=`+0x00`、`prev`=`+0x02`、`repeat`=`+0x04`、`pressed`=`+0x06`、
-/// `released`=`+0x08`、`cnt[16]`=`+0x0A`〜（各キーのリピートカウンタu16）。`+0x2A`以降はfeedが書かないので持たない。
+/// InputManager 1本のうちfeedが書く範囲（`+0x00`〜`+0x29`）。`+0x2A`から後ろはfeedが書かないので持たない。
+/// - `cur`（`+0x00`）: 今押しているキー
+/// - `prev`（`+0x02`）: 1つ前の`cur`
+/// - `repeat`（`+0x04`）: 押し続けてリピートが起きたキー
+/// - `pressed`（`+0x06`）: 今押したキー
+/// - `released`（`+0x08`）: 今離したキー
+/// - `cnt`（`+0x0A`から16個）: リピートまでの数え。ビットごとに1つ
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct InputState {
     pub cur: u16,
@@ -61,10 +61,10 @@ pub struct InputState {
     pub cnt: [u16; 16],
 }
 
-/// リピートの閾値。`42ad1d: cmpw $0x1a,(%esi)`。0 → 26まで数えて発火する（初回26フレーム）。
+/// `cnt`がこの値になるとリピートが起きる。最初は押し続けて26フレーム目。`0x0042AD1D`の`cmpw $0x1a,(%esi)`。
 const REPEAT_THRESHOLD: u16 = 0x1A;
 
-/// 発火のたびに引く量。`42ad27: addw $0xfff8,(%esi)`。以後は8フレームごとに発火する。
+/// リピートが起きるたびに`cnt`から引く量。以後は8フレームごとに起きる。`0x0042AD27`の`addw $0xfff8,(%esi)`。
 const REPEAT_DECREMENT: u16 = 8;
 
 impl InputState {
@@ -72,15 +72,16 @@ impl InputState {
         Self::default()
     }
 
-    /// feed 1回ぶん。`word`は新しい入力ワードの下位16ビット（fastcall `edx`）。
+    /// feedを1回呼んだときの計算。`word`は新しい入力ワード（ゲームではfastcallの`edx`の下位16ビット）。
     ///
-    /// - `42acf2`/`42acf7`: `prev ← 旧 cur`（`cur`を書く前の値）
-    /// - `42acfb`: `cur ← word`
-    /// - `42ad06`: `repeat ← 0`（発火のビットは毎回作り直す）
-    /// - `42ad0c`〜`42ad3d`: b = 0..15 を新しい`cur`のビットで判定。立っていれば`cnt[b] += 1`し、
-    ///   `cnt[b] >= 0x1A`なら`repeat`のbビットを立てて`cnt[b] -= 8`。立っていなければ`cnt[b] = 0`
-    /// - `42ad3f`〜`42ad53`: `changed = cur ^ prev`
-    /// - `42ad56`: `released = changed & !cur`、`42ad5b`: `pressed = changed & cur`
+    /// ゲームのコードとの対応:
+    /// - `0x0042ACF2`・`0x0042ACF7`: 前の`cur`を`prev`へ
+    /// - `0x0042ACFB`: `word`を`cur`へ
+    /// - `0x0042AD06`: `repeat`を0に戻す
+    /// - `0x0042AD0C`〜`0x0042AD3D`: ビット0〜15の`cnt`と`repeat`。押しているかどうかは新しい`cur`で見る
+    /// - `0x0042AD3F`〜`0x0042AD53`: 変わったビット（`changed`）
+    /// - `0x0042AD56`: `released`
+    /// - `0x0042AD5B`: `pressed`
     pub fn feed(&mut self, word: u16) {
         self.prev = self.cur;
         self.cur = word;
@@ -105,7 +106,7 @@ impl InputState {
 
 #[cfg(test)]
 mod tests {
-    //! 期待値は手で数えた表で書く（`feed`の式やループから作らない）。
+    //! 期待値は手で数えて書いた。`feed`の式から作ると同じ誤りを見逃す。
     use super::*;
 
     const BIT0: u16 = 0x0001;

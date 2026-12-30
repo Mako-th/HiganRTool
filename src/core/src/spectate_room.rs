@@ -1,60 +1,66 @@
-//! 観戦用のルーム（インターネット越しの観戦）の**入り直しの判断**のステートマシン2つ: 配信側[`Caster`]（マッチのホストのdll）と観戦者[`Joiner`]（観戦者のdll）。
+//! 観戦用のルームに入り直す判断。配信側（マッチのホストのDLL）の[`Caster`]と、観戦者のDLLの[`Joiner`]の2つのステートマシン。
+//! 決めるのはいつ入り直すか・何回まで入るか・いつ諦めるかだけ。1回の入室の中のやり取りは`room::RoomClient`とDLLの`net_room::RoomConn`がする。
 //!
-//! ルームサーバーの手順は対戦と同じ（2人・先に入った方が`host`・後からが`guest`。ルーム名は`RoomName::spectate_of`）。
-//! 配信側が先に入って観戦用のコード（種別3）をofferする。観戦者が後から入って`peer`で受け取り、返答（種別4）をanswerで返す。
-//! 1回のルームのやり取りは`room::RoomClient`とdllの`net_room::RoomConn`が持つ。
-//! **ここはその外側**: いつ接続し直すか・何回まで接続するか・いつ諦めるかだけを決める。
-//! ソケットも時計も持たない（`now`は単調なmsを呼び手が渡す）。確保しない。監視スレッドで回す（ゲームのスレッドでは呼ばない）。
-//! `poll`は[`Caster::next_wake`] / [`Joiner::next_wake`]の時刻以前に呼ぶ。
-//! **入る回数の制限**: サーバーは1 IP（IPv6は /64）あたり60秒に30回までで429を返す。対戦のルームの入室や同じ家の別のPCも数える。
-//! そこでどの60秒の期間でも、このステートマシンが入る回数は[`ENTRY_WINDOW_MAX`]（8）回を越えないことを保証する（`window_limited`）。
-//! 観戦者は別に全体で30分（[`JOINER_GIVE_UP_MS`]）待っても会えなければ諦める（`JoinerFailure::GaveUp`）。
-//! 配信側が観戦を断っていれば（4403）すぐ終わる。
+//! 観戦用のルーム（名前は`RoomName::spectate_of`）の流れ:
+//! 1. 配信側が先に入って`host`になり、観戦用のコード（種別3）を登録する（offer）
+//! 2. 観戦者が後から入って`guest`になり、そのコードを受け取る（`peer`）
+//! 3. 観戦者が返答（種別4）を送る（answer）。配信側は返答にある宛先へ穴あけをする
+//! 4. サーバーが2人の接続を閉じる（1000）。配信側は次の観戦者のために入り直す
+//!
+//! 入る回数の制限: サーバーは1つのIPアドレス（IPv6は /64）から60秒に30回まで受け付け、超えると429で断る。対戦のルームの入室や同じ家の別のPCも数に入る。
+//! そのためどの60秒の間にも[`ENTRY_WINDOW_MAX`]回より多く入らない（`window_limited`）。
+//!
+//! 守る前提:
+//! - 監視スレッドで動かす。ゲームのスレッドでは呼ばない
+//! - ソケットも時計も持たず確保もしない。`now`は呼び手が渡す単調増加のms
+//! - [`Caster::next_wake`]・[`Joiner::next_wake`]の時刻までに`poll`を呼ぶ
+//! - `Close`を返したら呼び手は接続を手放し、その接続の残りのイベントは捨てる
 
 use crate::code::CodeError;
 use crate::room::{DEADLINE_GRACE_MS, Failure, Role, WATCH_ANSWER_TTL_MS, Why};
 
 // ---------------- 定数 ----------------
 
-/// 入る回数を数える期間の長さ（ms）。サーバーの回数制限の期間と同じ60秒。
+/// 入る回数を数える期間の長さ（ms）。サーバーの回数制限と同じ60秒。
 pub const ENTRY_WINDOW_MS: u64 = 60_000;
-/// どの[`ENTRY_WINDOW_MS`]の期間でも越えない入る回数。
-/// サーバーの上限に対して同じIPの別の接続（対戦のルームの入室など）の分の余裕を残した値。
+/// [`ENTRY_WINDOW_MS`]の間に入ってよい回数。
+/// サーバーは同じIPアドレスの別の接続（対戦のルームの入室など）も数えるので上限より少なくして余裕を残す。
 pub const ENTRY_WINDOW_MAX: usize = 8;
 
-/// 配信側: 自分の外側のアドレスが変わって観戦用のコードを作り直すときに入り直すまで（ms）。サーバーは同じcidの前の入室を閉じるので待たない。
+// 下の`CASTER_`は配信側が入り直すまでの時間（ms）。
+/// 自分の外側のアドレスが変わって観戦用のコードを作り直すとき。同じcidの前の接続はサーバーが閉じるので待たない。
 pub const CASTER_REMAP_MS: u64 = 0;
-/// 配信側: 1000（手順を終えた）の後に入り直すまでの最短（ms）。
-/// 観戦者が答えを登録してから穴あけを始めるまでの間を空けず、連続した入室で期間内の回数を使い切らない間隔。
+/// 観戦者1人の手順が終わったとき（1000）。
+/// 次の観戦者への穴あけが遅れないよう短くし、続けて入って回数の上限を使い切らないだけの間隔は空ける。
 pub const CASTER_REJOIN_MS: u64 = 2_000;
-/// 配信側: 役`guest`（観戦者が一瞬いた）を受けて閉じた後に入り直すまで（ms）。
+/// 役が`guest`だったとき。自分の前の接続が残っていたか、別の配信側が`host`になっている。
 pub const CASTER_WRONG_ROLE_MS: u64 = 5_000;
-/// 配信側: 4408（ルームの期限）の後に入り直すまで（ms）。ルームの期限切れは正常な繰り返しなのですぐ入り直す。
+/// ルームの期限が切れたとき（4408）。観戦者を待つ間に普通に起きるのですぐ入り直す。
 pub const CASTER_EXPIRED_MS: u64 = 0;
-/// 配信側: 4410（相手が抜けた）の後に入り直すまで（ms）。
+/// `host`になる前に4410（相手が抜けた）で閉じられたとき。
 pub const CASTER_PEER_LEFT_MS: u64 = 2_000;
-/// 配信側: 席を持っている間に来た4410（より新しいチケットの配信側に席を渡した）の後と、その後の入室も役`guest`だったときに入り直すまで（ms。5分）。
-/// 同じルーム名で後から対戦を成立させた人が席を持つ間は、5秒ごとに入り直さない（その人が抜ければ次の入室で席が戻る）。
+/// より新しいチケットの配信側に`host`の役を取られたとき（`host`でいる間の4410）と、その後に入っても`guest`だったとき。
+/// 同じルーム名で後から対戦を成立させた人が`host`でいる間は入っても無駄なので長く待つ。その人が抜ければ次の入室で`host`に戻る。
 pub const CASTER_EVICTED_MS: u64 = 5 * 60 * 1000;
-/// 配信側: 観戦者がコードを受け取った（`matched`）後に外側のアドレスが変わったとき、閉じて入り直すまでの最短（ms。`matched`から）。
-/// サーバーはこの観戦者を`WATCH_ANSWER_TTL_MS`で閉じる。
-/// それを過ぎても席にいれば、後から来る観戦者へ古い候補のコードを渡し続けていることになる。
+/// 観戦者がコードを受け取った後に外側のアドレスが変わったとき。`matched`からこの時間が過ぎるまでは閉じない。
+/// サーバーは受け取った観戦者を`WATCH_ANSWER_TTL_MS`で閉じる。
+/// それを過ぎてもルームに残ると後から来る観戦者に古いアドレスのコードを渡し続けることになる。
 pub const CASTER_REMAP_AFTER_MATCH_MS: u64 = WATCH_ANSWER_TTL_MS + DEADLINE_GRACE_MS;
-/// 配信側: 409（ルームが満員）の後に入り直すまで（ms）。
+/// ルームが満員だったとき（409）。
 pub const CASTER_ROOM_FULL_MS: u64 = 10_000;
-/// 配信側: サーバーが応答しないときの最初の待ち（ms）。続けるたびに倍にする。
+/// サーバーが応答しないときの最初の待ち。続けて失敗するたびに倍にする。
 pub const CASTER_UNRESPONSIVE_FIRST_MS: u64 = 30_000;
-/// 配信側: サーバーが応答しない間の待ちの上限（ms。5分）。
+/// サーバーが応答しない間の待ちの上限。
 pub const CASTER_UNRESPONSIVE_MAX_MS: u64 = 5 * 60 * 1000;
 
-/// 観戦者: 役`host`（配信側がいない）・409・4408・4410の後に入り直すまで（ms）。12秒なら60秒に5回で期間の8回に収まる。
+/// 観戦者が入り直すまでの時間（ms）。配信側がいない（409か役`host`）・期限切れ（4408）・相手が抜けた（4410）のとき。60秒に5回なので回数の上限に収まる。
 pub const JOINER_RETRY_MS: u64 = 12_000;
-/// 観戦者: 始めてから配信側に会えないまま諦めるまでの全体の長さ（ms。30分）。
+/// 観戦者が配信側に会えないまま諦めるまでの時間（ms）。始めてから数える。
 pub const JOINER_GIVE_UP_MS: u64 = 30 * 60 * 1000;
 
-/// 429の`retry_after`を待つ長さの下限（ms）。0秒と言われても休まずに接続し続けない。
+/// 429の`retry_after`を待つ時間の下限（ms）。0秒と言われても休まずに接続し続けない。
 pub const RETRY_AFTER_MIN_MS: u64 = 1_000;
-/// 429の`retry_after`を待つ長さの上限（ms）。サーバーの値が壊れていても何年も待たない。
+/// 429の`retry_after`を待つ時間の上限（ms）。サーバーの値が壊れていても何年も待たない。
 pub const RETRY_AFTER_MAX_MS: u64 = 5 * 60 * 1000;
 
 fn retry_after_ms(secs: u32) -> u64 {
@@ -63,8 +69,8 @@ fn retry_after_ms(secs: u32) -> u64 {
 
 // ---------------- 入る回数の期間 ----------------
 
-/// 入った時刻の直近[`ENTRY_WINDOW_MAX`]回を持つリングバッファ。
-/// 新しい入室はその最も古い入室から[`ENTRY_WINDOW_MS`]以上空いたときだけ許す。
+/// 直近[`ENTRY_WINDOW_MAX`]回の入室の時刻のリングバッファ。
+/// 一番古い時刻から[`ENTRY_WINDOW_MS`]経つまで次の入室を許さない。
 #[derive(Debug, Clone, Copy)]
 struct EntryWindow {
     times: [u64; ENTRY_WINDOW_MAX],
@@ -77,12 +83,12 @@ impl EntryWindow {
         total: 0,
     };
 
-    /// 次に入ってよい最初の時刻。8回に満たなければ0。
+    /// 次に入ってよい時刻。まだ[`ENTRY_WINDOW_MAX`]回入っていなければ0（いつでもよい）。
     fn allowed_at(&self) -> u64 {
         if self.total < ENTRY_WINDOW_MAX as u64 {
             return 0;
         }
-        // 次に上書きされる枠 = 8回前の入室。
+        // 次に上書きする枠に8回前の入室が入っている。
         let oldest = self
             .times
             .get((self.total % ENTRY_WINDOW_MAX as u64) as usize)
@@ -109,52 +115,53 @@ impl EntryWindow {
     }
 }
 
-// ---------------- 共通の語 ----------------
+// ---------------- 待ちの理由 ----------------
 
-/// 入り直しを待っている理由（状態の表示と記録用）。
+/// 次の入室を待っている理由。画面に出す状態と記録に使う。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum WaitReason {
-    /// 始めたばかり（最初の入室。待ちは0）。
+    /// 始めたばかり。待たずに入る。
     Start,
-    /// 配信側: 1000で1人ぶんの手順を終えた。
+    /// 配信側: 観戦者1人の手順が終わった（1000）。
     Done,
-    /// 4408（ルーム・answerの期限）。
+    /// ルームか返答の期限が切れた（4408）。
     Expired,
     /// 4410（相手が抜けた）。
     PeerLeft,
-    /// 役が合わなかった（配信側: 役`guest`。観戦者: 役 `host` = 配信側がまだいない）。
+    /// 役が合わなかった。配信側なら`guest`、観戦者なら`host`（配信側がまだいない）。
     WrongRole,
     /// 409（ルームが満員）。
     RoomFull,
     /// 429。
     RateLimited { retry_after_secs: u32 },
-    /// サーバーが応答しない（`consecutive`は続けて何回目か）。配信側だけ。
+    /// 配信側: サーバーが応答しない。ルーム名を断られたときと4403もここに入れる。`consecutive`は続けて何回目か。
     Unresponsive { consecutive: u32 },
-    /// 配信側: 外側のアドレスが変わり、登録したコードを作り直す。
+    /// 配信側: 外側のアドレスが変わったので登録したコードを作り直す。
     Remapped,
-    /// 配信側: より新しいチケットの配信側が席を持っている（4410で席を渡した・入り直しても役`guest`）。
+    /// 配信側: より新しいチケットの配信側が`host`になっている。
     Evicted,
 }
 
-// ---------------- 配る側 ----------------
+// ---------------- 配信側 ----------------
 
+/// 呼び手がすること。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CasterAction {
     Connect,
-    /// 観戦用のコードを**いまの時刻から新しい期限で**作り、`RoomClient::submit_code`でofferせよ。
+    /// 観戦用のコードを作り、`RoomClient::submit_code`で登録する。期限は今の時刻から数え直す。
     MakeOffer,
-    /// 観戦者の返答（`peer`の文字列）。
-    /// `code::read_spectate_reply`で読み、読めたら候補から`spectate::PunchPlan`を作って受信スレッドへ渡せ（読めなければ捨てる）。
+    /// 観戦者の返答（`peer`の文字列）を受けた。
+    /// `code::read_spectate_reply`で読み、候補から`spectate::PunchPlan`を作って受信スレッドへ渡す。読めなければ捨てる。
     Punch(String),
     Close,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CasterPhase {
-    /// 接続していない。次の入室を待っている（`CasterStatus::next_entry_at`）。
+    /// 接続していない。次に入る時刻（`CasterStatus::next_entry_at`）を待つ。
     Waiting,
     Joining,
-    /// 役`host`でルームにいる。観戦者を待っている（offerを登録した後）。
+    /// 役`host`でルームにいる。コードを登録して観戦者を待つ。
     Casting,
     /// サーバーがチケットを受け付けない（400 `bad_ticket`）。入り直しても変わらないのでもう入らない。
     GaveUp,
@@ -164,32 +171,32 @@ pub enum CasterPhase {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct CasterStatus {
     pub phase: CasterPhase,
-    /// `Waiting`のときに次に入る時刻（ms。待ちと入る回数の制限の遅い方）。
+    /// `Waiting`のときに次に入る時刻（ms）。待ちの時間と回数の制限の遅い方。
     pub next_entry_at: Option<u64>,
-    /// いちばん最近の待ちの理由（入った後も次の待ちまで残る）。
+    /// 最後に待った理由。ルームに入った後も次に待つまで残る。
     pub last_wait: Option<WaitReason>,
-    /// 次の入室が入る回数の制限で予定より遅れているかどうか。
+    /// 回数の制限のせいで次の入室が遅れているかどうか。
     pub window_limited: bool,
     pub entries_in_window: usize,
     pub entries_total: u64,
-    /// サーバーが応答しない失敗が続いている回数（ほかの失敗か1000で0に戻る）。
+    /// サーバーが応答しない失敗が続いている回数。ほかの失敗か1000で0に戻る。
     pub unresponsive_streak: u32,
 }
 
-/// 配信側（マッチのホストのdll）の入り直しの判断。止められるまでルームに入り直し続ける。
+/// 配信側の判断。止められるかチケットを断られるまでルームに入り直し続ける。
 #[derive(Debug, Clone, Copy)]
 pub struct Caster {
     phase: CasterPhase,
-    /// `Waiting`のときに表の待ちだけで決まる入室の時刻（入る回数の制限は別に見る）。
+    /// `Waiting`のときに待ちの時間だけで決まる入室の時刻。回数の制限は含まない。
     wait_until: u64,
     last_wait: Option<WaitReason>,
     window: EntryWindow,
     streak: u32,
-    /// この入室で観戦者が来た（`matched`）時刻。来た後は登録したコードで手順を終えさせる。
+    /// 今回の入室で観戦者がコードを受け取った（`matched`）時刻。受け取った後は閉じずに手順を終えさせる。
     matched_at: Option<u64>,
-    /// 観戦者が来た後に外側のアドレスが変わった。`CASTER_REMAP_AFTER_MATCH_MS`を過ぎても席にいれば閉じて入り直す。
+    /// 観戦者が受け取った後に外側のアドレスが変わったかどうか。trueなら`CASTER_REMAP_AFTER_MATCH_MS`を過ぎてもルームにいるときに閉じて入り直す。
     remap_pending: bool,
-    /// より新しいチケットの配信側に席を渡した。役`host`で入れるまで入り直しの間隔を`CASTER_EVICTED_MS`にする。
+    /// より新しいチケットの配信側に`host`の役を取られたかどうか。trueの間は入り直しの間隔を`CASTER_EVICTED_MS`にする。`host`で入れたらfalseに戻る。
     evicted: bool,
 }
 
@@ -217,7 +224,7 @@ impl Caster {
         self.last_wait = Some(why);
     }
 
-    /// 観戦者が来た後の外側のアドレスの変化で閉じて入り直す時刻。
+    /// 閉じて入り直す時刻。観戦者が受け取った後に外側のアドレスが変わったときだけある。
     fn remap_close_at(&self) -> Option<u64> {
         (self.phase == CasterPhase::Casting && self.remap_pending).then(|| {
             self.matched_at
@@ -225,8 +232,9 @@ impl Caster {
         })
     }
 
-    /// 入る時刻になっていれば`Connect`（このとき入る回数を1つ数える）。
-    /// 観戦者が来た後に外側のアドレスが変わっていて、その観戦者の答えの期限を過ぎても席にいれば`Close`。
+    /// 今することを返す。
+    /// - 入る時刻になった: `Connect`。返したときに入室を1回と数える
+    /// - 観戦者が受け取った後に外側のアドレスが変わり、返答の期限を過ぎてもルームにいる: `Close`
     pub fn poll(&mut self, now: u64) -> Option<CasterAction> {
         if self.remap_close_at().is_some_and(|at| now >= at) {
             self.wait(now, CASTER_REMAP_MS, WaitReason::Remapped);
@@ -242,7 +250,7 @@ impl Caster {
         None
     }
 
-    /// 次に`poll`を呼ぶべき時刻（ms）。待っていなければ`None`（イベントが来るまで）。
+    /// 次に`poll`を呼ぶ時刻（ms）。`None`ならイベントが来るまで呼ばなくてよい。
     pub fn next_wake(&self) -> Option<u64> {
         if self.phase == CasterPhase::Waiting {
             return Some(self.next_entry());
@@ -250,19 +258,18 @@ impl Caster {
         self.remap_close_at()
     }
 
-    /// サーバーの`matched`（配信側が登録したコードを観戦者が受け取った）。観戦用のルームでは1回の入室で1度しか来ない。
-    /// 答えずに抜けた観戦者の後に来る観戦者のことは、配信側には知らされない。
+    /// 登録したコードを観戦者が受け取った（サーバーの`matched`）。観戦用のルームでは1回の入室で1度しか来ない。
+    /// その観戦者が答えずに抜けて次の観戦者が受け取ってもサーバーは配信側に知らせない。
     pub fn on_matched(&mut self, now: u64) {
         if self.phase == CasterPhase::Casting && self.matched_at.is_none() {
             self.matched_at = Some(now);
         }
     }
 
-    /// 自分の外側のアドレスが変わり、観戦用のコードの候補を作り直した。
-    /// 登録したコードを誰も受け取っていなければ閉じて入り直す（`Close`。新しい入室で新しいコードを登録する）。
-    /// 観戦者が受け取った後はその観戦者の答えの期限（`CASTER_REMAP_AFTER_MATCH_MS`）までは閉じずに手順を終えさせる。
-    /// 期限を過ぎても席にいれば`poll`が閉じる。
-    /// 入る前・入っている途中は何もしない（入ったときに作るコードがもう新しい）。
+    /// 自分の外側のアドレスが変わり、観戦用のコードの候補を作り直したときに呼ぶ。
+    /// - コードをまだ誰も受け取っていない: 閉じて入り直す。サーバーは1回の入室で1回しか登録を受けないため
+    /// - 観戦者が受け取った後: 返答の期限（`CASTER_REMAP_AFTER_MATCH_MS`）までは閉じずに手順を終えさせる。過ぎてもルームにいれば`poll`が閉じる。もう過ぎていればすぐ閉じる
+    /// - ルームに入る前: 何もしない。入ったときに作るコードには新しい候補が入る
     pub fn on_remapped(&mut self, now: u64) -> Option<CasterAction> {
         if self.phase != CasterPhase::Casting {
             return None;
@@ -277,7 +284,7 @@ impl Caster {
         Some(CasterAction::Close)
     }
 
-    /// より新しいチケットの配信側に席を渡した後かどうか（役`host`で入れると戻る）。
+    /// より新しいチケットの配信側に`host`の役を取られた後かどうか。`host`で入れるとfalseに戻る。
     pub fn evicted(&self) -> bool {
         self.evicted
     }
@@ -292,9 +299,9 @@ impl Caster {
                 self.evicted = false;
                 Some(CasterAction::MakeOffer)
             }
-            // チケットの無い観戦者は空のルームで席を取れない。
-            // そのため役`guest`になるのは、自分の前の接続が残っていたか、より新しいチケットの配信側がいるかのどちらか。
-            // 席を渡した後なら後者として長く待つ。
+            // 空のルームではチケットのある人しか`host`になれないので観戦者に先を越されることはない。
+            // `guest`になるのは、自分の前の接続が残っていたときか、より新しいチケットの配信側がいるとき。
+            // 役を取られた後なら新しい配信側がまだいるとみなして長く待つ。
             Role::Answer if self.evicted => {
                 self.wait(now, CASTER_EVICTED_MS, WaitReason::Evicted);
                 Some(CasterAction::Close)
@@ -325,20 +332,20 @@ impl Caster {
             self.phase = CasterPhase::GaveUp;
             return;
         }
-        // 観戦用のルームで席を持つ配信側へ4410が来るのは、より新しいチケットの配信側が席を取ったときだけ（観戦者が抜けても配信側は閉じられない）。
+        // 観戦者が抜けても配信側は閉じられない。`host`でいる間に4410が来るのはより新しいチケットの配信側に役を取られたときだけ。
         if f == Failure::PeerLeft && self.phase == CasterPhase::Casting {
             self.streak = 0;
             self.evicted = true;
             self.wait(now, CASTER_EVICTED_MS, WaitReason::Evicted);
             return;
         }
-        // 4403は観戦者にしか来ない。来たら応答しないときと同じにゆっくり入り直す。
+        // 4403は観戦者にしか来ない。来たら応答しないときと同じようにゆっくり入り直す。
         if matches!(
             f,
             Failure::Unresponsive(_) | Failure::BadRoomName | Failure::Refused
         ) {
             self.streak = self.streak.saturating_add(1);
-            // 30秒 → 60 → 120 → 240 → 300（上限）。倍にする回数は10で頭打ちにして溢れさせない。
+            // 30秒 → 60 → 120 → 240 → 300（上限）。桁があふれないよう倍にするのは10回まで。
             let shift = self.streak.saturating_sub(1).min(10);
             let delay = CASTER_UNRESPONSIVE_FIRST_MS
                 .saturating_mul(1u64 << shift)
@@ -356,7 +363,7 @@ impl Caster {
         match f {
             Failure::Expired => self.wait(now, CASTER_EXPIRED_MS, WaitReason::Expired),
             Failure::PeerLeft => self.wait(now, CASTER_PEER_LEFT_MS, WaitReason::PeerLeft),
-            // room_in_useは対戦のルームにだけ返る。観戦用のルームに来たら満員と同じに待つ。
+            // room_in_useは対戦のルームにだけ返る。来たら満員のときと同じだけ待つ。
             Failure::RoomFull | Failure::ListFull | Failure::RoomInUse => {
                 self.wait(now, CASTER_ROOM_FULL_MS, WaitReason::RoomFull)
             }
@@ -372,7 +379,7 @@ impl Caster {
         }
     }
 
-    /// 止める（接続の後始末）。以後`poll`は何も返さず、イベントは無視する。
+    /// 止める。接続は呼び手が閉じる。この後の`poll`は何も返さず、イベントも無視する。
     pub fn stop(&mut self) {
         self.phase = CasterPhase::Stopped;
     }
@@ -393,37 +400,38 @@ impl Caster {
 
 // ---------------- 観戦者 ----------------
 
+/// 呼び手がすること。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum JoinerAction {
     Connect,
     Close,
-    /// 観戦用のコード（`peer`の文字列）。`code::read_spectate`で読み、返答を作ってanswerせよ。
-    /// 出せたら[`Joiner::on_answer_sent`]を呼び、読めない・作れない・出せないなら[`Joiner::abort`]を呼べ。
+    /// 観戦用のコード（`peer`の文字列）を受け取った。`code::read_spectate`で読み、返答を作って送る（answer）。
+    /// 送れたら[`Joiner::on_answer_sent`]を呼ぶ。読めない・作れない・送れないなら[`Joiner::abort`]を呼ぶ。
     SpectateCode(String),
 }
 
-/// 観戦者が失敗で終わった理由（画面に出す理由）。
+/// 観戦に失敗した理由。画面に出す。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum JoinerFailure {
     Unresponsive(Why),
     BadRoomName,
-    /// 観戦用のコードを読めない・返答を作れない（中は理由。バージョン違い`BadVersion`を含む）。
+    /// 観戦用のコードを読めないか、返答を作れない。バージョン違い（`BadVersion`）もここに入る。
     CodeUnreadable(CodeError),
     ReplyNotSent,
     GaveUp,
-    /// 配信側が観戦を断っている（4403。2人のどちらかが観戦を許可していない）。
+    /// 観戦を断られた（4403）。対戦する2人のどちらかが観戦を許可していない。
     Refused,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum JoinerPhase {
-    /// 接続していない。次の入室を待っている（`last_wait`が`WrongRole`なら「配る側を待っている」）。
+    /// 接続していない。次に入る時刻を待つ。
     Waiting,
     Joining,
-    /// 役`guest`でルームにいる。観戦用のコードを待っている（または読んで返答を作っている）。
+    /// 役`guest`でルームにいる。観戦用のコードを待っているか、受け取って返答を作っている。
     InRoom,
     AnswerSent,
-    /// 終わり（成功）。次は`Watcher`がJOINを送る。
+    /// 成功して終わった。次は`Watcher`がJOINを送る。
     Succeeded,
     Failed(JoinerFailure),
     Stopped,
@@ -432,9 +440,9 @@ pub enum JoinerPhase {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct JoinerStatus {
     pub phase: JoinerPhase,
-    /// `Waiting`のとき、次に入る時刻（ms）。
+    /// `Waiting`のときに次に入る時刻（ms）。
     pub next_entry_at: Option<u64>,
-    /// いちばん最近の待ちの理由。`InRoom`に入ると消える。
+    /// 最後に待った理由。`InRoom`になると消える。
     pub last_wait: Option<WaitReason>,
     pub window_limited: bool,
     pub entries_in_window: usize,
@@ -443,8 +451,9 @@ pub struct JoinerStatus {
 }
 
 impl JoinerStatus {
-    /// 「相手（配る側）を待っています」と出せる状態かどうか: 配信側がまだルームにいなかったので入り直しを待っている間。
-    /// 配信側がいない観戦用のルームはサーバーがhostの役ではなく409 `room_full`で断る（`WrongRole`は古いサーバーの断り方）。
+    /// 画面に「待機中」と出す状態かどうか。配信側がまだルームにいないとみなして入り直している間。
+    /// 配信側がいないときサーバーは409 `room_full`で断る（`RoomFull`）。古いサーバーは`host`の役で入れる（`WrongRole`）。
+    /// ほかの観戦者がいて満員のときも同じ409なので区別できない。
     pub fn waiting_for_caster(&self) -> bool {
         matches!(
             self.last_wait,
@@ -453,7 +462,7 @@ impl JoinerStatus {
     }
 }
 
-/// 観戦者（観戦者のdll）の入り直しの判断。配信側に会えるか、失敗するか、30分経つまで入り直す。
+/// 観戦者の判断。配信側に会えるか、失敗するか、[`JOINER_GIVE_UP_MS`]経つまで入り直す。
 #[derive(Debug, Clone, Copy)]
 pub struct Joiner {
     phase: JoinerPhase,
@@ -491,8 +500,8 @@ impl Joiner {
         )
     }
 
-    /// 全体の時間切れなら諦め（接続があれば`Close`）、入る時刻になっていれば`Connect`。`AnswerSent`の後は諦めない
-    /// （あと少しで1000が来る）。
+    /// 今することを返す。入る時刻になったら`Connect`。全体の時間切れなら失敗で終わり、接続があれば`Close`。
+    /// 返答を送った後（`AnswerSent`）は時間切れにしない。もうすぐサーバーの1000が来るため。
     pub fn poll(&mut self, now: u64) -> Option<JoinerAction> {
         if self.is_active() && self.phase != JoinerPhase::AnswerSent && now >= self.give_up_at {
             let connected = matches!(self.phase, JoinerPhase::Joining | JoinerPhase::InRoom);
@@ -518,7 +527,7 @@ impl Joiner {
         }
     }
 
-    /// ルームに入れた。役`host`は配信側がまだいない。
+    /// ルームに入れた。役が`host`なら配信側がまだいないので閉じて入り直す。
     pub fn on_joined(&mut self, now: u64, role: Role) -> Option<JoinerAction> {
         if self.phase != JoinerPhase::Joining {
             return None;
@@ -540,7 +549,7 @@ impl Joiner {
         (self.phase == JoinerPhase::InRoom).then_some(JoinerAction::SpectateCode(text))
     }
 
-    /// answerを出した。サーバーの1000を待つ。
+    /// 返答を送った。サーバーが1000で閉じるのを待つ。
     pub fn on_answer_sent(&mut self) {
         if self.phase == JoinerPhase::InRoom {
             self.phase = JoinerPhase::AnswerSent;
@@ -564,7 +573,7 @@ impl Joiner {
             Failure::Unresponsive(why) => {
                 self.phase = JoinerPhase::Failed(JoinerFailure::Unresponsive(why));
             }
-            // チケットは配信側だけが付けるので観戦者に400 `bad_ticket`は来ないはず。来たらルーム名が不正なときと同じに終える。
+            // チケットを付けるのは配信側だけなので観戦者に400 `bad_ticket`は来ないはず。来たらルーム名が不正なときと同じ失敗にする。
             Failure::BadRoomName | Failure::BadTicket => {
                 self.phase = JoinerPhase::Failed(JoinerFailure::BadRoomName)
             }
@@ -582,9 +591,8 @@ impl Joiner {
         }
     }
 
-    /// dllが続けられなくなった（コードを読めない・返答を作れない・answerを出せない）。
-    /// 失敗で終わり、接続を閉じさせる。
-    /// 終わっている・接続していないステートマシンには何もしない。
+    /// DLLが続けられなくなった（コードを読めない・返答を作れない・送れない）。失敗で終わり、接続を閉じさせる。
+    /// ルームにいないときともう終わっているときは何もしない。
     pub fn abort(&mut self, why: JoinerFailure) -> Option<JoinerAction> {
         if matches!(self.phase, JoinerPhase::InRoom | JoinerPhase::AnswerSent) {
             self.phase = JoinerPhase::Failed(why);
@@ -593,7 +601,7 @@ impl Joiner {
         None
     }
 
-    /// 利用者がやめた。接続していれば`Close`。終わっていたステートマシンの結果は書き換えない。
+    /// 利用者がやめた。接続していれば`Close`を返す。もう終わっていれば結果は書き換えない。
     pub fn stop(&mut self) -> Option<JoinerAction> {
         let connected = matches!(
             self.phase,
@@ -675,7 +683,7 @@ mod tests {
         assert_eq!(JOINER_GIVE_UP_MS, 1_800_000);
     }
 
-    // ---------------- 配る側 ----------------
+    // ---------------- 配信側 ----------------
 
     #[test]
     fn a_caster_offers_on_every_entry_punches_on_a_reply_and_returns_two_seconds_after_done() {
@@ -838,7 +846,7 @@ mod tests {
             );
             t += 10 + CASTER_EVICTED_MS;
         }
-        // 席が空けば戻り、以後の役guestは今までどおり5秒。
+        // `host`で入れれば元に戻り、以後の役guestは今までどおり5秒。
         assert_eq!(c.poll(t), Some(CasterAction::Connect));
         assert_eq!(c.on_joined(t, Role::Offer), Some(CasterAction::MakeOffer));
         assert!(!c.evicted());
@@ -848,7 +856,7 @@ mod tests {
         c.on_joined(t, Role::Answer);
         assert_eq!(c.status(t).last_wait, Some(WaitReason::WrongRole));
         assert_eq!(c.status(t).next_entry_at, Some(t + CASTER_WRONG_ROLE_MS));
-        // 席に着く前の4410は席を渡したことを示さない（2秒で入り直す）。
+        // `host`になる前の4410は役を取られたことを示さない（2秒で入り直す）。
         let mut c = caster_joining(NOW);
         c.on_failed(NOW, Failure::PeerLeft);
         assert!(!c.evicted());
@@ -935,7 +943,7 @@ mod tests {
         for (f, delay, why) in cases {
             for in_room in [false, true] {
                 if f == Failure::PeerLeft && in_room {
-                    // 席を持つ間の4410は席を渡したことを示す（上の検査）。
+                    // `host`でいる間の4410は役を取られたことを示す（上の検査）。
                     continue;
                 }
                 let mut c = caster_joining(NOW);
@@ -1465,7 +1473,7 @@ mod tests {
             total_caster += ct.len();
             total_joiner += jt.len();
         }
-        // 母数: 配信側は200本で数千回入る（0件の列では保証を見ていない）。
+        // 入室が少なすぎると上の保証を検査したことにならないので数も見る。
         assert!(total_caster > 1_000, "配る側の入室 {total_caster}");
         assert!(total_joiner > 200, "観戦者の入室 {total_joiner}");
     }

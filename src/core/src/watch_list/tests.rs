@@ -115,7 +115,7 @@ fn constants_match_the_watch_keys_of_the_rules_fixture() {
         }
     }
     assert_eq!(seen, 14, "見本の watch_ の鍵の数");
-    // 新しい閉じる番号も見本にあり、部品の番号・名と合う。
+    // 件数の上限で閉じるときの番号と名前も見本と合う。
     let key = list.iter().find(|(k, _)| k == "close_list_full");
     assert_eq!(
         key.map(|(_, v)| v.clone()),
@@ -167,7 +167,7 @@ fn good_row_value() -> WatchRow {
     }
 }
 
-// ---------------- パスと文 ----------------
+// ---------------- パスとメッセージ ----------------
 
 #[test]
 fn the_paths_carry_a_plain_decimal_build() {
@@ -221,7 +221,7 @@ fn quotes_and_backslashes_in_names_are_escaped_in_the_post_text() {
     };
     assert_eq!(get("p1").as_deref(), Some(r#"a"b\c"#));
     assert_eq!(get("p2").as_deref(), Some(r#"\"x"#));
-    // 名前をそのまま通常の文字で書くものはエスケープしない。
+    // `"`も`\`も制御文字もない名前はそのまま。
     assert_eq!(json_escaped("a b.c@"), "a b.c@");
     assert_eq!(json_escaped("\u{1}"), "\\u0001");
 }
@@ -298,7 +298,7 @@ fn lossy_names_replace_what_the_server_would_refuse() {
     }
 }
 
-// ---------------- 一覧の文を読む ----------------
+// ---------------- 一覧のメッセージを読む ----------------
 
 #[test]
 fn a_list_is_read_in_order_with_every_field() {
@@ -373,7 +373,7 @@ fn a_full_row_is_full_only_at_the_cap() {
 #[test]
 fn rows_outside_the_rules_are_skipped_and_counted_and_the_good_ones_stay() {
     let bad = [
-        // 観戦用でない名（q.… を一覧に載せないというサーバーの決まりに対応する。サーバーが出したら捨てる）。
+        // 観戦用でないルーム名。サーバーは`q.…`を一覧に載せない決まりなので届いたら捨てる。
         row_json("q.0123456789abcdef0123456789abcd", "A", "B", "rollback", 1, 0, 10),
         row_json("w.0123456789abcde", "A", "B", "rollback", 1, 0, 10),
         row_json("w.0123456789abcdeff", "A", "B", "rollback", 1, 0, 10),
@@ -417,7 +417,7 @@ fn rows_outside_the_rules_are_skipped_and_counted_and_the_good_ones_stay() {
 
 #[test]
 fn a_list_message_that_is_not_a_list_is_an_error() {
-    // itemsが無い・配列でない・配列の中が物でない・件数が多すぎる・同じ鍵が2回。
+    // itemsがない・配列でない・配列の中が物でない・件数が多すぎる・同じ鍵が2回。
     assert_eq!(
         parse_view_message(r#"{"t":"list"}"#),
         Err(MsgError::Missing("items"))
@@ -467,7 +467,7 @@ fn a_hundred_rows_fit_the_list_limit_and_the_room_limit_is_not_used() {
         "ルームの 1 通の上限を越える大きさ（別の上限が要る）"
     );
     assert!(text.len() < WATCH_LIST_MAX_BYTES, "{}", text.len());
-    // 載せる口の文はルームの上限のまま。
+    // 載せる接続の1通の上限はルームと同じ。
     let pad = format!(
         r#"{{"t":"listed","pad":"{}"}}"#,
         "x".repeat(MESSAGE_MAX_BYTES)
@@ -594,7 +594,7 @@ fn the_snapshot_holds_at_most_the_list_limit_and_replaces_rows() {
     assert!(s.is_empty());
 }
 
-// ---------------- 載せる口 ----------------
+// ---------------- 載せる接続 ----------------
 
 fn upgraded_host(watchers: u8) -> HostClient {
     let mut c = HostClient::new(posting(10), watchers);
@@ -723,7 +723,7 @@ fn the_host_refuses_the_wrong_order_and_bad_text() {
             Failure::Unresponsive(Why::BadMessage(MsgError::NotJson { .. }))
         ))]
     ));
-    // 一覧の文（見る口の文）は載せる口では知らない文。
+    // 一覧のメッセージは見る接続のもの。載せる接続では知らないメッセージとして断る。
     let mut c = upgraded_host(0);
     assert!(
         c.on_text(t(1), r#"{"t":"list","items":[]}"#)
@@ -817,7 +817,7 @@ fn the_host_is_cut_when_pongs_stop() {
     );
 }
 
-// ---------------- 見る口 ----------------
+// ---------------- 見る接続 ----------------
 
 fn viewing() -> ViewClient {
     let mut c = ViewClient::new();
@@ -844,7 +844,7 @@ fn the_viewer_gets_every_list_in_full_and_stays_open() {
         })]
     );
     assert!(!c.is_finished());
-    // 一覧が届いた後は期限が無い（pingだけ）。
+    // 一覧が届いた後は期限がない（pingだけ）。
     assert_eq!(c.next_wake(), Some(PING_INTERVAL_MS));
 }
 
@@ -879,7 +879,7 @@ fn the_viewer_fails_without_a_first_list_and_on_the_servers_close() {
             }
         ))]
     );
-    // 101の前に届いた一覧・載せる口の文・壊れた文は誤り。
+    // 101の前に届いた一覧・載せる接続のメッセージ・壊れたメッセージは誤り。
     let mut c = ViewClient::new();
     assert!(matches!(
         c.on_text(t(0), &list_json(&[])).as_slice(),

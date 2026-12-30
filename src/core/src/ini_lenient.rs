@@ -1,19 +1,19 @@
-//! 配布用の`HiganRTool.ini`を誤りのある行だけ捨てて読むための前処理（pure）。
+//! 誤りのある`HiganRTool.ini`でも動くように、読む前に誤りの行だけを空行に置き換える。
+//! 置き換えないと1行の誤りでカテゴリ全体（`[netplay]`ならネット対戦）が使えなくなる。空行にするので行の番号は変わらない。
+//! 捨てた行は`IniNote`に残し、ログとメニューの1行に出す。
 //!
-//! 1行の誤りで節ごと（ネットワークならネット対戦ごと）使えなくならないようにする。読む前に誤りの行を空行に置き換える。
-//! 行の番号は変わらない。捨てた行は`IniNote`に残し、ログとメニューの1行に出す。
-//!
-//! - 書き方の誤り（`=`が無い・ヘッダが閉じない・キーが空・同じキーが2回）はどの節でも捨てる。
-//! - 値の誤り・知らないキーを検証して捨てるのは、利用者が触る節（`CHECKED`）だけ。検証はその節を読む関数で行う。
-//!   `[netplay]`と`[spectate]`の注はキーごとの既定を持つdllの`net_config`が読むときに足す。
-//! - 実験用の節は検証しない（誤りは従来どおりその節を読む側が断る）。
+//! - 書き方の誤り（`=`がない・`[`が閉じない・キーが空・同じキーが2回）: どのカテゴリでも捨てる
+//! - 値の誤りと知らないキー: 利用者が触るカテゴリ（`CHECKED`）でだけ捨てる。調べるのはそのカテゴリを読む関数
+//! - `[netplay]`と`[spectate]`の値: ここでは調べない。キーごとの既定を持つdllの`net_config`が読むときに調べて`IniNote`を足す
+//! - 実験用のカテゴリの値: ここでは調べない。そのカテゴリを読む側が誤りを断る
 #![forbid(unsafe_code)]
 
 use std::collections::BTreeSet;
 
 use crate::ini::{self, IniError};
 use crate::{
-    autosave, chime_volume, lang, log_cfg, pacing, pad_dirs, split_kb, status_side, window_size,
+    autosave, chime_volume, game_bugs, lang, log_cfg, pacing, pad_dirs, split_kb, status_side,
+    window_size,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -27,9 +27,9 @@ pub enum NoteKind {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct IniNote {
     pub kind: NoteKind,
-    /// 行の番号（1から）。行を持たない注は0。
+    /// 行の番号（1から）。特定の行の話でなければ0。
     pub line: usize,
-    /// 節の名前（小文字）。分からなければ空。
+    /// カテゴリの名前（小文字）。分からなければ空。
     pub section: String,
     /// キー（小文字）。分からなければ空。
     pub key: String,
@@ -78,7 +78,7 @@ impl IniNote {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Cleaned {
-    /// 誤りの行を空行にした本文。`ini::parse`が断らない。
+    /// 誤りの行を空行にした本文。`ini::parse`で必ず読める。
     pub text: String,
     /// 行の番号の順。
     pub notes: Vec<IniNote>,
@@ -90,8 +90,8 @@ fn parsed(t: &str) -> Result<ini::Ini, String> {
     ini::parse(t).map_err(|e| e.to_string())
 }
 
-/// 値を検証する節とその節を読む関数。
-const CHECKED: [(&str, Check); 7] = [
+/// 値を調べるカテゴリとそのカテゴリを読む関数。
+const CHECKED: [(&str, Check); 8] = [
     (pacing::SECTION, |t| {
         pacing::mode_from_ini(&parsed(t)?).map(|_| ())
     }),
@@ -115,6 +115,9 @@ const CHECKED: [(&str, Check); 7] = [
     }),
     (split_kb::SECTION, |t| {
         split_kb::from_ini(&parsed(t)?).map(|_| ())
+    }),
+    (game_bugs::SECTION, |t| {
+        game_bugs::lyrica_from_ini(&parsed(t)?).map(|_| ())
     }),
 ];
 
@@ -153,9 +156,10 @@ pub fn clean(text: &str) -> Cleaned {
     Cleaned { text: body, notes }
 }
 
-/// `section`の行を先頭から1行ずつ「この行までを足しても`check`が通るか」で採るか捨てるかを決める。
-/// 後ろの行を足した形が通れば残りは全部採る（後ろの行との組み合わせで通る行を順番のせいで捨てない）。
-/// 最後まで通らない組み合わせが残ったらその節の行を全部捨てる。
+/// `section`の行のうち`check`が断る行を空行にする。
+/// 上から1行ずつ、その行より下を除いた形で`check`を通し、断られた行を捨てる。
+/// 下の行と組み合わせて初めて正しくなる行もある。そのため毎回先に下の行も入れた形を試し、通れば残りは全部使う。
+/// 最後まで通らなければそのカテゴリの行を全部捨てる。
 fn filter_section(
     body: &mut String,
     dropped: &mut BTreeSet<usize>,
@@ -214,11 +218,11 @@ mod tests {
         assert_eq!(c.text, DIST);
     }
 
-    /// 配布用のiniの`[pacing] mode`を手で替えても配布した行（`wait`・`vsync`を含む）は1行も断られない。
-    /// 名前を替える前の`auto_window`は知らないキーとしてその1行だけ断られる。
+    /// 配布用のiniは`[pacing] mode`を手で変えてもどの行も捨てられない。
+    /// 知らないキー（`auto_window`。前の名前）を足すとその1行だけが捨てられる。
     #[test]
     fn changing_the_pacing_mode_by_hand_drops_nothing_from_the_shipped_ini() {
-        for mode in ["game", "b", "b-spin", "b-hybrid", "vpatch", "cycle"] {
+        for mode in ["game", "b", "b-spin", "b-hybrid", "cycle"] {
             let changed = DIST.replace("\nmode = auto\n", &format!("\nmode = {mode}\n"));
             assert_ne!(changed, DIST);
             assert_eq!(
@@ -256,6 +260,8 @@ mod tests {
         assert_eq!(c.text, "[input]\n\n[pad]\npov = 0\n");
         assert_eq!(lines_of(&c), vec![(2, "split_keyboards")]);
         assert!(clean("[input]\nsplit_keyboards = 0\n").notes.is_empty());
+        let c = clean("[bugs]\nlyrica_2p_color = 2\n");
+        assert_eq!(lines_of(&c), vec![(2, "lyrica_2p_color")]);
     }
 
     #[test]
@@ -335,7 +341,7 @@ mod tests {
 
     #[test]
     fn sections_that_are_not_checked_are_left_alone() {
-        let text = "[netplay]\nenable = 1\nupnp = yes\n[spectate]\nenable = off\n[rollback_probe]\nzzz = 1\n";
+        let text = "[netplay]\nenable = 1\nupnp = yes\n[spectate]\nenable = off\n[unknown_section]\nzzz = 1\n";
         let c = clean(text);
         assert_eq!(c.notes, vec![]);
         assert_eq!(c.text, text);

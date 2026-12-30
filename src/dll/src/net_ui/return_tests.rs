@@ -1,7 +1,7 @@
-//! 対戦の後に接続が終わったときの戻り道（`NetUi::on_lost` → `tick`の先頭）の検査。
-//! 偽のゲーム`RetGame`は、一時停止（`0x00434740`）・終わりのメニュー（`0x004355F0`）・MainMenuの画面1・6・7・8・14・15・16を動かす。
-//! 動かす順序は逆アセンブルで見たゲームの処理順で、入力の地点のfeedの後にそのtickのハンドラが押した瞬間を読む。
-//! ゲームのメモリへは何も書かれないこと（`write_menu_u32`が呼ばれない）も見る。
+//! 対戦の後に接続が終わったときに「妖怪 対 妖怪」まで戻す処理の検査（`NetUi::on_lost`から`tick`まで）。
+//! 偽のゲーム`RetGame`は一時停止（`0x00434740`）・終わりのメニュー（`0x004355F0`）・MainMenuの画面1・6・7・8・14・15・16をゲームと同じ順で処理する。
+//! 入力の地点でfeedした後に同じtickのハンドラが押した瞬間を読む（逆アセンブルで見た順）。
+//! ゲームのメモリに書かないこと（`write_menu_u32`が呼ばれないこと）も見る。
 use std::cell::Cell;
 
 use higanr_core::end_pick::model::EndMenu;
@@ -16,6 +16,8 @@ use higanr_core::wire::{Mode, Select};
 use super::*;
 use crate::net_select::MenuView;
 use crate::netplay::BadValue;
+use crate::netplay::REQ_SAVE_AND_QUIT;
+use higanr_core::overlay::MAX_TEXT_UTF8;
 
 const Z: u16 = 0x0001;
 const X: u16 = 0x0002;
@@ -53,9 +55,9 @@ struct RetGame {
     anim: u32,
     cursor: u32,
     decided: [u32; 2],
-    /// MainMenuの作り直しの後、画面1 → 6 → 7 → 8を押下なしで進む。
+    /// trueなら作り直されたMainMenuがキーを押さなくても画面1 → 6 → 7 → 8と進む。
     auto_walk: bool,
-    /// このtickの人の入力ワードと、そのtickにUIがfeedした3本。
+    /// このtickの人の入力ワード。`cur_feed`はこのtickにUIがfeedした3本。
     user: u16,
     cur_feed: [Option<u16>; 3],
     menu_words_reads: u32,
@@ -127,7 +129,7 @@ impl RetGame {
         self.anim = 0;
     }
 
-    /// 1 tick進める。UIに入力を占有させ、そのfeedでゲームを1フレーム進める（占有しなければゲーム自身が読む人の入力ワードで進める）。
+    /// 1 tick進める。UIが入力を占有したらfeedされたワードで、占有しなければ人の入力ワードでゲームを1フレーム進める。
     fn step(&mut self, ui: &mut NetUi, f: &UiFacts, user: u16) -> UiOut {
         self.user = user;
         self.cur_feed = [None; 3];
@@ -135,7 +137,7 @@ impl RetGame {
         let out = ui.tick(self, f);
         assert!(self.menu_words_reads <= 1, "人の語を 1 tick に 2 回読んだ");
         if out.save_quit {
-            // 呼び手（`script_win::return_save_quit_tick`）が保存の画面を飛ばす印を立てる。
+            // 製品では`script_win::skip_save::return_save_quit_tick`がする処理。
             self.skip_mark = true;
         }
         let words = match out.action {
@@ -452,7 +454,7 @@ fn row(b: &Board, i: usize) -> String {
         .unwrap_or_default()
 }
 
-/// 人は`every` tickごとにそのときの画面に合う1つを押す（一時停止の「タイトルへ戻る」→ 確認の「はい」・終わりのメニューの決定）。
+/// 人の操作のまね。8 tickごとに今の画面に合うキーを1つ押す（一時停止の「タイトルへ戻る」→ 確認の「はい」、または終わりのメニューの決定）。
 fn tapper(g: &RetGame, t: u32) -> u16 {
     if !t.is_multiple_of(8) || g.scene != SCENE_MATCH {
         return 0;
@@ -502,7 +504,7 @@ fn a_cut_in_the_match_freezes_then_locks_the_pause_and_lands_on_yokai() {
     );
     assert_eq!(row(b, ROW_TL1), T_AGAIN.ja);
     assert_ne!(b.show() & SHOW_TL0, 0);
-    // 押しっぱなしのEsc・Q・決定は一時停止を開いた後も押下にならない。
+    // 押しっぱなしのEsc・Q・決定は一時停止を開いた後も押した瞬間にならない。
     for _ in 0..30 {
         g.step(&mut ui, &finished(), Z | ESC | Q);
     }
@@ -522,7 +524,7 @@ fn a_cut_in_the_match_freezes_then_locks_the_pause_and_lands_on_yokai() {
         (st.returns, st.return_arrived, st.return_gave_up),
         (1, 1, 0)
     );
-    // 着いた後はいつもの画面6（決定で入口のメニューが開く）。理由の行は開くまで残る。
+    // 着いた後はいつものように決定で入口のメニューが開く。理由の行はメニューを開くまで残る。
     g.step(&mut ui, &finished(), 0);
     assert_eq!(row(b, ROW_TL0), T_RETURN_LOST.ja);
     g.step(&mut ui, &finished(), Z);
@@ -564,7 +566,7 @@ fn a_cut_in_the_selection_cancels_back_to_screen_six() {
             if !ui.returning() {
                 break;
             }
-            // 人が取消と決定を押し続けても戻り道の押し方は変わらない。
+            // 人がキャンセルと決定を押し続けても押すキーは変わらない。
             g.step(&mut ui, &finished(), X | Z);
         }
         assert!(ui.returning(), "画面 {screen}: 決定を押したまま手を返した");
@@ -616,11 +618,11 @@ fn leaving_by_the_confirm_box_and_runs_without_the_flow_do_not_return() {
     ui.on_lost(Why::Lost);
     assert!(!ui.returning(), "確かめの枠で抜けたのに戻した");
     assert_eq!(chimes(), c0);
-    // 印は1回で消える。相手のBYEが先に来たときは戻す。
+    // `left_by_menu`は1回で消える。相手が先に抜けたときは立っていても戻す。
     ui.left_by_menu = true;
     ui.on_lost(Why::PeerLeft);
     assert!(ui.returning());
-    // 戻り道を設定しない実行（offer / answer・観戦の実行・ほかの検査）は今までどおり。
+    // 戻す設定をしていない実行は何もしない。
     let link = Arc::new(UiLink::new());
     let b: &'static Board = Box::leak(Box::new(Board::new()));
     let mut plain = NetUi::new(
@@ -652,8 +654,7 @@ fn a_self_cut_does_not_chime_but_still_returns_with_its_own_line() {
 
 #[test]
 fn staying_at_the_title_after_ones_own_save_and_quit_touches_nothing() {
-    // 自分で「保存して終了」を選んだときは`NetPlay::take_lost`が理由を返さない（`netplay::tests`）。
-    // そのため戻り道は始まらない。
+    // 自分で「保存して終了」を選んだときは`NetPlay::take_lost`が理由を返さないので戻し始めない（`netplay::tests`で見る）。
     let (mut ui, _b) = returning_ui();
     let mut g = RetGame::on_screen(1, 0);
     for _ in 0..200 {
@@ -679,8 +680,7 @@ fn unreadable_match_menus_leave_the_game_to_its_own_input() {
     assert_eq!(ui.stats().return_gave_up, 1);
 }
 
-/// 組み上がり: 2台の`NetPlay`を偽のネットワークで接続する。
-/// 片方が閉じたらもう片方の`net_input`が`take_lost`を受けて戻り始める。
+/// 2台の`NetPlay`を偽のネットワークで接続し、`net_input`から戻し始めるまでを通して見る。
 #[test]
 fn net_input_starts_the_flow_when_the_peer_leaves_after_the_match_was_made() {
     use crate::netplay::fake::{FRAME_US, FakeNet};
@@ -711,7 +711,7 @@ fn net_input_starts_the_flow_when_the_peer_leaves_after_the_match_was_made() {
     let mut np_b = NetPlay::new(link(1, 1), cfg, &mut nb);
     let (mut ui_a, _) = returning_ui();
     let (mut ui_b, _) = returning_ui();
-    // どちらもMatchの画面以外（画面7）にいる。戻り道が無ければ入力に触らない画面。
+    // 2台とも画面7から始める。戻す処理が始まらなければUIが入力に触らない画面。
     let mut ga = RetGame::on_screen(7, 0);
     let mut gb = RetGame::on_screen(7, 0);
     let mut tick = |np_a: &mut NetPlay, np_b: &mut NetPlay, ui_a: &mut NetUi, ui_b: &mut NetUi| {
@@ -740,7 +740,7 @@ fn net_input_starts_the_flow_when_the_peer_leaves_after_the_match_was_made() {
     );
     assert!(ui_b.returning(), "相手が抜けたのに戻り始めない");
     assert_eq!(ui_b.lost, Some(Why::PeerLeft));
-    // 閉じた側は自分から閉じたBYE(取消)で、確認の枠ではない。そのため接続が切れた扱いで戻る。
+    // 閉じた側も確認の枠で抜けたのではないので接続が切れたときと同じように戻す。
     assert!(ui_a.returning());
     assert_eq!(chimes(), c0 + 2);
     assert_eq!(np_b.take_lost(), None, "2 回目も理由を返した");
@@ -776,7 +776,7 @@ fn the_return_log_hears_the_start_the_arrival_and_the_reason_for_giving_up() {
     assert_eq!((s.returns, s.return_arrived, s.return_gave_up), (1, 1, 0));
     assert_eq!(s.return_why, 0);
 
-    // 読めない状態で諦めた: 理由の印が残る。
+    // 読めない状態でやめたときは理由が残る。
     let (ui, _b) = returning_ui();
     let mut ui = ui.with_return_log(Some(record_log));
     let mut g = RetGame::in_match();

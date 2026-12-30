@@ -1,20 +1,21 @@
-//! ルームサーバーのクライアントの通信部分。受信だけの専用スレッド`higanr-room`と、監視のスレッドから呼ぶ入口を持つ。
-//! 入口はルーム用の[`RoomConn`]とランダム対戦の待ち列用の[`QueueConn`]。どちらも[`Conn`]で、動かすステートマシンだけが違う。
+//! ルームサーバーとのWebSocketの接続。
+//! 何をいつ送るか・届いた文の意味・期限の判断はcoreのステートマシン（`room.rs`など）がする。ここは通信とスレッドの受け渡しだけをする。
 //!
-//! - **受信スレッド**（`higanr-room`）: 接続・Upgrade・受信を繰り返し、届いたものをchannelに積むだけ。ブロックしてよいのはこのスレッドだけ（名前解決・TCP・TLS・HTTPの往復・受信待ち）。
-//! - **監視のスレッド**（呼び出し側。`net_code_game`の`GameWatcher`）: [`RoomConn::poll`]でchannelから取り出し、coreの`room::RoomClient`を動かす。
-//!   送る文（offer / answer / 30秒ごとのping）を送り、イベントを返す。
-//!   ブロックしない（送信は小さな文をサーバーへのTCPの送信側へ渡すだけ。閉じる途中なら送らずに戻る）。
-//! - **閉じるスレッド**（`higanr-room-close`。終了時に1本だけ短く動く）: `WinHttpWebSocketClose`を呼ぶ。
-//!   ブロック中の受信はそれでその場で戻る（12017）。
-//!   `close`自身は相手が閉じ返さないと待ち時間（[`CLOSE_WAIT_MS`]）までブロックするので監視のスレッドから外した。
-//!   別のスレッドからハンドルを閉じて受信を解く形は採らない（`room_win.rs`）。
-//! - ゲームのスレッドからは何も呼ばない（メモリ確保とブロッキングI/Oがある）。
-//!   マッチ中の遅延の増分は0。対戦のルームの接続は成立後も試合の間保つが、監視のスレッドが30秒ごとにpingを送るだけで、対戦のパケットとは別の接続。
-//! - 手順の判断は全部coreの`room.rs`（待ち列は`room_queue.rs`）にある。
-//!   判断とは何をいつ送るか・届いた文の意味・期限・ping・pongが来ないこと。
-//!   ここが持つのは「届いたものを順に渡す」「返ってきた送る文を送る」「終わったら閉じる」だけ。
-//!   coreの`room::Role`は[`code_side`]で`net_config::CodeSide`へコピーする（host / guestの語は使わない）。
+//! 接続の種類。どれも[`Conn`]で、動かすステートマシンだけが違う:
+//! - `RoomConn`: ルームに入って接続コードを渡し合う
+//! - `QueueConn`: ランダム対戦の待ち列に入る
+//! - `HostListConn`: 試合中の対戦を一覧に載せる
+//! - `ViewListConn`: ランダム対戦の一覧を見る
+//! - `LobbyConn`: ルーム名ごとの一覧を見る。待機中の1件として載ることもできる
+//!
+//! 1つの接続で動くスレッド:
+//! - 受信スレッド（`higanr-room`）: 接続・Upgrade・受信をし、届いたものをchannelに積む。名前解決から受信待ちまでブロックする処理は全部ここでする
+//! - 呼び出し側のスレッド（`net_code_game`の監視のスレッドや観戦・一覧のスレッド）: [`Conn::poll`]を繰り返し呼ぶ。channelから取り出してステートマシンに渡し、返ってきた文を送る。ブロックしない
+//! - 閉じるスレッド（`higanr-room-close`）: 終わるときに1本だけ作り`WinHttpWebSocketClose`を呼ぶ。止まっている受信はそれですぐ戻る（12017）。この関数は相手が閉じ返すまで最大[`CLOSE_WAIT_MS`]ブロックするので呼び出し側では呼ばない
+//!
+//! 受信を止めるために別のスレッドからハンドルを閉じる方法は使わない。理由は`room_win.rs`にある。
+//! ゲームのスレッドからは何も呼ばない。メモリの確保とブロッキングI/Oがあるため。
+//! 対戦のルームの接続は試合中も残るが、送るのは30秒ごとのpingだけ。対戦のパケットとは別の接続なので対戦の遅延は増えない。
 #![forbid(unsafe_code)]
 
 use std::panic::{AssertUnwindSafe, catch_unwind};
@@ -22,40 +23,39 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
 use std::sync::{Arc, Mutex, OnceLock, TryLockError};
 use std::thread::JoinHandle;
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+#[cfg(test)]
+use std::time::Duration;
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
-use higanr_core::lobby::{
-    LOBBY_LIST_MAX_BYTES, LobbyAction, LobbyClient, LobbyEvent, LobbyPosting, lobby_path,
-};
+use higanr_core::lobby::{LOBBY_LIST_MAX_BYTES, LobbyClient, LobbyEvent, LobbyPosting, lobby_path};
 use higanr_core::room::{
     Action, CLIENT_ID_BYTES, Event, MESSAGE_MAX_BYTES, Now, Role, RoomClient, RoomName, SeatTicket,
     State, SubmitError,
 };
-use higanr_core::room_queue::{QueueAction, QueueClient, QueueEvent, random_path};
+use higanr_core::room_queue::{QueueClient, QueueEvent, random_path};
 use higanr_core::watch_list::WatchName;
 use higanr_core::watch_list::{
-    HostAction, HostClient, HostEvent, Posting, ViewAction, ViewClient, ViewEvent,
-    WATCH_LIST_MAX_BYTES, watch_post_path, watch_view_path,
+    HostClient, HostEvent, Posting, ViewClient, ViewEvent, WATCH_LIST_MAX_BYTES, watch_post_path,
+    watch_view_path,
 };
 
 use crate::net_config::CodeSide;
 use crate::net_win::os_random;
 use crate::room_win::{Endpoint, OpenError, Proxy, Received, Step, Timeouts, WebSocket};
 
-/// Upgradeまでの各段階（名前解決・TCPの接続・送信・101の先頭）の待ち時間の上限。
-/// coreの`ROOM_GREETING_TIMEOUT_MS`と同じ10秒（人がメニューの前で待てる長さ）。
+/// Upgradeまでの各段階（名前解決・TCPの接続・送信・応答の先頭）を待つ上限。
+/// coreの`ROOM_GREETING_TIMEOUT_MS`と同じ10秒。人がメニューの前で待てる長さにした。
 pub const OPEN_TIMEOUT_MS: u32 = 10_000;
 
-// Upgradeの後の受信には上限を設けない（設けられない）。
-// `WINHTTP_OPTION_RECEIVE_TIMEOUT`はWebSocketの受信に効かない（loopbackで測った。検査`winhttp_facts_receive_timeout_*`）。
-// 生きているかどうかはcoreのping / pong（`room::PONG_TIMEOUT_MS`）が見る。
-// 終了時は閉じるスレッドの`close`が受信を解く。
+// Upgradeの後の受信には上限を付けられない。`WINHTTP_OPTION_RECEIVE_TIMEOUT`はWebSocketの受信には効かない（検査`winhttp_facts_receive_timeout_*`）。
+// 接続が生きているかどうかはcoreがping / pongで調べる（`room::PONG_TIMEOUT_MS`）。
+// 終わるときは閉じるスレッドの`close`が受信を止める。
 
-/// 閉じるとき、相手の閉じ返しを待つ上限（`WINHTTP_OPTION_WEB_SOCKET_CLOSE_TIMEOUT`。単位はmsと測った）。
-/// 閉じるスレッドだけがこの間ブロックする。閉じ返しはサーバー内の往復だけなので2秒で足りる。
+/// 閉じるときに相手の閉じ返しを待つ上限（`WINHTTP_OPTION_WEB_SOCKET_CLOSE_TIMEOUT`。単位は測定でmsと分かった）。
+/// この間ブロックしうるのは閉じるスレッドと受信スレッドだけ。閉じ返しはサーバーとの1往復で届くので2秒で足りる。
 pub const CLOSE_WAIT_MS: u32 = 2_000;
 
-/// こちらから閉じるときの番号（RFC 6455の 1000 = 正常に終えた。取りやめ・失敗でも同じ）。
+/// こちらから閉じるときの番号（RFC 6455の1000 = 正常に終えた）。取りやめや失敗で閉じるときも同じ。
 const CLOSE_NORMAL: u16 = 1000;
 
 pub fn product_timeouts() -> Timeouts {
@@ -68,9 +68,9 @@ pub fn product_timeouts() -> Timeouts {
     }
 }
 
-/// この起動の乱数（入室の要求のクエリ`cid`）。起動ごとに1回だけ生成する。
-/// 入り直しが同じ値を送ることで、サーバーは前の入室（こちらには届かなかったもの）を3人目扱いにせず置き換える。
-/// 生成できなければ付けない（サーバーは古いクライアントと同じに扱う）。
+/// 入室のURLに付ける乱数（クエリの`cid`）。起動ごとに1回だけ作る。
+/// 接続が切れて入り直すときも同じ値を送る。サーバーは同じ人だと分かるので、残っている前の接続を閉じて3人目に数えない。
+/// 乱数を作れなければNoneを返す。サーバーは`cid`のない接続も受け付ける。
 fn client_id() -> Option<[u8; CLIENT_ID_BYTES]> {
     static ID: OnceLock<Option<[u8; CLIENT_ID_BYTES]>> = OnceLock::new();
     *ID.get_or_init(|| {
@@ -88,6 +88,7 @@ pub fn code_side(role: Role) -> CodeSide {
 
 // ---------------- サーバーのホスト名（設定の値） ----------------
 
+/// 接続先のサーバー。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Base {
     pub secure: bool,
@@ -99,7 +100,7 @@ pub struct Base {
 pub enum BaseError {
     /// `ws://`か`wss://`で始まらない。
     Scheme,
-    /// ホスト名が空または使えない文字を含む（英数字・`-`・`.`以外。IPv6の`[...]`も読まない）。
+    /// ホスト名が空か、英数字・`-`・`.`以外の文字がある。IPv6の`[...]`も使えない。
     Host,
     /// ポート番号が数でない・0・65535を越える。
     Port,
@@ -108,7 +109,7 @@ pub enum BaseError {
 }
 
 impl Base {
-    /// `ws://宿[:番号][/]`か`wss://宿[:番号][/]`。番号が無ければ80 / 443。スキームの大文字小文字は問わない。
+    /// `ws://ホスト名[:ポート番号][/]`か`wss://ホスト名[:ポート番号][/]`を読む。ポート番号がなければ80か443にする。`ws`と`wss`の大文字小文字は区別しない。
     pub fn parse(s: &str) -> Result<Base, BaseError> {
         let lower = s.get(..6).map(str::to_ascii_lowercase);
         let (secure, rest) = if lower.as_deref() == Some("wss://") {
@@ -159,45 +160,46 @@ impl Base {
     }
 }
 
-// ---------------- 受信スレッドと監視のスレッドの受け渡し ----------------
+// ---------------- 受信スレッドと呼び出し側のスレッドの受け渡し ----------------
 
+/// 受信スレッドが呼び出し側のスレッドへ渡すもの。
 #[derive(Debug)]
 enum Incoming {
-    /// 101を受けた（WebSocketは`Shared::ws`に格納した）。
+    /// 101を受けた。WebSocketは先に`Shared::ws`へ入れてある。
     Upgraded,
     /// 101でない応答。
     Refused {
         status: u16,
         body: String,
     },
-    /// 接続できなかった（WinHTTPの段階と番号）。
+    /// 接続できなかった。`step`は失敗したWinHTTPの段階、`code`はエラー番号。
     OpenFailed {
         step: Step,
         code: u32,
     },
     Text(String),
-    /// バイナリの文（サーバーは送らない）。
+    /// バイナリの文。サーバーは送らない。
     Binary,
-    /// 相手のclose（番号。無ければ1005）。
+    /// 相手が閉じた。値は閉じる番号で、番号が付いていなければ1005。
     Closed(u16),
-    /// 受信の誤り（WinHTTPの番号）。
+    /// 受信に失敗した。値はWinHTTPのエラー番号。
     RecvError(u32),
 }
 
+/// 3つのスレッドで共有する状態。
 struct Shared {
     ws: Mutex<Option<Arc<WebSocket>>>,
-    /// 送信側の呼び出し（`send_text` / `close`）を1本に絞るロック。
-    /// WinHTTPのWebSocketは送信1本と受信1本までなので、監視のスレッドの送信と閉じるスレッド・受信スレッドの`close`を重ねない。
-    /// 監視のスレッドは`try_lock`で取り、取れなければ（閉じる途中なら）送らない。
+    /// `send_text`と`close`を同時に呼ばないためのロック。WinHTTPのWebSocketで同時に呼べるのは送信1本と受信1本までなため。
+    /// 呼び出し側のスレッドは`try_lock`で取る。取れなければ閉じている途中なので送らない。
     send_lock: Mutex<()>,
-    /// `close`を1回だけ呼ぶためのフラグ。受信スレッドが相手のcloseに答える処理と閉じるスレッドが閉じる処理とが重なるため。
+    /// `close`を呼んだかどうか。受信スレッド（相手のcloseに答えるとき）と閉じるスレッドの両方が呼びうるので先の1回だけにする。
     closing: AtomicBool,
-    /// 監視のスレッドが終えた（取りやめ・手順の終わり）。Upgradeの前なら受信スレッドは接続した直後に自分で閉じる。
+    /// 呼び出し側のスレッドがこの接続を終えたかどうか。Upgradeの前に終えたときは受信スレッドがこれを見て接続した直後に閉じる。
     ended: AtomicBool,
 }
 
 impl Shared {
-    /// `close`を1回だけ呼ぶ。[`CLOSE_WAIT_MS`]までブロックすることがあるので受信スレッドか閉じるスレッドからだけ呼ぶ。
+    /// `close`を1回だけ呼ぶ。最大[`CLOSE_WAIT_MS`]ブロックするので受信スレッドと閉じるスレッド以外では呼ばない。
     fn close_once(&self, ws: &WebSocket) {
         if self.closing.swap(true, Ordering::AcqRel) {
             return;
@@ -207,7 +209,7 @@ impl Shared {
     }
 }
 
-/// closeの待ち時間の上限を設定できなかったこと（Wineなど）を接続ごとでなく起動ごとに1回だけ本ログへ出す。
+/// closeの待ち時間の上限を設定できなかったこと（Wineなど）を本ログへ書く。書くのは起動ごとに1回だけ。
 fn log_close_timeout_once(code: u32) {
     static LOGGED: AtomicBool = AtomicBool::new(false);
     if !LOGGED.swap(true, Ordering::AcqRel) {
@@ -217,6 +219,7 @@ fn log_close_timeout_once(code: u32) {
     }
 }
 
+/// 受信スレッドの本体。接続してから切れるまで戻らない。`max`は受ける1通の上限（バイト）。
 fn recv_main(
     ep: Endpoint,
     proxy: Proxy,
@@ -225,7 +228,7 @@ fn recv_main(
     tx: Sender<Incoming>,
     max: usize,
 ) {
-    // 101でない本文は1通の上限 + 1バイトまで読む（越えたことをcoreが「サーバーのJSONでない」と読めるように）。
+    // 101でない応答の本文は上限より1バイト多く読む。coreはそれを見て長すぎる本文だと分かり、サーバーのJSONとして扱わない。
     let ws = match WebSocket::open(&ep, proxy, t, MESSAGE_MAX_BYTES + 1) {
         Ok(ws) => Arc::new(ws),
         Err(OpenError::Refused { status, body }) => {
@@ -241,7 +244,7 @@ fn recv_main(
         log_close_timeout_once(code);
     }
     *shared.ws.lock().unwrap_or_else(|p| p.into_inner()) = Some(Arc::clone(&ws));
-    // 監視のスレッドが先に終えていた（接続の途中で取りやめた）か、もう監視のスレッドがいない場合は閉じて終わる。
+    // 接続の途中で取りやめられていたか、呼び出し側がもういなければ閉じて終わる。
     if shared.ended.load(Ordering::Acquire) || tx.send(Incoming::Upgraded).is_err() {
         shared.close_once(&ws);
         return;
@@ -259,7 +262,7 @@ fn recv_main(
             }
             Ok(Received::Close) => {
                 let _ = tx.send(Incoming::Closed(ws.close_status()));
-                // 相手のcloseに閉じ返す（こちらが先に閉じていれば何もしない）。
+                // 相手のcloseに閉じ返す。こちらが先に閉じていれば何も起きない。
                 shared.close_once(&ws);
                 return;
             }
@@ -271,7 +274,7 @@ fn recv_main(
     }
 }
 
-// ---------------- 監視のスレッドの入口 ----------------
+// ---------------- 呼び出し側が使う接続 ----------------
 
 #[derive(Debug, Clone)]
 pub struct RoomOptions {
@@ -292,12 +295,13 @@ impl RoomOptions {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SubmitRefused {
-    /// coreが断った（いまはコードを受け付けられない状態・文字が悪い）。状態は変わらない。
+    /// coreが断った。今はコードを渡せない状態か、使えない文字がある。状態は変わらない。
     Core(SubmitError),
-    /// 送れなかった（接続が切れた・閉じる途中）。失敗のイベントは次の`poll`で返る。
+    /// 送れなかった（接続が切れた・閉じている途中）。失敗のイベントは次の`poll`で返る。
     NotSent,
 }
 
+/// 通信の失敗の記録。イベントだけでは分からない原因を呼び出し側がログや集計に出す。番号はWinHTTPのエラー番号。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TransportNote {
     OpenFailed { step: Step, code: u32 },
@@ -306,227 +310,79 @@ pub enum TransportNote {
     Binary,
 }
 
-/// 通信部分が手順のステートマシン（coreの`RoomClient`・`QueueClient`）を動かすための入口。ステートマシンが返す送る文とイベントを[`Act`]に揃える。
+/// [`Conn`]が動かす手順のステートマシン。coreの`RoomClient`などが実装する。`on_…`と`poll`は送る文と起きたイベントを[`Action`]で返す。
 pub trait Machine {
     type Event;
-    fn on_upgraded(&mut self, now: Now) -> Vec<Act<Self::Event>>;
-    fn on_http_refused(&mut self, status: u16, body: &str) -> Vec<Act<Self::Event>>;
-    fn on_transport_failed(&mut self) -> Vec<Act<Self::Event>>;
-    fn on_close(&mut self, code: u16) -> Vec<Act<Self::Event>>;
-    fn on_text(&mut self, now: Now, text: &str) -> Vec<Act<Self::Event>>;
-    fn poll(&mut self, now: Now) -> Vec<Act<Self::Event>>;
+    fn on_upgraded(&mut self, now: Now) -> Vec<Action<Self::Event>>;
+    fn on_http_refused(&mut self, status: u16, body: &str) -> Vec<Action<Self::Event>>;
+    fn on_transport_failed(&mut self) -> Vec<Action<Self::Event>>;
+    fn on_close(&mut self, code: u16) -> Vec<Action<Self::Event>>;
+    fn on_text(&mut self, now: Now, text: &str) -> Vec<Action<Self::Event>>;
+    fn poll(&mut self, now: Now) -> Vec<Action<Self::Event>>;
     fn is_finished(&self) -> bool;
+    #[cfg(test)]
     fn next_wake(&self) -> Option<u64>;
-    /// 受けられる1通の大きさの上限（バイト）。一覧の全体の文はルームの文より大きい。
+    /// 受ける1通の上限（バイト）。一覧の文はルームの文より大きいので一覧の接続では上げる。
     fn message_max(&self) -> usize {
         MESSAGE_MAX_BYTES
     }
 }
 
-/// ステートマシンが返す1つの仕事。文を送る、またはイベントを上（呼び出し側の監視のスレッド）へ渡す。
-pub enum Act<E> {
-    Send(String),
-    Notify(E),
+/// [`Machine`]の実装を作る。どの関数もcoreの同じ名前の関数を呼ぶだけ。
+macro_rules! machine {
+    ($client:ty, $event:ty $(, message_max = $max:expr)?) => {
+        impl Machine for $client {
+            type Event = $event;
+            fn on_upgraded(&mut self, now: Now) -> Vec<Action<$event>> {
+                <$client>::on_upgraded(self, now)
+            }
+            fn on_http_refused(&mut self, status: u16, body: &str) -> Vec<Action<$event>> {
+                <$client>::on_http_refused(self, status, body)
+            }
+            fn on_transport_failed(&mut self) -> Vec<Action<$event>> {
+                <$client>::on_transport_failed(self)
+            }
+            fn on_close(&mut self, code: u16) -> Vec<Action<$event>> {
+                <$client>::on_close(self, code)
+            }
+            fn on_text(&mut self, now: Now, text: &str) -> Vec<Action<$event>> {
+                <$client>::on_text(self, now, text)
+            }
+            fn poll(&mut self, now: Now) -> Vec<Action<$event>> {
+                <$client>::poll(self, now)
+            }
+            fn is_finished(&self) -> bool {
+                <$client>::is_finished(self)
+            }
+            #[cfg(test)]
+            fn next_wake(&self) -> Option<u64> {
+                <$client>::next_wake(self)
+            }
+            $(fn message_max(&self) -> usize {
+                let max: fn(&$client) -> usize = $max;
+                max(self)
+            })?
+        }
+    };
 }
 
-fn acts_of_room(v: Vec<Action>) -> Vec<Act<Event>> {
-    v.into_iter()
-        .map(|a| match a {
-            Action::Send(t) => Act::Send(t),
-            Action::Notify(e) => Act::Notify(e),
-        })
-        .collect()
-}
+machine!(RoomClient, Event);
+machine!(QueueClient, QueueEvent);
+machine!(HostClient, HostEvent, message_max = HostClient::message_max);
+machine!(
+    LobbyClient,
+    LobbyEvent,
+    message_max = |_| LOBBY_LIST_MAX_BYTES
+);
+machine!(
+    ViewClient,
+    ViewEvent,
+    message_max = |_| WATCH_LIST_MAX_BYTES
+);
 
-fn acts_of_queue(v: Vec<QueueAction>) -> Vec<Act<QueueEvent>> {
-    v.into_iter()
-        .map(|a| match a {
-            QueueAction::Send(t) => Act::Send(t),
-            QueueAction::Notify(e) => Act::Notify(e),
-        })
-        .collect()
-}
-
-impl Machine for RoomClient {
-    type Event = Event;
-    fn on_upgraded(&mut self, now: Now) -> Vec<Act<Event>> {
-        acts_of_room(RoomClient::on_upgraded(self, now))
-    }
-    fn on_http_refused(&mut self, status: u16, body: &str) -> Vec<Act<Event>> {
-        acts_of_room(RoomClient::on_http_refused(self, status, body))
-    }
-    fn on_transport_failed(&mut self) -> Vec<Act<Event>> {
-        acts_of_room(RoomClient::on_transport_failed(self))
-    }
-    fn on_close(&mut self, code: u16) -> Vec<Act<Event>> {
-        acts_of_room(RoomClient::on_close(self, code))
-    }
-    fn on_text(&mut self, now: Now, text: &str) -> Vec<Act<Event>> {
-        acts_of_room(RoomClient::on_text(self, now, text))
-    }
-    fn poll(&mut self, now: Now) -> Vec<Act<Event>> {
-        acts_of_room(RoomClient::poll(self, now))
-    }
-    fn is_finished(&self) -> bool {
-        RoomClient::is_finished(self)
-    }
-    fn next_wake(&self) -> Option<u64> {
-        RoomClient::next_wake(self)
-    }
-}
-
-impl Machine for QueueClient {
-    type Event = QueueEvent;
-    fn on_upgraded(&mut self, now: Now) -> Vec<Act<QueueEvent>> {
-        acts_of_queue(QueueClient::on_upgraded(self, now))
-    }
-    fn on_http_refused(&mut self, status: u16, body: &str) -> Vec<Act<QueueEvent>> {
-        acts_of_queue(QueueClient::on_http_refused(self, status, body))
-    }
-    fn on_transport_failed(&mut self) -> Vec<Act<QueueEvent>> {
-        acts_of_queue(QueueClient::on_transport_failed(self))
-    }
-    fn on_close(&mut self, code: u16) -> Vec<Act<QueueEvent>> {
-        acts_of_queue(QueueClient::on_close(self, code))
-    }
-    fn on_text(&mut self, now: Now, text: &str) -> Vec<Act<QueueEvent>> {
-        acts_of_queue(QueueClient::on_text(self, now, text))
-    }
-    fn poll(&mut self, now: Now) -> Vec<Act<QueueEvent>> {
-        acts_of_queue(QueueClient::poll(self, now))
-    }
-    fn is_finished(&self) -> bool {
-        QueueClient::is_finished(self)
-    }
-    fn next_wake(&self) -> Option<u64> {
-        QueueClient::next_wake(self)
-    }
-}
-
-fn acts_of_host(v: Vec<HostAction>) -> Vec<Act<HostEvent>> {
-    v.into_iter()
-        .map(|a| match a {
-            HostAction::Send(t) => Act::Send(t),
-            HostAction::Notify(e) => Act::Notify(e),
-        })
-        .collect()
-}
-
-fn acts_of_view(v: Vec<ViewAction>) -> Vec<Act<ViewEvent>> {
-    v.into_iter()
-        .map(|a| match a {
-            ViewAction::Send(t) => Act::Send(t),
-            ViewAction::Notify(e) => Act::Notify(e),
-        })
-        .collect()
-}
-
-impl Machine for HostClient {
-    type Event = HostEvent;
-    fn on_upgraded(&mut self, now: Now) -> Vec<Act<HostEvent>> {
-        acts_of_host(HostClient::on_upgraded(self, now))
-    }
-    fn on_http_refused(&mut self, status: u16, body: &str) -> Vec<Act<HostEvent>> {
-        acts_of_host(HostClient::on_http_refused(self, status, body))
-    }
-    fn on_transport_failed(&mut self) -> Vec<Act<HostEvent>> {
-        acts_of_host(HostClient::on_transport_failed(self))
-    }
-    fn on_close(&mut self, code: u16) -> Vec<Act<HostEvent>> {
-        acts_of_host(HostClient::on_close(self, code))
-    }
-    fn on_text(&mut self, now: Now, text: &str) -> Vec<Act<HostEvent>> {
-        acts_of_host(HostClient::on_text(self, now, text))
-    }
-    fn poll(&mut self, now: Now) -> Vec<Act<HostEvent>> {
-        acts_of_host(HostClient::poll(self, now))
-    }
-    fn is_finished(&self) -> bool {
-        HostClient::is_finished(self)
-    }
-    fn next_wake(&self) -> Option<u64> {
-        HostClient::next_wake(self)
-    }
-    fn message_max(&self) -> usize {
-        HostClient::message_max(self)
-    }
-}
-
-fn acts_of_lobby(v: Vec<LobbyAction>) -> Vec<Act<LobbyEvent>> {
-    v.into_iter()
-        .map(|a| match a {
-            LobbyAction::Send(t) => Act::Send(t),
-            LobbyAction::Notify(e) => Act::Notify(e),
-        })
-        .collect()
-}
-
-impl Machine for LobbyClient {
-    type Event = LobbyEvent;
-    fn on_upgraded(&mut self, now: Now) -> Vec<Act<LobbyEvent>> {
-        acts_of_lobby(LobbyClient::on_upgraded(self, now))
-    }
-    fn on_http_refused(&mut self, status: u16, body: &str) -> Vec<Act<LobbyEvent>> {
-        acts_of_lobby(LobbyClient::on_http_refused(self, status, body))
-    }
-    fn on_transport_failed(&mut self) -> Vec<Act<LobbyEvent>> {
-        acts_of_lobby(LobbyClient::on_transport_failed(self))
-    }
-    fn on_close(&mut self, code: u16) -> Vec<Act<LobbyEvent>> {
-        acts_of_lobby(LobbyClient::on_close(self, code))
-    }
-    fn on_text(&mut self, now: Now, text: &str) -> Vec<Act<LobbyEvent>> {
-        acts_of_lobby(LobbyClient::on_text(self, now, text))
-    }
-    fn poll(&mut self, now: Now) -> Vec<Act<LobbyEvent>> {
-        acts_of_lobby(LobbyClient::poll(self, now))
-    }
-    fn is_finished(&self) -> bool {
-        LobbyClient::is_finished(self)
-    }
-    fn next_wake(&self) -> Option<u64> {
-        LobbyClient::next_wake(self)
-    }
-    fn message_max(&self) -> usize {
-        LOBBY_LIST_MAX_BYTES
-    }
-}
-
-impl Machine for ViewClient {
-    type Event = ViewEvent;
-    fn on_upgraded(&mut self, now: Now) -> Vec<Act<ViewEvent>> {
-        acts_of_view(ViewClient::on_upgraded(self, now))
-    }
-    fn on_http_refused(&mut self, status: u16, body: &str) -> Vec<Act<ViewEvent>> {
-        acts_of_view(ViewClient::on_http_refused(self, status, body))
-    }
-    fn on_transport_failed(&mut self) -> Vec<Act<ViewEvent>> {
-        acts_of_view(ViewClient::on_transport_failed(self))
-    }
-    fn on_close(&mut self, code: u16) -> Vec<Act<ViewEvent>> {
-        acts_of_view(ViewClient::on_close(self, code))
-    }
-    fn on_text(&mut self, now: Now, text: &str) -> Vec<Act<ViewEvent>> {
-        acts_of_view(ViewClient::on_text(self, now, text))
-    }
-    fn poll(&mut self, now: Now) -> Vec<Act<ViewEvent>> {
-        acts_of_view(ViewClient::poll(self, now))
-    }
-    fn is_finished(&self) -> bool {
-        ViewClient::is_finished(self)
-    }
-    fn next_wake(&self) -> Option<u64> {
-        ViewClient::next_wake(self)
-    }
-    fn message_max(&self) -> usize {
-        WATCH_LIST_MAX_BYTES
-    }
-}
-
-/// ルームサーバーとの1回の手順（接続する → ルームに入る → コードを渡し合う → 閉じる）。
-/// 監視のスレッドが持ち、[`Conn::poll`]を[`Conn::next_poll_in`]より短い間隔で呼ぶ。
-/// 手放す（`Drop`）と閉じ始める（待たない）。
-/// 手順のステートマシン`M`がルーム（[`RoomConn`]）とランダム対戦の待ち列（[`QueueConn`]）で違うだけで、通信部分は同じ。
+/// ルームサーバーとの1つの接続。作ると接続を始め、手順が終わると閉じる。
+/// 呼び出し側はpingの間隔や期限より短い間隔で[`Conn::poll`]を呼ぶ。
+/// 手放すと閉じ始める（`Drop`）。閉じ終わるのは待たない。
 pub struct Conn<M: Machine> {
     client: M,
     rx: Receiver<Incoming>,
@@ -537,27 +393,27 @@ pub struct Conn<M: Machine> {
     t0: Instant,
     cancelled: bool,
     notes: Vec<TransportNote>,
-    /// `submit_code`の中で起きたイベント（送れなかった失敗）。次の`poll`の始まりで返す。
+    /// `poll`の外で送信に失敗したときのイベント。次の`poll`の最初に返す。
     pending: Vec<M::Event>,
-    /// 検査だけ: 以後の送信をWinHTTPの送信の失敗と同じに扱う。
+    /// 検査用。trueにするとその後の送信は全部失敗する。
     #[cfg(test)]
     fail_sends: bool,
 }
 
-/// ルームの手順。
+/// ルームの接続。
 pub type RoomConn = Conn<RoomClient>;
-/// ランダム対戦の待ち列の手順。
+/// ランダム対戦の待ち列の接続。
 pub type QueueConn = Conn<QueueClient>;
-/// 進行中のランダム対戦の一覧に載せる手順（対戦のホストが持ち続ける）。
+/// 試合中の対戦を一覧に載せる接続。対戦のホストが載せている間ずっと持つ。
 pub type HostListConn = Conn<HostClient>;
-/// 進行中のランダム対戦の一覧を見る手順（観戦者が一覧の画面を開いている間だけ持つ）。
+/// ランダム対戦の一覧を見る接続。観戦者が一覧の画面を開いている間だけ持つ。
 pub type ViewListConn = Conn<ViewClient>;
-/// ルーム名ごとの一覧の手順（一覧の画面の間だけ見るか、`create`して待機中の1件として載っている間持つ）。
+/// ルーム名ごとの一覧の接続。一覧の画面を開いている間持つ。`create`で待機中の1件として載ったら載せている間持つ。
 pub type LobbyConn = Conn<LobbyClient>;
 
 impl Conn<RoomClient> {
-    /// 受信スレッドを作って接続し始める（待たない）。スレッドを作れなければエラーの文を返す。
-    /// 対戦のルームは成立後も接続を保つ（[`State::Holding`]。手放すまでサーバーがルーム名を使用中にする）。
+    /// ルームへの接続を始める。接続は待たずに戻る。受信スレッドを作れなければエラーの文を返す。
+    /// 対戦のルームでは成立した後も接続を残す（[`State::Holding`]）。残している間サーバーはルーム名を使用中にする。
     pub fn start(opts: &RoomOptions, room: &RoomName) -> Result<RoomConn, String> {
         let path = match client_id() {
             Some(id) => room.path_with_client(&id),
@@ -566,8 +422,9 @@ impl Conn<RoomClient> {
         Conn::start_at(opts, path, RoomClient::for_room(room))
     }
 
-    /// 観戦用のルーム`room`のhostの席を取りに入る（配信する側・観戦の断り）。
-    /// サーバーは`room`について正しく期限内のチケットを持つ接続にだけhostの席を渡す（チケットは対戦の成立で受けたもの。元のルーム名は送らない）。
+    /// 観戦用のルームにhostとして入る。観戦者へ配信する側と、観戦を断る側が使う。
+    /// サーバーがhostにするのは、このルームの期限内のチケットを持つ接続だけ。チケットは対戦が成立したときに2人へ渡される。
+    /// 元のルーム名はサーバーへ送らない。
     pub fn start_as_host(
         opts: &RoomOptions,
         room: &RoomName,
@@ -581,13 +438,13 @@ impl Conn<RoomClient> {
         )
     }
 
-    /// この入室で受け取った席のチケット（対戦のルームで成立したとき）。古いサーバーや鍵の無いサーバーでは無い。
+    /// 対戦の成立で受け取ったチケット。成立する前と、サーバーがチケットを発行しないとき（古いサーバー・鍵を設定していないサーバー）はNone。
     pub fn ticket(&self) -> Option<SeatTicket> {
         self.client.ticket()
     }
 
-    /// 自分のコードを渡す（始める側は`Joined`の後。返す側は`PeerCode`の後）。`Ok`は「文をWebSocketへ渡し終えた」こと。
-    /// 返す側はこの`Ok`の時点でP2Pを始めてよい（サーバーの1000を待たない）。
+    /// 自分のコードを相手へ送る。始める側は`Joined`の後、返す側は`PeerCode`の後に呼ぶ。
+    /// `Ok`はWebSocketへ渡し終えたという意味。返す側はすぐに相手への接続を始めてよい。サーバーが1000で閉じるのを待たない。
     pub fn submit_code(&mut self, code: &str) -> Result<(), SubmitRefused> {
         if self.cancelled {
             return Err(SubmitRefused::NotSent);
@@ -596,7 +453,7 @@ impl Conn<RoomClient> {
         self.send_acts(acts)
     }
 
-    /// 観戦を断る（観戦用のルームの始める側が`Joined`の後に`offer`の代わりに送る）。以後ルームの期限まで残る。
+    /// 観戦を断る。観戦用のルームのhostが`Joined`の後に`offer`の代わりに送る。その後もルームの期限まで残る。
     pub fn refuse(&mut self) -> Result<(), SubmitRefused> {
         if self.cancelled {
             return Err(SubmitRefused::NotSent);
@@ -606,11 +463,10 @@ impl Conn<RoomClient> {
     }
 
     fn send_acts(&mut self, acts: Vec<Action>) -> Result<(), SubmitRefused> {
-        let acts = acts_of_room(acts);
         let mut out = Vec::new();
         let sent = self.run(acts, &mut out);
-        // 送れなかったときに`run`が積んだ失敗のイベントは、coreが終わった後の`poll`からは出てこない。
-        // そのため保持しておき、次の`poll`の始まりで返す（閉じる途中なら、閉じた番号の方が次の`poll`で失敗を返す）。
+        // 送信に失敗するとcoreはそこで終わり、後の`poll`では失敗のイベントを返さない。ここで取っておいて次の`poll`で返す。
+        // 閉じている途中で送らなかったときは積むものがない。失敗は次の`poll`が閉じる番号から作る。
         self.pending.extend(out);
         if self.client.is_finished() {
             self.begin_close();
@@ -628,8 +484,8 @@ impl Conn<RoomClient> {
 }
 
 impl Conn<QueueClient> {
-    /// ランダム対戦の待ち列へ接続し始める（待たない）。`build`は`update::wire_build()`（同じビルドの人どうしだけがペアになる）。
-    /// ペアになると[`QueueEvent::Paired`]で割り当てられたルーム名が届き、手順はそこで終わる。ルームへは[`RoomConn::start`]で入り直す。
+    /// ランダム対戦の待ち列への接続を始める。接続は待たずに戻る。`build`は`update::wire_build()`。サーバーは同じ値の人どうしだけをペアにする。
+    /// ペアになると[`QueueEvent::Paired`]でルーム名が届いて手順が終わる。呼び出し側はそのルーム名で[`RoomConn::start`]を呼ぶ。
     pub fn start_queue(opts: &RoomOptions, build: u32) -> Result<QueueConn, String> {
         let id = client_id();
         let path = random_path(build, id.as_ref());
@@ -638,7 +494,7 @@ impl Conn<QueueClient> {
 }
 
 impl Conn<HostClient> {
-    /// 一覧へ掲載するエンドポイントへ接続し始める（待たない）。接続したら`posting`を送る。一覧に載ったことは`HostEvent::Listed`で分かる。
+    /// ランダム対戦の一覧に試合を載せる接続を始める。接続は待たずに戻る。接続できたら`posting`を送り、載ったら`HostEvent::Listed`が返る。
     pub fn start_post(
         opts: &RoomOptions,
         build: u32,
@@ -652,12 +508,12 @@ impl Conn<HostClient> {
         )
     }
 
-    /// 観戦者の数が変わった。一覧に載っていれば`count`を送る（載る前なら載った直後に送る）。送れなかった失敗は次の`poll`で返る。
+    /// 観戦者の数が変わったことをサーバーへ送る。まだ載っていなければ載った直後に送る。送信の失敗は次の`poll`で返る。
     pub fn set_watchers(&mut self, n: u8) {
         if self.cancelled {
             return;
         }
-        let acts = acts_of_host(self.client.set_watchers(n));
+        let acts = self.client.set_watchers(n);
         let mut out = Vec::new();
         self.run(acts, &mut out);
         self.pending.extend(out);
@@ -665,7 +521,7 @@ impl Conn<HostClient> {
 }
 
 impl Conn<HostClient> {
-    /// ルーム名ごとの一覧へ試合中の1件を載せる接続を始める（待たない）。`name`は打ったルーム名（一覧のパスの元）。
+    /// ルーム名ごとの一覧に試合を載せる接続を始める。接続は待たずに戻る。`name`は利用者が打ったルーム名。
     pub fn start_lobby_post(
         opts: &RoomOptions,
         build: u32,
@@ -682,7 +538,7 @@ impl Conn<HostClient> {
 }
 
 impl Conn<LobbyClient> {
-    /// ルーム名ごとの一覧へ接続し始める（待たない）。一覧の全体は`LobbyEvent::List`で届く。
+    /// ルーム名ごとの一覧を見る接続を始める。接続は待たずに戻る。一覧は`LobbyEvent::List`で届く。
     pub fn start_lobby(
         opts: &RoomOptions,
         build: u32,
@@ -691,14 +547,14 @@ impl Conn<LobbyClient> {
         Conn::start_at(opts, lobby_path(build, name), LobbyClient::new())
     }
 
-    /// 待機中の1件として載る。最初の一覧が届いた後でなければ何もせずfalseを返す。
-    /// 送れなかった失敗は次の`poll`で返る。
+    /// 待機中の1件として一覧に載せるようサーバーへ送る。最初の一覧が届く前は送らない。
+    /// 戻り値: 送れたかどうか。送信の失敗のイベントは次の`poll`で返る。
     pub fn create(&mut self, name: &WatchName) -> bool {
         if self.cancelled {
             return false;
         }
         let now = self.now();
-        let acts = acts_of_lobby(self.client.create(now, name));
+        let acts = self.client.create(now, name);
         if acts.is_empty() {
             return false;
         }
@@ -710,7 +566,7 @@ impl Conn<LobbyClient> {
 }
 
 impl Conn<ViewClient> {
-    /// 一覧を閲覧するエンドポイントへ接続し始める（待たない）。一覧の全体は`ViewEvent::List`で届く。
+    /// ランダム対戦の一覧を見る接続を始める。接続は待たずに戻る。一覧は`ViewEvent::List`で届く。
     pub fn start_view(opts: &RoomOptions, build: u32) -> Result<ViewListConn, String> {
         Conn::start_at(opts, watch_view_path(build), ViewClient::new())
     }
@@ -732,7 +588,7 @@ impl<M: Machine> Conn<M> {
         let recv = std::thread::Builder::new()
             .name("higanr-room".into())
             .spawn(move || {
-                // パニックはここで受けて外へ出さない。受けるとchannelが切れ、監視のスレッドは「切れた」と読む。
+                // パニックをスレッドの外へ出さない。スレッドが終わるとchannelが切れるので呼び出し側は接続が切れたとみなす。
                 let _ = catch_unwind(AssertUnwindSafe(|| recv_main(ep, proxy, t, sh, tx, max)));
             })
             .map_err(|e| format!("ルームの受信スレッドの作成不能: {e}"))?;
@@ -752,7 +608,7 @@ impl<M: Machine> Conn<M> {
         })
     }
 
-    /// 検査だけ: 以後の送信を失敗させる（upgradeの後にWinHTTPの送信がエラーを返した状態）。
+    /// 検査用。この後の送信を全部失敗させる。Upgradeの後にWinHTTPの送信がエラーを返した状態になる。
     #[cfg(test)]
     pub fn fail_sends_for_test(&mut self) {
         self.fail_sends = true;
@@ -767,7 +623,7 @@ impl<M: Machine> Conn<M> {
         }
     }
 
-    /// 届いたものを渡して時計を進め、送る文を送る。起きたイベントを順に返す。ブロックしない。
+    /// 届いたものをステートマシンに渡し、期限とpingを調べ、送る文を送る。起きたイベントを順に返す。ブロックしない。
     pub fn poll(&mut self) -> Vec<M::Event> {
         let now = self.now();
         self.poll_at(now)
@@ -783,8 +639,7 @@ impl<M: Machine> Conn<M> {
                 Ok(m) => m,
                 Err(TryRecvError::Empty) => break,
                 Err(TryRecvError::Disconnected) => {
-                    // 受信スレッドが終わった（閉じる番号・受信のエラーは渡し済み）か、パニックで終了した。
-                    // 手順の途中なら「切れた」として扱う。
+                    // 受信スレッドが終わっている。閉じる番号や受信のエラーは先に渡してあるので、手順の途中のままなら接続が切れたとみなす。
                     let acts = self.client.on_transport_failed();
                     self.run(acts, &mut out);
                     break;
@@ -807,11 +662,11 @@ impl<M: Machine> Conn<M> {
                 }
                 Incoming::Text(text) => self.client.on_text(now, &text),
                 Incoming::Binary => {
-                    // サーバーはバイナリを送らない。来たら途中か相手が壊れているので切れたと同じ扱いにする。
+                    // サーバーはバイナリを送らない。来たら経路か相手がおかしいので切れたのと同じ扱いにする。
                     self.notes.push(TransportNote::Binary);
                     self.client.on_transport_failed()
                 }
-                // 番号が無ければ1005のまま渡す（coreは知らない番号として「応答しません」に）。
+                // 番号のないclose（1005）もそのまま渡す。coreは知らない番号を「サーバーが応答しません」にする。
                 Incoming::Closed(code) => self.client.on_close(code),
                 Incoming::RecvError(code) => {
                     self.notes.push(TransportNote::RecvError(code));
@@ -828,7 +683,7 @@ impl<M: Machine> Conn<M> {
         out
     }
 
-    /// 取りやめる（メニューから操作したときやルーム名を変えたとき）。この後`poll`は何も返さない。閉じ始めて戻る（待たない）。
+    /// 利用者の操作で取りやめる。この後の`poll`は何も返さない。閉じ始めるだけで閉じ終わるのは待たない。
     pub fn cancel(&mut self) {
         self.cancelled = true;
         self.begin_close();
@@ -838,9 +693,9 @@ impl<M: Machine> Conn<M> {
         self.cancelled || self.client.is_finished()
     }
 
-    /// 次に`poll`を呼ぶべきときまでの長さ（pingと期限）。
-    /// 届いた文は時刻に関わらずすぐ渡したいので、監視のスレッドはこれより短い間隔で呼んでもよい。
-    pub fn next_poll_in(&self) -> Option<Duration> {
+    /// 次に`poll`を呼ぶ時刻（pingか期限）までの長さ。届いた文は早く渡したいのでこれより短い間隔で呼んでもよい。
+    #[cfg(test)]
+    fn next_poll_in(&self) -> Option<Duration> {
         let now = self.now().ms;
         self.client
             .next_wake()
@@ -851,9 +706,9 @@ impl<M: Machine> Conn<M> {
         std::mem::take(&mut self.notes)
     }
 
-    /// 受信スレッド（と閉じるスレッド）が終わるのを`limit`まで待つ。終わったらtrue。
-    /// 監視のスレッドでは呼ばない（検査と、DLLを閉じるときの後始末用）。
-    pub fn join_within(&mut self, limit: Duration) -> bool {
+    /// 受信スレッドと閉じるスレッドが終わるのを`limit`まで待つ。戻り値: 両方終わったかどうか。
+    #[cfg(test)]
+    fn join_within(&mut self, limit: Duration) -> bool {
         let until = Instant::now() + limit;
         for slot in [&mut self.recv, &mut self.closer] {
             if let Some(h) = slot.take() {
@@ -870,21 +725,22 @@ impl<M: Machine> Conn<M> {
         true
     }
 
-    fn run(&mut self, acts: Vec<Act<M::Event>>, out: &mut Vec<M::Event>) -> bool {
+    /// ステートマシンが返したことを順に実行する。イベントは`out`に積む。戻り値: 送る文を全部送れたかどうか。
+    fn run(&mut self, acts: Vec<Action<M::Event>>, out: &mut Vec<M::Event>) -> bool {
         let mut all_sent = true;
         for a in acts {
             match a {
-                Act::Notify(e) => out.push(e),
-                Act::Send(text) => match self.send(&text) {
+                Action::Notify(e) => out.push(e),
+                Action::Send(text) => match self.send(&text) {
                     Sent::Yes => {}
-                    // 相手が先に閉じた。閉じる番号は受信スレッドが先にchannelへ積んである（`recv_main`は積んでから閉じ返す）。
-                    // そのためここでは「切れた」にせず、次の`poll`で番号の方（期限・相手が抜けた など）で終える。
+                    // 相手が先に閉じている。受信スレッドは閉じる番号をchannelに積んでから閉じ返すので、番号はもう届いている。
+                    // ここで「切れた」にすると期限切れや相手の退室の理由が消える。次の`poll`で番号から終える。
                     Sent::Closing => all_sent = false,
                     Sent::Failed => {
                         all_sent = false;
                         let more = self.client.on_transport_failed();
                         for m in more {
-                            if let Act::Notify(e) = m {
+                            if let Action::Notify(e) = m {
                                 out.push(e);
                             }
                         }
@@ -903,7 +759,7 @@ impl<M: Machine> Conn<M> {
         let Some(ws) = self.ws.as_ref() else {
             return Sent::Failed;
         };
-        // 閉じる途中（受信スレッドが相手のcloseに閉じ返している）なら送らない。待たない。
+        // ロックを取れないのは受信スレッドか閉じるスレッドが閉じている途中のとき。待たずに送るのをやめる。
         let _g = match self.shared.send_lock.try_lock() {
             Ok(g) => g,
             Err(TryLockError::Poisoned(p)) => p.into_inner(),
@@ -921,9 +777,7 @@ impl<M: Machine> Conn<M> {
         }
     }
 
-    /// 閉じ始める（1回だけ）。
-    /// Upgradeの前なら受信スレッドが接続した直後に閉じる。
-    /// 後なら閉じるスレッドを1本作る。
+    /// 閉じ始める。2回目からは何もしない。Upgradeの前なら受信スレッドが接続した直後に閉じる。後なら閉じるスレッドを作る。
     fn begin_close(&mut self) {
         if self.shared.ended.swap(true, Ordering::AcqRel) {
             return;
@@ -946,7 +800,7 @@ impl<M: Machine> Conn<M> {
         self.closer = std::thread::Builder::new()
             .name("higanr-room-close".into())
             .spawn(move || {
-                // パニックは受けて外へ出さない。
+                // パニックをスレッドの外へ出さない。
                 let _ = catch_unwind(AssertUnwindSafe(|| sh.close_once(&w)));
             })
             .ok();
@@ -954,7 +808,7 @@ impl<M: Machine> Conn<M> {
             && let Ok(_g) = self.shared.send_lock.try_lock()
             && !self.shared.closing.swap(true, Ordering::AcqRel)
         {
-            // スレッドを作れない場合は待たない`shutdown`だけ送る（サーバーが閉じ返せば受信スレッドはそれで終わる）。
+            // スレッドを作れなければ`shutdown`を呼ぶ。これは待たない。サーバーが閉じ返せば受信スレッドも終わる。
             let _ = ws.shutdown(CLOSE_NORMAL);
         }
     }
@@ -962,9 +816,9 @@ impl<M: Machine> Conn<M> {
 
 enum Sent {
     Yes,
-    /// 閉じる途中で送らなかった（相手のcloseの番号がchannelにある）。
+    /// 閉じている途中なので送らなかった。相手から閉じられたときは閉じる番号がchannelにある。
     Closing,
-    /// 送れなかった（接続していない・WinHTTPの誤り）。
+    /// 送れなかった（まだ接続していない・WinHTTPのエラー）。
     Failed,
 }
 
@@ -976,21 +830,19 @@ impl<M: Machine> Drop for Conn<M> {
 
 #[cfg(test)]
 pub(crate) mod fake {
-    //! loopbackの偽のルームサーバー。`src/server/src/index.ts`（入口での断り）と`room.ts`の振る舞いのコピー。
-    //! コピー範囲は次の通り。2人の役割・offer / peer / matched / answer・観戦の断りrefuseと4403・閉じる番号と直前のerrorの文・期限・片方が抜けたとき・席のチケット・成立後に2人を残して3人目をroom_in_useで断ること・生存確認（ping）が古くなった接続を閉じること。
-    //! 値は全部`tests/fixtures/room/rules.json`から読み、自前の定数を持たない。`127.0.0.1:0`で受け、外へは接続しない。
-    //! 席のチケット（`ticket.ts`）は、形と期限と「チケットの名のw.でしか席が取れない」ことをコピーする。
-    //! 形の桁・文字数と用途の識別子はcoreの`room`の定数で、coreの検査がrules.jsonと突き合わせる。
-    //! MACは本物のHMAC-SHA256でなく、偽サーバーの中だけの鍵とSHA-1 2本で作る（本物のチケットとは互換でない）。
-    //! コピーしていないもの: 同じcidの入り直しの置き換え・Hibernation・Durable Objectの記憶・IPごとの数え・成立後のアラームの間隔。
-    //! - 同じcidの入り直しの置き換え: 検査の一部は1つのプロセスから2人分を接続する。クエリは受けて`seen`に残すだけ。
-    //! - IPごとの数え: 1本にまとめ、通す数は検査が`limit`で設定する。
-    //! - 成立後のアラームの間隔: 生存確認（ping）の古さはポーリングの5 msごとに見る。
+    //! 検査用の偽のルームサーバー。`src/server/src/`の`index.ts`・`room.ts`・`random_queue.ts`・`watch_list.ts`・`lobby.ts`と同じ返答をする。
+    //! `127.0.0.1`の空いているポートで受け、外へは接続しない。長さや期限の値は全部`tests/fixtures/room/rules.json`から読む。
     //!
-    //! クライアントの文はJSON.parseでなく、こちらのクライアントが送る4つの形（offer・answer・refuse・pingの12文字）との文字列の一致で読む。
-    //! ほかはroom.tsと同じく4400にする。
-    //! WebSocketの握手のSHA-1はOSのBCrypt（`room_win::sha1`）。フレームの組み立てとマスク解きはRFC 6455 §5を読んで手で書いた。
-    //! 役割の名はroom.tsの文字（`"host"` / `"guest"`）を文にだけ書く。Rustの名前は`Side::Offer` / `Side::Answer`。
+    //! 本物と違う所:
+    //! - 同じ`cid`の入り直しで前の接続を閉じない。検査は1つのプロセスから2人分を接続するので2人の`cid`が同じになる
+    //! - 要求の回数をIPごとに分けず1つで数える。通す数は検査が`Knobs::limit`で決める
+    //! - 期限と生存確認（ping）の古さはアラームでなく5 msごとに調べる
+    //! - チケットのMACは本物のHMAC-SHA256でなくSHA-1を2回使った偽物。形と期限と「そのルームのチケットか」は本物と同じように調べる
+    //! - ルームの文は`JSON.parse`を使わず、クライアントが送る4つの形（offer・answer・refuse・ping）と文字列で比べる。ほかの文は4400で閉じる
+    //! - Durable Objectの休止と保存はない
+    //!
+    //! チケットの桁数・文字数・用途の文字列はcoreの`room`の定数を使う。その定数が`rules.json`と同じかどうかはcoreの検査が見る。
+    //! サーバーの`"host"` / `"guest"`はRustでは`Side::Offer` / `Side::Answer`と呼ぶ。
 
     use std::collections::HashMap;
     use std::io::{self, Read, Write};
@@ -1002,7 +854,7 @@ pub(crate) mod fake {
 
     const RULES_JSON: &str = include_str!("../../../tests/fixtures/room/rules.json");
 
-    /// WebSocketの握手の決まった文字（RFC 6455 §1.3）。
+    /// WebSocketの握手で鍵の後ろに付ける決まった文字列（RFC 6455 §1.3）。
     const WS_GUID: &str = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
 
     fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -1093,8 +945,8 @@ pub(crate) mod fake {
         String::from_utf8(v).expect("見本は UTF-8")
     }
 
-    /// `%XX`をデコードする（`decodeURIComponent`のコピー）。
-    /// `%`の後が16進2桁でない場合と、デコードした結果がUTF-8でない場合（サロゲート・オーバーロング符号を含む）はNone。
+    /// `%XX`をデコードする（`decodeURIComponent`と同じ）。
+    /// `%`の後が16進2桁でないときと、結果がUTF-8にならないときはNone。
     fn percent_decode(s: &str) -> Option<String> {
         let b = s.as_bytes();
         let mut out = Vec::with_capacity(b.len());
@@ -1116,7 +968,7 @@ pub(crate) mod fake {
         String::from_utf8(out).ok()
     }
 
-    /// 平らなJSON（文字列と整数だけ）の小さなパーサー。見本の形だけを読む（入れ子・小数・真偽が来たらパニックする）。
+    /// 入れ子のないJSONを読む。値は文字列・整数・真偽値だけ。ほかの形が来たらパニックする。
     fn read_flat(s: &str) -> Vec<(String, Val)> {
         let b = s.as_bytes();
         let mut i = 0;
@@ -1175,8 +1027,8 @@ pub(crate) mod fake {
                     _ => None,
                 })
                 .collect();
-            // 正規化の方法: コピーはNFKCを持たない（クレートを足さない）ので、前後の空白と小文字化だけをコピーする。
-            // 検査の名はNFKCで変わらない文字で選ぶ。見本の手順が変わったら、コピーも直すよう検査を失敗させる。
+            // 本物は名前をNFKC → 前後の空白を除く → 小文字の順に揃える。偽サーバーはNFKCをしないので検査の名前はNFKCで変わらない文字にする。
+            // `rules.json`の揃え方が変わったら、ここで検査を失敗させて偽サーバーも直すようにする。
             assert_eq!(
                 s("room_name_fold"),
                 "nfkc,trim,lower",
@@ -1240,7 +1092,7 @@ pub(crate) mod fake {
             }
         }
 
-        /// rules.tsの`parseBuildSegment`: 先頭に0を付けない10進でu32の範囲。
+        /// rules.tsの`parseBuildSegment`と同じ。先頭に0を付けない10進のu32だけを通す。
         fn build_from_segment(seg: &str) -> Option<u32> {
             let canonical = seg == "0"
                 || (!seg.starts_with('0')
@@ -1250,7 +1102,7 @@ pub(crate) mod fake {
             canonical.then(|| seg.parse().ok()).flatten()
         }
 
-        /// 正規化した後の名が、ランダム対戦に割り当てられる形（先頭 ＋ 小文字の16進）かどうか。
+        /// 揃えた後の名前が、ランダム対戦で割り当てる名前の形（決まった先頭 ＋ 小文字の16進）かどうか。
         fn is_random_room(&self, name: &str) -> bool {
             name.strip_prefix(self.random_room_prefix.as_str())
                 .is_some_and(|hex| {
@@ -1269,16 +1121,15 @@ pub(crate) mod fake {
                 .unwrap_or_else(|| panic!("見本に close_{name} が無い"))
         }
 
-        /// rules.tsの`roomNameFromPath`: パスの先頭の後ろが空でなく`/`を含まない。
+        /// rules.tsの`roomNameFromPath`と同じ。パスからルーム名の部分を取り出す。空か`/`を含めばNone。
         fn room_from_path<'a>(&self, path: &'a str) -> Option<&'a str> {
             let rest = path.strip_prefix(self.path_prefix.as_str())?;
             (!rest.is_empty() && !rest.contains('/')).then_some(rest)
         }
 
-        /// rules.tsの`decodeRoomName`と`normalizeRoomName`。パスの区切りを受け取り、デコードして検証し、正規化した文字列を返す。
-        /// 正規化はNFKCを除いたコピー（[`Rules::load`]の注釈）。
+        /// rules.tsの`decodeRoomName`と`normalizeRoomName`。パスのルーム名の部分をデコードして検証し、揃えた名前を返す。NFKCはしない（[`Rules::load`]）。
         fn normalize(&self, segment: &str) -> Option<String> {
-            // 先に長さのガード（1 Bは3文字まで）をかけ、デコードできないエンコード（`%`の後が16進2桁でない・UTF-8として壊れている）も断る。
+            // 長すぎるものをデコードする前に断る。1バイトは`%XX`で3文字になる。
             if segment.len() > self.room_name_max_bytes * 3 {
                 return None;
             }
@@ -1303,17 +1154,17 @@ pub(crate) mod fake {
             (n >= self.room_name_min && n <= self.room_name_max).then_some(key)
         }
 
-        /// クエリの`ticket`（`URLSearchParams`と同じく`+`は空白、`%XX`はデコードする）。無ければNone。
+        /// クエリの`ticket`の値。`+`は空白、`%XX`はそのバイトにする（`URLSearchParams`と同じ）。なければNone。
         fn ticket_of_query(&self, query: &str) -> Option<String> {
             let raw = query.split('&').find_map(|kv| {
                 kv.strip_prefix(self.ticket_param.as_str())?
                     .strip_prefix('=')
             })?;
-            // デコードできないエンコードは、形の合わないチケットとして断る（サーバーはURLのパースで捨てるが、本番のクライアントは出さない）。
+            // デコードできなければ形の違うチケットとして断る。本物はURLを読むときに捨てるが、クライアントはこの形を送らない。
             Some(percent_decode(&raw.replace('+', " ")).unwrap_or_else(|| "%".into()))
         }
 
-        /// rules.tsの`checkCode`（長さ → 文字の順）。良ければNone。悪ければ閉じる名を返す。
+        /// rules.tsの`checkCode`と同じ。長さ → 文字の順に調べる。問題があれば閉じる理由の名前を返す。
         fn check_code(&self, code: &str) -> Option<&'static str> {
             let n: usize = code.chars().map(char::len_utf16).sum();
             if n > self.code_max_chars {
@@ -1324,11 +1175,11 @@ pub(crate) mod fake {
         }
     }
 
-    // ---- 席のチケット（ticket.tsのコピー。MACだけ偽物）----
+    // ---- チケット（ticket.tsと同じ。MACだけ偽物）----
 
     use higanr_core::room::{TICKET_MAC_CHARS, TICKET_NUM_MAX_DIGITS, TICKET_PURPOSE};
 
-    /// 偽サーバーのチケットのMACの鍵（本物のSEAT_KEYの代わり）。
+    /// 偽のMACを作る鍵。本物の`SEAT_KEY`の代わり。
     const FAKE_SEAT_KEY: &[u8] = b"higanr-fake-seat-key-loopback-only";
 
     fn base64url(data: &[u8]) -> String {
@@ -1338,7 +1189,7 @@ pub(crate) mod fake {
             .replace('/', "_")
     }
 
-    /// チケットのMACの文字列（32 Bをbase64urlにした`TICKET_MAC_CHARS`文字）。署名する文は本物と同じ並び（用途の識別子・w. の名・発行・期限）。
+    /// 偽のMAC（32バイトをbase64urlにした`TICKET_MAC_CHARS`文字）。署名する文の並びは本物と同じ: 用途の文字列・観戦用のルーム名・発行・期限。
     fn ticket_mac(watch: &str, issued: u64, expires: u64) -> String {
         let text = format!("{TICKET_PURPOSE}\n{watch}\n{issued}\n{expires}");
         let mut mac = Vec::new();
@@ -1366,7 +1217,7 @@ pub(crate) mod fake {
         Valid(u64),
     }
 
-    /// ticket.tsの`TICKET_RE`の数のフィールド。`0`か、先頭が0でない`TICKET_NUM_MAX_DIGITS`桁までの10進。
+    /// ticket.tsの`TICKET_RE`の数の部分。`0`か先頭が0でない`TICKET_NUM_MAX_DIGITS`桁までの10進。
     fn ticket_number(s: &str) -> Option<u64> {
         let ok = s == "0"
             || (!s.is_empty()
@@ -1376,7 +1227,7 @@ pub(crate) mod fake {
         ok.then(|| s.parse().ok()).flatten()
     }
 
-    /// ticket.tsの`judgeTicket`。`keyed`が偽ならSEAT_KEYの無いサーバー（形の合わないものだけBad、ほかはNone）。
+    /// ticket.tsの`judgeTicket`と同じ。`keyed`は`SEAT_KEY`を設定したサーバーかどうか。falseなら形の違うものだけBadにし、ほかはNoneにする。
     fn judge_ticket(
         ticket: Option<&str>,
         watch: &str,
@@ -1402,7 +1253,7 @@ pub(crate) mod fake {
         if !keyed {
             return TicketVerdict::None;
         }
-        // 1通りの書き方のMACだけが一致する（最後の文字の使わないビットを変えたものもBad）。
+        // base64urlの最後の文字には使わないビットがある。文字列で比べるのでそのビットだけを変えたMACもBadになる。
         if parts[2] != ticket_mac(watch, issued, expires) {
             return TicketVerdict::Bad;
         }
@@ -1412,7 +1263,7 @@ pub(crate) mod fake {
         TicketVerdict::Valid(issued)
     }
 
-    /// 打った名からroom.tsと同じ方法で導いた観戦用の名（dllの`spectate_of`）。パスの区切りを受け取る。
+    /// パスのルーム名の部分から観戦用のルーム名を作る（`RoomName::spectate_of`）。
     fn watch_name_of_segment(segment: &str) -> Option<String> {
         let raw = percent_decode(segment)?;
         higanr_core::room::RoomName::parse_server_rules(&raw)
@@ -1420,63 +1271,65 @@ pub(crate) mod fake {
             .map(|r| r.spectate_of().as_str().to_owned())
     }
 
+    /// 偽サーバーの動きを検査から変える設定。時間の値は0なら`rules.json`の値を使う。
     #[derive(Default)]
     pub struct Knobs {
-        /// pingにpongを返さない（自動応答を止める。片側だけ切れたTCPのコピー）。
+        /// pingに返答しない。片側だけ切れたTCPの代わり。
         pub no_pong: AtomicBool,
-        /// 何を受けても読まない・答えない（closeにも閉じ返さない。止まったサーバーのコピー）。
+        /// 何を受けても答えない。closeにも閉じ返さない。止まったサーバーの代わり。
         pub deaf: AtomicBool,
-        /// 101の後にroomを送らない。
+        /// 101の後に`room`を送らない。
         pub no_room: AtomicBool,
-        /// roomの後に番号の無いcloseを送る（WinHTTPがそれを1005と返すかを見る）。
+        /// `room`の後に番号のないcloseを送る。WinHTTPがそれを1005と返すかを見る。
         pub close_without_status: AtomicBool,
-        /// 閉じる前のerrorの文を送らない（閉じる番号だけで正しく読めるかを見る）。
+        /// 閉じる前の`error`の文を送らない。閉じる番号だけで正しく読めるかを見る。
         pub no_error_text: AtomicBool,
-        /// 0なら見本の値（rules.json）。期限の検査が短く差し替える。
+        /// ルームの期限とanswerの期限。
         pub room_ttl_ms: AtomicU64,
         pub answer_ttl_ms: AtomicU64,
-        /// 0なら見本の値。ランダム対戦の待ち列の期限と割り当てたルームの期限。
+        /// ランダム対戦の待ち列の期限と割り当てたルームの期限。
         pub random_queue_ttl_ms: AtomicU64,
         pub random_room_ttl_ms: AtomicU64,
-        /// 待ち列でペアにしない（待ち列の「待つ」を続けさせる）。
+        /// 待ち列でペアにしない。待ち続ける状態を見る。
         pub no_pairing: AtomicBool,
-        /// 一覧へ掲載するエンドポイントがpostをlist_fullで断る（件数の上限のコピー）。
+        /// ランダム対戦の一覧への投稿を`list_full`（件数の上限）で断る。
         pub list_full: AtomicBool,
-        /// 一覧へ掲載するエンドポイントがpostをbad_messageで断る（入り直しの検査用）。
+        /// ランダム対戦の一覧への投稿を`bad_message`で断る。入り直しを見る。
         pub list_bad: AtomicBool,
-        /// 回数制限までに通す要求の数（0なら数えない）。
+        /// 回数制限で断るまでに通す要求の数。0なら制限しない。
         pub limit: AtomicUsize,
-        /// SEAT_KEYの無いサーバーの動き。チケットを載せず、観戦用のルームのhostの席と一覧への投稿を断る。
+        /// `SEAT_KEY`を設定していないサーバーになる。チケットを渡さず、観戦用のルームのhostと一覧への投稿を断る。
         pub no_seat_key: AtomicBool,
-        /// 0なら見本の値。観戦用のルームの観戦者のanswerの期限。
+        /// 観戦用のルームで観戦者がanswerを返すまでの期限。
         pub watch_answer_ttl_ms: AtomicU64,
-        /// 0なら見本の値。成立後の接続の生存確認（ping）の古さの上限。
+        /// 成立した後に最後のpingから何msで古いとみなすか。
         pub held_stale_ms: AtomicU64,
-        /// 入口で必ずこの応答を返す（ステータスコード・本文）。Cloudflare自身のエラーページなどのコピー。
+        /// どの要求にもこの応答（ステータスコードと本文）を返す。Cloudflareが自分のエラーページを返す場合の代わり。
         pub forced: Mutex<Option<(u16, String)>>,
-        /// ルーム名ごとの一覧がcreateとpostをlist_fullで断る（件数の上限のコピー）。
+        /// ルーム名ごとの一覧の`create`と`post`を`list_full`（件数の上限）で断る。
         pub lobby_full: AtomicBool,
     }
 
+    /// 偽サーバーに届いたものの記録。`*_upgrades`はWebSocketの接続ができた数。
     #[derive(Default)]
     pub struct Seen {
         pub texts: Mutex<Vec<String>>,
         pub client_closes: Mutex<Vec<Option<u16>>>,
-        /// 届いた要求のパス。WinHTTPがルーム名のエンコードを変えずに渡すかを検証するためのもので、届いた文字のまま持つ（クエリは含めない）。
+        /// 届いた要求のパス（クエリは除く）。デコードせずに持ち、WinHTTPがルーム名のエンコードを変えないかを見る。
         pub paths: Mutex<Vec<String>>,
-        /// 届いた要求のクエリ（`?`の後ろ。無ければ空）。`paths`と同じ順。
+        /// 届いた要求のクエリ（`?`の後ろ。なければ空）。順番は`paths`と同じ。
         pub queries: Mutex<Vec<String>>,
         pub upgrades: AtomicUsize,
-        /// ランダム対戦の待ち列に入った数（Upgradeした数）。
+        /// ランダム対戦の待ち列。
         pub queue_upgrades: AtomicUsize,
-        /// 待ち列が割り当てたルーム名（検査が「ログや画面に出ていない」ことを検証するときの元データ）。
+        /// 待ち列が割り当てたルーム名。ログや画面に出ていないかを見るときに比べる。
         pub assigned: Mutex<Vec<String>>,
-        /// 一覧へ掲載するエンドポイントと閲覧するエンドポイントに入った数（Upgradeした数）。
+        /// ランダム対戦の一覧に載せる接続と見る接続。
         pub watch_post_upgrades: AtomicUsize,
         pub watch_view_upgrades: AtomicUsize,
-        /// 一覧へ掲載するエンドポイントへ届いたpostの文（検査が1P・2Pの名前・方式を検証する）。
+        /// ランダム対戦の一覧に載せる接続に届いた`post`の文。
         pub posts: Mutex<Vec<String>>,
-        /// ルーム名ごとの一覧に入った数（Upgradeした数）と届いたcreate・postの文。
+        /// ルーム名ごとの一覧の接続の数と、届いた`create`・`post`の文。
         pub lobby_upgrades: AtomicUsize,
         pub lobby_creates: Mutex<Vec<String>>,
         pub lobby_posts: Mutex<Vec<String>>,
@@ -1505,21 +1358,21 @@ pub(crate) mod fake {
         code: Option<String>,
         got_peer: bool,
         done: bool,
-        /// hostだけ: 観戦を断った（room.tsの`refused`）。
+        /// hostだけ: 観戦を断ったかどうか（room.tsの`refused`）。
         refused: bool,
         /// 観戦用のルームかどうか。
         watch: bool,
-        /// hostだけ: matchedを送った（guestが入れ替わっても2度は送らない）。
+        /// hostだけ: `matched`を送ったかどうか。guestが入れ替わっても2回は送らない。
         matched: bool,
-        /// 対戦のルームだけ: この接続が打った名から導いた観戦用の名（チケットに署名する名）。鍵が無ければNone。
+        /// 対戦のルームだけ: この接続のルーム名から作った観戦用のルーム名。チケットはこの名前に対して発行する。`SEAT_KEY`がなければNone。
         wname: Option<String>,
-        /// 対戦のルームのhostだけ: 最初に揃ったときのチケットの発行時刻（UNIX秒）。
+        /// 対戦のルームのhostだけ: 2人が最初に揃ったときに発行したチケットの発行時刻（UNIX秒）。
         issued: Option<u64>,
-        /// 観戦用のルームのhostだけ: 席を取ったチケットの発行時刻（UNIX秒）。
+        /// 観戦用のルームのhostだけ: hostとして入ったときのチケットの発行時刻（UNIX秒）。
         seat: Option<u64>,
-        /// 対戦のルームだけ: 成立した時刻（room.tsの`held`）。以後は期限で閉じず、生存確認（ping）で見る。
+        /// 対戦のルームだけ: 成立した時刻（room.tsの`held`）。成立した後は期限で閉じず、pingの古さで閉じる。
         held: Option<Instant>,
-        /// 最後にpingを受けた時刻（room.tsの自動応答の時刻）。
+        /// 最後にpingを受けた時刻。
         last_ping: Option<Instant>,
         w: Arc<Mutex<TcpStream>>,
     }
@@ -1570,7 +1423,7 @@ pub(crate) mod fake {
         queues: Mutex<HashMap<u32, Vec<QMember>>>,
         /// ビルド番号ごとの一覧（載せた順）とそれを見ている人。
         watch: Mutex<HashMap<u32, WatchBook>>,
-        /// ルーム名ごとの一覧（鍵は`b<ビルド番号>:<揃えた名>`）。
+        /// ルーム名ごとの一覧。キーは`b<ビルド番号>:<揃えたルーム名>`。
         lobbies: Mutex<HashMap<String, LobbyBook>>,
         next_id: AtomicUsize,
         passed: AtomicUsize,
@@ -1663,7 +1516,7 @@ pub(crate) mod fake {
             &self.inner.rules
         }
 
-        /// 観戦用のルーム`watch`について、いま発行したチケット（検査が対戦を成立させずに配信する側を動かすため）。
+        /// 観戦用のルーム`watch`のチケットを今の時刻で発行する。検査が対戦を成立させずに配信する側を動かすため。
         pub fn mint_ticket(
             &self,
             watch: &higanr_core::room::RoomName,
@@ -1671,7 +1524,7 @@ pub(crate) mod fake {
             self.mint_ticket_at(watch, unix_ms() / 1000)
         }
 
-        /// 発行時刻（UNIX秒）を指定したチケット（より新しいチケットが席を取る検査のため）。
+        /// 発行時刻（UNIX秒）を指定してチケットを発行する。より新しいチケットがhostを入れ替えることを見るため。
         pub fn mint_ticket_at(
             &self,
             watch: &higanr_core::room::RoomName,
@@ -1685,7 +1538,7 @@ pub(crate) mod fake {
             lock(&self.seen.texts).iter().filter(|t| pred(t)).count()
         }
 
-        /// 一覧（ビルド番号ごと）に載っている件を載せた順に返す。観戦用のルーム名は割り当てられた名から導いた`w.…`。
+        /// ランダム対戦の一覧に載っている試合を載せた順に返す。ルーム名は観戦用（`w.`で始まる）。
         pub fn watch_items(&self, build: u32) -> Vec<ListedItem> {
             lock(&self.inner.watch)
                 .get(&build)
@@ -1707,7 +1560,7 @@ pub(crate) mod fake {
                 .unwrap_or_default()
         }
 
-        /// ルーム名ごとの一覧（`name`は揃えた名）の行を一覧の並びで返す。待機中は`wait:名前`。試合中は`play:1P:2P:観戦:観戦者数`。
+        /// ルーム名ごとの一覧の行を並び順に返す。`name`は揃えたルーム名。待機中は`wait:名前`、試合中は`play:1P:2P:観戦:観戦者数`。
         pub fn lobby_rows(&self, build: u32, name: &str) -> Vec<String> {
             lock(&self.inner.lobbies)
                 .get(&lobby_key(build, name))
@@ -1726,7 +1579,7 @@ pub(crate) mod fake {
                 .unwrap_or_default()
         }
 
-        /// ルーム名ごとの一覧の待機中の行の割り当てのルーム名（並びの順）。
+        /// ルーム名ごとの一覧で、待機中の人に割り当てたルーム名を並び順に返す。
         pub fn lobby_wait_rooms(&self, build: u32, name: &str) -> Vec<String> {
             lock(&self.inner.lobbies)
                 .get(&lobby_key(build, name))
@@ -1754,8 +1607,8 @@ pub(crate) mod fake {
                 })
         }
 
-        /// ルーム名ごとの一覧の接続を今すぐ4408 expiredで閉じる（`waits`なら待機中の行、でなければ見る接続）。
-        /// サーバーは見る接続を10分で閉じ、載せた接続は生存確認（ping）が途絶えたら閉じる。待たずに検査が起こすための関数。
+        /// ルーム名ごとの一覧の接続を今すぐ期限切れ（4408 `expired`）で閉じる。`waits`がtrueなら待機中の人、falseなら見ているだけの人を閉じる。
+        /// 本物は見ているだけの接続を10分で閉じ、載っている接続をpingが途絶えたときに閉じる。検査で待たずに済ませるため。
         pub fn expire_lobby(&self, build: u32, name: &str, waits: bool) {
             let mut lobbies = lock(&self.inner.lobbies);
             let Some(book) = lobbies.get_mut(&lobby_key(build, name)) else {
@@ -1779,14 +1632,14 @@ pub(crate) mod fake {
             }
         }
 
-        /// 一覧を見ている接続の数（ビルド番号ごと）。
+        /// ランダム対戦の一覧を見ている接続の数。
         pub fn watch_views(&self, build: u32) -> usize {
             lock(&self.inner.watch)
                 .get(&build)
                 .map_or(0, |b| b.views.len())
         }
 
-        /// 一覧を見ている接続を今すぐ全部4408 expiredで閉じる。サーバーは作ってから10分で閉じる。待たずに検査が起こすための関数。
+        /// ランダム対戦の一覧を見ている接続を今すぐ全部期限切れ（4408 `expired`）で閉じる。本物は10分で閉じる。検査で待たずに済ませるため。
         pub fn expire_views(&self, build: u32) {
             let name = "expired";
             let mut watch = lock(&self.inner.watch);
@@ -1860,8 +1713,7 @@ pub(crate) mod fake {
         write_frame(&m.w, 0x1, text.as_bytes());
     }
 
-    /// room.tsの`closeWith`。終了済みにし、withErrorならerrorの文を1通送ってから閉じる（1000では送らない）。
-    /// つまみ`no_error_text`を立てるとerrorの文を省く。
+    /// room.tsの`closeWith`と同じ。`with_error`なら閉じる前に`error`の文を1通送る。`done`（1000）では送らない。`Knobs::no_error_text`でも送らない。
     fn close_with(inner: &Inner, m: &mut Member, name: &str, with_error: bool) {
         m.done = true;
         if with_error && name != "done" && !inner.knobs.no_error_text.load(Ordering::Acquire) {
@@ -1988,7 +1840,7 @@ pub(crate) mod fake {
         let _ = s.write_all(r.as_bytes());
         let _ = s.flush();
         let _ = s.shutdown(Shutdown::Write);
-        // 相手が読み終えて閉じるまで待つ（先に閉じるとRSTで本文が失われることがある）。
+        // 相手が読み終えて閉じるまで待つ。先に閉じるとRSTで本文が失われることがある。
         let _ = s.set_read_timeout(Some(Duration::from_secs(2)));
         let mut sink = [0u8; 256];
         while matches!(s.read(&mut sink), Ok(n) if n > 0) {}
@@ -1999,7 +1851,7 @@ pub(crate) mod fake {
             return;
         };
         let rules = &inner.rules;
-        // クエリはindex.tsが見る`url.pathname`に入らない。ここでもパスから外す。
+        // 本物は`url.pathname`を見るのでクエリはパスに入らない。
         let (path, query) = head.path.split_once('?').unwrap_or((&head.path, ""));
         lock(&inner.seen.paths).push(path.to_owned());
         lock(&inner.seen.queries).push(query.to_owned());
@@ -2022,7 +1874,7 @@ pub(crate) mod fake {
         if head.method != "GET" {
             return respond(&mut s, 405, "", r#"{"error":"method_not_allowed"}"#);
         }
-        // ルーム名はエンコードされたまま来る。デコードできないエンコードも文字の決まりの外と同じ400にする。
+        // ルーム名はエンコードされたまま届く。デコードできないものも使えない文字と同じ400で断る。
         let Some(name) = rules.normalize(raw) else {
             return respond(&mut s, 400, "", r#"{"error":"bad_room_name"}"#);
         };
@@ -2041,7 +1893,7 @@ pub(crate) mod fake {
         let accept =
             base64(&crate::room_win::sha1(format!("{key}{WS_GUID}").as_bytes()).expect("SHA-1"));
 
-        // 観戦用のルームのhostの席は、そのルームの名について正しく期限内のチケットを持つ接続だけが取れる（room.ts）。
+        // 観戦用のルームのhostになれるのは、そのルームの期限内のチケットを持つ接続だけ（room.ts）。
         let is_watch = name.starts_with(rules.watch_room_prefix.as_str());
         let keyed = !inner.knobs.no_seat_key.load(Ordering::Acquire);
         let fresh = if is_watch {
@@ -2078,7 +1930,7 @@ pub(crate) mod fake {
                 (is_watch, seated, fresh)
                 && room[h].seat.is_none_or(|s| f > s)
             {
-                // より新しい対戦のチケットの場合は前のhost（とそのコードを受けた観戦者）を閉じて席を渡す。
+                // より新しいチケットの人が来たのでhostを入れ替える。前のhostとそのコードを受けた観戦者を閉じる。
                 for &i in &live {
                     close_with(inner, &mut room[i], "peer_left", true);
                 }
@@ -2148,7 +2000,7 @@ pub(crate) mod fake {
                 m.done = true;
                 write_frame(&m.w, 0x8, &[]);
             }
-            // 観戦を断っているhostのルームへ入ったguestは、コードを渡さず断りの印で閉じる（hostは残す）。
+            // 観戦を断っているhostのルームに来たguestはコードを渡さずに`refused`で閉じる。hostは残す。
             let host_refused = room
                 .iter()
                 .any(|h| !h.done && h.side == Side::Offer && h.refused);
@@ -2164,8 +2016,7 @@ pub(crate) mod fake {
         let _ = s.shutdown(Shutdown::Both);
     }
 
-    /// index.tsの`overLimit`。通す数（`knobs.limit`）を越えていれば429を返してtrueを返す。
-    /// 数えるカウンタはルームと待ち列で共通の1本。
+    /// index.tsの`overLimit`と同じ。`Knobs::limit`を超えていれば429を返す。ルームと待ち列を合わせて数える。戻り値: 断ったかどうか。
     fn refuse_if_over_limit(inner: &Inner, s: &mut TcpStream) -> bool {
         let limit = inner.knobs.limit.load(Ordering::Acquire);
         if limit > 0 && inner.passed.fetch_add(1, Ordering::AcqRel) >= limit {
@@ -2181,11 +2032,9 @@ pub(crate) mod fake {
         false
     }
 
-    // ---- ランダム対戦の待ち列（random_queue.tsのコピー）----
-    //
-    // コピーしていないもの: 同じcidの入り直しの置き換え（ルームのコピーと同じ理由。検査は1つのプロセスから2人分を接続するのでcidが同じ）。
+    // ---- ランダム対戦の待ち列（random_queue.tsと同じ）----
 
-    /// index.tsの待ち列のエンドポイントと`RandomQueue.fetch`。ビルド番号ごとの待ち列に入れ、2人そろえば割り当てたルーム名を返して閉じる。
+    /// 待ち列への接続を受ける（index.tsの入口と`RandomQueue.fetch`）。待ち列はビルド番号ごと。2人揃えば割り当てたルーム名を送って閉じる。
     fn serve_queue(inner: &Inner, mut s: TcpStream, head: &Head, path: &str) {
         let rules = &inner.rules;
         if head.method != "GET" {
@@ -2264,7 +2113,7 @@ pub(crate) mod fake {
         write_frame(&m.w, 0x8, &p);
     }
 
-    /// `RandomQueue.tryPair`。入った順に先の2人からペアにする。割り当てた名は`seen.assigned`にも残す（検査用）。
+    /// `RandomQueue.tryPair`と同じ。入った順に2人ずつペアにする。割り当てたルーム名は`seen.assigned`にも残す。
     fn try_pair_queue(inner: &Inner, q: &mut [QMember]) {
         if inner.knobs.no_pairing.load(Ordering::Acquire) {
             return;
@@ -2350,11 +2199,9 @@ pub(crate) mod fake {
         }
     }
 
-    // ---- 進行中のランダム対戦の一覧（watch_list.tsのコピー）----
-    //
-    // コピーしていないもの: 1 IPあたり2件の上限・掲載した人が生きているかの期限・閲覧するエンドポイントへの変化のまとめ送信・同じルームの掲載し直しの置き換え。
-    // まとめ送信の代わりに、変わるたびにすぐ全体を送る。
-    // クライアントの文はJSON.parseでなく`read_flat`で読む。
+    // ---- ランダム対戦の一覧（watch_list.tsと同じ）----
+    // 本物にあってここにないもの: 1 IPあたり2件の上限・載せた人の生存確認の期限・同じルームを載せ直したときの置き換え。
+    // 本物は見ている人への変化をまとめて送る。ここは変わるたびに一覧の全体を送る。
 
     fn is_name(s: &str) -> bool {
         (1..=32).contains(&s.chars().count())
@@ -2363,13 +2210,13 @@ pub(crate) mod fake {
             && !s.ends_with(' ')
     }
 
-    /// `JSON.stringify`が文字列に書き込む形（名前は0x20〜0x7Eだけなので`"`と`\`だけエスケープする）。
+    /// `JSON.stringify`と同じエスケープをする。名前は0x20〜0x7Eだけなので`"`と`\`だけでよい。
     fn json_str(s: &str) -> String {
         s.replace('\\', "\\\\").replace('"', "\\\"")
     }
 
-    /// `parsePost`のコピー。割り当てられた名の形・名前の文字・方式・数の範囲を検証する。
-    /// 通れば一覧に載せる1件を返す（観戦用のルーム名は割り当てられた名から導く）。
+    /// `parsePost`と同じ。割り当てたルーム名の形・名前の文字・同期方式・数の範囲を調べて一覧の1件にする。
+    /// 一覧に載せるルーム名は、割り当てたルーム名から作った観戦用のルーム名。
     fn parse_post(rules: &Rules, text: &str, keyed: bool) -> Option<WItem> {
         let list = std::panic::catch_unwind(|| read_flat(text)).ok()?;
         let st = |k: &str| match list.iter().find(|(n, _)| n == k) {
@@ -2404,7 +2251,7 @@ pub(crate) mod fake {
             .spectate_of()
             .as_str()
             .to_owned();
-        // その割り当ての名で本当に対戦が成立した証拠（席のチケット）が無ければ載せない。鍵が無ければ全部断る。
+        // チケットはそのルームで本当に対戦が成立した証拠になる。なければ載せない。`SEAT_KEY`がないサーバーは全部断る。
         if !matches!(
             judge_ticket(Some(&ticket), &room, unix_ms() / 1000, keyed),
             TicketVerdict::Valid(_)
@@ -2422,7 +2269,7 @@ pub(crate) mod fake {
         })
     }
 
-    /// `WatchList.listMessage`のコピー。載せた順の全体を返す（キーの順はJSON.stringifyの出力と同じ）。
+    /// `WatchList.listMessage`と同じ。一覧の全体を載せた順に書く。キーの順もサーバーと同じにする。
     fn watch_list_text(book: &WatchBook) -> String {
         let items: Vec<String> = book
             .posts
@@ -2515,8 +2362,7 @@ pub(crate) mod fake {
         let _ = s.shutdown(Shutdown::Both);
     }
 
-    /// 掲載するエンドポイントと閲覧するエンドポイントの接続を1本読む。
-    /// 切れたら一覧から外し、載っていたなら閲覧している人へ全体を送り直す。
+    /// 載せる接続か見る接続の1本を切れるまで読む。載っていた接続が切れたら一覧から外し、見ている人へ一覧を送り直す。
     fn watch_loop(inner: &Inner, build: u32, id: usize, is_post: bool, s: &mut TcpStream) {
         let leave = |inner: &Inner| {
             let mut watch = lock(&inner.watch);
@@ -2612,10 +2458,9 @@ pub(crate) mod fake {
         }
     }
 
-    /// 掲載するエンドポイントに届いた1通の処理。
-    /// 最初のpostなら一覧へ載せ、掲載してきた接続へlistedを送る。
-    /// countなら掲載した項目の観戦者数を替える。
-    /// 断るならerrorの名を返す（呼び出し側が掲載してきた接続へ送る）。
+    /// 載せる接続に届いた1通を処理する。断るときは`error`の名前を返し、送るのは呼び出し側。
+    /// - `post`: 一覧に載せて`listed`を返す。1つの接続で1回だけ
+    /// - `count`: 載せた試合の観戦者の数を変える
     fn on_post_text(
         inner: &Inner,
         book: &mut WatchBook,
@@ -2663,15 +2508,14 @@ pub(crate) mod fake {
         None
     }
 
-    // ---- ルーム名ごとの一覧（lobby.tsのコピー）----
-    //
-    // コピーしていないもの: 同じ鍵（IP）からの件数の上限・見る接続の上限と寿命・載せた接続の生存確認の期限・変化のまとめ送信・別の鍵の同じ試合の断り。
-    // 生存確認と寿命の代わりに検査が`expire_lobby`で期限切れを起こす。変わるたびにすぐ全体を送る。
-    // 割り当てのルーム名は乱数でなく連番の16進（偽サーバーの中だけ）。
+    // ---- ルーム名ごとの一覧（lobby.tsと同じ）----
+    // 本物にあってここにないもの: 同じIPからの件数の上限・見る接続の上限・別のIPから同じ試合を載せたときの断り。
+    // 時間がたって閉じる処理もない。検査が`expire_lobby`で閉じる。
+    // 本物は変化をまとめて送り、割り当てるルーム名に乱数を使う。ここは変わるたびに一覧の全体を送り、ルーム名は連番の16進にする。
 
     #[derive(Clone)]
     struct LItem {
-        /// 観戦用のルーム名w.…（割り当てのr.…から導いたもの）。
+        /// 観戦用のルーム名（`w.`で始まる）。割り当てたルーム名（`r.`で始まる）から作る。
         room: String,
         p1: String,
         p2: String,
@@ -2706,7 +2550,7 @@ pub(crate) mod fake {
         format!("b{build}:{name}")
     }
 
-    /// 待機中（来た順）→ 試合中（来た順）。
+    /// 一覧の並び順。待機中が先で、その後ろに試合中。それぞれ来た順。
     fn lobby_sorted(book: &LobbyBook) -> Vec<&LMember> {
         let mut waits: Vec<&LMember> = book
             .members
@@ -2724,7 +2568,7 @@ pub(crate) mod fake {
         waits
     }
 
-    /// `Lobby.listMessage`のコピー（キーの順はJSON.stringifyの出力と同じ）。
+    /// `Lobby.listMessage`と同じ。キーの順もサーバーと同じにする。
     fn lobby_list_text(book: &LobbyBook) -> String {
         let items: Vec<String> = lobby_sorted(book)
             .iter()
@@ -2759,7 +2603,7 @@ pub(crate) mod fake {
         }
     }
 
-    /// `closeWith`のコピー（withErrorならerrorの文を1通送ってから閉じる。doneでは送らない）。
+    /// `closeWith`と同じ。`with_error`なら閉じる前に`error`の文を1通送る。`done`では送らない。
     fn lobby_close(inner: &Inner, w: &Mutex<TcpStream>, name: &str, with_error: bool) {
         if with_error && name != "done" {
             write_frame(
@@ -2790,7 +2634,7 @@ pub(crate) mod fake {
             })
     }
 
-    /// `parseLobbyPost`のコピー（`parse_post`と同じ検証に、割り当ての形r.…と`watch`の真偽を足した）。
+    /// `parseLobbyPost`と同じ。`parse_post`との違いは、割り当てたルーム名が`r.`で始まることと`watch`（観戦を許可しているかどうか）があること。
     fn parse_lobby_post(rules: &Rules, text: &str, keyed: bool) -> Option<(String, LItem)> {
         let list = std::panic::catch_unwind(|| read_flat(text)).ok()?;
         let get = |k: &str| list.iter().find(|(n, _)| n == k).map(|(_, v)| v);
@@ -2851,7 +2695,7 @@ pub(crate) mod fake {
         ))
     }
 
-    /// index.tsのルーム名ごとの一覧の入口と`Lobby.fetch`。
+    /// ルーム名ごとの一覧への接続を受ける（index.tsの入口と`Lobby.fetch`）。
     fn serve_lobby(inner: &Inner, mut s: TcpStream, head: &Head, path: &str) {
         let rules = &inner.rules;
         if head.method != "GET" {
@@ -2867,7 +2711,7 @@ pub(crate) mod fake {
         let Some(build) = Rules::build_from_segment(seg) else {
             return respond(&mut s, 400, "", r#"{"error":"bad_build"}"#);
         };
-        // 割り当ての名（w. q. r.）で始まる名の一覧は作らない。
+        // サーバーが割り当てる名前（`w.` `q.` `r.`で始まる）の一覧は作らない。
         let reserved = |n: &str| {
             [
                 rules.watch_room_prefix.as_str(),
@@ -3000,7 +2844,7 @@ pub(crate) mod fake {
         }
     }
 
-    /// 一覧の接続に届いた1通（`webSocketMessage`）。断るならerrorの名を返す（呼び出し側が閉じる）。
+    /// 一覧の接続に届いた1通を処理する（`webSocketMessage`）。断るときは`error`の名前を返し、閉じるのは呼び出し側。
     fn on_lobby_text(
         inner: &Inner,
         book: &mut LobbyBook,
@@ -3053,7 +2897,7 @@ pub(crate) mod fake {
             let Some((r, item)) = parse_lobby_post(rules, text, keyed) else {
                 return Some("bad_message");
             };
-            // 同じr.…の待機中の1件は作った人が誰でも外す。同じ試合の載せ直しは置き換える（鍵は1本にまとめてある）。
+            // 同じルームで待っていた人の行は試合が始まったので外す。同じ試合をもう一度載せたときは前の行と置き換える。
             let gone: Vec<usize> = book
                 .members
                 .iter()
@@ -3153,7 +2997,7 @@ pub(crate) mod fake {
             return;
         };
         let Some(i) = idx(room, id) else { return };
-        // `setWebSocketAutoResponse`: 文字の完全一致だけ。Durable Objectを起動しない（doneでも返す）。
+        // pingは文字列が完全に一致したときだけ自動で返答する（`setWebSocketAutoResponse`）。閉じた後の接続にも返す。
         if text == rules.ping_text {
             if !inner.knobs.no_pong.load(Ordering::Acquire) {
                 room[i].last_ping = Some(Instant::now());
@@ -3164,15 +3008,14 @@ pub(crate) mod fake {
         if room[i].done {
             return;
         }
-        // 成立の後はpingだけを送る約束（room.ts）。ほかの文は誤りとして閉じ、相手も閉じる。
+        // 成立の後に送ってよいのはpingだけ。ほかが来たら2人とも閉じる。
         if room[i].held.is_some() {
             return fail(inner, room, id, "bad_message");
         }
         if text.len() > rules.message_max_bytes {
             return fail(inner, room, id, "too_large");
         }
-        // room.tsのrefuse。観戦用のルームのhostがofferの前に1回だけ送る。
-        // 待っているguestは断りの印で閉じ、hostは残す。
+        // 観戦を断る文。観戦用のルームのhostが`offer`の前に1回だけ送れる。待っているguestは`refused`（4403）で閉じ、hostは残す。
         if text == higanr_core::room::REFUSE_TEXT {
             let ok = room[i].side == Side::Offer
                 && room[i].code.is_none()
@@ -3225,7 +3068,7 @@ pub(crate) mod fake {
                     close_with(inner, &mut room[h], "done", false);
                     close_with(inner, &mut room[i], "done", false);
                 } else {
-                    // 対戦のルーム: 2人を残してルーム名を使用中にする。
+                    // 対戦のルームは2人を残してルーム名を使用中にする。
                     room[h].held = Some(now);
                     room[i].held = Some(now);
                 }
@@ -3233,7 +3076,8 @@ pub(crate) mod fake {
         }
     }
 
-    /// room.tsの`tryMatch`。対戦のルームの最初の成立で、hostへはmatched、guestへはpeerにチケットを載せる（鍵があるときだけ）。
+    /// room.tsの`tryMatch`と同じ。2人が揃っていればguestへhostのコード（`peer`）を渡し、hostへ`matched`を送る。
+    /// 対戦のルームでは両方にチケットも載せる（`SEAT_KEY`があるとき）。
     fn try_match(inner: &Inner, room: &mut [Member], now: Instant) {
         let h = room.iter().position(|m| !m.done && m.side == Side::Offer);
         let g = room.iter().position(|m| !m.done && m.side == Side::Answer);
@@ -3257,7 +3101,7 @@ pub(crate) mod fake {
                 room[h].issued = Some(unix_ms() / 1000);
             }
         }
-        // 観戦用のルームは観戦者ごとに短い期限で縛る（過ぎた観戦者だけを閉じ、hostは次の観戦者を待つ）。
+        // 観戦用のルームではanswerの期限を観戦者ごとに決める。過ぎた観戦者だけを閉じてhostは次の観戦者を待つ。
         let (deadline, unix) = if room[h].watch {
             let w = ttl(
                 &inner.knobs.watch_answer_ttl_ms,
@@ -3295,8 +3139,8 @@ pub(crate) mod fake {
         }
     }
 
-    /// room.tsの`closeStaleHeld`。成立後の接続のうち、最後のping（無ければ成立の時刻）が古いものをexpiredで閉じる。
-    /// 成立後のもう1人はpeer_leftで閉じる。
+    /// room.tsの`closeStaleHeld`と同じ。成立した後の接続で最後のpingが古いもの（pingがまだなければ成立の時刻で見る）を`expired`で閉じる。
+    /// もう1人は`peer_left`で閉じる。
     fn close_stale_held(inner: &Inner, room: &mut [Member], now: Instant) {
         let limit =
             Duration::from_millis(ttl(&inner.knobs.held_stale_ms, inner.rules.held_stale_ms));
@@ -3323,9 +3167,9 @@ pub(crate) mod fake {
         }
     }
 
-    /// room.tsの`expireIfDue`。成立の後の接続は期限で閉じない。
+    /// room.tsの`expireIfDue`と同じ。期限を過ぎた接続を閉じる。成立した後の接続は閉じない。
     fn expire_if_due(inner: &Inner, room: &mut [Member], now: Instant) -> bool {
-        // 観戦用のルーム: answerの期限を過ぎた観戦者だけを閉じ、hostは残す。
+        // 観戦用のルーム: answerの期限を過ぎた観戦者だけを閉じてhostは残す。
         if let Some(h) = room
             .iter()
             .position(|m| !m.done && m.side == Side::Offer && m.watch)
@@ -3375,8 +3219,8 @@ pub(crate) mod fake {
         after_leave(inner, room, i);
     }
 
-    /// room.tsの`afterLeave`。観戦用のルームではguestが抜けてもhostを閉じない（次の観戦者へ同じコードを渡す）。
-    /// 成立の後にどちらかが抜けたら、もう1人も閉じる。
+    /// room.tsの`afterLeave`と同じ。1人が抜けたときにもう1人を閉じるかどうかを決める。
+    /// 観戦用のルームではguestが抜けてもhostを閉じない。次の観戦者へ同じコードを渡すため。成立した後はどちらが抜けてももう1人を閉じる。
     fn after_leave(inner: &Inner, room: &mut [Member], i: usize) {
         let (side, got_peer, watch, held) = (
             room[i].side,
@@ -3500,8 +3344,7 @@ pub(crate) mod fake {
 
 #[cfg(test)]
 mod tests {
-    //! 部品の検査（毎回の検査で走る）は`Base`と役割のコピーだけ。
-    //! 組み上がりの検査（loopbackの偽サーバー`fake`と本物のWinHTTP・本物のスレッドを使う）は実時間で走るので`#[ignore]`を付け、全件の検査で`--ignored`を付けて走らせる。
+    //! `#[ignore]`の付いた検査は、偽サーバー（`fake`）と本物のWinHTTP・スレッドを使い実際の時間がかかる。全件の検査で`--ignored`を付けて実行する。
     //! 外へは接続しない（`127.0.0.1`と`Proxy::Direct`）。
     use super::fake::FakeServer;
     use super::*;
@@ -3511,6 +3354,41 @@ mod tests {
     use std::net::TcpListener;
 
     // ---- 部品 ----
+
+    #[test]
+    fn only_the_list_connections_take_messages_larger_than_a_room_message() {
+        use higanr_core::lobby::LobbyRoom;
+        use higanr_core::wire::Mode;
+        let max = |m: usize| assert!(m > MESSAGE_MAX_BYTES, "{m}");
+        max(LOBBY_LIST_MAX_BYTES);
+        max(WATCH_LIST_MAX_BYTES);
+        assert_eq!(Machine::message_max(&RoomClient::new()), MESSAGE_MAX_BYTES);
+        assert_eq!(Machine::message_max(&QueueClient::new()), MESSAGE_MAX_BYTES);
+        assert_eq!(
+            Machine::message_max(&LobbyClient::new()),
+            LOBBY_LIST_MAX_BYTES
+        );
+        assert_eq!(
+            Machine::message_max(&ViewClient::new()),
+            WATCH_LIST_MAX_BYTES
+        );
+        let name = WatchName::lossy("a");
+        let post = LobbyPosting {
+            room: LobbyRoom::parse(&format!("r.{:030x}", 1u8)).unwrap(),
+            p1: name,
+            p2: name,
+            mode: Mode::Delay,
+            delay: 0,
+            watch: true,
+            cap: 1,
+            ticket: SeatTicket::parse(&format!("1.1.{}", "A".repeat(43))).unwrap(),
+        };
+        // ルーム名ごとの一覧に載せる接続にも一覧の全体が届く。
+        assert_eq!(
+            Machine::message_max(&HostClient::new_lobby(post, 0)),
+            LOBBY_LIST_MAX_BYTES
+        );
+    }
 
     #[test]
     fn base_is_split_into_scheme_host_and_port() {
@@ -3602,9 +3480,8 @@ mod tests {
         }
     }
 
-    /// 検査のルーム名はサーバーの決まり（`parse_server_rules`）で検証する。
-    /// dllの本番（`parse`）が通すのはASCIIの英数字と`-` `_`だけ。
-    /// サーバーは日本語も受け付けたままなので、その受け入れ（エンコード・400）はこの入口で検証する。
+    /// ルーム名は`parse_server_rules`で検証する。DLLが利用者の入力に使う`parse`は日本語の名前を断る。
+    /// サーバーは日本語も受け付けるので、エンコードと400の扱いを検査できるようにこちらを使う。
     fn start(f: &FakeServer, room: &str) -> RoomConn {
         RoomConn::start(
             &opts_for(&f.base()),
@@ -3613,8 +3490,7 @@ mod tests {
         .unwrap()
     }
 
-    /// `poll`を繰り返し呼んでイベントを集める（時計は`offset_ms`だけ進めて渡す）。`stop`が真になったら返す。
-    /// `limit`を過ぎたら集めたイベントを出力して検査を失敗させる。
+    /// `stop`がtrueになるまで`poll`を繰り返し、集めたイベントを返す。`offset_ms`だけ進めた時刻を渡す。`limit`を過ぎたら検査を失敗させる。
     fn pump(
         c: &mut RoomConn,
         offset_ms: u64,
@@ -3688,14 +3564,14 @@ mod tests {
         t0.elapsed()
     }
 
-    // 始める側・返す側のコード（base64urlの文字。実在のものではない合成の文字）。
+    // 偽の接続コード。
     const OFFER_CODE: &str = "HRo1-OfferSide_Code";
     const ANSWER_CODE: &str = "HRa1-AnswerSide_Code";
 
     // ---- 組み上がり: 手順が通る ----
 
-    /// 2人がコードを渡し合って両方が成立後の保持状態（Held）になり、片方が手放すともう片方も失敗にせず終わるまでを検証する。
-    /// `offer_first`は始める側がofferを出してから返す側が来るか、返す側が先に来て待つかの切り替え。
+    /// 2人がコードを渡し合って成立し、片方が手放すともう片方も失敗にならずに終わるまでを見る。
+    /// `offer_first`: 始める側が`offer`を送ってから返す側が来るかどうか。falseなら返す側が先に来て待つ
     fn trade(offer_first: bool) {
         let f = FakeServer::start();
         let mut a = start(&f, "Trade-Room");
@@ -3737,14 +3613,14 @@ mod tests {
             e.contains(&Event::Held)
         });
         assert!(!has_failed(&evs_a) && !has_failed(&evs_b));
-        // 成立の後も2人は残り、同じ名の3人目は使用中で断られる。
+        // 成立の後も2人は残る。同じルーム名の3人目は使用中で断られる。
         std::thread::sleep(Duration::from_millis(50));
         let evs: Vec<Event> = [a.poll(), b.poll()].concat();
         assert!(evs.is_empty(), "{evs:?}");
         assert_eq!((a.state(), b.state()), (State::Holding, State::Holding));
         let mut third = start(&f, "TRADE-ROOM");
         assert_eq!(wait_failure(&mut third), Failure::RoomInUse);
-        // 始める側が手放すとサーバーが返す側も閉じ、返す側は失敗にせず終える。
+        // 始める側が手放すとサーバーが返す側も閉じる。返す側は失敗にならずに終わる。
         a.cancel();
         let evs_b = pump(&mut b, 0, Duration::from_secs(5), |e| {
             e.contains(&Event::Done)
@@ -3754,7 +3630,7 @@ mod tests {
         assert_joins(&mut a, Duration::from_secs(3));
         assert_joins(&mut b, Duration::from_secs(3));
         assert_joins(&mut third, Duration::from_secs(3));
-        // 部屋は空いたので次の人は始める側になる。
+        // ルームが空いたので次の人は始める側になる。
         let mut next = start(&f, "trade-room");
         let evs = wait_state(&mut next, State::NeedOwnCode);
         assert!(joined_as(&evs, Role::Offer), "{evs:?}");
@@ -3790,7 +3666,7 @@ mod tests {
             joined_as(&evs, Role::Answer),
             "大小だけ違う日本語の名は同じルーム"
         );
-        // 届いたパスは、こちらが作ったパスと1文字も違わない。
+        // 届いたパスはこちらが作ったパスと1文字も違わない。
         let want: Vec<String> = [name_a, name_b]
             .iter()
             .map(|n| RoomName::parse_server_rules(n).unwrap().path())
@@ -3805,7 +3681,7 @@ mod tests {
         assert_joins(&mut a, Duration::from_secs(3));
         assert_joins(&mut b, Duration::from_secs(3));
 
-        // こちらは通すが（ASCIIでないので長さを数えない）サーバーが400で断る名。
+        // ASCIIでない名前の長さはこちらでは調べられない。長すぎるときはサーバーが400で断る。
         let long = "部".repeat(33);
         assert!(RoomName::parse_server_rules(&long).is_ok());
         let mut c = start(&f, &long);
@@ -3824,7 +3700,7 @@ mod tests {
     #[ignore = "loopback の実時間の検査。全件の回（build.bat）で --ignored で走る"]
     fn every_join_carries_the_same_client_id() {
         let f = FakeServer::start();
-        // ルームを替えても入り直し（同じルームへ2度目）でも同じ値。
+        // 同じルームに入り直しても別のルームに入っても同じ値を送る。
         let mut a = start(&f, "cid-a");
         wait_state(&mut a, State::NeedOwnCode);
         a.cancel();
@@ -3929,7 +3805,7 @@ mod tests {
         );
         assert!(!a.is_finished() && !b.is_finished());
 
-        // 回数制限の検査。1回だけ通し、次は429と、クライアントが待つ秒数の見本（index.tsと同じ本文とRetry-Afterヘッダー）を返す。
+        // 回数制限。1回だけ通し、次は429と待つ秒数を返す。
         let f2 = FakeServer::start();
         f2.knobs.limit.store(1, Ordering::Release);
         let mut d = start(&f2, "limited");
@@ -3942,7 +3818,7 @@ mod tests {
             }
         );
 
-        // 誰も受けていないポートへ接続できない（WinHTTPの誤り）→ 応答しません。
+        // 誰も受けていないポート。WinHTTPのエラーになり「サーバーが応答しません」になる。
         let port = {
             let l = TcpListener::bind("127.0.0.1:0").unwrap();
             l.local_addr().unwrap().port()
@@ -3975,19 +3851,19 @@ mod tests {
         let origin = RoomName::parse("Seat-Room").unwrap();
         let w = origin.spectate_of();
 
-        // 空の観戦用のルームへチケットなし（観戦者の入り方）→ 409。
+        // hostのいない観戦用のルームにチケットなしで入る（観戦者の入り方）→ 409。
         let mut c = RoomConn::start(&opts, &w).unwrap();
         assert_eq!(wait_failure(&mut c), Failure::RoomFull);
-        // 別のルームの名のチケット → 400 bad_ticket。
+        // 別のルームのチケット → 400 `bad_ticket`。
         let other = f.mint_ticket(&RoomName::parse("Seat-Room2").unwrap().spectate_of());
         let mut c = RoomConn::start_as_host(&opts, &w, &other).unwrap();
         assert_eq!(wait_failure(&mut c), Failure::BadTicket);
-        // 期限の切れたチケット → 409（観戦者と同じ断り）。
+        // 期限の切れたチケット → チケットなしと同じ409。
         let ttl = f.rules().ticket_ttl_secs;
         let old = f.mint_ticket_at(&w, unix_now() - ttl - 5);
         let mut c = RoomConn::start_as_host(&opts, &w, &old).unwrap();
         assert_eq!(wait_failure(&mut c), Failure::RoomFull);
-        // そのルームのチケット → host。クエリにはチケットだけが載り、元のルーム名は載らない。
+        // このルームのチケット → hostになる。クエリに元のルーム名は載らない。
         let ticket = f.mint_ticket(&w);
         let mut host = RoomConn::start_as_host(&opts, &w, &ticket).unwrap();
         pump(&mut host, 0, Duration::from_secs(5), |e| {
@@ -4005,14 +3881,14 @@ mod tests {
                 .all(|q| !q.to_ascii_lowercase().contains("seat-room") && !q.contains("origin")),
             "{queries:?}"
         );
-        // hostがいればチケットなしの観戦者はguestで入れる。3人目は409。
+        // hostがいればチケットのない観戦者はguestになる。3人目は409。
         let mut guest = RoomConn::start(&opts, &w).unwrap();
         pump(&mut guest, 0, Duration::from_secs(5), |e| {
             joined_as(e, Role::Answer)
         });
         let mut third = RoomConn::start(&opts, &w).unwrap();
         assert_eq!(wait_failure(&mut third), Failure::RoomFull);
-        // チケットは観戦用でないルームでは見ない（別の名のチケットでも普通に入る）。
+        // 観戦用でないルームではチケットを見ない。別のルームのチケットが付いていても普通に入れる。
         let mut plain =
             RoomConn::start_as_host(&opts, &RoomName::parse("plain").unwrap(), &other).unwrap();
         pump(&mut plain, 0, Duration::from_secs(5), |e| {
@@ -4031,7 +3907,7 @@ mod tests {
         pump(&mut a, 0, Duration::from_secs(5), |e| {
             joined_as(e, Role::Offer)
         });
-        // 同じ発行のチケット（成立した相手のチケット）は席を取らない。
+        // 発行時刻が同じチケット（対戦した相手が持つもの）ではhostは入れ替わらない。
         let mut same = RoomConn::start_as_host(&opts, &w, &f.mint_ticket_at(&w, t)).unwrap();
         pump(&mut same, 0, Duration::from_secs(5), |e| {
             joined_as(e, Role::Answer)
@@ -4039,13 +3915,13 @@ mod tests {
         same.cancel();
         assert_joins(&mut same, Duration::from_secs(3));
         std::thread::sleep(Duration::from_millis(100));
-        // より新しいチケットは前のhostを4410で閉じて席を取る。
+        // より新しいチケットなら前のhostを4410で閉じてhostになる。
         let mut b = RoomConn::start_as_host(&opts, &w, &f.mint_ticket_at(&w, t + 5)).unwrap();
         pump(&mut b, 0, Duration::from_secs(5), |e| {
             joined_as(e, Role::Offer)
         });
         assert_eq!(wait_failure(&mut a), Failure::PeerLeft);
-        // 古いチケットで入り直すとguest。
+        // 古いチケットで入り直すとguestになる。
         let mut a2 = RoomConn::start_as_host(&opts, &w, &f.mint_ticket_at(&w, t)).unwrap();
         pump(&mut a2, 0, Duration::from_secs(5), |e| {
             joined_as(e, Role::Answer)
@@ -4073,7 +3949,7 @@ mod tests {
             });
             if !keyed {
                 assert_eq!((a.ticket(), b.ticket()), (None, None), "鍵の無いサーバー");
-                // 鍵の無いサーバーは偽サーバーが作ったチケットでも席を渡さない。
+                // `SEAT_KEY`のないサーバーは正しいチケットを付けてもhostにしない。
                 let w = RoomName::parse("Ticket-Room").unwrap().spectate_of();
                 let mut c =
                     RoomConn::start_as_host(&opts_for(&f.base()), &w, &f.mint_ticket(&w)).unwrap();
@@ -4084,7 +3960,7 @@ mod tests {
                 a.ticket().expect("始める側の札"),
                 b.ticket().expect("返す側の札"),
             );
-            // 大文字小文字だけが違う名は同じ観戦用のルーム。どちらのチケットでも席が取れる。
+            // 大文字小文字だけが違うルーム名の観戦用のルームは同じ。2人のどちらのチケットでもhostになれる。
             let w = RoomName::parse("Ticket-Room").unwrap().spectate_of();
             for t in [ta, tb] {
                 let mut h = RoomConn::start_as_host(&opts_for(&f.base()), &w, &t).unwrap();
@@ -4095,11 +3971,11 @@ mod tests {
                 assert_joins(&mut h, Duration::from_secs(3));
                 std::thread::sleep(Duration::from_millis(100));
             }
-            // そのチケットは別のルームの観戦用のルームでは使えない。
+            // 別のルームの観戦用のルームでは使えない。
             let elsewhere = RoomName::parse("Other-Room").unwrap().spectate_of();
             let mut c = RoomConn::start_as_host(&opts_for(&f.base()), &elsewhere, &ta).unwrap();
             assert_eq!(wait_failure(&mut c), Failure::BadTicket);
-            // クライアントはチケットを文では送らない（クエリに付けるだけ）。
+            // チケットはクエリに付けるだけで文では送らない。
             assert_eq!(f.texts_matching(|t| t.contains("ticket")), 0);
         }
     }
@@ -4114,7 +3990,7 @@ mod tests {
         let mut host = RoomConn::start_as_host(&opts, &w, &f.mint_ticket(&w)).unwrap();
         wait_state(&mut host, State::NeedOwnCode);
         host.submit_code(OFFER_CODE).unwrap();
-        // 1人目はコードを受けて答えずに抜ける。
+        // 1人目はコードを受けた後に答えずに抜ける。
         let mut v1 = RoomConn::start(&opts, &w).unwrap();
         let evs = pump(&mut v1, 0, Duration::from_secs(5), |e| {
             peer_code(e).is_some()
@@ -4126,7 +4002,7 @@ mod tests {
         });
         assert!(!has_failed(&evs), "{evs:?}");
         std::thread::sleep(Duration::from_millis(200));
-        // 2人目は同じコードを受け、答えの期限で閉じられる。hostにはmatchedがもう来ない。
+        // 2人目は同じコードを受け、answerの期限で閉じられる。hostに`matched`はもう来ない。
         let mut v2 = RoomConn::start(&opts, &w).unwrap();
         let evs = pump(&mut v2, 0, Duration::from_secs(5), |e| {
             peer_code(e).is_some()
@@ -4173,8 +4049,7 @@ mod tests {
     #[test]
     #[ignore = "loopback の実時間の検査。全件の回（build.bat）で --ignored で走る"]
     fn a_leaving_peer_is_told() {
-        // サーバーは閉じる前にerrorの文を送る。
-        // 文を省いて閉じる番号だけでも同じ結果になること（番号の受け渡しを文が隠さないこと）を両方の場合で検証する。
+        // サーバーは閉じる前に`error`の文を送る。その文がなく閉じる番号だけでも同じ結果になるかも見る。
         for no_error_text in [false, true] {
             let f = FakeServer::start();
             f.knobs
@@ -4200,7 +4075,7 @@ mod tests {
         }
     }
 
-    /// 対戦のルームで成立させ、2人とも保持状態にする。
+    /// 対戦のルームで成立した2人を返す。
     fn held_pair(f: &FakeServer, room: &str) -> (RoomConn, RoomConn) {
         let mut a = start(f, room);
         wait_state(&mut a, State::NeedOwnCode);
@@ -4219,7 +4094,7 @@ mod tests {
         let f = FakeServer::start();
         f.knobs.held_stale_ms.store(400, Ordering::Release);
         let (mut a, mut b) = held_pair(&f, "stale-room");
-        // aだけがpingを送り続ける（時計を30秒ずつ進めて渡す）。bは送らない。
+        // aだけがpingを送り続ける。1回ごとに時計を30秒進めて渡す。
         let t0 = Instant::now();
         let (mut evs_a, mut evs_b) = (Vec::new(), Vec::new());
         let mut k = 0;
@@ -4242,7 +4117,7 @@ mod tests {
         assert!(evs_a.contains(&Event::Done) && evs_b.contains(&Event::Done));
         let pings = f.texts_matching(|t| t == higanr_core::room::PING_TEXT);
         assert!(pings >= 2, "a が ping を送っていない（{pings} 通）");
-        // 部屋は空いた。
+        // ルームが空いた。
         let mut next = start(&f, "stale-room");
         let evs = wait_state(&mut next, State::NeedOwnCode);
         assert!(joined_as(&evs, Role::Offer), "{evs:?}");
@@ -4263,7 +4138,7 @@ mod tests {
         let evs: Vec<Event> = [a.poll(), b.poll()].concat();
         assert!(evs.is_empty(), "{evs:?}");
         assert_eq!((a.state(), b.state()), (State::Holding, State::Holding));
-        // 返す側が手放しても始める側は失敗にせず終える。
+        // 返す側が手放しても始める側は失敗にならずに終わる。
         b.cancel();
         let evs = pump(&mut a, 0, Duration::from_secs(5), |e| {
             e.contains(&Event::Done)
@@ -4298,8 +4173,8 @@ mod tests {
         assert_eq!(wait_failure(&mut b), Failure::Expired);
         assert_eq!(wait_failure(&mut a), Failure::Expired);
 
-        // サーバーが閉じた直後（監視のスレッドがまだ読んでいない間）にコードを出す。
-        // 送らずにNotSentを返し、失敗は「切れた」でなく期限（届いていた番号の方）で返す。
+        // サーバーが閉じた後`poll`で気づく前にコードを送ろうとする場合。
+        // 送らずにNotSentになり、失敗は「切れた」ではなく届いている番号の期限切れになる。
         let f = FakeServer::start();
         f.knobs.room_ttl_ms.store(300, Ordering::Release);
         let mut a = start(&f, "expire-race");
@@ -4393,7 +4268,7 @@ mod tests {
             vec![Some(CLOSE_NORMAL)]
         );
 
-        // 何も答えないサーバーの場合。受信はその場で解け、閉じるスレッドは閉じる待ち時間（検査では500 ms）で終わる。
+        // 何も答えないサーバー。受信はすぐに戻り、閉じるスレッドは待ち時間の上限（検査では500 ms）で終わる。
         let f = FakeServer::start();
         let mut c = start(&f, "cancel-2");
         wait_state(&mut c, State::NeedOwnCode);
@@ -4410,8 +4285,8 @@ mod tests {
             "閉じる待ちの分は止まる: {took:?}"
         );
 
-        // 接続の途中（TCPは受けるがHTTPに答えない）の場合。応答の先頭の待ち時間の上限で終わる（取りやめでは解けない。監視のスレッドは待たない）。
-        // 上限は300 msに設定し、WinHTTPの定期処理の間隔（約4秒）の分を見込む。相手が切る9秒より前になる。
+        // TCPは受けるがHTTPに答えないサーバー。取りやめても受信スレッドは止まったままで、応答を待つ上限で終わる。呼び出し側は待たない。
+        // 上限は300 msにした。WinHTTPが時間切れを調べるのは約4秒おきなので終わるのはそれより遅いが、サーバーが切る9秒よりは早い。
         let (port, hold) = raw_server(None, Duration::from_secs(9));
         let t0 = Instant::now();
         let mut o = opts_for(&format!("ws://127.0.0.1:{port}"));
@@ -4429,7 +4304,7 @@ mod tests {
         hold.join().unwrap();
     }
 
-    /// 1本だけ受ける生のTCPの相手。要求の先頭を読み`reply`があれば書き、`hold`の間保持してから切る。
+    /// 1回だけ接続を受けるTCPのサーバー。要求を読んで`reply`があれば返し、`hold`だけ待ってから切る。
     fn raw_server(reply: Option<&'static [u8]>, hold: Duration) -> (u16, JoinHandle<()>) {
         use std::io::{Read, Write};
         let l = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -4484,9 +4359,9 @@ mod tests {
     #[test]
     #[ignore = "loopback の実時間の検査。全件の回（build.bat）で --ignored で走る"]
     fn winhttp_facts_receive_timeout_does_not_bound_ws_receive() {
-        // WinHTTPのタイムアウトは粗い間隔（約4秒）の定期処理で調べるので、300 msを設定しても切れるのは最大4秒余り後になる。
-        // 検証するのは、相手が切る（8秒）より前に切れたことと、WebSocketの受信がその間隔を越えても戻らないこと。
-        // 3つは同時に走らせる（待ちを重ねない）。
+        // WinHTTPは時間切れを約4秒おきに調べるので、300 msに設定しても切れるまでに最大4秒余りかかる。
+        // 見るのは、応答の待ちがサーバーの切る8秒より前に時間切れになることと、WebSocketの受信は時間切れにならないこと。
+        // 待ち時間を重ねないよう3つを同時に実行する。
         let t = Timeouts {
             response_ms: 300,
             ..test_timeouts()
@@ -4509,7 +4384,7 @@ mod tests {
             let r = WebSocket::open(&raw_endpoint(port2), Proxy::Direct, t, 4096);
             (r.err(), t0.elapsed())
         });
-        // 効かない側の検証。同じ設定でUpgradeしたWebSocketの受信は文が来なければ間隔を越えても戻らない。
+        // 効かない側。同じ設定でもUpgradeした後の受信は文が来るまで戻らない。
         let f = FakeServer::start();
         let ws = open_ws(&f, "rt", t);
         assert_eq!(ws.try_set_receive_timeout(300), Err(12018));
@@ -4619,7 +4494,7 @@ mod tests {
         }
     }
 
-    /// WineのwinhttpはWebSocketのハンドルのcloseの待ち時間の設定を12009で断る。それでも開けて送受信も閉じる処理もできる。
+    /// Wineのwinhttpはcloseの待ち時間の設定を12009で断る。それでも接続・送受信・閉じる処理はできる。
     #[test]
     #[ignore = "loopback の実時間の検査。全件の回（build.bat）で --ignored で走る"]
     fn open_survives_a_refused_close_timeout() {
@@ -4642,7 +4517,7 @@ mod tests {
         );
         assert_eq!(ws.close(CLOSE_NORMAL), Ok(()));
 
-        // 通常の経路は設定できる。印は付かない。
+        // 設定できたときはNone。
         let ws = open_ws(&f, "normal", test_timeouts());
         assert_eq!(ws.close_timeout_error(), None);
     }
@@ -4735,7 +4610,7 @@ mod tests {
         assert!(a.poll().is_empty() && b.poll().is_empty());
         assert_joins(&mut a, Duration::from_secs(3));
         assert_joins(&mut b, Duration::from_secs(3));
-        // 割り当てられたルームには今のルームの手順で入り、先に着いた方が始める側になる。
+        // 割り当てられたルームに普通のルームと同じ手順で入る。先に着いた方が始める側になる。
         let name = RoomName::parse_server_rules(&room_a).unwrap();
         let mut ra = RoomConn::start(&opts_for(&f.base()), &name).unwrap();
         let evs = wait_state(&mut ra, State::NeedOwnCode);
@@ -4757,7 +4632,7 @@ mod tests {
         std::thread::sleep(Duration::from_millis(250));
         assert!(a.poll().is_empty() && b.poll().is_empty());
         assert!(f.seen.assigned.lock().unwrap().is_empty());
-        // 同じ番号の人が来ればその人とペアになる。
+        // 同じビルド番号の人が来ればその人とペアになる。
         let mut c = start_queue(&f, 8);
         pump_queue(&mut c, 0, Duration::from_secs(5), |e| paired(e).is_some());
         pump_queue(&mut b, 0, Duration::from_secs(5), |e| paired(e).is_some());
@@ -4775,7 +4650,7 @@ mod tests {
         });
         assert_eq!(queue_failure(&evs), Some(Failure::Expired));
         assert_joins(&mut a, Duration::from_secs(3));
-        // 取りやめた人は待ち列に残らない。次に来た人はペアにならない。
+        // 取りやめた人は待ち列に残らない。次に来た人はその人とペアにならない。
         f.knobs.random_queue_ttl_ms.store(0, Ordering::Release);
         let mut b = start_queue(&f, 2);
         pump_queue(&mut b, 0, Duration::from_secs(5), queued);
@@ -4819,7 +4694,7 @@ mod tests {
             }),
             "ルームと同じ 1 本の数え"
         );
-        // ルームへの接続も同じカウントに入る（待ち列の1回で上限）。
+        // ルームへの接続も待ち列と合わせて数える。
         let mut r = start(&f, "limit-shared");
         assert_eq!(
             wait_failure(&mut r),
@@ -4827,11 +4702,11 @@ mod tests {
                 retry_after_secs: f.rules().retry_after_secs as u32
             }
         );
-        // queueが来ない・pongが来ない。
+        // `queue`が来ない場合と`pong`が来ない場合。
         let f = FakeServer::start();
         f.knobs.no_room.store(true, Ordering::Release);
         let mut c = start_queue(&f, 1);
-        // 101を受けてから時計を進める（受ける前に進めると期限が進めた時計から数え始まる）。
+        // 101を受けてから時計を進める。先に進めると期限が進めた時刻から始まってしまう。
         let t0 = Instant::now();
         while f.seen.queue_upgrades.load(Ordering::Acquire) == 0
             || t0.elapsed() < Duration::from_millis(300)

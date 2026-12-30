@@ -1,10 +1,15 @@
-//! マッチの終わりのリプレイの自動保存（pure。unsafe無し）。ここにあるもの:
-//! - ゲームのスレッドの判断（`Driver::tick`）: 入力の地点で毎tick次の処理をする。場面とメニューの印を読み、保存を呼ぶか決める。呼ぶ前のチェック（Matchか・記録の側か・署名・見積もり）をする。乱数を退避して保存を呼び、書き戻す。ゲームのメモリとゲームの関数は`SaveIo`の向こう（本物は`replay_save_win::RealSaveIo`）に置く。確保・ファイル・ロック待ち・パニックしうる添字を持たない。
-//! - 受け渡しのバッファ（`Handoff`。アトミック変数だけ）: 保管庫のワーカーが準備したパス、ゲームのスレッドが出す対戦の情報（名前のためのもの）と保存の記録、呼ばなかった理由の数を持つ。
-//! - 保管庫のワーカー（`Worker::step`。ゲームのスレッドの外の1本のスレッドで50 msごとに動く）: フォルダを作り、空いている名前を選んで0バイトで確保する。保存関数と同じ`CreateFileA`の経路で同じファイルに届くかを検証してからパスを渡す。保存の後に印（`higanr_core::replay`）を足す。ファイルは`std::fs`で扱う。Win32が要るもの（ゲームのメモリのexeのフォルダ・`CreateFileA`での検証）は`VaultOs`の向こうに置く。
+//! マッチが終わったときにリプレイを自動で保存する。ゲーム自身の保存関数をゲームのスレッドで呼ぶ。
+//! ファイルの準備は遅いので別のスレッド（ワーカー）でする。
+//! 1. ワーカー（`Worker::step`、50 msごと）: フォルダを作り、空いている名前で空のファイルを作る。保存関数と同じ開き方で開けるかを検証してからパスを渡す
+//! 2. ゲームのスレッド（`Driver::tick`）: マッチ終了時のメニューが出たら条件を調べて保存関数を呼ぶ
+//! 3. ワーカー: 保存されたファイルの末尾に、このツールで遊んだ印（`higanr_core::replay`）を足す
+//!
+//! 保存関数は乱数を3回使う。片方だけが保存すると再戦がずれるので、呼ぶ前の乱数を取っておいて後で書き戻す。
+//! 受け渡しは`Handoff`（アトミック変数だけ）。ゲームのメモリとWin32は`SaveIo`と`VaultOs`の先にある。
+//! `Driver`はゲームのスレッドで走るので確保・ファイル・ロック待ち・パニックしうる添字を使わない。
 #![forbid(unsafe_code)]
 
-use core::sync::atomic::{AtomicU8, AtomicU32, Ordering, fence};
+use core::sync::atomic::{AtomicU8, AtomicU32, Ordering};
 use std::collections::HashMap;
 use std::fs::{self, OpenOptions};
 use std::io::{ErrorKind, Write};
@@ -31,36 +36,36 @@ use higanr_core::update::BUILD_NUMBER;
 use higanr_core::vault::{self, Folder, Split};
 use higanr_core::wire::{NAME_MAX, Seat};
 
-use crate::menu::MemRead;
+use crate::menu_watch::MemRead;
 use crate::names::is_same_or_inside;
 use crate::netplay::{NetPlay, SCENE_MATCH};
+use crate::seq_box::{Read, SeqBox, load_words, pack_bytes, store_words, unpack_bytes};
 use crate::th09_addr::{
     GAME_MODE_MATCH, PLAYER_BOSS_ATTACKS, PLAYER_BOSS_REVERSALS, PLAYER_LIFE, PLAYER_SPELL_ATTACKS,
     REPLAY_HEADER_CHARGE, REPLAY_HEADER_LEN, RNG_LEN, SAVE_EST_BASE, SAVE_EST_PER_CHUNK,
     SAVE_EST_PER_STAGE, SAVE_EST_STAGES, STATS_SCORE,
 };
 
-/// メニューの印が何tick続いたら呼ぶか。adonis rev5と同じ6。
-/// メニューは最初の4フレームは入力を見ない。
-/// 決定してから次の要求を書くまで20フレームあるので、決定の前に呼べる。
+/// メニューが出てから保存を呼ぶまでに待つtick数。
+/// メニューは最初の4フレームは入力を見ない。何かを選んでも次の場面へ移るまで20フレームある。6 tick待っても選んだ操作より先に保存できる。
 pub const MENU_SETTLE_TICKS: u32 = 6;
-/// ネットワークが無い実行の名前（印とフォルダの名前。自分は1P）。
+/// ネット対戦でないときの名前。自分は1P。
 pub const STANDALONE_P1: &str = "1P";
 pub const STANDALONE_P2: &str = "2P";
 pub const LOG_SUFFIX: &str = "_replay.log";
-/// 保管庫のワーカーの回る間隔（ms）。メニューが出てから呼ぶまで6 tick（100 ms）あるのでその間に1回は回る。
+/// ワーカーが動く間隔（ms）。`MENU_SETTLE_TICKS`（約100 ms）の間に1回は動く。
 pub const WORKER_PERIOD_MS: u64 = 50;
-/// チャンクの列をたどる上限（1チャンクは3,598フレーム ≒ 1分。1万は1週間ぶん）。越えたら読み取れないとする。
+/// リプレイのデータのかたまり（チャンク）をたどる数の上限。1チャンクは約1分なので、超えたら壊れているとみなす。
 pub const CHAIN_LIMIT: u32 = 10_000;
-/// 乱数の退避の大きさ（`th09_addr::RNG_LEN`。状態と抽選回数を含む12バイト）。
+/// 取っておく乱数のバイト数（12）。乱数の状態と、乱数を使った回数。
 pub const RNG_BYTES: usize = RNG_LEN as usize;
 pub const PATH_BUF: usize = ANSI_PATH_MAX + 1;
 pub const STAGES: usize = SAVE_EST_STAGES;
 
-/// ゲームの見積もり（`0x00420CA0`〜`0x00420CC8`と同じ足し方。32ビットで回る）。
-/// `flags`はゲームが読む10ワード（呼び出し側のスタックの残り）。
-/// `chunks`は面ごとのチャンクの数（先頭のチャンクを含む）。
-/// トランポリンのアセンブリも同じ式で計算する。
+/// ゲームの保存関数が確保するメモリのバイト数。ゲームのコード（`0x00420CA0`〜`0x00420CC8`）と同じ計算をする。
+/// `flags`: 面ごとに使ったかどうか（0 = 使っていない） / `chunks`: 面ごとのチャンクの数
+/// ゲーム自身の計算には誤りがある。使った面の印を、まだ値の入っていない変数から読む。
+/// そのため長いマッチではメモリが足りずに落ちる（推定）。
 pub fn game_estimate(base: u32, flags: &[u32; STAGES], chunks: &[u32; STAGES]) -> u32 {
     let mut est = base;
     for (f, c) in flags.iter().zip(chunks) {
@@ -73,8 +78,8 @@ pub fn game_estimate(base: u32, flags: &[u32; STAGES], chunks: &[u32; STAGES]) -
     est
 }
 
-/// 要る量の上限: ヘッダ ＋ 本当の印が0でない面のゲーム自身の面ごと・チャンクごとの足し分（推定）。
-/// 上限を越える値は`u32::MAX`に留める（そのときは呼ばない側へ倒れる）。
+/// 本当に必要なバイト数（推定）。確保する量がこれより少なければ保存関数を呼ばない。
+/// u32に入らないときは`u32::MAX`を返す。保存関数を呼ばないことになるので安全。
 pub fn need_bound(real_flags: &[u32; STAGES], chunks: &[u32; STAGES]) -> u32 {
     let mut need = u64::from(REPLAY_HEADER_LEN);
     for (f, c) in real_flags.iter().zip(chunks) {
@@ -85,7 +90,7 @@ pub fn need_bound(real_flags: &[u32; STAGES], chunks: &[u32; STAGES]) -> u32 {
     u32::try_from(need).unwrap_or(u32::MAX)
 }
 
-/// 呼ばなかった理由（数を`Handoff`に持つ。並びは`SKIP_NAMES`と同じ）。
+/// 保存しなかった理由。並びは`SKIP_NAMES`と同じ。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Skip {
     Disabled = 0,
@@ -97,12 +102,11 @@ pub enum Skip {
     Signature = 6,
     EstimateUnreadable = 7,
     NotReady = 8,
-    /// 観戦者の実行で観戦しているマッチの1P・2Pの名前をまだ受けていない。
+    /// 観戦しているマッチの2人の名前がまだ届いていない。
     WatchNoNames = 9,
-    /// マッチ終了時のメニューを見ないまま場面2を抜けた（Escから「タイトルへ」・相手が落ちた・早く終わった再戦など）。
-    /// 途中で終わったマッチは保存しない。
+    /// マッチが途中で終わった（Escからタイトルへ戻った・相手が抜けたなど）。途中までのリプレイは残さない。
     Unfinished = 10,
-    /// 同期ズレで止めたマッチ（`NetPlay::stop_flags`が立っている）。Escで戻って最後まで遊んでも2人のマッチがずれたままなので残さない。
+    /// 同期ズレで止めたマッチ。Escで戻って最後まで遊んでも2人のゲームはずれたままなので残さない。
     Desynced = 11,
 }
 
@@ -117,33 +121,31 @@ pub const SKIP_NAMES: [&str; SKIP_KINDS] = [
     "保存関数の署名が合わない",
     "見積もりの材料が読めない",
     "パスの準備が間に合わない",
-    "観戦の試合の名前をまだ受けていない",
-    "途中で終わった試合（保存しない）",
-    "同期ズレで止めた試合（保存しない）",
+    "観戦のマッチの名前をまだ受けていない",
+    "途中で終わったマッチ（保存しない）",
+    "同期ズレで止めたマッチ（保存しない）",
 ];
 
-/// ネットワークのセッションから取る印とフォルダの名前に要る値（ゲームのスレッドで取る。確保しない）。
+/// 印とフォルダの名前に使うネット対戦の情報。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct NetView {
     pub seat: Seat,
-    /// 自分の名前（この接続のHELLOで名乗った値`Established::own_name`）。
-    /// ゲームの中のメニューで名前を変えたときも起動時の設定でなくこの値をフォルダ名と印の「自分」にする。
+    /// 自分の名前。接続したときに相手へ送った名前を使う。後からメニューで変えても変わらない。
     pub own_name: Name,
     pub peer_name: Name,
-    /// 今のD（`cur_delay`）。リプレイの`lat`はこれを毎tick数えた`DTally`（マッチで最も長く使ったD）から決める。
+    /// 今のディレイ。リプレイの印にはマッチの中で最も長く使った値を書く（`DTally`）。
     pub delay: u8,
     pub rtt_ms: Option<u32>,
-    /// 同期ズレでマッチが停止済み（`NetPlay::stop_flags`が0でない。Escで戻った後も立ったまま）。
+    /// 同期ズレで止めたかどうか。Escで戻った後もtrueのまま。
     pub desynced: bool,
-    /// rollbackのステートマシンがマッチのtickを動かしている（`NetPlay::rollback_ready`）。
-    /// この間のラウンドの境目は入力の地点（フレームに1回）では拾わない。
-    /// 確定したtickの後（`Driver::note_confirmed_tick`）に拾う。
+    /// rollbackでマッチを進めているかどうか。
+    /// trueの間はラウンドの終わりを予測のtickで拾わないよう、確定したtickの後で見る（`Driver::note_confirmed_tick`）。
     pub rb_ready: bool,
-    /// 今の対戦の形式がrollbackかどうか。
+    /// 今の同期方式がrollbackかどうか。
     pub rollback: bool,
-    /// 接続の中で何マッチ目か（`Stats::segs_started`）。
+    /// この接続で何マッチ目か。
     pub match_no: u32,
-    /// 接続の始まりからの止まった数・進め直しの数（マッチの分は差で出す）。
+    /// 接続してからの待った回数と進め直した回数。マッチの分は始まりとの差で出す。
     pub totals: NetTotals,
 }
 
@@ -189,27 +191,29 @@ impl NetView {
     }
 }
 
-/// 観戦者の実行で見えるもの（ゲームのスレッドが毎tick渡す）。
-/// 観戦者は対戦のセッションを持たず`NetView`が無い。
-/// 保存関数は呼べるが、フォルダと印に使う名前（1P・2P）はホストの流れの`Name`の記録から来る。
+/// 観戦者かどうかと観戦しているマッチの2人の名前。ゲームのスレッドが毎tick渡す。
+/// 観戦者は対戦の接続を持たないので`NetView`がない。フォルダと印に使う名前はホストが配信する`Name`の記録から受け取る。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Watching {
+    /// 観戦者ではない。
     No,
-    /// 観戦者で観戦しているマッチの名前をまだ受けていない（保存しない）。
+    /// 観戦者だが2人の名前がまだ届いていない。この間は保存しない。
     WaitingForNames,
+    /// 1P・2Pの順。
     Names([Name; 2]),
 }
 
-/// フォルダの名前に要る情報（ゲームのスレッドが変わったときだけ出し、保管庫のワーカーが読む）。
+/// フォルダと印の名前に使う情報。ゲームのスレッドが内容の変わったときだけ出し、ワーカーが読む。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct MatchInfo {
+    /// 対戦の相手と接続しているかどうか。
     pub net: bool,
-    /// 自分のサイド（ネットワークが無ければ1P。観戦者も1P）。
+    /// 自分のサイド。接続していないときと観戦者は1P。
     pub seat: Seat,
-    /// 相手の名前（ネットワークが無ければ空。観戦者も空）。
+    /// 相手の名前。接続していないときと観戦者は空。
     pub peer: Name,
-    /// 自分の名前（確立した接続で名乗った値。ネットワークが無ければ空。空の間はワーカーが起動時の設定の名前を使う）。
-    /// 観戦者は空。保存は1P・2Pの名前を使う。印の「自分」だけが起動時の名前。
+    /// 接続したときに相手へ送った自分の名前。接続していないときと観戦者は空。
+    /// 接続しているのに空ならワーカーは起動時の設定の名前を使う（`Worker::self_name`）。
     pub own: Name,
     pub watching: Watching,
 }
@@ -242,8 +246,10 @@ fn side_of(seat: Seat) -> Side {
     }
 }
 
-/// サイドごとの境目のtickの値（ライフ・3つのカウンタ・スコア）。`players` / `stats`はサイドごとのポインタのフィールドのアドレス。
-/// ポインタが0（マッチの外・後始末済み）や読み取れないアドレス、またはブロックのフィールドが読み取れないサイドは`None`（例外を出さない読み方`MemRead`だけを使う）。
+/// 1Pと2Pの今のtickのライフ・カウンタ・スコアを読む。ラウンドが終わったtickに使う。
+/// `players` / `stats`: Playerとスコアのブロックへのポインタが入っているアドレス（1P・2Pの順）
+/// ポインタが0のサイド（マッチの外・後始末の後）と1つでも読み取れない値があるサイドは`None`になる。
+/// 読み取れないアドレスでも例外を出さない`MemRead`だけを使う。
 pub fn read_sides(
     m: &mut dyn MemRead,
     players: [u32; 2],
@@ -263,6 +269,7 @@ pub fn read_sides(
     })
 }
 
+/// 保存を1回試みた記録。ゲームのスレッドが書き、ワーカーが印とログに使う。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SaveRecord {
     pub kind: SaveKind,
@@ -270,19 +277,21 @@ pub struct SaveRecord {
     pub rng_restored: bool,
     pub result: MatchResult,
     pub side: Side,
+    /// 印に書くディレイ。マッチの中で最も長く使った値（`DTally`）。
     pub lat: u8,
     pub ping_ms: u32,
     pub at: Timestamp,
-    /// 保存関数の呼び出し（トランポリンの中の見積もりを含む）の所要（µs）。
+    /// 保存関数の呼び出しにかかった時間（µs）。トランポリンの中の見積もりも含む。
     pub duration_us: u32,
     pub base: u32,
-    /// 書いた後のゲームの見積もり（トランポリンが計算した値。呼ぶかどうかはこれで決めた）。
+    /// 本当の印を書いた後にトランポリンが計算したゲームの見積もり（バイト）。これが`need`以上のときだけ保存関数を呼ぶ。
     pub game_est: u32,
     pub need: u32,
-    /// ゲームの見積もりが読む10ワードの書く前の値（呼び出し側のスタックの残り）。
+    /// ゲームの見積もりが読む10ワードに元から入っていた値。呼び出し側のスタックの残り。
     pub seen: [u32; STAGES],
+    /// ヘッダにある本当の印（`EstimateReal::flags`）。
     pub real: [u32; STAGES],
-    /// トランポリンが本当の印を書いて読み戻した10ワード（ゲームの見積もりが読む値）。
+    /// 同じ10ワードに本当の印を書いて読み戻した値。ゲームの見積もりはこれを読む。
     pub written: [u32; STAGES],
     pub chunks: [u32; STAGES],
     /// 乱数の12バイト: 呼ぶ前・呼んだ後（書き戻す前）・書き戻した後。
@@ -290,12 +299,13 @@ pub struct SaveRecord {
     pub manager: u32,
     /// 1Pの勝ち数・2Pの勝ち数・勝ちに要る数。
     pub wins: [u32; 3],
-    /// ヘッダのチャージ型を設定のコピーに合わせた結果（保存の直前）。
+    /// 保存の直前にヘッダのチャージ型を直した結果。
     pub charge: ChargeSync,
 }
 
-/// 記録のワード数（先頭の13ワード・10ワードの配列4つ・乱数12バイト × 3）。
+/// `STAGES`ワードの配列の数（`seen`・`real`・`written`・`chunks`）。
 const RECORD_ARRAYS: usize = 4;
+/// 記録のワード数。先頭の13ワード、`STAGES`ワードの配列4つ、乱数の12バイト（3ワード）3回分。
 pub const RECORD_WORDS: usize = 13 + RECORD_ARRAYS * STAGES + 9;
 
 fn result_code(r: MatchResult) -> u32 {
@@ -319,12 +329,15 @@ fn result_from_code(c: u32) -> Option<MatchResult> {
 }
 
 impl SaveRecord {
+    /// アトミック変数に入れるためのワードの列にする。読む側の`from_words`と並びをそろえる。
     pub fn to_words(self) -> [u32; RECORD_WORDS] {
         let mut w = [0u32; RECORD_WORDS];
         let (leaving, menu_seen) = match self.kind {
             SaveKind::MenuShown => (false, false),
             SaveKind::Leaving { menu_seen } => (true, menu_seen),
         };
+        // bit0 = 場面2を抜けるtickの保存、bit1 = メニューを見た、bit2 = 保存関数を呼んだ、bit3 = 乱数を戻せた
+        // bit8〜15 = 結果（`result_code`）、bit16 = 自分が2P、bit24〜31 = ディレイ
         w[0] = u32::from(leaving)
             | u32::from(menu_seen) << 1
             | u32::from(self.called) << 2
@@ -349,10 +362,8 @@ impl SaveRecord {
             i += STAGES;
         }
         for r in &self.rng {
-            for c in r.as_chunks::<4>().0 {
-                w[i] = u32::from_le_bytes([c[0], c[1], c[2], c[3]]);
-                i += 1;
-            }
+            pack_bytes(&mut w[i..], r);
+            i += RNG_BYTES / 4;
         }
         w
     }
@@ -382,9 +393,7 @@ impl SaveRecord {
         let base = 13 + RECORD_ARRAYS * STAGES;
         let mut rng = [[0u8; RNG_BYTES]; 3];
         for (k, r) in rng.iter_mut().enumerate() {
-            for j in 0..RNG_BYTES / 4 {
-                r[j * 4..j * 4 + 4].copy_from_slice(&w[base + k * 3 + j].to_le_bytes());
-            }
+            unpack_bytes(r, &w[base + k * RNG_BYTES / 4..]);
         }
         Some(SaveRecord {
             kind,
@@ -415,78 +424,77 @@ impl SaveRecord {
     }
 }
 
-/// パスのバッファの所有者（`Handoff::state`）。
+// `Handoff::state`の値。パスのバッファと記録を今どちらのスレッドが使ってよいかを表す。
+// 保存できたときの流れは`ST_EMPTY` → `ST_PREPARING` → `ST_READY` → `ST_CALLING` → `ST_USED` → `ST_EMPTY`。
+// 保存関数を呼ばなかったときとファイルが書かれなかったときは`ST_USED`から`ST_READY`に戻って同じパスを使う。
+/// 空き。パスが要るならワーカーが準備を始める。
 pub const ST_EMPTY: u32 = 0;
-/// 保管庫のワーカーが準備している（パスのバッファはワーカーのもの）。
+/// ワーカーがパスを準備している。
 pub const ST_PREPARING: u32 = 1;
-/// 準備が済んだ（ゲームのスレッドが取ってよい）。
+/// パスの準備が済んだ。ゲームのスレッドが保存に使うか、ワーカーが取り下げる。
 pub const ST_READY: u32 = 2;
-/// ゲームのスレッドが取った（パスのバッファと記録はゲームのスレッドのもの）。
+/// ゲームのスレッドがパスを使って保存を試みている。
 pub const ST_CALLING: u32 = 3;
-/// 記録を書き終えた（保管庫のワーカーが読む）。
+/// ゲームのスレッドが記録を書き終えた。ワーカーが読んで後始末する。
 pub const ST_USED: u32 = 4;
 
 const NAME_WORDS: usize = 1 + NAME_MAX / 4;
-/// 情報のワード数（ネットワークか・サイド・観戦の状態の1ワード ＋ 名前4つ: 相手 / 観戦の1P / 観戦の2P / 自分）。
+/// `MatchInfo`を渡すワード数。1ワード目は状態、続きは名前4つ（相手・観戦の1P・観戦の2P・自分）。
 const INFO_WORDS: usize = 1 + 4 * NAME_WORDS;
-/// 情報のワード0のbit 2〜3: 観戦の状態（0観戦でない / 1名前の受信待ち / 2名前の受信済み）。
+/// 1ワード目の中の観戦の状態の位置。
+/// bit0 = 接続しているか、bit1 = 自分が2Pか、bit2〜3 = 観戦の状態（0 = 観戦者でない、1 = 名前の受信待ち、2 = 名前を受信済み）
 const INFO_WATCH_SHIFT: u32 = 2;
 
 fn name_to_words(n: &Name) -> [u32; NAME_WORDS] {
     let mut w = [0u32; NAME_WORDS];
     let name = n.as_bytes();
     w[0] = name.len() as u32;
-    let mut bytes = [0u8; NAME_MAX];
-    for (d, s) in bytes.iter_mut().zip(name) {
-        *d = *s;
-    }
-    for (a, c) in w[1..].iter_mut().zip(bytes.as_chunks::<4>().0) {
-        *a = u32::from_le_bytes([c[0], c[1], c[2], c[3]]);
-    }
+    pack_bytes(&mut w[1..], name);
     w
 }
 
 fn name_from_words(w: &[u32]) -> Name {
-    let mut bytes = Vec::with_capacity(NAME_MAX);
-    for x in w.iter().skip(1).take(NAME_MAX / 4) {
-        bytes.extend_from_slice(&x.to_le_bytes());
-    }
-    bytes.truncate((w.first().copied().unwrap_or(0) as usize).min(NAME_MAX));
-    Name::new(std::str::from_utf8(&bytes).unwrap_or(""))
+    let mut bytes = [0u8; NAME_MAX];
+    unpack_bytes(&mut bytes, &w[1..]);
+    let len = (w[0] as usize).min(NAME_MAX);
+    Name::new(std::str::from_utf8(&bytes[..len]).unwrap_or(""))
 }
 
+/// ワーカーが調べた保存の結果。種類ごとに数える。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Outcome {
     Saved = 0,
-    /// 保存関数を呼ばなかった（書き込みが足りない見込み）。
+    /// ゲームが確保するメモリが足りない見込みだったので保存関数を呼ばなかった。
     NotCalled = 1,
-    /// 呼んだがゲームが保存先に書かなかった（0バイト）。
+    /// 保存関数を呼んだがファイルが0バイトのまま。
     EmptyFile = 2,
+    /// 保存できたが印を足せなかった。
     MarkFailed = 3,
-    /// 保存先の準備ができなかった（2秒ごとに試し直すので続く間は増える）。
+    /// 保存先を準備できなかった。2秒ごとに試し直すたびに1増える。
     PrepFailed = 4,
 }
 
 pub const OUTCOME_KINDS: usize = 5;
 
-/// ゲームのスレッドと保管庫のワーカーの受け渡し（アトミック変数だけ）。
-/// パスのバッファと記録は`state`が表す所有者だけが触る（所有者を移すのはReleaseの書き込み・Acquireの読み取り・compare-exchange）。
-/// 情報はseqlock（書くのはゲームのスレッドだけ）。
+/// ゲームのスレッドとワーカーの受け渡し。アトミック変数だけで作り、ロックを使わない。
+/// `path`・`record`・`summary`に触ってよいのは`state`が表す側だけ。
+/// `state`はReleaseで書くか比較交換で替え、Acquireで読む。そのため渡された側からは前の側が書いた中身が見える。
+/// `info`は`SeqBox`で渡す。書くのはゲームのスレッドだけ。
 pub struct Handoff {
     state: AtomicU32,
     path: [AtomicU8; PATH_BUF],
-    info_seq: AtomicU32,
-    info: [AtomicU32; INFO_WORDS],
+    info: SeqBox<INFO_WORDS>,
     record: [AtomicU32; RECORD_WORDS],
-    /// 保存の記録と同じ所有者の規則（ゲームのスレッドが書いてから`ST_USED`にし、保管庫のワーカーはその後に読む）で渡すマッチの記録。
+    /// マッチの記録（`MatchSummary`）。`record`と一緒に渡す。
     summary: [AtomicU32; SUMMARY_WORDS],
+    /// 保存を諦めたマッチの数（理由ごと）。
     skips: [AtomicU32; SKIP_KINDS],
+    /// 次のtickに試し直すことにした回数（理由ごと）。
     retries: [AtomicU32; SKIP_KINDS],
     attempts: AtomicU32,
     outcomes: [AtomicU32; OUTCOME_KINDS],
-    /// パスが要る（Matchの最中でまだ保存していない）。
-    /// ゲームのスレッドが毎tick書き、ワーカーが読む。
-    /// ワーカーはこれが立っていなければ新しい名前を確保しない（マッチをしない実行に0バイトの名前を残さないため）。
+    /// パスが要るかどうか。Matchの最中でまだ保存していなければ1。ゲームのスレッドが毎tick書く。
+    /// 0の間はワーカーが新しい名前を確保しない。マッチをしない実行に0バイトのファイルを残さないため。
     want: AtomicU32,
 }
 
@@ -501,8 +509,7 @@ impl Handoff {
         Handoff {
             state: AtomicU32::new(ST_EMPTY),
             path: [const { AtomicU8::new(0) }; PATH_BUF],
-            info_seq: AtomicU32::new(0),
-            info: [const { AtomicU32::new(0) }; INFO_WORDS],
+            info: SeqBox::new(),
             record: [const { AtomicU32::new(0) }; RECORD_WORDS],
             summary: [const { AtomicU32::new(0) }; SUMMARY_WORDS],
             skips: [const { AtomicU32::new(0) }; SKIP_KINDS],
@@ -527,12 +534,13 @@ impl Handoff {
             .is_ok()
     }
 
-    /// パスのバッファのアドレス（ゲームの保存関数へ渡す。`AtomicU8`は`u8`と同じ並び）。
+    /// パスのバッファのアドレス。ゲームの保存関数へ渡す。`AtomicU8`の並びは`u8`と同じなのでそのまま文字列として読める。
     pub fn path_addr(&self) -> u32 {
         self.path.as_ptr() as usize as u32
     }
 
-    /// パスを書く（保管庫のワーカー。`ST_PREPARING`の間だけ）。NULを足してバッファに収まらなければfalse。
+    /// 保存関数へ渡すパスを書く。ワーカーが`ST_PREPARING`の間だけ呼ぶ。
+    /// 戻り値: 書いたかどうか。途中にNULがあるか、終端のNULを足すとバッファに収まらなければ書かない。
     fn put_path(&self, ansi: &[u8]) -> bool {
         if ansi.len() >= PATH_BUF || ansi.contains(&0) {
             return false;
@@ -553,52 +561,38 @@ impl Handoff {
     }
 
     fn publish_info(&self, info: &MatchInfo) {
-        let s = self.info_seq.load(Ordering::Relaxed);
-        self.info_seq.store(s.wrapping_add(1), Ordering::Relaxed);
-        fence(Ordering::Release);
         let (watch_state, p1, p2) = match info.watching {
             Watching::No => (0u32, Name::EMPTY, Name::EMPTY),
             Watching::WaitingForNames => (1, Name::EMPTY, Name::EMPTY),
             Watching::Names([a, b]) => (2, a, b),
         };
-        self.info[0].store(
-            u32::from(info.net)
-                | u32::from(info.seat == Seat::P2) << 1
-                | watch_state << INFO_WATCH_SHIFT,
-            Ordering::Relaxed,
-        );
-        for (k, n) in [info.peer, p1, p2, info.own].iter().enumerate() {
-            let base = 1 + k * NAME_WORDS;
-            for (a, v) in self.info[base..base + NAME_WORDS]
-                .iter()
-                .zip(name_to_words(n))
-            {
-                a.store(v, Ordering::Relaxed);
-            }
+        let mut w = [0u32; INFO_WORDS];
+        w[0] = u32::from(info.net)
+            | u32::from(info.seat == Seat::P2) << 1
+            | watch_state << INFO_WATCH_SHIFT;
+        for (d, n) in w[1..]
+            .as_chunks_mut::<NAME_WORDS>()
+            .0
+            .iter_mut()
+            .zip([info.peer, p1, p2, info.own])
+        {
+            *d = name_to_words(&n);
         }
-        self.info_seq.store(s.wrapping_add(2), Ordering::Release);
+        self.info.store(w);
     }
 
-    /// 情報を読む（保管庫のワーカー）。まだ出ていなければ`None`。返す1つ目は何回目に出したものか。
+    /// ワーカーが情報を読む。戻り値: (何回目に出した情報か, 情報)。
+    /// まだ出ていないか、ゲームのスレッドが書いている途中で100回とも読めなければ`None`。
     pub fn read_info(&self) -> Option<(u32, MatchInfo)> {
         for _ in 0..100 {
-            let s1 = self.info_seq.load(Ordering::Acquire);
-            if s1 == 0 {
-                return None;
-            }
-            if s1 & 1 != 0 {
-                std::hint::spin_loop();
-                continue;
-            }
-            let w: Vec<u32> = self
-                .info
-                .iter()
-                .map(|a| a.load(Ordering::Relaxed))
-                .collect();
-            fence(Ordering::Acquire);
-            if self.info_seq.load(Ordering::Relaxed) != s1 {
-                continue;
-            }
+            let (version, w) = match self.info.read_with(0, load_words) {
+                Read::Old => return None,
+                Read::Busy => {
+                    std::hint::spin_loop();
+                    continue;
+                }
+                Read::New(version, w) => (version, w),
+            };
             let name_at = |k: usize| {
                 let base = 1 + k * NAME_WORDS;
                 name_from_words(&w[base..base + NAME_WORDS])
@@ -609,7 +603,7 @@ impl Handoff {
                 _ => Watching::No,
             };
             return Some((
-                s1 / 2,
+                version / 2,
                 MatchInfo {
                     net: w[0] & 1 != 0,
                     seat: if w[0] & 2 != 0 { Seat::P2 } else { Seat::P1 },
@@ -626,7 +620,7 @@ impl Handoff {
         table[s as usize].fetch_add(1, Ordering::Relaxed);
     }
 
-    /// 呼ばなかった理由の数（マッチを終えたもの）と次のtickにもう1回試した数。
+    /// 戻り値: (保存を諦めたマッチの数, 次のtickに試し直すことにした回数)。どちらも理由ごと。
     pub fn skip_counts(&self) -> ([u32; SKIP_KINDS], [u32; SKIP_KINDS]) {
         let l =
             |t: &[AtomicU32; SKIP_KINDS]| core::array::from_fn(|i| t[i].load(Ordering::Relaxed));
@@ -646,84 +640,88 @@ impl Handoff {
     }
 
     fn publish_record(&self, r: &SaveRecord) {
-        for (a, v) in self.record.iter().zip(r.to_words()) {
-            a.store(v, Ordering::Relaxed);
-        }
+        store_words(&self.record, &r.to_words());
         self.attempts.fetch_add(1, Ordering::Relaxed);
         self.state.store(ST_USED, Ordering::Release);
     }
 
     pub fn read_record(&self) -> Option<SaveRecord> {
-        let w: [u32; RECORD_WORDS] =
-            core::array::from_fn(|i| self.record[i].load(Ordering::Relaxed));
-        SaveRecord::from_words(&w)
+        SaveRecord::from_words(&load_words(&self.record))
     }
 
-    /// マッチの記録を書く（ゲームのスレッド。`publish_record`の前に呼ぶ —— ワーカーは`ST_USED`を見てから読む）。
+    /// マッチの記録を書く。ゲームのスレッドで`publish_record`より先に呼ぶ。ワーカーは`ST_USED`になってから読むため。
     fn publish_summary(&self, s: &MatchSummary) {
-        for (a, v) in self.summary.iter().zip(s.to_words()) {
-            a.store(v, Ordering::Relaxed);
-        }
+        store_words(&self.summary, &s.to_words());
     }
 
     pub fn read_summary(&self) -> MatchSummary {
-        let w: [u32; SUMMARY_WORDS] =
-            core::array::from_fn(|i| self.summary[i].load(Ordering::Relaxed));
-        MatchSummary::from_words(&w)
+        MatchSummary::from_words(&load_words(&self.summary))
     }
 }
 
+/// ゲームが確保する量の見積もりに使う値。ゲームのメモリから読む。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct EstimateReal {
-    /// 見積もりの初めの値（`0x420C8F`が`B9`のときのimm32）。
+    /// 見積もりの初めの値。ゲームのコード`0x420C8F`の`mov $imm32,%ecx`（先頭が`B9`）の即値を読む。ほかのツールが書き換えていることがある。
     pub base: u32,
-    /// ヘッダ`[this+8]`の`+0x20`からの10ワード。
+    /// 面を使ったかどうかの本当の印（0 = 使っていない）。ヘッダ`[rm + 8]`の`+0x20`からの10ワード。
     pub flags: [u32; STAGES],
     /// 面ごとのチャンクの数（先頭のチャンクを含む）。
     pub chunks: [u32; STAGES],
 }
 
+/// トランポリンが保存関数を呼んだ結果（`SaveIo::call_save`）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct CallOut {
     pub called: bool,
-    /// ゲームの見積もりが読む10ワードの書く前の値（名前を積んだ直後に読んだ）。
+    /// ゲームの見積もりが読む10ワードに元から入っていた値。保存の名前をスタックに積んだ直後に読む。
     pub seen: [u32; STAGES],
+    /// 同じ10ワードに本当の印を書いて読み戻した値。
     pub written: [u32; STAGES],
     pub game_est: u32,
 }
 
-/// ゲームのメモリとゲームの関数（本物は`replay_save_win::RealSaveIo`）。どれも確保しない・パニックしない。
+/// ゲームのメモリの読み書きとゲームの関数の呼び出し。本物は`replay_save_win::RealSaveIo`。
+/// ゲームのスレッドで呼ぶのでどれも確保もパニックもしない。
 pub trait SaveIo {
-    /// （今の場面, 次の要求）。
+    /// 戻り値: (今の場面, 次の場面の要求)。2 = マッチ。マッチの間に要求が2以外になったら場面を抜ける。
     fn scenes(&mut self) -> (u32, u32);
+    /// マッチ終了時のメニューが出ているかどうか。0 = 出ていない
     fn menu_flag(&mut self) -> u8;
+    /// 読み込み中かどうか。0 = 読み込み中でない
     fn loading(&mut self) -> u32;
     fn game_mode(&mut self) -> u32;
+    /// ReplayManagerのアドレス（`rm`）。0ならない。
     fn replay_manager(&mut self) -> u32;
-    /// `[rm + 0x114]`（例外を出さない読み方。読み取れなければ`None`）。
+    /// リプレイを再生しているかどうか（`[rm + 0x114]`）。0 = 再生でない。読み取れなければ`None`。
     fn replay_mode(&mut self, rm: u32) -> Option<u32>;
-    /// ヘッダ`[rm + 8]`の日付と名前（再生の監視の処理がどのリプレイかを行に残すため）。読み取れなければ`None`。
+    /// ヘッダ`[rm + 8]`の日付と名前。再生の監視の処理がどのリプレイかをログに書くのに使う。読み取れなければ`None`。
     fn replay_ident(&mut self, _rm: u32) -> Option<crate::replay_watch::HeaderIdent> {
         None
     }
+    /// 保存関数の先頭のバイト列が期待したものかどうか。
     fn signature_ok(&mut self) -> bool;
     fn estimate_real(&mut self, rm: u32) -> Option<EstimateReal>;
-    /// （1Pの勝ち数, 2Pの勝ち数, 勝ちに要る数）。
+    /// 戻り値: [1Pの勝ち数, 2Pの勝ち数, 勝ちに要る数]。
     fn wins(&mut self) -> [u32; 3];
     fn read_rng(&mut self) -> [u8; RNG_BYTES];
     fn write_rng(&mut self, v: &[u8; RNG_BYTES]);
     fn local_time(&mut self) -> Timestamp;
     fn now_us(&mut self) -> u64;
-    /// 現在のUTCのUNIX秒（マッチの開始時刻の印。マッチごとに1回）。
+    /// 今のUTCのUNIX秒。マッチの開始時刻として印に書く。マッチごとに1回呼ぶ。
     fn unix_secs(&mut self) -> u64;
-    /// `completed_rounds`（ラウンドが終わるたびに増える数。毎tick読む）。
+    /// 終わったラウンドの数。毎tick読み、増えたかどうかでラウンドの終わりを見つける。
     fn completed_rounds(&mut self) -> u32;
-    /// いまのtickの値を境目として読む（`completed_rounds`が増えたtickにだけ呼ぶ。サイドのブロックが読み取れなければそのサイドは`None`）。
+    /// ラウンドが終わったtickの値を読む。`completed_rounds`が変わったtickにだけ呼ぶ。読み取れないサイドは`None`になる。
     fn read_boundary(&mut self) -> Boundary;
-    /// ヘッダ`[[0x4A7E64]+8]`のチャージ型（`+0x190` / `+0x191`）を、ゲームの設定のコピー`[0x4A7E78]`の`+0xB4` / `+0xB5`（生きた試合が使った値）に合わせる。
-    /// 保存関数を呼ぶ直前に行う。ポインタが0か読み取れないときは書かない。
+    /// ヘッダ`[[0x4A7E64]+8]`のチャージ型（`+0x190` = 1P、`+0x191` = 2P）をマッチで使った値に直す。
+    /// マッチで使った値はゲームの設定のコピー`[0x4A7E78]`の`+0xB4` / `+0xB5`にある。違うまま保存すると素の花映塚で再生したときにずれる。
+    /// 保存関数を呼ぶ直前に呼ぶ。ポインタが0か読み取れないときは書かない。
     fn sync_header_charge(&mut self, rm: u32) -> ChargeSync;
-    /// トランポリンで保存関数を呼ぶ。ゲームの見積もりが読む10ワードへ`est.flags`（本当の印）を書いてから見積もりを計算する。見積もりが`need`より小さければ呼ばない。
+    /// トランポリンでゲームの保存関数を呼ぶ。
+    /// 1. ゲームの見積もりが読む10ワードへ本当の印（`est.flags`）を書く
+    /// 2. ゲームと同じ式で見積もりを計算する
+    /// 3. 見積もりが`need`より小さければ呼ばない。そのまま呼ぶとメモリが足りずに落ちるおそれがある
     fn call_save(
         &mut self,
         rm: u32,
@@ -736,19 +734,19 @@ pub trait SaveIo {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Attempt {
-    /// 記録を出した（呼んだか見積もりで呼ばなかったか）。
+    /// 記録を出した。見積もりが足りずに保存関数を呼ばなかったときも含む。
     Recorded,
+    /// 保存を諦めた。このマッチではもう試みない。
     Skipped(Skip),
-    /// 次のtickにもう1回（メニューの間だけ）。
+    /// 次のtickにもう1回試みる。マッチ終了時のメニューが出ている間だけ。
     Retry(Skip),
 }
 
-/// Dの値の数（`frame::MAX_DELAY` = 9 まで）。範囲の外は最後のバケットに加える。
+/// 数えるディレイの値の数。使う値は0〜9（`frame::MAX_DELAY`）。配列に入らない値は最後の枠に数える。
 const D_BUCKETS: usize = 16;
 
-/// マッチのフレームごとのDの集計。
-/// マッチの途中でDを上げるとマッチの始まりのDが実際のDと合わなくなる（接続の最初に上げたマッチで始まりのDの1が`lat`に入った）。
-/// そのため`lat`はフレームの数が最も多いDにする。
+/// マッチの中でそれぞれのディレイを何フレーム使ったか。
+/// 印の`lat`には最も長く使った値を書く。マッチの始まりの値を書くと途中でディレイを変えたマッチで実際と合わなくなるため。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct DTally {
     frames: [u32; D_BUCKETS],
@@ -766,7 +764,7 @@ impl DTally {
         self.frames[i] = self.frames[i].saturating_add(1);
     }
 
-    /// フレームの数が最も多いD。同数なら大きい方（遅れが大きい方が体感に効く）。1フレームも数えていなければ`None`。
+    /// 最も長く使ったディレイ。同じ長さなら大きい方にする。遅れが大きい方が体感に影響するため。1フレームも数えていなければ`None`。
     fn most_used(&self) -> Option<u8> {
         let mut best: Option<(u32, usize)> = None;
         for (d, &n) in self.frames.iter().enumerate() {
@@ -778,15 +776,18 @@ impl DTally {
     }
 }
 
+/// 自動保存のうちゲームのスレッドで動く側。マッチの記録を集め、時機が来たら保存関数を呼ぶ。
 #[derive(Debug)]
 pub struct Driver {
     gate: SaveGate,
     last_info: Option<MatchInfo>,
+    /// 保存関数の署名が合わなかったかどうか。trueなら以後のマッチでも呼ばない。
     disabled: bool,
-    /// 今のマッチの記録: ラウンドの境目・ping・止まった数。`gate.epoch()`が替わったら捨てる。
+    /// 今のマッチの記録（ラウンドの終わりの値・ping・止まった数）。`gate.epoch()`が変わったら捨てる。
     log: MatchLog,
-    /// 今のマッチのDごとのフレームの数（`lat`の元）。`log`と同じ時に捨てる。
+    /// 今のマッチのディレイごとのフレーム数。`log`と一緒に捨てる。
     d_tally: DTally,
+    /// `log`と`d_tally`がどのマッチのものか（`SaveGate::epoch`の値）。
     epoch: u32,
 }
 
@@ -814,12 +815,14 @@ impl Driver {
         self.log.summary()
     }
 
-    /// マッチの始まりで記録を捨てる。
-    /// マッチの中（読み込みが済んだMatch）ならマッチの開始とping・止まった数・境目を積む。
+    /// マッチの記録を1 tick分進める。新しいマッチに入っていたら前の記録を捨てる。
+    /// 集めるのはMatchの読み込みが済んでから。開始時刻・ping・止まった数・ディレイ・ラウンドの終わりの値を集める。
+    /// ラウンドの終わりは`completed_rounds`の変化で見つける。サイドの値を読むのは変わったtickだけ。
+    ///
+    /// rollbackで進めている間（`rb_ready`）はここでラウンドの終わりを見ない。
+    /// ここに来るのは予測のtickの後。そこで見つけたラウンドの終わりは巻き戻しで消えることがある。代わりに`note_confirmed_tick`が見る。
+    ///
     /// ゲームのスレッドで毎tick呼ぶので確保しない。
-    /// 境目の監視の処理は`completed_rounds`の4バイトを比べる1回だけで、増えたtickにだけサイドのブロックを読む。
-    /// rollbackのステートマシンがtickを動かしている間（`rb_ready`）は、ここ（フレームに1回。予測のtickの後）では境目を見ない。
-    /// 予測のtickの境目は書き戻しで消えるので、確定したtickの後（`note_confirmed_tick`）だけで拾う。
     fn update_log(&mut self, io: &mut dyn SaveIo, net: Option<NetView>, scene: GateScene) {
         let epoch = self.gate.epoch();
         if epoch != self.epoch {
@@ -845,7 +848,7 @@ impl Driver {
         }
     }
 
-    /// rollbackの確定したtickの直後（ゲームのスレッド）。このtickの状態は確定した状態そのものなので境目の値はここで読む。
+    /// rollbackで確定したtickの直後にゲームのスレッドで呼ぶ。この状態はもう巻き戻らないのでラウンドの終わりの値をここで読む。
     pub fn note_confirmed_tick(&mut self, io: &mut dyn SaveIo) {
         if !self.log.is_started() {
             return;
@@ -854,9 +857,9 @@ impl Driver {
         self.log.observe_rounds(completed, || io.read_boundary());
     }
 
-    /// このマッチで保存関数を呼んだかどうか（`SaveGate::called`）。見積もりで呼ばなかった・準備が間に合わなかった・試みていないマッチはfalse。
-    /// ネットワークの対戦の「リプレイを保存して終了」でゲームの保存の画面を飛ばしてよいかを判断する材料になる。
-    /// 呼んだ後にゲームがファイルを書けたかどうかは保管庫のワーカーが後で見るので、ここには入らない。
+    /// このマッチで保存関数を呼んだかどうか。試みても見積もりや準備の遅れで呼ばなかったマッチはfalse。
+    /// ネット対戦の「リプレイを保存して終了」でゲームの保存の画面を飛ばしてよいかの判断に使う。
+    /// ゲームがファイルを書けたかどうかは含まない。それはワーカーが後で調べる。
     pub fn saved_this_seg(&self) -> bool {
         self.gate.called()
     }
@@ -872,7 +875,8 @@ impl Driver {
         self.tick_watching(h, io, net, Watching::No)
     }
 
-    /// `tick`に観戦者の実行で見えるもの（`Watching`）を足した形。観戦者は`net`が`None`になる。`watching`が1P・2Pの名前を持つ。
+    /// ゲームのスレッドで毎tick呼ぶ。保存する時機なら保存を試みてその結果を返す。
+    /// `net`: 対戦の接続。接続していないときと観戦者は`None` / `watching`: 観戦者なら観戦しているマッチの名前
     pub fn tick_watching(
         &mut self,
         h: &Handoff,
@@ -894,7 +898,7 @@ impl Driver {
             loading: in_match && io.loading() != 0,
         };
         let due = self.gate.tick(scene);
-        // このtickの分の記録を先に積む（保存の記録へ書き込むのはこのtickの値を含めたもの）。
+        // 今のtickの値を先に記録へ加える。このtickに保存するときも印に入れるため。
         self.update_log(io, net, scene);
         let out = due.map(|kind| {
             let a = self.attempt(kind, h, io, net);
@@ -920,7 +924,7 @@ impl Driver {
         io: &mut dyn SaveIo,
         net: Option<NetView>,
     ) -> Attempt {
-        // メニューの間は次のtickにもう1回試せる。抜けるtickは1回きり。
+        // メニューが出ている間は次のtickにまた試せる。場面2を抜けるtickは1回だけなので諦める。
         let later = |s: Skip| match kind {
             SaveKind::MenuShown => Attempt::Retry(s),
             SaveKind::Leaving { .. } => Attempt::Skipped(s),
@@ -928,8 +932,9 @@ impl Driver {
         if self.disabled {
             return Attempt::Skipped(Skip::Disabled);
         }
-        // 保存するのはマッチ終了時のメニューまで行ったマッチだけ。
-        // 保険の経路（場面2を抜けるtick）が働くのは、メニューを見たのに保存を逃したときだけ（メニューが出てから`MENU_SETTLE_TICKS`に届く前に抜けた・パスの準備が間に合わなかった）。
+        // 保存するのは最後まで遊んだマッチだけ。マッチ終了時のメニューを見ずに抜けたマッチは途中で終わっている。
+        // メニューを見たのに抜けるtickまで残るのはメニューの間に保存できなかったマッチ。理由は次のどれか:
+        // メニューが`MENU_SETTLE_TICKS`より早く閉じた・パスの準備が間に合わなかった・観戦のマッチの名前が届かなかった
         if kind == (SaveKind::Leaving { menu_seen: false }) {
             return Attempt::Skipped(Skip::Unfinished);
         }
@@ -952,7 +957,7 @@ impl Driver {
             None => return Attempt::Skipped(Skip::ModeUnreadable),
         }
         if !io.signature_ok() {
-            // 花映塚の保存関数でないものを呼ばない。以後のマッチでも呼ばない。
+            // 花映塚の保存関数ではないので呼ばない。以後のマッチでも呼ばない。
             self.disabled = true;
             return Attempt::Skipped(Skip::Signature);
         }
@@ -960,8 +965,7 @@ impl Driver {
             return Attempt::Skipped(Skip::EstimateUnreadable);
         };
         let need = need_bound(&est.flags, &est.chunks);
-        // 観戦者の実行で観戦しているマッチの名前をまだ受けていない（フォルダと印に使う名前が無い）。
-        // パスの準備の遅れ（`NotReady`）と取り違えないよう先に断る。
+        // 観戦しているマッチの名前が届いていないとパスも準備されない。準備の遅れ（`NotReady`）と区別するため先に調べる。
         if self
             .last_info
             .is_some_and(|i| i.watching == Watching::WaitingForNames)
@@ -977,7 +981,7 @@ impl Driver {
         let seat = net.map_or(Seat::P1, |n| n.seat);
         let side = side_of(seat);
         let result = result_of(kind, side, wins[0], wins[1], wins[2]);
-        // ヘッダは読み込みスレッドが手元のcfgからコピーしたままなので生きた試合の値に直してから保存する。
+        // ヘッダのチャージ型は読み込みのスレッドがこのPCのcfgからコピーした値なのでマッチで使った値に直す。
         let charge = io.sync_header_charge(rm);
         let before = io.read_rng();
         let t0 = io.now_us();
@@ -989,7 +993,7 @@ impl Driver {
         let after_call = io.read_rng();
         io.write_rng(&before);
         let after_restore = io.read_rng();
-        // マッチの記録は保存の記録より前に書く: ワーカーは`ST_USED`（`publish_record`が立てる）を見てから読む。
+        // マッチの記録を先に書く。`publish_record`が`ST_USED`にするとワーカーが両方を読む。
         h.publish_summary(&self.log.summary());
         h.publish_record(&SaveRecord {
             kind,
@@ -1017,39 +1021,40 @@ impl Driver {
     }
 }
 
-/// ボリュームの番号・ファイルの番号の上位・下位。全部同じならNTFS上で同じファイル。
+/// ファイルを見分ける番号（ボリュームの番号, ファイルの番号の上位, 下位）。NTFSでは全部同じなら同じファイル。
 pub type FileId = (u32, u32, u32);
 
-/// 保管庫のワーカーがWin32とゲームのメモリに依頼する処理（本物は`replay_save_win::RealVaultOs`）。
+/// ワーカーが使うWin32の呼び出しとゲームのメモリの読み取り。本物は`replay_save_win::RealVaultOs`。
 pub trait VaultOs {
-    /// ゲームが持つexeのフォルダのバッファ（`0x4ACD08`の0x104バイト）。読み取れなければ`None`。
+    /// ゲームが持つexeのフォルダのパス（`0x4ACD08`から0x104バイト。ANSI）。読み取れなければ`None`。
     fn exe_dir_box(&mut self) -> Option<Vec<u8>>;
-    /// ゲームのプロセスのANSIコードページ。ゲームの`CreateFileA`がパスのバイト列を読むのと同じもの。
+    /// ゲームのプロセスのANSIコードページ。ゲームの`CreateFileA`もこれでパスを読む。
     fn ansi(&self) -> &dyn Ansi;
-    /// ANSIのパス`ansi`を保存関数と同じ`CreateFileA`の経路で開いて`file`と同じファイルかどうか。
+    /// ANSIのパス`ansi`を保存関数と同じ`CreateFileA`で開くと`file`と同じファイルになるかどうか。
     fn same_file_ansi(&mut self, ansi: &[u8], file: &fs::File) -> Result<bool, String>;
-    /// `path`を（ゲームのプロセスから）開いたファイルのボリュームの番号とファイルの番号。
-    /// VirtualStoreの差し替えが有効ならOSが差し替え先を開く。開けなければ理由。
+    /// `path`を開いたファイルの番号。開けなければ理由を返す。
+    /// ゲームのプロセスの中で開くのでVirtualStoreへの差し替えが有効ならWindowsは差し替え先を開く。
     fn file_id(&mut self, path: &Path) -> Result<FileId, String>;
     fn now(&mut self) -> Timestamp;
-    /// 確保している0バイトのファイルの更新時刻を今にする（中身は変えない）。
-    /// ゲームの保存が同時に開いても断られない開き方で行う（本物は属性だけの権利）。
+    /// 予約の更新時刻を今にする。中身は変えない。
+    /// ゲームが同時に開いて保存しようとしても妨げない開き方をする（本物は属性を書く権利だけで開く）。
     fn touch(&mut self, file: &Path) -> Result<(), String>;
 }
 
+/// 準備の済んだ予約と準備したときの情報。
 #[derive(Debug, Clone)]
 struct Prepared {
     info_gen: u32,
     info: MatchInfo,
     date: (u16, u8, u8),
     file: PathBuf,
-    /// この準備が作ったフォルダ（既にあったものは含めない）。使わずに放すとき空なら消す。
+    /// この準備で新しく作ったフォルダ（既にあったものは`None`）。予約を使わずに消すときに空ならフォルダも消す。
     made_dir: Option<PathBuf>,
-    /// pack50のテンプレートでこのフォルダの何本目か（`{num}`になる）。
+    /// このフォルダの何本目か（pack50でテンプレートを使うときだけ）。`{num}`の値になる。
     slot: Option<u16>,
 }
 
-/// 確保した予約。
+/// 作ったばかりの予約。`file`は保存関数へ渡すパスが同じファイルを指すかを検証するまで開いておく。
 struct Reserved {
     folder: Option<String>,
     name: String,
@@ -1058,13 +1063,13 @@ struct Reserved {
     slot: Option<u16>,
 }
 
-/// 番号が尽きた枝のフォルダ（`名前_2`, `名前_3` …）を試す数の上限。
+/// 番号を使い切ったフォルダの続き（`<名前>_2`, `<名前>_3` …）を探す数の上限。
 const BRANCH_LIMIT: u32 = 1000;
 
-/// リプレイ名の上限を決める実行環境。読み取りは保存のスレッドで行う（ゲームのスレッドでは呼ばない）。
+/// リプレイ名の長さの上限を決めるための環境。ワーカーのスレッドで読む。ゲームのスレッドでは読まない。
 #[derive(Debug, Clone, Default)]
 pub struct NameEnv {
-    /// Wine / Proton上かどうか。UTF-8のバイト数でも上限を数える。
+    /// Wine / Proton上かどうか。trueなら長さをUTF-8のバイト数でも数える。
     pub wine: bool,
     /// Windowsが書き込みをVirtualStoreへ差し替えることがある場所（Program Filesなど）。
     pub protected_roots: Vec<String>,
@@ -1072,63 +1077,65 @@ pub struct NameEnv {
     pub local_app_data: String,
 }
 
+/// 保存先の準備と保存の後始末をするワーカー。
+/// 使う名前は0バイトのファイルを先に作って確保する。このファイルを予約と呼ぶ。
 pub struct Worker {
     pub split: Split,
-    /// 起動時の設定の自分の名前（HELLOと同じく32バイトに切ったもの）。ネットワークが無ければ使わない。
-    /// 対戦のフォルダ名と印の「自分」は確立した接続で名乗った名前（`MatchInfo::own`）を使う。
-    /// これはそれが空のときの代わりと観戦者の印の「自分」に使う。
+    /// 起動時の設定にある自分の名前（HELLOと同じく32バイトに切ったもの）。
+    /// 対戦では接続したときに送った名前（`MatchInfo::own`）が優先。空のときだけこれを使う。
+    /// 観戦者の印の「自分」にはこれを使う。ネット対戦が無効の実行では使わない。
     pub self_name: String,
-    /// ネットワークを組み込んだ実行（iniの`[netplay]`が`enable = 1`）。
-    /// 立っていれば接続していて相手の名前が分かっている間にだけ名前を確保する（`may_reserve`）。
-    /// 単独の実行は今まで通り`1P vs 2P`で確保する。
+    /// ネット対戦を有効にした実行かどうか（iniの`[netplay]`が`enable = 1`）。
+    /// trueなら相手と接続して名前が分かっている間だけ予約を作る（`may_reserve`）。falseなら`1P vs 2P`の名前で作る。
     pub net_run: bool,
     out: Box<dyn Write + Send>,
-    /// 保存の失敗の行（ワーカーのログに書く行と同じ文）を本ログへも渡す入口。簡潔なログではワーカーのログを開かないので失敗の理由が消えないようにするためのもの。
+    /// 失敗の行などを本ログへも渡す関数。簡潔なログの設定ではワーカーのログを作らないのでこれがないと失敗の理由が残らない。
     problem_sink: Box<dyn Fn(String) + Send>,
     prepared: Option<Prepared>,
     last_skips: ([u32; SKIP_KINDS], [u32; SKIP_KINDS]),
     last_error: Option<String>,
     watch_logged: Watching,
-    /// 準備に失敗した後、次に試すまでの回数（50 ms × この数）。
+    /// 準備に失敗してから次に試すまでの残りの回数（1回50 ms）。
     backoff: u32,
     saves: u32,
     marks: u32,
-    /// ヘッダのチャージ型を合わせられなかった保存の数。
+    /// ヘッダのチャージ型を直せなかった保存の数。
     charge_failures: u32,
-    /// このワーカー（このプロセス）が確保した名前。古い予約を消すときにこれは消さない。
+    /// このワーカーが作った予約。古い予約の掃除（`sweep_stale`）で消さないように覚えておく。
     mine: Vec<PathBuf>,
     since_touch: u32,
     touch_error: Option<String>,
-    /// `prepare`の途中で作ったフォルダ。準備が失敗したときに空なら消す。
+    /// 今の`prepare`で作ったフォルダ。準備に失敗したら空のときに消す。
     made_dir: Option<PathBuf>,
-    /// 保存の後に付け替えるファイル名のテンプレート。`None`は予約の名前（`th9_udNNNN`）のまま。
+    /// 保存の後に付けるファイル名のテンプレート。`None`（既定）なら予約の名前（`th9_udNNNN`）のまま。
     template: Option<Template>,
     /// フォルダごとの次の予約に使う番号の下限。
-    /// 付け替えると使った番号が空きに戻り`{num}`が毎回同じになるので、付け替えた番号の次から選ぶ。
-    /// フォルダを最初に使うときは既存の名前をテンプレートで逆引きして初期値にする（再起動をまたいでも続く）。
-    /// 付け替えない既定では1のまま。
+    /// テンプレートの名前に変えると予約の番号が空く。空いた番号をまた使うと`{num}`が毎回同じになるので使った番号の次から選ぶ。
+    /// フォルダを最初に使うときは既にあるファイルの名前から番号を求める。再起動しても続きの番号になる。
+    /// テンプレートを使わなければ1のまま。
     ud_floor: HashMap<PathBuf, u16>,
-    /// 展開できないテンプレートの知らせを出したかどうか（1回だけ）。
+    /// テンプレートの記法が不適切という通知を出したかどうか。1回だけ出す。
     name_notified: bool,
     /// リプレイ名の上限の計算に使う環境。
     pub name_env: NameEnv,
 }
 
+/// 準備に失敗した後に待つ回数（50 ms × 40 = 2秒）。
 const BACKOFF_STEPS: u32 = 40;
 
-/// 前の実行が残した0バイトの予約（`th9_ud*.rpy`）を消すまでの古さ（秒）。
-/// ゲームが終わるとワーカーのスレッドは確保した名前を解放せずに消える（実機で`th9_ud0002`・`th9_ud0004`が0バイトで残った）。
-/// 生きているワーカーは確保している間`TOUCH_STEPS`ごとに更新時刻を新しくする。同じPCでもう1つのゲームが確保している名前を消さないためで、消すのはそれより十分古いものだけ。
+/// 予約を前の実行の残りとみなして消すまでの秒数。更新時刻から数える。
+/// ゲームが終わるとワーカーのスレッドも一緒に消えるので使わなかった予約が0バイトのまま残る。
+/// 同じPCで動いているもう1つのゲームの予約は消してはいけない。動いているワーカーは`TOUCH_STEPS`ごとに更新時刻を新しくするのでそれより十分長くする。
 pub const STALE_RESERVATION_SECS: u64 = 10 * 60;
-/// 確保している名前の更新時刻を新しくする間隔（回。50 ms × 1,200 = 60秒）。
+/// 予約の更新時刻を新しくする間隔（回。50 ms × 1,200 = 60秒）。
 pub const TOUCH_STEPS: u32 = 1_200;
 
-/// 名前の変更が失敗したときに試し直す回数と間隔。ウイルス対策などがファイルを一瞬開いているだけの失敗を越える（推定）。
-/// ワーカーのスレッドでだけ使う（ゲームのスレッドでは待たない）。
+/// ファイル名の変更に失敗したときに試し直す回数と間隔。ウイルス対策などがファイルを一瞬開いているだけなら待てば成功する（推定）。
+/// 待つのはワーカーのスレッドだけ。ゲームのスレッドでは使わない。
 const RENAME_RETRIES: u32 = 3;
 const RENAME_RETRY_WAIT: std::time::Duration = std::time::Duration::from_millis(100);
 
-/// `op`を最大`retries`回の試し直しつきで走らせる（初回を含め最大`retries + 1`回）。試し直しの前に`wait`だけ待つ。
+/// `op`を実行し、失敗したら`wait`だけ待って試し直す。試し直しは最大`retries`回。
 fn retry_io(
     retries: u32,
     wait: std::time::Duration,
@@ -1161,13 +1168,13 @@ fn hex_words(a: &[u32]) -> String {
         .join(" ")
 }
 
-/// ログに書く保管庫のファイルの名前（フォルダは相手の名前を含むので書かない）。
+/// ログに書くファイル名。フォルダの名前には相手の名前が入るので書かない。
 fn shown_file(p: &Path) -> String {
     p.file_name()
         .map_or(String::new(), |n| n.to_string_lossy().into_owned())
 }
 
-/// ログに書く保管庫のフォルダ。保管庫そのもの以外は相手の名前が入った名前なので書かない。
+/// ログに書くフォルダ名。保管庫の下のフォルダは名前に相手の名前が入るので伏せる。
 fn shown_dir(p: &Path) -> String {
     if p.file_name().is_some_and(|n| n == VAULT_DIR) {
         VAULT_DIR.to_string()
@@ -1176,16 +1183,16 @@ fn shown_dir(p: &Path) -> String {
     }
 }
 
-/// 保存したファイルの最終的なパス（`Worker::rename_saved`の結果）。
+/// 保存したファイルの最終的なパスとログで伏せる名前の範囲（`Worker::rename_saved`の結果）。
 struct SavedAs {
     path: PathBuf,
-    /// 付け替えた名前のうち`{1Pname}`・`{2Pname}`が入った範囲。付け替えなかったときは空。
+    /// ファイル名の中で`{1Pname}`・`{2Pname}`が入った範囲。テンプレートの名前に変えなかったときは空。
     spans: Vec<NameSpan>,
-    /// 上限で切った後に残った名前の文字数（`spans`の範囲を切る）。
+    /// 長さの上限で切った後に残った文字数。`spans`のうち残った分だけを伏せるのに使う。
     kept: usize,
 }
 
-/// 保存成功の行に書く保存先。保管庫の下のフォルダ名には相手の名前が入るので書かない。
+/// 保存成功の行に書く保存先。保管庫の下のフォルダは名前に相手の名前が入るので伏せる。
 fn saved_place(dir: &Path) -> String {
     if shown_dir(dir) == VAULT_DIR {
         VAULT_DIR.to_string()
@@ -1247,14 +1254,14 @@ impl Worker {
         }
     }
 
-    /// 失敗の行の出力先を決める（本物は本ログへ渡す）。
+    /// 失敗の行などを渡す先を決める。本物は本ログへ渡す。
     pub fn with_problem_sink(mut self, sink: Box<dyn Fn(String) + Send>) -> Worker {
         self.problem_sink = sink;
         self
     }
 
-    /// `[replay] name`のテンプレートを決める。記法が不適切なら予約の名前のまま保存してその旨を本ログへ渡す。
-    /// 出力先を決める`with_problem_sink`の後に呼ぶ。
+    /// `[replay] name`のテンプレートを決める。記法が不適切なら予約の名前のまま保存し、その旨を本ログへ渡す。
+    /// 渡す先を使うので`with_problem_sink`の後に呼ぶ。
     pub fn with_name_template(mut self, raw: &str) -> Worker {
         match Template::parse(raw) {
             Ok(t) if t.is_default() => {}
@@ -1274,19 +1281,19 @@ impl Worker {
         }
     }
 
-    /// 保存の失敗の行をワーカーのログと本ログの両方へ。
+    /// 失敗の行をワーカーのログと本ログの両方へ書く。本ログでは先頭に「自動保存: 」を付ける。
     fn problem(&mut self, line: String) {
         let _ = writeln!(self.out, "{line}");
         (self.problem_sink)(format!("自動保存: {line}"));
     }
 
-    /// `problem`と同じ出力先へ接頭辞なしで。
+    /// `problem`と同じ2つのログへ、本ログでも先頭に何も付けずに書く。
     fn notice(&mut self, line: String) {
         let _ = writeln!(self.out, "{line}");
         (self.problem_sink)(line);
     }
 
-    /// 確保している名前（準備が済んでゲームのスレッドが取るのを待っている間）の更新時刻を`TOUCH_STEPS`ごとに新しくする。
+    /// ゲームのスレッドが使うのを待っている予約の更新時刻を`TOUCH_STEPS`回ごとに新しくする。ほかのゲームに古い予約とみなされないため。
     fn keep_reservation_fresh(&mut self, h: &Handoff, os: &mut dyn VaultOs) {
         let Some(p) = self.prepared.as_ref() else {
             self.since_touch = 0;
@@ -1315,8 +1322,12 @@ impl Worker {
         }
     }
 
-    /// `dir`（保管庫`root`の中）の0バイトの`th9_ud*.rpy`のうち、次の両方を満たすものを消す: このワーカーが確保したものでない・更新時刻が`STALE_RESERVATION_SECS`より前。
-    /// 返すのは（消した名前, 消せなかった数）。
+    /// フォルダ`dir`に残っている古い予約を消す。戻り値: (消した名前, 消せなかった数)。
+    /// 消すのは次の全部に当てはまるファイルだけ:
+    /// - 名前が`th9_ud*.rpy`で0バイト
+    /// - 更新時刻から`STALE_RESERVATION_SECS`以上経っている
+    /// - このワーカーが作った予約ではない
+    /// - 保管庫`root`の中にある
     fn sweep_stale(
         &self,
         dir: &Path,
@@ -1329,7 +1340,7 @@ impl Worker {
             return (gone, failed);
         };
         for e in rd.flatten() {
-            // DirEntryの種類と大きさはリンクをたどらない（リンクは消さない）。
+            // `DirEntry`の種類と大きさはリンクの先のものではない。そのためリンクは消さない。
             let Ok(t) = e.file_type() else { continue };
             let Ok(name) = e.file_name().into_string() else {
                 continue;
@@ -1370,7 +1381,7 @@ impl Worker {
         (gone, failed)
     }
 
-    /// `sweep_stale`を現在の時刻で走らせ、消した・消せなかったものがあれば作業ログに書く。
+    /// 今の時刻で`sweep_stale`を実行し、消したものか消せなかったものがあればワーカーのログに書く。
     fn sweep_and_log(&mut self, dir: &Path, root: &Path) {
         let (gone, failed) = self.sweep_stale(dir, root, std::time::SystemTime::now());
         if !gone.is_empty() || failed > 0 {
@@ -1386,6 +1397,11 @@ impl Worker {
         }
     }
 
+    /// ワーカーのスレッドで50 msごとに呼ぶ。
+    /// 1. 保存の記録が出ていれば後始末をする（`finish_save`）
+    /// 2. 情報が変わって使えなくなった予約を消す
+    /// 3. 待っている予約の更新時刻を新しくする
+    /// 4. パスが要るのに予約がなければ作る（`prepare`）
     pub fn step(&mut self, h: &Handoff, os: &mut dyn VaultOs) {
         if h.state() == ST_USED {
             self.finish_save(h, os);
@@ -1401,13 +1417,13 @@ impl Worker {
                 Watching::WaitingForNames => {
                     let _ = writeln!(
                         self.out,
-                        "観戦者の走り: 観戦の試合の名前をまだ受けていない（受けるまで保存しない）"
+                        "観戦者の走り: 観戦のマッチの名前をまだ受けていない（受けるまで保存しない）"
                     );
                 }
                 Watching::Names(_) => {
                     let _ = writeln!(
                         self.out,
-                        "観戦者の走り: 観戦の試合の名前を受けた（名前は記録しない）"
+                        "観戦者の走り: 観戦のマッチの名前を受けた（名前は記録しない）"
                     );
                 }
             }
@@ -1415,8 +1431,8 @@ impl Worker {
         let today = date_of(&os.now());
         let may = self.may_reserve(&info);
         if h.state() == ST_READY {
-            // ネットワークの実行で接続が終わったときも情報が変わる（net = false・名前が空）。
-            // そのためここで使われなかった予約を解放する（0バイトのままの自分が確保した名前だけを消す）。
+            // 名前などの情報が変わったときと`date`の区切り方で日付が変わったときは予約を消して作り直す。
+            // 接続が終わったときも情報が変わるので（`net`がfalse、名前が空）、使わなかった予約はここで消える。
             let stale = self.prepared.as_ref().is_none_or(|p| {
                 (p.info_gen != info_gen && p.info != info)
                     || (self.split == Split::Date && p.date != today)
@@ -1431,9 +1447,8 @@ impl Worker {
             }
         }
         self.keep_reservation_fresh(h, os);
-        // ネットワークの実行で接続していない間は確保しない。
-        // 再接続の後始末でネットワークを手放した後にゲームのスレッドが「パスが要る」を立てたことがある。
-        // そのとき相手の名前の無い情報のまま`1P vs 2P\th9_ud000N.rpy`を0バイトで確保し、マッチが来ずに残った。
+        // ネット対戦を有効にした実行で接続していない間は予約を作らない。
+        // 接続が終わった後にも`want`が立つことがあり、作ると`1P vs 2P`のフォルダに0バイトの予約が残る。
         if h.state() == ST_EMPTY && h.wanted() && may {
             if self.backoff > 0 {
                 self.backoff -= 1;
@@ -1460,10 +1475,10 @@ impl Worker {
         }
     }
 
-    /// この情報で名前を確保してよいかどうか。
-    /// ネットワークの実行では接続していて相手の名前が分かっているときだけ（接続していないマッチはネットワークのマッチでないので保管庫に残さない）。
-    /// 単独の実行はいつでも。
-    /// 観戦者の実行は観戦しているマッチの1P・2Pの名前を受けているときだけ。
+    /// この情報で予約を作ってよいかどうか。
+    /// - 観戦者: 観戦しているマッチの2人の名前が届いていればよい
+    /// - ネット対戦を有効にした実行: 相手と接続していて名前が分かっていればよい。接続していない間のマッチは保管庫に残さない
+    /// - それ以外: いつでもよい
     fn may_reserve(&self, info: &MatchInfo) -> bool {
         match info.watching {
             Watching::Names(_) => true,
@@ -1472,8 +1487,8 @@ impl Worker {
         }
     }
 
-    /// （自分の名前, 相手の名前）。観戦者の実行では使わない。自分の名前は確立した接続で名乗った名前（`info.own`）。
-    /// 空なら起動時の設定の名前（`self_name`）。
+    /// 戻り値: (自分の名前, 相手の名前)。接続していなければ「1P」と「2P」。観戦者では使わない。
+    /// 自分の名前は接続したときに送ったもの。空なら起動時の設定の名前。
     fn names(&self, info: &MatchInfo) -> (String, String) {
         if info.net {
             let own = match info.own.as_str() {
@@ -1486,8 +1501,8 @@ impl Worker {
         }
     }
 
-    /// （1Pの名前, 2Pの名前）。フォルダ名（区切り方`peer`の`<1P> vs <2P>`）の並び。
-    /// 対戦する2人は自分のサイドで入れ替える。観戦者は観戦の流れで受けた`Name`の記録の1P・2Pのまま。
+    /// 戻り値: (1Pの名前, 2Pの名前)。`peer`の区切り方のフォルダ名`<1P> vs <2P>`に使う。
+    /// 対戦した人は自分のサイドに合わせて並べる。観戦者は`Name`の記録で受けた並びのまま。
     fn pair(&self, info: &MatchInfo) -> (String, String) {
         if let Watching::Names([a, b]) = info.watching {
             return (a.as_str().to_string(), b.as_str().to_string());
@@ -1499,6 +1514,7 @@ impl Worker {
         }
     }
 
+    /// 予約を作る（`prepare_in`）。失敗したら途中で作ったフォルダを空のときに消す。
     fn prepare(
         &mut self,
         h: &Handoff,
@@ -1517,9 +1533,9 @@ impl Worker {
         r
     }
 
-    /// フォルダを決めて予約を1つ確保する。
-    /// `peer` / `date` / `flat`はフォルダの`th9_ud0001`〜`th9_ud9999`が尽きたら同じ名前に`_2`, `_3` … を付けたフォルダで続ける。
-    /// `pack50`は最後のフォルダが満杯なら次のフォルダ（9999なら`9999_2`）で続ける。
+    /// 区切り方に合うフォルダを選んで予約を1つ作る。フォルダがいっぱいなら続きのフォルダへ進む。
+    /// - `peer` / `date` / `flat`: `th9_ud0001`〜`th9_ud9999`を使い切ったら同じ名前に`_2`, `_3` … を付けたフォルダ
+    /// - `pack50`: 最後のフォルダが満杯なら次の番号のフォルダ。9999の次は`9999_2`
     fn choose_and_reserve(
         &mut self,
         ansi: &dyn Ansi,
@@ -1535,7 +1551,7 @@ impl Worker {
                 fs::create_dir_all(root)
                     .map_err(|e| format!("{} の作成不能: {e}", shown_dir(root)))?;
                 let last = vault::pack50_last(&list_names(root, true)?);
-                // 本数は古い0バイトの予約を消した後の一覧で数える。
+                // 残っている古い予約を1本と数えないよう先に消してから数える。
                 let in_last = match last {
                     Some(f) => {
                         let dir = root.join(f.name());
@@ -1556,7 +1572,7 @@ impl Worker {
                     .ok_or_else(|| "pack50 のフォルダに空いている名前がありません".to_string());
             }
         };
-        // 枝へ移るのは`{num}`があるとき（既定を含む）だけ。無いテンプレートは予約の番号が付け替えで空くので尽きる前提にしない。
+        // 続きのフォルダへ進むのは`{num}`を使うとき（既定の名前を含む）だけ。`{num}`がなければ名前を変えるたびに予約の番号が空くので使い切ることを考えない。
         let branches = self.template.as_ref().is_none_or(Template::has_num);
         for k in 1..=if branches { BRANCH_LIMIT } else { 1 } {
             let folder = vault::branch_name(base.as_deref(), k);
@@ -1571,8 +1587,9 @@ impl Worker {
         })
     }
 
-    /// `folder`に予約を確保する。`fixed_file`があればその名前を、無ければ空いている`th9_udNNNN`を使う。番号が尽きていれば`Ok(None)`。
-    /// `slot`はpack50のテンプレートの`{num}`（この場合`th9_udNNNN`は予約の名前でしかないので番号の下限は逆引きしない）。
+    /// `folder`に予約を作る。番号を使い切っていれば`Ok(None)`。
+    /// `fixed_file`: 使う名前。`None`なら空いている`th9_udNNNN`を使う
+    /// `slot`: pack50でテンプレートを使うときの`{num}`の値。このとき予約の番号は`{num}`にならないので下限を既にある名前から求めない
     fn reserve_in(
         &mut self,
         exe_dir: &Path,
@@ -1601,14 +1618,15 @@ impl Worker {
         if !existed && folder.is_some() {
             self.made_dir = Some(dir.clone());
         }
-        // 前の実行が解放せずに残した0バイトの予約を先に消す（消さないと番号が1つずつ飛び、0バイトの名前が溜まる）。
+        // 前の実行が残した予約を先に消す。残すと番号が1つずつ飛び、0バイトのファイルが溜まる。
         self.sweep_and_log(&dir, root);
+        // 選んだ名前のファイルをほかのゲームが先に作っていたら選び直す。
         for _ in 0..5 {
             let name = match &fixed_file {
                 Some(f) => f.clone(),
                 None => {
                     let names = list_names(&dir, false)?;
-                    // フォルダを最初に使うとき前の起動が付け替えた名前の最大の`{num}`の次から始める。
+                    // 起動してから初めて使うフォルダでは既にあるファイルの最大の`{num}`の次から始める。
                     if !self.ud_floor.contains_key(&dir) {
                         let start = match (&self.template, slot) {
                             (Some(t), None) => t.next_floor(&names, Some(&self.limit_for(&dir))),
@@ -1617,7 +1635,7 @@ impl Worker {
                         self.ud_floor.insert(dir.clone(), start.unwrap_or(1));
                     }
                     let floor = self.ud_floor.get(&dir).copied().unwrap_or(1);
-                    // `{num}`があるテンプレートは下限より後ろに空きが無ければ枝のフォルダへ進む（空いた小さい番号へ戻ると`{num}`が繰り返される）。
+                    // `{num}`を使うテンプレートでは下限より後ろに空きがなければ続きのフォルダへ進む。空いている小さい番号に戻ると同じ`{num}`をまた使うことになる。
                     let numbered =
                         slot.is_none() && self.template.as_ref().is_some_and(Template::has_num);
                     let next = vault::next_ud_name_from(&names, floor).or_else(|| {
@@ -1654,6 +1672,8 @@ impl Worker {
         Err("空いている名前を確保できません（5 回）".to_string())
     }
 
+    /// 予約を作り、保存関数へ渡すANSIのパスを`h`に書く。
+    /// 書く前に、そのパスを保存関数と同じ開き方で開いて予約と同じファイルになるかを検証する。違えば予約を消して失敗にする。
     fn prepare_in(
         &mut self,
         h: &Handoff,
@@ -1730,20 +1750,22 @@ impl Worker {
         Ok(())
     }
 
-    /// 確保した名前が0バイトのままなら消す（使わなくなった準備）。消すのはこのワーカーが確保した名前（`prepared`）だけ。保存済みは残す。
+    /// 使わなくなった予約を消す。消すのは0バイトのままのときだけ。保存済みのファイルは残す。
     fn release_reservation(&mut self, why: &str) {
         if let Some(p) = self.prepared.take() {
             if fs::metadata(&p.file).is_ok_and(|m| m.len() == 0) {
                 let _ = fs::remove_file(&p.file);
                 let _ = writeln!(self.out, "準備: {why}ので {} を放した", shown_file(&p.file));
             }
-            // 相手の名前が変わり続けても空のフォルダが残らないように。空でなければ消えない。
+            // 予約のために作ったフォルダも消す。残すと相手の名前が変わるたびに空のフォルダが増える。空でなければ消えない。
             if let Some(d) = &p.made_dir {
                 let _ = fs::remove_dir(d);
             }
         }
     }
 
+    /// 保存の記録を読んで後始末する。保存できていれば印を足し、テンプレートの名前に変える。
+    /// 保存関数を呼ばなかったときとファイルが0バイトのときは`ST_READY`に戻して同じ予約を次にも使う。
     fn finish_save(&mut self, h: &Handoff, os: &mut dyn VaultOs) {
         let Some(r) = h.read_record() else {
             self.problem("★ 保存の記録の読み取り不能（結果の番号が範囲の外）".to_string());
@@ -1798,7 +1820,7 @@ impl Worker {
         h.state.store(ST_EMPTY, Ordering::Release);
     }
 
-    /// 保存成功の行を本ログへ出す。OSがVirtualStoreへ差し替えたかどうかも調べる（利用者のログから保存先を切り分けるため）。
+    /// 保存成功の行を本ログへ出す。利用者のログから保存先が分かるようWindowsがVirtualStoreへ差し替えたかどうかも調べて書く。
     fn log_saved(&mut self, saved: &SavedAs, os: &mut dyn VaultOs) {
         let (Some(dir), Some(name)) = (
             saved.path.parent(),
@@ -1830,9 +1852,9 @@ impl Worker {
         name_limit(&dir_text, virtual_dir.as_deref(), self.name_env.wine)
     }
 
-    /// 保存と印が済んだファイルをテンプレートの名前へ付け替え、付け替えた後（付け替えなかったときは元）のパスを返す。
-    /// テンプレートが無い（既定）か展開に要る値を読み取れなければ予約の名前のまま。
-    /// 行き先は先に`create_new`で確保してから置き換える（Windowsの`rename`は既存のファイルを上書きするので同じ名前のファイルや別のゲームが同時に付け替える先を消さないため）。
+    /// 印を足し終えたファイルをテンプレートの名前に変える。戻り値: 最終的なパス。
+    /// テンプレートがないとき（既定）と名前を変えられないときは予約の名前のまま。
+    /// Windowsの`rename`は既存のファイルを上書きする。別のファイルを消さないように変える先の名前を`create_new`で確保してから置き換える。もう1つのゲームが同時に同じ名前を使うときも守れる。
     fn rename_saved(&mut self, file: &Path, at: Timestamp, slot: Option<u16>) -> SavedAs {
         let plain = SavedAs {
             path: file.to_path_buf(),
@@ -1877,7 +1899,7 @@ impl Worker {
             .and_then(|(b, spans)| fit(&b, &limit).map(|f| (f, spans)))
         {
             Ok(f) => f,
-            // 保存先のフォルダが長すぎるときは予約の名前のまま保存する。
+            // 保存先のフォルダが長すぎて切っても使える名前にならない。
             Err(e @ FitError::TooNarrow { .. }) => {
                 self.notice(format!(
                     "リプレイ名: {}。{DEFAULT_TEMPLATE} で保存します。",
@@ -1885,7 +1907,7 @@ impl Worker {
                 ));
                 return plain;
             }
-            // 展開した結果が使えない（読み取れない値・予約名）のはその保存だけの問題。テンプレートそのものの誤りは読み込みで出す。
+            // 展開した名前が使えない（読み取れない値・Windowsの予約名）。この保存だけの問題。テンプレートの記法の誤りは`with_name_template`が知らせる。
             Err(e) => {
                 self.problem(format!(
                     "リプレイのファイル名: {}。{} の名前は変えません。",
@@ -1900,7 +1922,7 @@ impl Worker {
         }
         let base = fitted.name;
         let kept = base.chars().count();
-        // 失敗の行に出す名前も成功の行と同じく1P・2Pの名前を伏せる。
+        // ログでは1P・2Pの名前を伏せる。
         let hide = |n: &str| mask_spans(n, &spans, kept);
         for k in 1..=DUP_LIMIT {
             let cand = candidate_file(&base, k);
@@ -1915,7 +1937,8 @@ impl Worker {
                         Ok(()) => {
                             self.ud_floor
                                 .insert(dir.to_path_buf(), reserved_num.saturating_add(1));
-                            let _ = writeln!(self.out, "名前: {name} を {cand} に変えた");
+                            let shown = hide(&cand);
+                            let _ = writeln!(self.out, "名前: {name} を {shown} に変えた");
                             return SavedAs {
                                 path: dst,
                                 spans,
@@ -1949,12 +1972,12 @@ impl Worker {
         plain
     }
 
-    /// 保存の記録と対戦の情報から印を作る。
-    /// 観戦者の印は`role=watch`と1P・2Pの名前を持つ。`self`は観戦した人の名前、`peer`は空、`side`は1、結果は1Pから見たもの、`lat`・`ping`は0。
-    /// どちらの印にもマッチの記録（`summary`）を足す。ネットワークの対戦でなければ同期方式・通信の要約・何マッチ目は付かない。
+    /// 保存の記録とマッチの記録から印を作る。
+    /// 観戦者の印は`role=watch`で1P・2Pの名前を持つ。`self` = 観戦した人の名前、`peer` = 空、`side` = 1、結果 = 1Pから見たもの、`lat`・`ping` = 0
+    /// ネット対戦でなければ同期方式・通信の要約・何マッチ目かは付かない。
     fn mark_of(&self, info: &MatchInfo, r: &SaveRecord, summary: &MatchSummary) -> Mark {
         let mut detail = summary.detail(BUILD_NUMBER);
-        // ヘッダへ書き込んだのと同じ値だけを印に残す（書き込めなかったときは項目を出さない）。
+        // 印に書くのはヘッダへ書けた値だけ。書けなかったときは項目ごと出さない。
         if let ChargeSync::Written { p1, p2 } = r.charge {
             detail.charge = Some([p1, p2]);
         }
@@ -1989,6 +2012,7 @@ impl Worker {
         }
     }
 
+    /// ファイルの末尾に印を足す。読み戻して元の中身が変わっていないことと同じ印が読めることを検証する。戻り値: 足したバイト数。
     fn append_mark(&mut self, file: &Path, mark: &Mark) -> Result<usize, String> {
         let bytes = fs::read(file).map_err(|e| format!("読み込み不能: {e}"))?;
         let chunk = replay::chunk_to_append(&bytes, mark).map_err(|e| format!("{e:?}"))?;
@@ -2000,15 +2024,15 @@ impl Worker {
             .map_err(|e| format!("書き込み不能: {e}"))?;
         drop(f);
         let back = fs::read(file).map_err(|e| format!("読み戻し不能: {e}"))?;
-        match replay::read_mark(&back) {
-            Ok(MarkRead::Found(m)) if &m == mark => Ok(chunk.len()),
-            other => Err(format!("読み戻した印が不一致（{other:?}）")),
+        match replay::read_back(&bytes, &chunk, &back) {
+            Some(MarkRead::Found(m)) if &m == mark => Ok(chunk.len()),
+            other => Err(format!("読み戻した内容が追記の前後と不一致（{other:?}）")),
         }
     }
 
     fn log_record(&mut self, r: &SaveRecord, attempts: u32) {
         let kind = match r.kind {
-            SaveKind::MenuShown => "試合の終わりのメニュー".to_string(),
+            SaveKind::MenuShown => "マッチの終わりのメニュー".to_string(),
             SaveKind::Leaving { menu_seen } => format!(
                 "場面 2 を抜ける tick（保険。メニューを{}）",
                 if menu_seen {
@@ -2057,7 +2081,7 @@ impl Worker {
         let before = game_estimate(r.base, &r.seen, &r.chunks);
         let _ = writeln!(
             self.out,
-            "  見積もり: 初めの値 0x{:X}、ゲームが読む 10 語（書く前）[{}]、書く前のゲームの見積もり 0x{before:X}、本当の印 [{}]、書いた 10 語（読み戻し）[{}]、塊の数 [{}]、書いた後のゲームの見積もり 0x{:X}、要る上限 0x{:X}（{}）",
+            "  見積もり: 初めの値 0x{:X}、ゲームが読む 10 ワード（書く前）[{}]、書く前のゲームの見積もり 0x{before:X}、本当の印 [{}]、書いた 10 ワード（読み戻し）[{}]、チャンクの数 [{}]、書いた後のゲームの見積もり 0x{:X}、要る上限 0x{:X}（{}）",
             r.base,
             hex_words(&r.seen),
             hex_words(&r.real),
@@ -2071,14 +2095,15 @@ impl Worker {
                 "足りる"
             }
         );
-        // トランポリン（素のアセンブリ）の見積もりと、同じ式をRustにコピーしたもの。
-        // 読み戻した10ワードが本当の印と違えば、書く位置か読み戻しが崩れている。
-        // 初めの値が1.50aの素の値でなければsaverpyfixなどを当てたexe。
+        // 次のどれかに当てはまれば食い違いとして書く:
+        // - トランポリン（アセンブリ）の見積もりが、同じ式をRustで計算した値と違う
+        // - 読み戻した10ワードが本当の印と違う。書く位置か読み戻しが誤っている
+        // - 初めの値が1.50aの値と違う。th09saverpyfixなどで書き換えたexe
         let mirror = game_estimate(r.base, &r.written, &r.chunks);
         if mirror != r.game_est || r.written != r.real || r.base != SAVE_EST_BASE {
             let _ = writeln!(
                 self.out,
-                "  ★ 見積もりの食い違い: 踏み台 0x{:X} / Rust の式 0x{mirror:X}、書いた 10 語が本当の印と{}、初めの値 0x{:X}（1.50a の素の値は 0x{SAVE_EST_BASE:X}）",
+                "  ★ 見積もりの食い違い: トランポリン 0x{:X} / Rust の式 0x{mirror:X}、書いた 10 ワードが本当の印と{}、初めの値 0x{:X}（1.50a の素の値は 0x{SAVE_EST_BASE:X}）",
                 r.game_est,
                 if r.written == r.real {
                     "同じ"
@@ -2090,7 +2115,7 @@ impl Worker {
         }
     }
 
-    /// ヘッダのチャージ型の行。書き込めなかった回は数えて理由を ★ 付きで出す。
+    /// ヘッダのチャージ型を直した結果を書く。直せなかったときは回数を数え、★を付けて理由を書く。
     fn log_charge(&mut self, c: ChargeSync) {
         let why = match c {
             ChargeSync::Written { p1, p2 } => {
@@ -2142,6 +2167,7 @@ impl Worker {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+    pub(crate) use crate::test_dir::temp_dir;
     #[cfg(dev_assets)]
     use crate::th09_addr::{
         EXE_DIR, GAME_MODE, LOADING, MATCH_END_MENU, MENU_SAVE_EST_LOOP, P1_WINS, P2_WINS,
@@ -2183,7 +2209,7 @@ pub(crate) mod tests {
         pub sides: [Option<SideSnap>; 2],
         pub utc: u64,
         pub boundary_reads: u32,
-        /// `sync_header_charge`が返す値・呼ばれた回数・保存関数が呼ばれた時点でそれが済んでいたかどうか（確保しない形で持つ）。
+        /// `sync_header_charge`が返す値・呼ばれた回数・保存関数より先に呼ばれていたかどうか。
         pub charge: ChargeSync,
         pub syncs: u32,
         pub synced_at_call: Option<bool>,
@@ -2306,7 +2332,7 @@ pub(crate) mod tests {
             need: u32,
         ) -> CallOut {
             self.synced_at_call = Some(self.syncs > 0);
-            // トランポリンの約束のコピー: 書く前の10ワードを返す。本当の印を書き、書いた後の10ワードで見積もる。
+            // 本物のトランポリンと同じ手順。本当の印を書いた後の10ワードで見積もり、`seen`には書く前の値を返す。
             let written = est.flags;
             let game_est = game_estimate(est.base, &written, &est.chunks);
             if game_est < need {
@@ -2320,7 +2346,7 @@ pub(crate) mod tests {
             self.calls += 1;
             self.names.push(*name);
             self.paths.push(path_addr);
-            // 本物の保存は乱数を3回生成する（状態が変わり、抽選回数 +4のワードが3増える）。
+            // 本物の保存関数は乱数を3回使う。状態が変わり、`+4`の抽選回数が3増える。
             self.rng[0] ^= 0x5A;
             self.rng[4] = self.rng[4].wrapping_add(3);
             CallOut {
@@ -2376,7 +2402,7 @@ pub(crate) mod tests {
         let h = Handoff::new();
         let mut d = Driver::new();
         let mut g = FakeGame::default();
-        // パスの準備が無い（ST_READYでない）間は保存を試みてもヘッダに触らない。
+        // パスの準備が済んでいない間は保存を試みてもヘッダを書き換えない。
         let a = menu_ticks(&mut d, &h, &mut g, MENU_SETTLE_TICKS);
         assert_eq!(a, vec![Attempt::Retry(Skip::NotReady)]);
         assert_eq!((g.syncs, g.synced_at_call), (0, None));
@@ -2496,7 +2522,7 @@ pub(crate) mod tests {
             d.tick(&h, &mut g, None);
         }
         menu_ticks(&mut d, &h, &mut g, 50);
-        assert_eq!(g.calls, 2, "2 試合目");
+        assert_eq!(g.calls, 2, "2 マッチ目");
     }
 
     #[test]
@@ -2518,7 +2544,7 @@ pub(crate) mod tests {
         d.tick(&h, &mut g, None);
         g.req = SCENE_MATCH;
         d.tick(&h, &mut g, None);
-        assert!(!d.saved_this_seg(), "再戦の後に前の試合の真が残った");
+        assert!(!d.saved_this_seg(), "再戦の後に前のマッチの真が残った");
         ready(&h);
         menu_ticks(&mut d, &h, &mut g, 2);
         g.menu = 0;
@@ -2573,10 +2599,10 @@ pub(crate) mod tests {
         assert_eq!(h.state(), ST_READY, "予約が壊れた");
         assert_eq!(h.skip_counts().0[Skip::Unfinished as usize], 1);
         assert!(!d.saved_this_seg());
-        // 同じ抜けるtickの繰り返し（描画だけのフレーム）では数え直さない。
+        // 描画だけのフレームで同じ抜けるtickが繰り返されても1回しか数えない。
         assert_eq!(d.tick(&h, &mut g, None), None);
         assert_eq!(h.skip_counts().0[Skip::Unfinished as usize], 1);
-        // メニューを見た（5 tick。`MENU_SETTLE_TICKS`に届かない）後で抜けたマッチは保険で保存する（勝ち数で決める）。
+        // メニューが`MENU_SETTLE_TICKS`より早く閉じたマッチは抜けるtickで保存する。結果は勝ち数で決まる。
         let h = Handoff::new();
         ready(&h);
         let mut d = Driver::new();
@@ -2640,7 +2666,7 @@ pub(crate) mod tests {
         assert_eq!(a, vec![Attempt::Retry(Skip::NotReady); 3]);
         ready(&h);
         g.loading = 1;
-        // 読み込み中の印は数えない（場面の読みとして）のでメニューの数えから始め直す。
+        // 読み込み中のtickはメニューが出ていても数えない。読み込みが済んでから数え直す。
         assert!(menu_ticks(&mut d, &h, &mut g, 3).is_empty());
         g.loading = 0;
         let a = menu_ticks(&mut d, &h, &mut g, MENU_SETTLE_TICKS);
@@ -2666,16 +2692,16 @@ pub(crate) mod tests {
             };
             let a = menu_ticks(&mut d, &h, &mut g, MENU_SETTLE_TICKS);
             assert_eq!(a, vec![Attempt::Recorded]);
-            assert_eq!(g.calls, 1, "0x{base:X}: 4 塊の試合を呼ばない");
+            assert_eq!(g.calls, 1, "0x{base:X}: 4 チャンクのマッチを呼ばない");
             let r = h.read_record().unwrap();
             assert!(r.called);
-            assert_eq!(r.seen, [0; STAGES], "書く前の 10 語");
-            assert_eq!(r.written, long.flags, "書いた 10 語");
+            assert_eq!(r.seen, [0; STAGES], "書く前の 10 ワード");
+            assert_eq!(r.written, long.flags, "書いた 10 ワード");
             assert_eq!(r.game_est, base + 0x60 + 4 * 0x54D9);
             assert_eq!(r.need, 0x1EC + 0x60 + 4 * 0x54D9);
             assert_eq!(game_estimate(r.base, &r.seen, &r.chunks), base, "書く前");
         }
-        // 書いた後でも足りない（初めの値がヘッダより小さい場合）: 呼ばずに記録を出す。
+        // 本当の印を書いても見積もりが足りないとき（初めの値がヘッダより小さい）は保存関数を呼ばずに記録だけ出す。
         let h = Handoff::new();
         ready(&h);
         let mut d = Driver::new();
@@ -2872,12 +2898,12 @@ pub(crate) mod tests {
             t.note(d);
         }
         assert_eq!(t.most_used(), Some(5));
-        // 範囲の外のDでも添字が配列の範囲を越えない。
+        // 配列に入らないディレイでもパニックしない。
         t.note(200);
         assert!(t.most_used().is_some());
     }
 
-    // 保存のtickのD（5）はマッチの大半（3）と違う値にしてある。
+    // 保存するtickのディレイ（5）はマッチの大半で使った値（3）と違う値にしてある。
     #[test]
     fn lat_is_the_d_used_for_most_of_the_match() {
         let h = Handoff::new();
@@ -2943,16 +2969,6 @@ pub(crate) mod tests {
         assert_eq!(a1, a0, "観戦者の経路でゲームのスレッドが確保した");
     }
 
-    pub(crate) fn temp_dir(tag: &str) -> PathBuf {
-        let d = std::env::temp_dir().join(format!(
-            "higanrtool_replay_save_{tag}_{}",
-            std::process::id()
-        ));
-        let _ = fs::remove_dir_all(&d);
-        fs::create_dir_all(&d).unwrap();
-        d
-    }
-
     /// 検査の「exeのフォルダ」（一時フォルダ）と保存関数の`CreateFileA`の代わり。
     pub(crate) struct FakeOs {
         ansi: EncodingAnsi,
@@ -2961,7 +2977,7 @@ pub(crate) mod tests {
         now: Timestamp,
         asked: Vec<Vec<u8>>,
         touched: Vec<PathBuf>,
-        /// `file_id`の答え。無いパスは開けなかったことにする。
+        /// `file_id`が返す値。ここにないパスは開けなかったことにする。
         ids: Vec<(PathBuf, FileId)>,
     }
 
@@ -3267,7 +3283,7 @@ pub(crate) mod tests {
         assert!(text.contains("乱数: 前 [11 22 00"), "{text}");
         assert!(text.contains("見積もり: 初めの値 0x101EC"), "{text}");
         assert!(
-            text.contains("書いた 10 語（読み戻し）[0 0 0 0 0 0 0 0 0 1EC]"),
+            text.contains("書いた 10 ワード（読み戻し）[0 0 0 0 0 0 0 0 0 1EC]"),
             "{text}"
         );
         assert!(
@@ -3295,7 +3311,7 @@ pub(crate) mod tests {
             *seen.lock().unwrap(),
             vec!["自動保存: ★ 印の追加不能（理由）: th9_ud0001.rpy".to_string()]
         );
-        // 失敗の10か所（準備の失敗・記録が読めない・バックアップが無い・0バイト・印を足せない、ファイル名の付け替えの5か所）が全部この入口を通る。
+        // 失敗の10か所が全部この入口を通る。準備の失敗・記録が読めない・準備のデータがない・0バイト・印を足せない・ファイル名を変えられない（5か所）。
         let src = include_str!("replay_save.rs");
         let body = src
             .split("\n#[cfg(test)]\npub(crate) mod tests")
@@ -3378,7 +3394,7 @@ pub(crate) mod tests {
         assert_eq!(h.state(), ST_READY, "{}", log.text());
         assert_eq!(vault_files(&dir), vec!["いちろう vs じろう/th9_ud0001.rpy"]);
         let text = log.text();
-        assert!(text.contains("観戦の試合の名前を受けた"), "{text}");
+        assert!(text.contains("観戦のマッチの名前を受けた"), "{text}");
         // ワーカーのログに名前は書かない。名前を含むフォルダも書かない。
         assert!(
             !text.contains("いちろう") && !text.contains("じろう"),
@@ -3447,7 +3463,7 @@ pub(crate) mod tests {
             w.step(&h, &mut os);
         }
         assert_eq!(a, vec![Attempt::Retry(Skip::WatchNoNames); 2]);
-        assert_eq!(g.calls, 0, "名前の無い試合で保存関数を呼んだ");
+        assert_eq!(g.calls, 0, "名前の無いマッチで保存関数を呼んだ");
         assert_eq!(h.state(), ST_EMPTY, "名前が無いのに名前を押さえた");
         assert!(vault_files(&dir).is_empty(), "{:?}", vault_files(&dir));
         let (skips, retries) = h.skip_counts();
@@ -3460,12 +3476,14 @@ pub(crate) mod tests {
         assert_eq!(skips, [0; SKIP_KINDS]);
         let text = log.text();
         assert!(
-            text.contains("次の tick にもう 1 回: 観戦の試合の名前をまだ受けていない（累計 2 回）"),
+            text.contains(
+                "次の tick にもう 1 回: 観戦のマッチの名前をまだ受けていない（累計 2 回）"
+            ),
             "{text}"
         );
         assert!(!text.contains("パスの準備が間に合わない"), "{text}");
         assert!(
-            text.contains("観戦者の走り: 観戦の試合の名前をまだ受けていない"),
+            text.contains("観戦者の走り: 観戦のマッチの名前をまだ受けていない"),
             "{text}"
         );
         let watching = names_of("A", "B");
@@ -3554,7 +3572,7 @@ pub(crate) mod tests {
         let _ = fs::remove_dir_all(&d2);
     }
 
-    // 中国語のWindows: exeのフォルダはCP936のバイト列。化けたフォルダ（CP932読みの半角カナ）に作らず、保存関数にも元のバイト列を渡す。
+    // 中国語のWindowsではexeのフォルダがCP936のバイト列になる。CP932で読んで文字化けしたフォルダを作らず、保存関数にも元のバイト列を渡す。
     #[test]
     fn a_chinese_exe_dir_saves_into_that_folder_and_hands_over_its_gbk_bytes() {
         let base = temp_dir("gbk_exe");
@@ -4192,28 +4210,6 @@ pub(crate) mod tests {
         assert_eq!(host.events, vec!["read"]);
     }
 
-    #[cfg(dev_assets)]
-    #[test]
-    fn ini_samples_turn_the_saver_on() {
-        for text in [
-            include_str!("../../../scripts/m5b_replay.ini"),
-            include_str!("../../../scripts/m5b_netplay.ini"),
-        ] {
-            let ini = higanr_core::ini::parse(text).expect("ini");
-            let s = autosave::settings_from_ini(&ini).expect("[replay]");
-            assert_eq!(s.map(|s| s.split), Some(Split::Peer));
-        }
-        let net = crate::net_config::from_text(include_str!("../../../scripts/m5b_netplay.ini"))
-            .expect("[netplay]")
-            .expect("enable = 1");
-        assert_eq!(net.name, "HiganRTool");
-        assert_eq!(
-            crate::net_config::from_text(include_str!("../../../scripts/m5b_replay.ini")),
-            Ok(None),
-            "単独の見本でネットワークを開く"
-        );
-    }
-
     // ---- ラウンドごとの記録・同期方式・通信の要約（印の`r1`〜 / `sync` / `net` …）----
 
     /// 勝ち数が0対0の状態から始まる偽のゲーム（`FakeGame::default()`は2Pが2勝している）。
@@ -4234,8 +4230,8 @@ pub(crate) mod tests {
         })
     }
 
-    /// 1ラウンドぶん（`len` tick）を回して最後のtickの中で`completed_rounds`と勝ち数を増やす（そのtickのサイドのブロックが`at_end`）。
-    /// 境目の後の`after` tickは結果の演出の間として`round_frames`が進み、1Pの C2 + C3 も動く。
+    /// 1ラウンドを`len` tick進める。最後のtickで`completed_rounds`と勝ち数を増やし、サイドの値を`at_end`にする。
+    /// 続けて結果の演出の`after` tickを進める。この間も`round_frames`と1Pの C2 + C3 が増えるので読むtickが遅れると値が変わる。
     #[allow(clippy::too_many_arguments)]
     fn play_round(
         d: &mut Driver,
@@ -4351,7 +4347,7 @@ pub(crate) mod tests {
             ..net_view("あいて")
         };
         d.tick(&h, &mut g, Some(nv));
-        // フレームの始まりに見えるのは予測のtickの後の状態。そこで終わっていたラウンドはロールバックの書き戻しで消えるかもしれないので積まない。
+        // フレームの始まりに見えるのは予測のtickの後の状態。ここで終わっていたラウンドは巻き戻しで消えることがあるので記録しない。
         g.round_frames = 500;
         g.completed = 1;
         g.wins = [1, 0, 2];
@@ -4359,13 +4355,13 @@ pub(crate) mod tests {
         d.tick(&h, &mut g, Some(nv));
         assert_eq!(g.boundary_reads, 0, "予測の状態の境目を読んだ");
         assert_eq!(d.summary().rounds[0], None);
-        // ロールバックが予測の状態を確定した状態へ書き戻す。
+        // 巻き戻して確定した状態に戻った。
         g.completed = 0;
         g.wins = [0, 0, 2];
         g.round_frames = 480;
         d.tick(&h, &mut g, Some(nv));
         assert_eq!(d.summary().rounds[0], None);
-        // 確定の入力で進め直すと別のtick（別の勝者）でラウンドが終わった。確定したtickの後で読む。
+        // 本物の入力で進め直すと別のtickに別の勝者でラウンドが終わった。確定したtickの後に読む。
         g.round_frames = 503;
         g.completed = 1;
         g.wins = [0, 1, 2];
@@ -4374,7 +4370,7 @@ pub(crate) mod tests {
         assert_eq!(g.boundary_reads, 1);
         let b = d.summary().rounds[0].unwrap();
         assert_eq!((b.frames, b.wins), (503, [0, 1]));
-        // その先の予測の状態（次のラウンドの境目も）は積まず、確定した値を上書きしない。
+        // その先の予測の状態は次のラウンドが終わっていても記録しない。確定した値も上書きしない。
         g.round_frames = 520;
         g.sides = [snap(0, 9, 0, 0, 99), snap(4, 9, 0, 0, 99)];
         d.tick(&h, &mut g, Some(nv));
@@ -4385,7 +4381,7 @@ pub(crate) mod tests {
         assert_eq!(g.boundary_reads, 1);
         assert_eq!(d.summary().rounds[0], Some(b));
         assert_eq!(d.summary().rounds[1], None);
-        // 2ラウンド目も確定したtickで拾う。
+        // 2ラウンド目も確定したtickの後に記録する。
         g.round_frames = 700;
         g.completed = 2;
         d.note_confirmed_tick(&mut g);
@@ -4419,7 +4415,7 @@ pub(crate) mod tests {
         g.round_frames = 220;
         d.tick(&h, &mut g, None);
         assert_eq!(d.summary().rounds.iter().flatten().count(), 2);
-        // 2ラウンド目が書き戻しで消えた。終わらないままなら2ラウンド目は残らない。
+        // 2ラウンド目の終わりが巻き戻しで消えた。もう一度終わるまで記録は残らない。
         g.completed = 1;
         d.tick(&h, &mut g, None);
         assert_eq!(d.summary().rounds.iter().flatten().count(), 1);
@@ -4464,7 +4460,7 @@ pub(crate) mod tests {
             5,
         );
         assert_eq!(d.summary().rounds.iter().flatten().count(), 1);
-        // 再戦: 抜けるtickの後に場面2のまま戻って読み込みが始まる。前のマッチの記録は残らない。
+        // 再戦では場面2を抜けるtickの後も場面2のまま読み込みが始まる。前のマッチの記録は残らない。
         g.req = 10;
         d.tick(&h, &mut g, None);
         g.req = SCENE_MATCH;
@@ -4479,7 +4475,7 @@ pub(crate) mod tests {
         let s = d.summary();
         assert_eq!(s.start_utc, Some(1_790_000_300));
         assert_eq!(s.rounds.iter().flatten().count(), 0);
-        // StoryなどMatchでない場面では積まない。
+        // StoryなどMatch以外では記録しない。
         let mut d = Driver::new();
         let mut g = FakeGame {
             mode: 0,
@@ -4542,7 +4538,7 @@ pub(crate) mod tests {
             ];
             for (nv, len, at_end) in plan {
                 if rollback {
-                    // 確定したtickの後で拾う。フレームの始まりの経路は境目を読まない。
+                    // 確定したtickの後に記録する。フレームの始まりではラウンドの終わりを見ない。
                     let nv = Some(NetView {
                         rb_ready: true,
                         ..nv
@@ -4660,7 +4656,7 @@ pub(crate) mod tests {
         let mut os = FakeOs::at(&dir);
         w.step(&h, &mut os);
         assert_eq!(h.state(), ST_READY, "{}", log.text());
-        // 観戦者の手元のゲームは配信されたワードから同じマッチを再現するので同じtickで境目を通る。
+        // 観戦者のゲームは配信された入力から同じマッチを再現するので対戦した2人と同じtickでラウンドが終わる。
         for (len, winner) in [(70, 1), (80, 1)] {
             for t in 1..=len {
                 g.round_frames = t;
@@ -4878,7 +4874,7 @@ pub(crate) mod tests {
         assert_eq!(RNG_BYTES, 12);
     }
 
-    /// 単独の実行（保管庫の直下）で1マッチずつ保存していく検査用の一式。
+    /// 単独の実行（保管庫の直下に保存する）で1マッチずつ保存していく検査の一式。
     struct NameRig {
         dir: PathBuf,
         h: Handoff,
@@ -4888,7 +4884,7 @@ pub(crate) mod tests {
         w: Worker,
         log: Log,
         notices: Arc<Mutex<Vec<String>>>,
-        /// 予約の名前に書いた後ワーカーが付け替える前に、削除の共有を許さずに開いておく（付け替えの後で閉じる）。
+        /// 名前を変えるときに失敗させるかどうか。trueなら`save`が予約を削除の共有なしで開いておき、ワーカーが終わったら閉じる。
         hold: bool,
     }
 
@@ -4922,9 +4918,8 @@ pub(crate) mod tests {
             r
         }
 
-        /// 1ラウンド（2Pの勝ち）を遊んで終わりのメニューまで進める。
-        /// ゲームの代わりに`bytes`を予約の名前へ書き、ワーカーに印と付け替えをさせて、次のマッチの予約まで進める。
-        /// 書いた予約の名前を返す。
+        /// 1ラウンドのマッチ（2Pの勝ち）を保存し、次のマッチの予約ができるまで進める。
+        /// ゲームの代わりに`bytes`を予約へ書く。戻り値: 書いた予約の名前（テンプレートの名前に変える前）。
         fn save(&mut self, bytes: &[u8]) -> String {
             play_round(
                 &mut self.d,
@@ -4971,8 +4966,8 @@ pub(crate) mod tests {
             vault_files(&self.dir)
         }
 
-        /// ゲームの再起動を模す: 新しい`Worker`・`Handoff`・`Driver`で同じフォルダから始める。
-        /// 前の走りが確保したままの予約は本物では古くなって掃除されるので、ここで消す。
+        /// ゲームの再起動の代わりに新しい`Worker`・`Handoff`・`Driver`で同じフォルダから始める。
+        /// 前の実行の予約は本物では古くなってから掃除される。ここでは待たずに消す。
         fn restart(self, template: &str) -> NameRig {
             let reserved = self.w.prepared.as_ref().unwrap().file.clone();
             let _ = fs::remove_file(reserved);
@@ -5267,13 +5262,13 @@ pub(crate) mod tests {
         let mut r = NameRig::new("saved_form", Split::Flat, "th9_ud{num}");
         r.save(&match_replay(0, 1, 30));
         r.save(&match_replay(0, 1, 31));
-        // 環境の指定が無いので差し替え先を調べられない。
+        // 環境の指定がないので差し替え先を調べられない。
         let want = "自動保存: th9_ud0001.rpy を保存しました（保存先 Replay_HiganRTool・VirtualStore への差し替え 確認不能）";
         assert_eq!(r.saved_lines()[0], want);
         assert_eq!(r.saved_lines().len(), 2, "マッチごとに1行");
     }
 
-    /// 差し替え先に無ければ「なし」。ほかの名前のファイルがあっても「あり」にならない。
+    /// 差し替え先になければ「なし」。ほかの名前のファイルがあっても「あり」にならない。
     #[test]
     fn no_virtual_copy_is_reported_as_none() {
         let mut r = NameRig::new("saved_vs_none", Split::Flat, "x");
@@ -5449,6 +5444,20 @@ pub(crate) mod tests {
         assert!(r.saved_lines().iter().all(|l| !l.contains("1Pvs2P")));
     }
 
+    /// 付け替えたことを書く詳しい記録（`_replay.log`）の行も名前を伏せる。
+    #[test]
+    fn the_renamed_line_of_the_detail_log_masks_player_names() {
+        let mut r = NameRig::new("renamed_mask", Split::Flat, "{1Pname}vs{2Pname}_{num}");
+        r.save(&match_replay(0, 1, 30));
+        assert!(r.files().contains(&"1Pvs2P_0001.rpy".to_string()));
+        let text = r.log.text();
+        assert!(
+            text.contains(" を <1P の名前>vs<2P の名前>_0001.rpy に変えた"),
+            "{text}"
+        );
+        assert!(!text.contains("1Pvs2P"), "{text}");
+    }
+
     /// 保存先の名前（相手の名前が入る）は書かない。
     #[test]
     fn the_saved_line_does_not_name_a_peer_folder() {
@@ -5572,7 +5581,7 @@ pub(crate) mod tests {
         assert_eq!(n.len(), 1, "{n:?}");
         assert!(n[0].contains("{1Pchara} をリプレイから読めない"), "{n:?}");
         assert!(n[0].contains("名前は変えません"), "{n:?}");
-        // 読む必要が無いテンプレートは読み取れないリプレイでも付け替える。
+        // 読む必要がないテンプレートは読み取れないリプレイでも付け替える。
         let mut r = NameRig::new("name_unread2", Split::Flat, "{num}_{date}-{time}");
         r.save(&synthetic_replay());
         assert_eq!(r.files(), ["0001_20260928-0708.rpy", "th9_ud0002.rpy"]);

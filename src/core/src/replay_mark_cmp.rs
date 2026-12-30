@@ -1,12 +1,11 @@
-//! 複数台のリプレイの印（`HGRT`）のラウンドの記録を並べて比べるツールの中身（pure。ツールは`src/bin/replay_mark_cmp.rs`）。
+//! 同じ対戦を保存した2〜3台のリプレイの印（`HGRT`）からラウンドの記録を並べて比べる。ツールの本体は`src/bin/replay_mark_cmp.rs`。
 //!
-//! 印のラウンドの記録（`rN`）は、保存した台がマッチの間に生きたゲームの状態から境目のtickで読んだ値。
-//! リプレイを再生して出した値ではない（`replay_detail`）。
-//! rollbackの2台（a・b）と、確定した入力の列だけで進む観戦者（c。素の花映塚と同じ経路を通る）の印を並べる。
-//! するとrollbackの生きた状態が素の花映塚と違うか（a = b ≠ c）が分かる。
+//! a・bはrollbackで対戦した2台、cは観戦者。観戦者は確定した入力だけで進むので素の花映塚と同じ経路を通る。
+//! a = b ≠ c ならrollbackの試合中の状態が素の花映塚と違う疑いがある。
+//! 印の記録（`rN`）は保存した台が試合中のゲームから読んだ値。リプレイを再生して出した値ではない。
 //!
-//! 比べるのは1Pから見たマッチの結果・ラウンドの記録（長さ・勝者・ライフ・C2+C3・ボス・リバーサル・スコア）・記録できなかったラウンドの数。
-//! 名前・時刻・通信の要約は台ごとに違って当然なので比べない。`with_inputs`のときはリプレイの入力のワードも台どうしで比べる。
+//! - 比べる: 1Pから見たマッチの結果・ラウンドの記録・記録できなかったラウンドの数。`with_inputs`ならリプレイの入力も比べる
+//! - 比べない: 名前・時刻・通信の要約。台ごとに違って当然なため
 #![forbid(unsafe_code)]
 
 use std::fmt::Write as _;
@@ -15,7 +14,7 @@ use crate::replay::{self, MarkRead, MarkRole, MatchResult, Side};
 use crate::replay_decode;
 use crate::replay_detail::{RoundRec, SyncKind, Winner};
 
-/// リプレイ1本の入力（枠ごと）。
+/// 1つの枠（ステージ）の入力。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StageWords {
     pub slot: u8,
@@ -30,14 +29,15 @@ pub struct Entry {
     pub file: String,
     pub start_utc: Option<u64>,
     pub sync: Option<SyncKind>,
-    /// 1Pから見た結果。印の`result`は保存した台から見た結果なので2Pの台は勝ち負けを入れ替える。
+    /// 1Pから見た結果。対戦した台の印の`result`は自分から見た結果なので2Pの台は勝ち負けを入れ替える。
     pub p1_result: MatchResult,
     pub rounds: Vec<RoundRec>,
     pub rounds_dropped: u32,
+    /// リプレイの入力。比べないときは`None`。
     pub stages: Option<Vec<StageWords>>,
 }
 
-/// 1台ぶん（ラベルとstartの順に並べたマッチ）。
+/// 1台のリプレイ。`entries`はstartの順に並べたマッチ。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Device {
     pub label: String,
@@ -62,8 +62,8 @@ fn result_text(r: MatchResult) -> &'static str {
 }
 
 /// リプレイのバイト列から比べる材料を作る。
-/// 印が無い・読み取れない・マッチの記録（`rN`などのフィールド）が無いときは理由を返す。
-/// ラウンドの記録が無い印を黙って「0ラウンド」として一致させないため。
+/// 印がない・読めない・マッチの記録（`rN`などのフィールド）がないときは理由を返す。
+/// 記録のない印を「0ラウンド」として通すと比べていないのに一致になるため。
 pub fn entry_from_bytes(file: &str, bytes: &[u8], with_inputs: bool) -> Result<Entry, String> {
     let mark = match replay::read_mark(bytes)
         .map_err(|e| format!("{file}: リプレイとして読めない（{e:?}）"))?
@@ -116,7 +116,8 @@ pub fn entry_from_bytes(file: &str, bytes: &[u8], with_inputs: bool) -> Result<E
     })
 }
 
-/// start（無ければ後ろ）→ ファイル名の順に並べる。同じ台のマッチを時刻の順にk番目どうしで対にするため。
+/// startの順に並べる。startのないものは後ろに置き、同じならファイル名の順にする。
+/// `report`は台ごとのk番目どうしを同じマッチとして比べる。
 pub fn sort_entries(entries: &mut [Entry]) {
     entries.sort_by(|a, b| {
         (a.start_utc.is_none(), a.start_utc, &a.file).cmp(&(
@@ -143,18 +144,25 @@ fn winner_text(w: Winner) -> &'static str {
     }
 }
 
-fn round_diffs(i: usize, x: &RoundRec, y: &RoundRec, out: &mut Vec<String>) {
-    let tag = format!("r{}", i + 1);
-    if x.frames != y.frames {
-        out.push(format!("{tag}.長さ {} / {}", x.frames, y.frames));
-    }
-    if x.winner != y.winner {
-        out.push(format!(
-            "{tag}.勝者 {} / {}",
-            winner_text(x.winner),
-            winner_text(y.winner)
-        ));
-    }
+/// 2つのラウンドの記録で違う項目の (名前, 左の値, 右の値)。並びは長さ・勝者・ライフ・C2+C3・ボス・リバーサル・スコア（それぞれ1P・2Pの順）。
+/// 勝者の表し方はツールごとに違うので`winner`で指定する。
+pub(crate) fn differing_items(
+    x: &RoundRec,
+    y: &RoundRec,
+    winner: fn(Winner) -> &'static str,
+) -> Vec<(String, String, String)> {
+    let mut out = Vec::new();
+    let mut put = |item: String, l: String, r: String| {
+        if l != r {
+            out.push((item, l, r));
+        }
+    };
+    put("長さ".into(), x.frames.to_string(), y.frames.to_string());
+    put(
+        "勝者".into(),
+        winner(x.winner).into(),
+        winner(y.winner).into(),
+    );
     let pairs = [
         ("ライフ", x.life, y.life),
         ("C2+C3", x.c23, y.c23),
@@ -163,26 +171,21 @@ fn round_diffs(i: usize, x: &RoundRec, y: &RoundRec, out: &mut Vec<String>) {
     ];
     for (name, xs, ys) in pairs {
         for side in 0..2 {
-            if xs[side] != ys[side] {
-                out.push(format!(
-                    "{tag}.{name} {}P {} / {}",
-                    side + 1,
-                    opt(xs[side]),
-                    opt(ys[side])
-                ));
-            }
+            put(
+                format!("{name} {}P", side + 1),
+                opt(xs[side]),
+                opt(ys[side]),
+            );
         }
     }
     for side in 0..2 {
-        if x.score[side] != y.score[side] {
-            out.push(format!(
-                "{tag}.スコア {}P {} / {}",
-                side + 1,
-                opt64(x.score[side]),
-                opt64(y.score[side])
-            ));
-        }
+        put(
+            format!("スコア {}P", side + 1),
+            opt64(x.score[side]),
+            opt64(y.score[side]),
+        );
     }
+    out
 }
 
 /// 印の違い（空なら一致）。「左 / 右」の順に値を並べる。
@@ -203,7 +206,9 @@ pub fn mark_diffs(a: &Entry, b: &Entry) -> Vec<String> {
         ));
     }
     for (i, (x, y)) in a.rounds.iter().zip(&b.rounds).enumerate() {
-        round_diffs(i, x, y, &mut out);
+        for (item, l, r) in differing_items(x, y, winner_text) {
+            out.push(format!("r{}.{item} {l} / {r}", i + 1));
+        }
     }
     if a.rounds_dropped != b.rounds_dropped {
         out.push(format!(
@@ -214,16 +219,17 @@ pub fn mark_diffs(a: &Entry, b: &Entry) -> Vec<String> {
     out
 }
 
-/// 入力の比較結果。`diffs`は共通の範囲で違った所（空なら一致）。`note`は長さなど違いに数えない事実。
+/// 入力の比較結果。
+/// - `diffs`: 共通の範囲で違った所と、枠の数や番号の違い。空なら一致
+/// - `note`: 長さなど違いに数えないこと
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct InputCmp {
     pub diffs: Vec<String>,
     pub note: String,
 }
 
-/// 共通のフレームの範囲のワードを比べる。
-/// 長さの違いは数えず`note`に出す。記録の終わりは台ごとに数フレームずれうる。
-/// 数えるかどうかの基準はこちらで決めず数を見せる。
+/// 両方にあるフレームの範囲だけ入力を比べる。
+/// 記録の終わりは台ごとに数フレームずれうるので長さの違いは`diffs`に入れず`note`に書く。
 pub fn input_cmp(a: &[StageWords], b: &[StageWords]) -> InputCmp {
     let mut c = InputCmp::default();
     if a.len() != b.len() {
@@ -256,22 +262,23 @@ pub fn input_cmp(a: &[StageWords], b: &[StageWords]) -> InputCmp {
     c
 }
 
-/// 対にしたstartがこれ以上離れていたら別のマッチを並べた疑いとして書く（秒。同じPCの台どうしなら数秒のはず）。
+/// 同じ番目のマッチのstartがこれ以上離れていたら別のマッチを並べた疑いがあると書く（秒）。同じPCの台どうしなら数秒の差のはず。
 const START_FAR_SEC: u64 = 120;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Report {
     pub text: String,
-    /// 全部の台に同じ本数（1以上）があり、全部のマッチが全部の台で一致し、ラウンドの記録が0件のマッチも無い。
+    /// 全部一致したかどうか。
+    /// 全部の台の本数が同じで1本以上あり、比べた印と入力が全部一致し、ラウンドの記録が0件のマッチもないときだけtrue。
     pub all_equal: bool,
 }
 
-/// 1ペアの台の集計。
+/// 2台の組み合わせ1つの集計。
 #[derive(Default, Clone, Copy)]
 struct PairTally {
     compared: usize,
     equal: usize,
-    /// 片方にしかマッチが無かった本数。
+    /// 片方にしかマッチがなかった本数。
     unpaired: usize,
 }
 
@@ -295,7 +302,8 @@ fn entry_line(label: &str, e: &Entry) -> String {
     )
 }
 
-/// 台が2つ以上のとき、同じ番目のマッチどうしを並べて比べる。
+/// 台の全部の組み合わせで同じ番目のマッチを比べ、結果を文にする。`devs`は2台以上。
+/// 3台ならどの台が違うかから分かることも書く。
 pub fn report(devs: &[Device], with_inputs: bool) -> Report {
     let mut text = String::new();
     let counts: Vec<String> = devs
@@ -500,7 +508,7 @@ mod tests {
         let a = entry("a.rpy", 100, three(vec![]));
         assert_eq!(mark_diffs(&a, &a.clone()), Vec::<String>::new());
 
-        // 1フィールドずつ変える。フィールドごとに別の文言で落ちる（どれかの比較が抜けても1つは素通りしない）。
+        // 1フィールドずつ変え、そのフィールドの名前で違いが出るかを見る。
         let mut cases: Vec<(Entry, &str)> = Vec::new();
         let mut b = a.clone();
         b.rounds[1].frames += 1;
@@ -625,7 +633,7 @@ mod tests {
         );
         assert!(!r.all_equal, "{}", r.text);
         assert!(r.text.contains("ラウンドの記録が 0 件"), "{}", r.text);
-        // どの台にも無い。
+        // どの台にもない。
         let r = report(&[dev("a", vec![]), dev("b", vec![])], false);
         assert!(!r.all_equal);
         assert!(r.text.contains("比べられていない"), "{}", r.text);
@@ -678,7 +686,7 @@ mod tests {
         let c = input_cmp(&a, &same_longer);
         assert!(c.diffs.is_empty(), "{c:?}");
         assert!(c.note.contains("長さ 4 / 5"), "{c:?}");
-        // 2Pの語が1フレームだけ違う。
+        // 2Pのワードが1フレームだけ違う。
         let b = vec![stage(vec![1, 2, 3, 4], vec![0, 0, 9, 0])];
         let c = input_cmp(&a, &b);
         assert_eq!(c.diffs.len(), 1, "{c:?}");

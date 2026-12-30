@@ -1,19 +1,18 @@
-//! マッチのワードの置き場（apply_frameをタグにした固定長のリング）とINPUTの受理のウィンドウ。
+//! 対戦の入力ワードを`apply_frame`ごとに置く固定長のリング（`Ring`）。受け取ってよいINPUTの範囲（`in_window`）もこのファイルで決める。
 //! `lockstep.rs`と`rollback.rs`が使う。
 //!
-//! ゲームスレッドで呼ぶのでヒープを使わない。パニックしうる添字も使わない。
-//! タグが合わない枠は「無い」と読む。
-//! そのため古いワードが残っていても取り違えない。
+//! 枠ごとに`apply_frame`をタグとして持つ。タグが違う枠は空として扱うので上書きされる前の古いワードを取り違えない。
+//! ゲームのスレッドで呼ぶのでヒープもパニックしうる添字も使わない。
 
-/// ワードのリングの枠の数。
-/// 未確認のワードはdelay方式で ≤ 30ワード・rollbackでD＋R（≤ 9＋16）程度なので、128あれば溢れない。
-/// この枠の数は受理のウィンドウ ±64 ＋ 32ワードより広い。
+/// 枠の数。同じ枠になる`apply_frame`は128フレーム離れている。
+/// 自分のワード: 相手がまだ受け取っていない分だけを置く。delay方式で30以下、rollbackでD + R（9 + 16以下）程度なので溢れない
+/// 相手のワード: 使っているフレーム + `RING`より手前だけを置く。まだ使っていない枠を上書きしない
 pub(crate) const RING: usize = 128;
 
-/// 受理のウィンドウの半幅（`e − 64 ≤ base ≤ e + 64`）。
+/// 受け取ってよいINPUTの範囲の半分の幅（フレーム）。
 pub(crate) const WINDOW: u32 = 64;
 
-/// リングの空き枠の印。apply_frameはu32で折り返しを考えないので、この値には届かない。
+/// 空の枠のタグ。`apply_frame`は接続の間にこの値まで進まない。
 const EMPTY: u32 = u32::MAX;
 
 #[derive(Debug, Clone, Copy)]
@@ -31,10 +30,11 @@ impl Ring {
     }
 
     fn slot(x: u32) -> usize {
-        // RINGは定数なので、添字は必ず0..RINGに収まる（パニックしない）。
+        // `RING`で割った余りなので添字は必ず範囲に収まる。
         (x as usize) % RING
     }
 
+    /// `apply_frame`が`x`のワード。なければ`None`。
     pub(crate) fn get(&self, x: u32) -> Option<u16> {
         let s = Self::slot(x);
         if self.tag[s] == x && x != EMPTY {
@@ -58,7 +58,7 @@ impl Ring {
     }
 }
 
-/// `base`が受理のウィンドウ（次に要るapply_frame `e`の ±`WINDOW`）の中かどうか。
+/// INPUTの最初の`apply_frame`（`base`）が次に要る`apply_frame`（`e`）の前後`WINDOW`フレームに入っているかどうか。
 pub(crate) fn in_window(base: u32, e: u32) -> bool {
     base >= e.saturating_sub(WINDOW) && base <= e.saturating_add(WINDOW)
 }

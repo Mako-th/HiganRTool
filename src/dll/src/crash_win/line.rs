@@ -1,4 +1,5 @@
-//! 例外の1行を固定長のバッファへ整形する（pure）。例外ハンドラの中から呼ぶのでヒープを確保せずパニックしない。
+//! 例外を行にするかどうかを決め（`Kinds`）、1行を固定長のバッファに組み立てる（`format_seen`）。
+//! 例外ハンドラの中から呼ぶのでヒープを確保せず、ロックを取らず、パニックもしない。
 #![forbid(unsafe_code)]
 
 use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
@@ -12,25 +13,25 @@ pub use higanr_core::exception_names::{
     ACCESS_VIOLATION, IN_PAGE_ERROR, STACK_OVERFLOW, fatal_name,
 };
 
-/// 行にした例外の（コード, 場所）のペアを覚えておく固定長の表。
-/// ゲームやOSが自分で受けて続ける無害な例外が同じ場所から何度も投げられても、行の枠を使い切らないために使う。
-/// ハンドラの中から呼ぶので、確保せず、ロックを取らず、パニックしない。
+/// 行にした例外の（コード, 場所）を覚えておく固定長の表。
+/// ゲームやOSが自分で受けて続ける無害な例外が同じ場所から何度も投げられても`MAX_LINES`行を使い切らないようにする。
 pub struct Kinds {
-    /// 上位32ビットがコード、下位32ビットが場所。0は空き（記録する例外のコードは0でない）。
+    /// 上位32ビット = コード、下位32ビット = 場所。0 = 空き（記録する例外のコードは0でない）
     slots: [AtomicU64; MAX_LINES as usize],
+    /// 使った枠の数。複数のスレッドが同時に最後の枠を取り合うと`MAX_LINES`を越えることがある。
     claimed: AtomicU32,
     repeats: AtomicU32,
     dropped: AtomicU32,
 }
 
-/// `Kinds::note`の答え。
+/// `Kinds::note`の結果。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Note {
     /// 初めてのペア。何件目か（1から）を添えて行にする。
     Write(u32),
     /// 行にしたペアと同じ。数えるだけ。
     Repeat,
-    /// 初めてのペアだが枠が無い。数えるだけ。
+    /// 初めてのペアだが枠がない。数えるだけ。
     Dropped,
 }
 
@@ -44,7 +45,8 @@ impl Kinds {
         }
     }
 
-    /// 同じペアが同時に来ると両方が空きを確保して同じ行が2回出ることがある（枠は32で頭打ちなので害は小さい）。
+    /// 例外を1つ数え、行にするかどうかを返す。
+    /// 同じ例外が複数のスレッドで同時に起きると同じ行が2回出ることがある。枠は32で頭打ちなので害は小さい。
     pub fn note(&self, code: u32, addr: u32) -> Note {
         let key = (u64::from(code) << 32) | u64::from(addr);
         let used = (self.claimed.load(Ordering::Acquire) as usize).min(self.slots.len());
@@ -80,7 +82,7 @@ impl Kinds {
         self.repeats.load(Ordering::Relaxed)
     }
 
-    /// 枠が無くて行にしなかった別の例外の回数。
+    /// 枠がなくて行にしなかった別の例外の回数。
     pub fn dropped(&self) -> u32 {
         self.dropped.load(Ordering::Relaxed)
     }
@@ -112,12 +114,13 @@ pub struct Seen<'a> {
     pub thread: u32,
     pub time: Option<LocalTime>,
     pub place: Place<'a>,
-    /// アクセス違反の（種類, 対象のアドレス）。種類はExceptionInformation[0]（0読み・1書き込み・8実行）。
+    /// アクセス違反かページの読み込みの失敗のときの（種類, 対象のアドレス）。
+    /// 種類はExceptionInformation[0]の値。0 = 読み、1 = 書き込み、8 = 実行
     pub access: Option<(usize, u32)>,
 }
 
-/// `s`を1行（改行つき）にして`out`の先頭へ書き、書いたバイト数を返す。
-/// 入らない部品からは丸ごと省く（UTF-8の途中で切らない。後ろの部品だけが残って読み違えることもない）。
+/// `s`を改行つきの1行にして`out`の先頭へ書く。戻り値は書いたバイト数。
+/// 入らない部品があればそこから後ろを全部省く。UTF-8の途中で切れたり、後ろの部品だけが残って読み違えたりしないようにするため。
 pub fn format_seen(out: &mut [u8], s: &Seen<'_>) -> usize {
     let mut b = Buf::new(out);
     b.put("例外を見ました（落ちたとは限らない・".as_bytes());
@@ -170,27 +173,6 @@ pub fn format_seen(out: &mut [u8], s: &Seen<'_>) -> usize {
     b.put(" / スレッド ".as_bytes());
     b.dec(s.thread);
     b.finish()
-}
-
-/// パス（UTF-16）の最後の部分（ファイル名）をUTF-8で`out`へ書き、書いたバイト数を返す。入らない文字の手前で止める。
-/// 不正なUTF-16は置き換え文字にする。フォルダはユーザー名を含みうるので書かない。
-pub fn file_name_utf8(wide: &[u16], out: &mut [u8]) -> usize {
-    let start = wide
-        .iter()
-        .rposition(|&c| c == u16::from(b'\\') || c == u16::from(b'/'))
-        .map_or(0, |i| i + 1);
-    let mut len = 0;
-    for c in char::decode_utf16(wide.iter().skip(start).copied()) {
-        let c = c.unwrap_or(char::REPLACEMENT_CHARACTER);
-        let mut tmp = [0u8; 4];
-        let enc = c.encode_utf8(&mut tmp).as_bytes();
-        let Some(dst) = out.get_mut(len..len + enc.len()) else {
-            break;
-        };
-        dst.copy_from_slice(enc);
-        len += enc.len();
-    }
-    len
 }
 
 /// 末尾の1バイトを改行のために残す書き手。
@@ -379,25 +361,6 @@ mod tests {
         assert!(text(&s, 512).ends_with("スレッド 0\n"));
         s.thread = u32::MAX;
         assert!(text(&s, 512).ends_with("スレッド 4294967295\n"));
-    }
-
-    #[test]
-    fn file_name_drops_folders_and_cuts_on_char_boundaries() {
-        let wide: Vec<u16> = format!("C:{0}Users{0}someone{0}ゲーム{0}HiganRTool.dll", '\\')
-            .encode_utf16()
-            .collect();
-        let mut out = [0u8; 64];
-        let n = file_name_utf8(&wide, &mut out);
-        assert_eq!(&out[..n], b"HiganRTool.dll");
-
-        let wide: Vec<u16> = "x/彼岸.dll".encode_utf16().collect();
-        let mut out = [0u8; 4];
-        let n = file_name_utf8(&wide, &mut out);
-        assert_eq!(&out[..n], "彼".as_bytes(), "2 文字目は入らないので落とす");
-
-        let n = file_name_utf8(&[0xD800, u16::from(b'a')], &mut [0u8; 8]);
-        assert_eq!(n, 4, "孤立したサロゲートは置き換え文字（3 バイト）");
-        assert_eq!(file_name_utf8(&[], &mut [0u8; 8]), 0);
     }
 
     #[test]

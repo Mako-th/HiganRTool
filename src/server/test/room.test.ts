@@ -1,4 +1,4 @@
-// 組み上がりの検査: 入口（index.ts）→ ルーム（room.ts）をローカルのworkerdの上で本物のWebSocketで叩く。
+// ルームの検査。入口（index.ts）からルーム（room.ts）までを、ローカルのworkerdの上で本物のWebSocketを使って通す。
 import { evictDurableObject, runDurableObjectAlarm, runInDurableObject } from "cloudflare:test";
 import { describe, expect, it } from "vitest";
 import {
@@ -282,7 +282,7 @@ describe("成立の後（ルーム名を使用中にする）", () => {
 });
 
 describe("入り直し（同じ cid）", () => {
-  /** guestがhostのコードを受けた状態（hostはmatchedを受け取り済み）まで進める。guestは閉じずに残す（届かなかった入室のコピー）。 */
+  /** hostがmatchedを、guestがhostのコードを受けた所まで進める。guestは閉じずに残す（入室の結果が届かず、クライアントが失敗とみなした接続の代わり）。 */
   async function matchedWithGhost(room: string, cid: string) {
     const a = await openHost(room, fakeCode("h"));
     const ghost = await connect(room, undefined, cid);

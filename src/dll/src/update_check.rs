@@ -1,8 +1,11 @@
-//! 遊んでいる間の新しいバージョンの確認（unsafe無し）。
-//! ゲームのスレッドは`ask`で確認を依頼し、`found`で結果を読むだけ（どちらもアトミック変数）。
-//! ハッシュ一覧の取得と検証は専用のスレッドが行う（`start`が作る。ローダーが知らせを許した起動だけ）。
-//! いつ取りに行くかとハッシュ一覧が新しいかの判断は`higanr_core::update_notice`。通信は`higanr_http_win`。
-//! 署名が合わない・取れない・遅いときは何も知らせずログに1行だけ書く。
+//! ゲームを遊んでいる間に新しいバージョンが出ていないかを調べる。
+//! 1. ゲームのスレッドが`ask`で確認を頼む
+//! 2. 専用のスレッドがサーバーからハッシュ一覧を取得し、署名を検証する（`run_once`）
+//! 3. ゲームのスレッドが`found`で結果を読む
+//!
+//! ゲームのスレッドはアトミック変数を読み書きするだけ。専用のスレッドはローダーが許可した起動でだけ作る（`start`）。
+//! 取得できないときや署名が合わないときは画面に何も出さずログに1行だけ書く。
+//! いつ確認するかと一覧のバージョンが新しいかどうかは`higanr_core::update_notice`が決める。通信は`higanr_http_win`。
 
 #![forbid(unsafe_code)]
 
@@ -18,40 +21,40 @@ use higanr_core::update::{self, MAX_MANIFEST_BYTES};
 use higanr_core::update_notice::{self, Found, Skip};
 use higanr_http_win::{Proxy, Timeouts};
 
-/// 操作ごとの待ちの上限。専用のスレッドの待ちなのでゲームは止まらないが数秒で諦める。
+/// 名前解決・接続・送信・受信それぞれの待ちの上限。待つのは専用のスレッドなのでゲームは止まらない。
 const TIMEOUTS: Timeouts = Timeouts {
     resolve_ms: 3000,
     connect_ms: 3000,
     send_ms: 3000,
     receive_ms: 3000,
 };
-/// 取得全体の上限。名前の解決やプロキシの自動探索は操作ごとの上限だけでは収まらないので時間で見切る。
+/// 取得全体の上限。名前解決やプロキシの自動探索は上の上限だけでは収まらないことがある。
 const FETCH_BUDGET: Duration = Duration::from_secs(10);
-/// 専用のスレッドのスタック。待って署名を検証するだけ（通信は別のスレッド）。
+/// 専用のスレッドのスタックのバイト数。待つことと署名の検証しかしないので小さくてよい。通信は別のスレッドでする。
 const WORKER_STACK: usize = 256 * 1024;
 
-/// 見つかった新しいバージョン（`Found::to_raw`。0は見つかっていない）。書き手は専用のスレッド、読み手はゲームのスレッド。
+/// 見つかった新しいバージョン（`Found::to_raw`の値）。0 = 見つかっていない。専用のスレッドが書き、ゲームのスレッドが読む。
 static FOUND: AtomicU32 = AtomicU32::new(0);
-/// 確認の依頼（`ask`が立て、専用のスレッドが取り下げる）。
+/// 確認を頼まれているかどうか。`ask`がtrueにし、専用のスレッドが確認を始めるときにfalseに戻す。
 static WANT: AtomicBool = AtomicBool::new(false);
-/// 専用のスレッド。`start`が作る。作れなかったら`None`（確認はしない）。
+/// 専用のスレッド。作れなかったら`None`で確認はしない。
 static WORKER: OnceLock<Option<Thread>> = OnceLock::new();
 
-/// 見つかった新しいバージョンを読む（`Found::from_raw`で戻す。ゲームのスレッドで呼んでよい）。
+/// 見つかった新しいバージョン。`Found::from_raw`で戻す。ゲームのスレッドから呼んでよい。
 pub fn found() -> u32 {
     FOUND.load(Ordering::Acquire)
 }
 
-/// 専用のスレッドを作る。ローダーが知らせを許した起動でだけ呼ぶ。ゲームのスレッドが動く前に読み取りのスレッドから1回呼ぶ。
+/// 専用のスレッドを作る。ローダーが許可した起動でだけゲームのスレッドが動く前に読み取りのスレッドから1回呼ぶ。
 pub fn start() {
-    // 検査のビルドは本物のサーバーへ出ないようスレッドを作らない。
+    // 検査が本物のサーバーに接続しないようにする。
     if cfg!(test) {
         return;
     }
     WORKER.get_or_init(spawn_worker);
 }
 
-/// 確認を依頼する（ゲームのスレッド）。フラグを立てて起こすだけ。`start`が済んでいなければ何もしない（確保も待ちも無い）。
+/// 確認を頼む。ゲームのスレッドから呼ぶ。フラグを立てて専用のスレッドを起こすだけでメモリの確保も待ちもない。`start`していなければ何も起きない。
 pub fn ask() {
     WANT.store(true, Ordering::Release);
     if let Some(Some(t)) = WORKER.get() {
@@ -59,9 +62,9 @@ pub fn ask() {
     }
 }
 
-/// 専用のスレッドの本体。`park`がfalseを返すまで、依頼があるたびに`run`を1回行う。
-/// `run`のパニックは受けて次の依頼でもう一度試す。
-/// 依頼は`swap`で取り下げてから行う（行っている間に来た依頼を失わない）。
+/// 専用のスレッドの本体。起こされるたびに依頼があれば`run`を1回呼ぶ。`park`がfalseを返したら終わる。
+/// 依頼のフラグは`run`の前に下ろす。後で下ろすと`run`の間に来た依頼が失われる。
+/// `run`がパニックしても次の依頼でまた試す。
 fn worker_loop(want: &AtomicBool, run: &mut dyn FnMut(), park: &mut dyn FnMut() -> bool) {
     while park() {
         if want.swap(false, Ordering::AcqRel) {
@@ -102,12 +105,12 @@ fn run_production() {
     );
 }
 
-/// ハッシュ一覧の取得（検査は偽物に替える）。
+/// ハッシュ一覧の取得。検査では偽物に替える。
 pub trait Fetch {
     fn manifest(&mut self) -> Result<Vec<u8>, String>;
 }
 
-/// 本物の取得（WinHTTP）。`server`・`proxy`・`budget`は検査がloopbackへ向け、待ちを縮めるために持つ。
+/// WinHTTPを使う本物の取得。検査では接続先をloopbackにし、待ちを短くする。
 pub struct WinFetch {
     pub server: String,
     pub proxy: Proxy,
@@ -152,15 +155,15 @@ impl Fetch for WinFetch {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Report {
     Skipped(Skip),
-    /// ハッシュ一覧を取れなかった（通信の失敗・時間切れ）。
+    /// ハッシュ一覧を取得できなかった（通信の失敗か時間切れ）。
     Unreachable(String),
-    /// 取れたが署名か形が合わない。
+    /// 取得できたが署名か形式が正しくない。
     Rejected(String),
     NoNews,
     Found(Found),
 }
 
-/// 確認を1回行う。ゲームを止めないよう呼ぶのは専用のスレッド。ローダーの許しの後の歯止め（開発用のビルド）も含む。
+/// 確認を1回する。通信を待つので専用のスレッドから呼ぶ。開発用のビルドでは確認しない。
 pub fn check(fetch: &mut dyn Fetch, build_number: u32, key: &[u8; 32]) -> Report {
     if let Err(skip) = update_notice::gate(build_number) {
         return Report::Skipped(skip);
@@ -176,7 +179,7 @@ pub fn check(fetch: &mut dyn Fetch, build_number: u32, key: &[u8; 32]) -> Report
     }
 }
 
-/// `check`の結果が新しいバージョンなら`out`へ置き、結果をログへ書く。
+/// `check`を呼んで結果をログに書く。新しいバージョンがあれば`out`に書き込む。
 pub fn run_once(
     fetch: &mut dyn Fetch,
     build_number: u32,
@@ -385,7 +388,7 @@ mod tests {
 
     #[test]
     fn a_server_that_never_answers_is_given_up_at_the_overall_budget() {
-        // 接続を受けて黙るloopbackのサーバー。操作ごとの上限（3秒）より先に全体の上限で切れる。
+        // 接続を受けるだけで答えないサーバー。操作ごとの上限（3秒）より先に全体の上限で打ち切られる。
         let listener = TcpListener::bind("127.0.0.1:0").expect("loopback");
         let base = format!("http://127.0.0.1:{}", listener.local_addr().unwrap().port());
         let (release, held) = mpsc::channel::<()>();
@@ -414,7 +417,7 @@ mod tests {
         assert!(WORKER.get().is_none());
     }
 
-    /// `park`が`rounds`回trueを返した後にfalseを返す（ループを終わらせる）。
+    /// `rounds`回だけtrueを返す`park`。その後はfalseを返してループを終わらせる。
     fn parks(rounds: u32) -> impl FnMut() -> bool {
         let mut left = rounds;
         move || {
@@ -426,7 +429,7 @@ mod tests {
 
     #[test]
     fn one_ask_runs_the_check_once_even_if_it_came_before_the_first_park() {
-        // 起こす前に立ったフラグは最初のparkの後で取り下げる。3回起きても1回しか走らない。
+        // 起こされる前に立ったフラグは最初のparkの後で下ろす。3回起こされても走るのは1回だけ。
         let want = AtomicBool::new(true);
         let mut runs = 0u32;
         worker_loop(&want, &mut || runs += 1, &mut parks(3));
@@ -453,7 +456,7 @@ mod tests {
                 match runs {
                     // 確認の最中に次の依頼が来る。
                     1 => want.store(true, Ordering::Release),
-                    // 2回目はパニック。受けて次の依頼で続ける。
+                    // 2回目はパニックする。それでも次の依頼は処理する。
                     2 => {
                         want.store(true, Ordering::Release);
                         panic!("検査用のパニック");

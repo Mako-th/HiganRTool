@@ -1,8 +1,10 @@
-//! peer_sim.exe —— 偽の相手。引数を読み（`cli`）、ネットワークの範囲（`--scope`。既定loopback）の中の受信ソケットを開き、`sim::run`を回し、記録を書く（`record`）。使い方は`src/peer_sim/README.md`。
-//! パニックしない作り: 失敗は全部Resultで受けて文と終了コードで返す。終了コード: 0 = 全部のマッチを終えた（`--follow`では相手のBYE(終了)を受けて終えた）/ 1 = 走ったが終えられなかった / 2 = 引数・ソケット・記録の失敗。
-//! `--compare` / `--compare2` / `--compare-spectate`は 0 = 一致 / 1 = 食い違い（どちらかが0行で比べられていないときも）/ 2 = 読めない。
-//! `--watch`は 0 = ホストがBYE(終了)の記録を流すところまで受けた / 1 = それ以外の終わり（ホストが黙った・断られた・打ち切り・別の理由のBYE）/ 2 = 引数・ソケット・記録の失敗。
-//! `--stun-probe`は走らせずに2か所のSTUNへ聞いて終わる: 0 = 2か所とも答えた / 2 = 答えが無い・引数の誤り。
+//! peer_sim.exeの入口。引数を読み、受信ソケットを開いて`sim::run_opts`を走らせ、記録を書く。使い方は`src/peer_sim/README.md`。
+//!
+//! 失敗はパニックにせず、文と終了コードで返す:
+//! - 対戦（既定）: 0 = 全部のマッチを終えた（`--follow`では相手のBYE(終了)を受けた）、1 = 走ったが終えられなかった
+//! - `--compare`・`--compare2`・`--compare-spectate`: 0 = 一致、1 = 食い違い（0行で比べられていないときも）
+//! - `--watch`: 0 = ホストのBYE(終了)の記録まで受けた、1 = ほかの終わり方（ホストが黙った・断られた・打ち切り・別の理由のBYE）
+//! - どの使い方でも 2 = 引数・ソケット・記録の読み書きの失敗
 
 use std::net::UdpSocket;
 use std::path::PathBuf;
@@ -15,6 +17,7 @@ use peer_sim::compare;
 use peer_sim::compare_spectate;
 use peer_sim::compare2;
 use peer_sim::csv_input;
+use peer_sim::fault::Rng;
 use peer_sim::menu_plan;
 use peer_sim::record;
 use peer_sim::shape;
@@ -22,20 +25,16 @@ use peer_sim::sim::{self, End};
 use peer_sim::spectate_code;
 use peer_sim::spectate_host::SpectateHostOpts;
 use peer_sim::stun_fake::{self, StunFake};
-use peer_sim::stun_probe;
 use peer_sim::watch::{self, WatchEnd};
 
-/// 引数で渡さなかったときのrole_nonce（接続ごとに1回生成する乱数の代わり。暗号には使わない）。
+/// `--nonce`を省いたときのrole_nonce。暗号には使わない。
 /// 同じPCで2つを同時に起動しても重ならないよう時刻（ns）とプロセス番号を混ぜる。
 fn default_nonce() -> u64 {
     let t = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_nanos() as u64)
         .unwrap_or(0);
-    let mut z = t ^ (u64::from(std::process::id()) << 32);
-    z = z.wrapping_add(0x9E37_79B9_7F4A_7C15);
-    z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
-    z ^ (z >> 31)
+    Rng::new(t ^ (u64::from(std::process::id()) << 32)).next_u64()
 }
 
 fn default_log_dir() -> Result<PathBuf, String> {
@@ -44,9 +43,8 @@ fn default_log_dir() -> Result<PathBuf, String> {
     Ok(dir.join("logs"))
 }
 
-/// `--stun-fake`: 偽のSTUNを立てて`max_sec`秒か落とされるまで待つ。
-/// 答えが増えたときに問い合わせた相手の送信元を1行出す（LANの検証で「LANのアドレスから来た」ことの証拠）。
-/// 何も記録のファイルには書かない。
+/// `--stun-fake`: 偽のSTUNサーバーを`max_sec`秒走らせる。記録のファイルは書かない。
+/// 答えた数が増えたら相手のアドレスを表示する。LANの検証で、LANのアドレスから問い合わせが来たことを見るため。
 fn serve_stun_fake(a: &stun_fake::Args) -> Result<(), String> {
     let f = StunFake::spawn_in(a.bind, a.scope, 0)?;
     println!(
@@ -71,8 +69,7 @@ fn serve_stun_fake(a: &stun_fake::Args) -> Result<(), String> {
     Ok(())
 }
 
-/// `--shape`: 遅延とロスを揺らす中継を`max_sec`秒（か落とされるまで）走らせ、10秒ごとと終わりに向きごとの数を1行出す。
-/// 何も記録のファイルには書かない（数は標準出力の行だけ。実行の記録に残したいときは呼び出し側が出力をコピーする）。
+/// `--shape`: 遅延とロスを揺らす中継を`max_sec`秒走らせる。10秒ごとと終わりに向きごとの数を表示する。記録のファイルは書かない。
 fn serve_shape(a: &shape::Args) -> Result<(), String> {
     println!(
         "peer_sim: 中継 A {} ⇄ [{} 中継 {}] ⇄ B {}（{} 秒か落とされるまで）",
@@ -98,8 +95,8 @@ fn now_unix() -> u64 {
         .map_or(0, |d| d.as_secs())
 }
 
-/// `--watch`: 観戦者を走らせ、要約を出し、マッチの入力ワードのCSVと記録のCSVを実行ごとに別名で書く。
-/// 戻り値は「ホストがBYE(終了)を流すところまで受けたか」。
+/// `--watch`: 観戦者を走らせて要約を表示し、入力ワードのCSVと記録のCSVを走るたびに別の名前で書く。
+/// 戻り値: ホストのBYE(終了)の記録まで受けたかどうか
 fn watch_main(w: &cli::WatchCli) -> Result<bool, String> {
     let log_dir = match &w.log_dir {
         Some(d) => d.clone(),
@@ -143,7 +140,7 @@ fn compare_spectate_main(
     let ptext = read(player)?;
     let p =
         compare_spectate::parse_player(&ptext).map_err(|e| format!("{}: {e}", player.display()))?;
-    // 押下は観戦者の記録のCSVがあり、対戦する2人の側がpeer_simの記録（`# 押下`の行を持つ）のときだけ比べる。
+    // 押下を比べるのは観戦者の記録のCSVがあり、対戦者の記録に`# 押下`の行があるとき（peer_simの記録のとき）だけ。
     let steps = match events {
         Some(e) => {
             let ws =
@@ -213,16 +210,6 @@ fn real_main() -> Result<bool, String> {
             print!("{text}");
             return Ok(ok);
         }
-        Ok(Parsed::StunProbe(a)) => {
-            // 走らせずに2か所のSTUNへ聞いて終わる（`stun_probe`）。答えが無ければErr（終了コード2）。
-            let sock =
-                UdpSocket::bind(a.bind).map_err(|e| format!("{} で待てない: {e}", a.bind))?;
-            let r = stun_probe::run(&a, &sock, |h, p| {
-                stun_probe::lookup_with_timeout(h, p, stun_probe::DNS_TIMEOUT)
-            })?;
-            print!("{}", stun_probe::report_text(&a, &r));
-            return Ok(true);
-        }
         Ok(Parsed::StunFake(a)) => {
             serve_stun_fake(&a)?;
             return Ok(true);
@@ -237,9 +224,9 @@ fn real_main() -> Result<bool, String> {
         Some(d) => d.clone(),
         None => default_log_dir()?,
     };
-    // 走らせる前に出力先のフォルダをチェックする（実行し終えてから書き込めないと分かるのを避ける）。
+    // 走り終えてから書けないと分かるのを避けるため、出力先を先に調べる。
     record::refuse_game_folder(&log_dir)?;
-    // 選択の台本は接続する前に読む（誤りがあれば1通も送らずに断る）。
+    // 台本は接続する前に読む。誤りがあれば1通も送らずに終わる。
     let menu = match &c.menu {
         Some(p) => Some(menu_plan::load(p)?),
         None => None,
@@ -259,10 +246,9 @@ fn real_main() -> Result<bool, String> {
     if let Some(m) = &menu {
         println!("peer_sim: 選択の台本 {} 項目", m.items.len());
     }
-    // rollbackを望む実行だけ1行出す（既定のdelay方式の実行の出力は変えない）。
     if c.mode.mode == higanr_core::wire::Mode::Rollback {
         println!(
-            "peer_sim: rollback を望む（D {}・R {}・時刻合わせ {}。相手も望めば rollback、でなければ delay 方式）",
+            "peer_sim: rollback を望む（D {}・R {}・時刻合わせ {}。相手も使えれば rollback、でなければ delay 方式）",
             c.mode.rollback_delay,
             c.ahead,
             if c.time_sync { "あり" } else { "なし" }
@@ -281,11 +267,10 @@ fn real_main() -> Result<bool, String> {
             c.sim.max_ms / 1_000
         );
     }
-    // 範囲を広げた実行だけ1行出す（既定のloopbackの実行の出力は変えない）。
     if c.scope != higanr_core::guard::Scope::Loopback {
         println!("peer_sim: ネットワークの範囲 {}", c.scope.name());
     }
-    // 観戦のポート（`--spectate-host`）。観戦用の接続コードを1行出す（観戦者の`--watch --code`へ渡す）。
+    // 観戦者を受けるソケットを開き、観戦者の`--watch --code`に渡す接続コードを表示する。
     let spectate = match &c.spectate {
         Some(s) => {
             let sp_sock = UdpSocket::bind(s.bind)
@@ -317,7 +302,7 @@ fn real_main() -> Result<bool, String> {
             mode: c.mode,
             ahead: c.ahead,
             time_sync: c.time_sync,
-            // 偽の相手はホストの決め方を名乗らない（相手が使っても役はrole_nonceのまま。検査は`run_opts`で直に設定する）。
+            // ホストの決め方は使わない。相手が使っていても役はrole_nonceで決まる。
             host_pick: None,
         },
     )

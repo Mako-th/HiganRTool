@@ -1,12 +1,14 @@
-//! `bcryptprimitives.dll!ProcessPrng`の遅延読み込みの失敗・欠落への備え。
-//! Rustの標準ライブラリは`HashMap`の乱数の種を`ProcessPrng`で取得し、通常のimportで結ぶ。
-//! この関数が無い・実装されていないWineでは、exeやDLLが動き出す前後に落ちる。
-//! そこでloaderとdllの`build.rs`が`/DELAYLOAD:`で最初の呼び出しまで遅らせ、MSVCの遅延読み込みのhook（`delayimp.h`）で次の3通りをふさぐ。
-//! DLLが読めない場合: 失敗のhook（`__pfnDliFailureHook2`、`dliFailLoadLib`）が自プロセスのexeのハンドルを返す。helperの`GetProcAddress`が失敗して次へ進む。
-//! DLLにその名前のexportが無い場合: 失敗のhook（`dliFailGetProc`）が[`process_prng_fallback`]を返す。
-//! exportはあるが`@ stub`（呼ぶと中断する穴埋め）の場合: `GetProcAddress`が成功するので失敗のhookは呼ばれない。通知のhook（`__pfnDliNotifyHook2`、`dliNotePreGetProcAddress`）が、Wineの上でだけ先に代わりを返す。
-//! WindowsではDLLも関数もあるので、どちらのhookも本物を使わせる。
-//! hookの変数は[`install_delay_load_hook!`]で使う側のクレートに定義する。rlibの中の定義は、リンカーがdelayimp.libの既定の定義より先に選ぶ保証が無いため。
+//! `bcryptprimitives.dll!ProcessPrng`が使えない環境でもexeとDLLを動かす。
+//! Rustの標準ライブラリはこの関数で`HashMap`の乱数の種を取る。通常のimportなのでこの関数がない・実装されていないWineではexeやDLLが動き出す前後に落ちる。
+//!
+//! loaderとdllの`build.rs`が`/DELAYLOAD:`を付け、関数を探すのを最初の呼び出しまで遅らせる。
+//! 探すときにMSVCの遅延読み込みの処理（helper。`delayimp.h`）が呼ぶhookで、次の3つの場合に代わりの関数（[`process_prng_fallback`]）へ差し替える:
+//! 1. DLLが読み込めない: 失敗のhookが`dliFailLoadLib`で自分のexeのハンドルを返す。helperはそこから関数を探して失敗し、2と同じ通知に進む
+//! 2. DLLに関数がない: 失敗のhookが`dliFailGetProc`で代わりの関数を返す
+//! 3. 関数はあるが呼ぶと中断する（Wineの`@ stub`）: 探すのは成功するので失敗のhookは呼ばれない。Wineの上のときだけ、通知のhookが`dliNotePreGetProcAddress`で先に代わりの関数を返す
+//!
+//! WindowsではDLLも関数もあるので本物を使う。
+//! hookの変数は使う側のクレートで[`install_delay_load_hook!`]を書いて定義する。このクレートの中で定義してもリンカーがdelayimp.libの既定の定義より先に選ぶ保証がない。
 
 use core::ffi::{CStr, c_void};
 use core::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
@@ -23,7 +25,7 @@ use windows_sys::Win32::System::Threading::{GetCurrentProcessId, GetCurrentThrea
 pub const PRNG_DLL: &str = "bcryptprimitives.dll";
 /// 標準ライブラリが呼ぶ関数の名前。
 pub const PRNG_PROC: &str = "ProcessPrng";
-/// Wineのntdllだけが出す関数。あればWineの上。
+/// Wineのntdllだけがexportする関数。あればWineの上で動いている。
 const WINE_MODULE: &str = "ntdll.dll";
 const WINE_EXPORT: &CStr = c"wine_get_version";
 
@@ -32,14 +34,14 @@ pub const DLI_NOTE_PRE_GET_PROC: u32 = 2;
 pub const DLI_FAIL_LOAD_LIB: u32 = 3;
 pub const DLI_FAIL_GET_PROC: u32 = 4;
 
-/// `delayimp.h`の`DelayLoadProc`（`szProcName`と`dwOrdinal`の共用体は、i686ではどちらも4バイト）。
+/// `delayimp.h`の`DelayLoadProc`。`name_or_ordinal`は`szProcName`と`dwOrdinal`の共用体（i686ではどちらも4バイト）。
 #[repr(C)]
 pub struct DelayLoadProc {
     pub import_by_name: i32,
     pub name_or_ordinal: *const u8,
 }
 
-/// `delayimp.h`の`DelayLoadInfo`。hookが読むだけ。
+/// `delayimp.h`の`DelayLoadInfo`。hookは読むだけ。
 #[repr(C)]
 pub struct DelayLoadInfo {
     pub cb: u32,
@@ -58,12 +60,12 @@ pub type DelayLoadHook = unsafe extern "system" fn(u32, *const DelayLoadInfo) ->
 /// `ProcessPrng`と同じ型（`BOOL ProcessPrng(PBYTE, SIZE_T)`）。
 pub type ProcessPrngFn = unsafe extern "system" fn(*mut u8, usize) -> i32;
 
-/// 戻り値はBOOLEAN（ALだけが有効）。上位ビットは不定なのでu32で受けて下位8ビットだけ見る。
+/// 戻り値はBOOLEANで、有効なのは下位8ビット（AL）だけ。上のビットは不定なのでu32で受けて下位8ビットを見る。
 type RtlGenRandomFn = unsafe extern "system" fn(*mut u8, u32) -> u32;
 
-/// hookの変数`__pfnDliFailureHook2`と`__pfnDliNotifyHook2`（i686のCの名前は先頭に`_`が付く）を定義する。
-/// 使う側のクレートで1回だけ呼ぶ（loaderの`real.rs`・dllの`win.rs`）。
-/// `#[no_mangle]`の`static`にするとrustcがcdylibのexportに出してしまうので、アセンブラで4バイトの定数として定義する。
+/// hookの変数`__pfnDliFailureHook2`と`__pfnDliNotifyHook2`を定義する。使う側のクレートで1回だけ書く（loaderの`real.rs`・dllの`win.rs`）。
+/// `#[no_mangle]`の`static`にするとDLLのexportに出てしまうのでアセンブラで4バイトの定数として置く。
+/// i686ではCの名前の先頭に`_`が1つ付く。
 #[macro_export]
 macro_rules! install_delay_load_hook {
     () => {
@@ -84,9 +86,8 @@ macro_rules! install_delay_load_hook {
     };
 }
 
-/// [`install_delay_load_hook!`]で定義した2つの変数が、リンカーに自前のhookとして選ばれていることを検査する。
-/// 変数の綴りを誤るとdelayimp.libの既定の定義が選ばれる（リンクは通る）。
-/// 検査の中で1回呼ぶ。
+/// リンカーが[`install_delay_load_hook!`]の変数を選んだことを調べる。使う側のクレートの検査で1回呼ぶ。
+/// 変数の名前を間違えてもリンクは通り、delayimp.libの既定の定義が使われてしまうため。
 #[macro_export]
 macro_rules! assert_delay_load_hooks_installed {
     () => {{
@@ -102,13 +103,13 @@ macro_rules! assert_delay_load_hooks_installed {
     }};
 }
 
-/// 代わりの関数が呼ばれた回数（0なら本物の`ProcessPrng`を使えている）。
+/// 代わりの関数が呼ばれた回数。0なら本物の`ProcessPrng`を使えている。
 static FALLBACK_CALLS: AtomicU32 = AtomicU32::new(0);
-/// そのうちOSの乱数を取得できず非暗号の種で埋めた回数。
+/// そのうちOSの乱数を取得できず、暗号に使えない弱い種（`weak_seed`）で埋めた回数。
 static WEAK_CALLS: AtomicU32 = AtomicU32::new(0);
-/// 非暗号の種を呼び出しごとに変えるための通し番号（時計の値が同じ瞬間の2回の呼び出しでも別の列になる）。
+/// 弱い種を呼び出しごとに変えるための通し番号。時計の値が同じでも別の種になる。
 static SEED_COUNTER: AtomicU64 = AtomicU64::new(0);
-/// `advapi32!SystemFunction036`のアドレス。0は未解決。1は取得に失敗した。
+/// `advapi32!SystemFunction036`のアドレス。0 = まだ調べていない、1 = 取得できなかった。
 static RTL_GEN_RANDOM: AtomicUsize = AtomicUsize::new(0);
 
 pub fn fallback_calls() -> u32 {
@@ -119,13 +120,13 @@ pub fn weak_calls() -> u32 {
     WEAK_CALLS.load(Ordering::Relaxed)
 }
 
-/// 代わりが使われたかどうか。数を読むだけ。乱数は生成しない。
-/// 生成すると、まだ結ばれていない`ProcessPrng`をここで結んでしまい、「使わなかった」と誤って記録する。
+/// 代わりの関数が使われたかどうか。回数を読むだけで乱数は作らない。
+/// 乱数を作って調べるとまだ結ばれていない`ProcessPrng`がそこで結ばれ、使っていないのに使ったことになる。
 pub fn fallback_in_use() -> bool {
     fallback_calls() > 0
 }
 
-/// `fallback_in_use`が真のときにログへ書く一行。
+/// `fallback_in_use`がtrueのときにログへ書く1行。
 pub fn fallback_log_line() -> String {
     let weak = weak_calls();
     format!(
@@ -138,13 +139,13 @@ fn eq_ignore_ascii_case(a: &[u8], b: &str) -> bool {
     a.eq_ignore_ascii_case(b.as_bytes())
 }
 
-/// 代わりを出す相手かどうか。DLL名は大文字小文字を区別せず、関数名は区別する（`GetProcAddress`と同じ）。
-/// 順序番号のimport（`import_by_name`が0）は断る。
+/// `ProcessPrng`のimportかどうか。`GetProcAddress`に合わせてDLL名は大文字小文字を区別せず、関数名は区別する。
+/// 番号でのimport（`import_by_name`が0）は関数名がないのでfalse。
 pub fn is_prng_import(dll: &[u8], proc_name: Option<&[u8]>) -> bool {
     eq_ignore_ascii_case(dll, PRNG_DLL) && proc_name == Some(PRNG_PROC.as_bytes())
 }
 
-/// `module`が読み込み済みで`name`をexportしているかどうか（読み込みはしない）。
+/// `module`が読み込み済みで`name`をexportしているかどうか。読み込みはしない。
 fn exports(module: &str, name: &CStr) -> bool {
     let mut w = [0u16; 32];
     for (d, s) in w.iter_mut().zip(module.encode_utf16().take(31)) {
@@ -156,7 +157,7 @@ fn exports(module: &str, name: &CStr) -> bool {
     !h.is_null() && unsafe { GetProcAddress(h, name.as_ptr().cast()) }.is_some()
 }
 
-/// Wineの上かどうか（`ntdll.dll`が`wine_get_version`を出している）。
+/// Wineの上で動いているかどうか。`ntdll.dll`に`wine_get_version`があるかで見分ける。
 pub fn is_wine() -> bool {
     is_wine_with(&exports)
 }
@@ -165,7 +166,7 @@ fn is_wine_with(lookup: &dyn Fn(&str, &CStr) -> bool) -> bool {
     lookup(WINE_MODULE, WINE_EXPORT)
 }
 
-/// hookに渡されたimportの (DLL名, 関数名)。
+/// hookに渡されたimportの (DLL名, 関数名)。番号でのimportなら関数名はNone。
 ///
 /// # Safety
 /// `info`の文字列は終端0つき（helperが渡す形）。
@@ -188,9 +189,9 @@ fn fallback_ptr() -> *const c_void {
     process_prng_fallback as ProcessPrngFn as usize as *const c_void
 }
 
-/// 遅延読み込みの失敗の通知を受ける。`ProcessPrng`を求められたときだけ答える。ほかは0（既定の動き = 例外）を返す。
-/// `dliFailLoadLib`（DLLが読めなかった）では、exportの無い自プロセスのexeのハンドルを返す。有効な`HMODULE`を返すとhelperがそこから`GetProcAddress`を試みて失敗し、次の`dliFailGetProc`に来るため。
-/// `dliFailGetProc`（DLLにexportが無い）では代わりの関数を返す。
+/// 失敗のhook。`ProcessPrng`のときだけ答える。ほかは0を返して既定の動き（例外）に任せる。
+/// `dliFailLoadLib`（DLLが読み込めない）: 自分のexeのハンドルを返す。exeは`ProcessPrng`をexportしていないのでhelperはそこから探して失敗し、`dliFailGetProc`で呼び直す
+/// `dliFailGetProc`（関数がない）: 代わりの関数を返す
 ///
 /// # Safety
 /// `info`はhelperが渡す有効な`DelayLoadInfo`を指す（文字列は終端0つき）。nullなら何もしない。
@@ -218,9 +219,9 @@ pub unsafe extern "system" fn delay_load_failure_hook(
     }
 }
 
-/// 遅延読み込みの通知のhook。`dliNotePreGetProcAddress`で`ProcessPrng`を求められ、かつWineの上のときだけ代わりを返す。
-/// helperは`GetProcAddress`を呼ばずにその代わりを使う。
-/// Wineの判定はimportが`ProcessPrng`のときにしか走らない。
+/// 通知のhook。Wineの上で`ProcessPrng`を探す直前（`dliNotePreGetProcAddress`）にだけ代わりの関数を返す。
+/// 返すとhelperは`GetProcAddress`を呼ばずにそれを使う。
+/// Wineかどうかは`ProcessPrng`のときにしか調べない。
 ///
 /// # Safety
 /// [`delay_load_failure_hook`]と同じ。
@@ -232,7 +233,7 @@ pub unsafe extern "system" fn delay_load_notify_hook(
     unsafe { notify_hook_with(&is_wine, notify, info) }
 }
 
-/// [`delay_load_notify_hook`]の本体。Wineの判定を差し替えられる（本物のhelperを通す検査が使う）。
+/// [`delay_load_notify_hook`]の本体。検査がWineの判定を差し替えられるよう分けた。
 ///
 /// # Safety
 /// [`delay_load_failure_hook`]と同じ。
@@ -257,7 +258,7 @@ pub unsafe fn notify_hook_with(
     }
 }
 
-/// `ProcessPrng`の代わり。常にTRUE（1）を返す（標準ライブラリは失敗を受けない作り）。
+/// `ProcessPrng`の代わり。標準ライブラリは失敗を扱わないのでいつもTRUE（1）を返す。
 /// `advapi32!SystemFunction036`（RtlGenRandom）で埋める。使えなければ[`weak_fill`]で埋める。
 ///
 /// # Safety
@@ -318,7 +319,7 @@ fn rtl_gen_random() -> Option<RtlGenRandomFn> {
     let addr = if module.is_null() {
         None
     } else {
-        // SAFETY: 有効なモジュールのハンドルと終端0つきのASCIIの名前。無ければNone。
+        // SAFETY: 有効なモジュールのハンドルと終端0つきのASCIIの名前。なければNone。
         unsafe { GetProcAddress(module, c"SystemFunction036".as_ptr().cast()) }
     };
     match addr {
@@ -336,8 +337,8 @@ fn rtl_gen_random() -> Option<RtlGenRandomFn> {
     }
 }
 
-/// OSの乱数を取得できないときの最後の手段の種。暗号の強さは無い。標準ライブラリの`HashMap`の種を0のままにしないためだけに使う。
-/// 秘密の鍵はこの経路を通らず、dllが`BCryptGenRandom`で直接生成する。
+/// OSの乱数を取得できないときの種。暗号には使えない。標準ライブラリの`HashMap`の種が0のままになるのを防ぐためだけに使う。
+/// 秘密の鍵はここを通らない。dllが`BCryptGenRandom`で直接作る。
 fn weak_seed() -> u64 {
     let mut qpc = 0i64;
     // SAFETY: 書き込み可能なi64を渡す。失敗しても0のまま。
@@ -418,7 +419,7 @@ mod tests {
         process_prng_fallback as ProcessPrngFn as usize as *const c_void
     }
 
-    // 通知の番号は本物のhelperを通す検査（tests/delay_load.rs）が見る。
+    // 通知の番号は`tests/delay_load.rs`が本物のhelperを通して調べる。
     #[test]
     fn layout_matches_delayimp_h() {
         #[cfg(target_arch = "x86")]
@@ -513,7 +514,7 @@ mod tests {
         assert!(!is_wine_with(&only("kernel32.dll", c"wine_get_version")));
         assert!(!is_wine_with(&only("ntdll.dll", c"NtClose")));
         assert!(!is_wine_with(&|_, _| false));
-        // 本物の問い合わせが読めている証拠（陽性対照）。このPCはWindowsなので`is_wine`は偽。
+        // 本物のモジュールから正しく調べられること。検査するPCはWindowsなので`is_wine`はfalse。
         assert!(exports("ntdll.dll", c"NtClose") && exports("kernel32.dll", c"GetProcAddress"));
         assert!(!exports("ntdll.dll", c"HigNoSuchExport") && !exports("higanr_no_such.dll", c"x"));
         assert!(!is_wine());
@@ -527,19 +528,19 @@ mod tests {
         assert_eq!(fb(a.as_mut_ptr(), a.len()), 1);
         assert_eq!(fb(b.as_mut_ptr(), b.len()), 1);
         assert!(fallback_calls() >= before + 2);
-        // このPCではadvapi32から取得できるので非暗号の種の経路は通らない。
+        // 検査するPCではadvapi32から取得できるので弱い種は使わない。
         assert_eq!(weak_calls(), 0);
         assert_ne!(a, b);
         for x in [&a, &b] {
             assert!(x.iter().filter(|&&v| v == 0).count() < 100, "ほぼ 0 のまま");
             assert!(x[..8].iter().any(|&v| v != 0) && x[4088..].iter().any(|&v| v != 0));
         }
-        // 長さ0・NULLは何も書かずTRUE。
+        // 長さ0とNULLでは何も書かずTRUEを返す。
         assert_eq!(fb(core::ptr::null_mut(), 16), 1);
         let mut c = [0xAAu8; 3];
         assert_eq!(fb(c.as_mut_ptr(), 0), 1);
         assert_eq!(c, [0xAA; 3]);
-        // 長さが8の倍数でなくても指定の長さの先は書かない。
+        // 長さが8の倍数でなくても指定した長さより先には書かない。
         let mut d = [0u8; 12];
         assert_eq!(fb(d.as_mut_ptr(), 5), 1);
         assert_eq!(&d[5..], &[0u8; 7]);
@@ -562,13 +563,13 @@ mod tests {
         assert_ne!(weak_seed(), weak_seed());
     }
 
-    // この検査のexeは遅延読み込みではないので標準ライブラリの種の取得では代わりが呼ばれない。
+    // この検査のexeの`ProcessPrng`は通常のimportなので標準ライブラリが種を取っても代わりの関数は呼ばれない。
     #[test]
     fn log_line_carries_the_counts_and_in_use_follows_the_counter() {
         let before = fallback_calls();
         fb(core::ptr::null_mut(), 0);
         assert!(fallback_in_use());
-        // 他の検査も並行して呼ぶので回数は前の値より大きいことだけを見る。
+        // ほかの検査も並行して呼ぶので回数は前の値より大きいことだけを見る。
         let line = fallback_log_line();
         let n: u32 = line
             .split_once('（')

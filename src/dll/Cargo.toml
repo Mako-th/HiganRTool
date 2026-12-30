@@ -24,6 +24,8 @@ dist = []
 higanr_core = { path = "../core" }
 # WinHTTP で GET を 1 本する（遊んでいる間の新バージョンの知らせの目録の取得。loader も同じものを使う。自作）。
 higanr_http_win = { path = "../http_win" }
+# アドレスを含むモジュールの名前を引く（例外の記録。loader も同じものを使う。自作）。
+higanr_module_at = { path = "../module_at" }
 # std の ProcessPrng（bcryptprimitives.dll）の遅延読み込みが失敗したときの代わり（古い Wine 向け。自作）。build.rs が /DELAYLOAD を渡す。
 higanr_prng_shim = { path = "../prng_shim" }
 # Win32 の宣言だけ（MIT OR Apache-2.0。dll と loader が使う）。
@@ -48,10 +50,11 @@ higanr_prng_shim = { path = "../prng_shim" }
 # 要る（GlobalAlloc / GlobalLock は Win32_System_Memory、GlobalFree は Win32_Foundation で、どちらも開けてある）。
 # Win32_UI_WindowsAndMessaging は EnumWindows / FlashWindowEx ほか、Win32_Media_Audio は PlaySoundW（繋がった知らせ。
 # 自分のプロセスの窓を探して点滅させ、合成した音を鳴らす。前面は奪わない —— src/dll/src/notify_win.rs）に要る。
-# Win32_Networking_WinSock は setsockopt（UPnP の SSDP を出すネットワークインターフェースを指定する IP_MULTICAST_IF の 1 回の呼び出しだけ —— src/dll/src/net_win.rs）に要る。
+# Win32_Networking_WinSock は setsockopt（UPnP の SSDP を出すネットワークインターフェースを指定する IP_MULTICAST_IF —— src/dll/src/net_win.rs）と、WSARecvFrom ほか（UDP の受信 —— src/dll/src/udp_recv_win.rs）に要る。
 # Win32_Networking_WinHttp は WinHttpOpen ほかと WinHttpWebSocket*（部屋サーバーへの WebSocket。OS の TLS とプロキシの設定を
 # そのまま使い、クレートは足さない —— src/dll/src/room_win.rs）に要る。検査の偽サーバーの握手の
 # SHA-1 は、開けてある Win32_Security_Cryptography の BCryptHash。
+# Win32_System_IO は WSARecvFrom / WSAGetOverlappedResult と CancelIoEx（UDP の受信を待ちの上限つきで行う —— src/dll/src/udp_recv_win.rs）に要る。
 # Win32_UI_Input は RegisterRawInputDevices / GetRawInputData ほか（人間 対 人間でキーボード 2 台を 1P・2P に分けるため、どのキーボードが押したかを
 # WM_INPUT で読む。読むだけで、入力を注ぐ API は呼ばない —— src/dll/src/split_kb_win.rs）に要る。
 # Win32_UI_Input_Ime は ImmAssociateContext ほか（部屋名の入力の間だけ、ゲームの窓から IME を切り離して、打った字が変換の途中の
@@ -64,9 +67,7 @@ higanr_prng_shim = { path = "../prng_shim" }
 # winmm の関数と同じもの。入力を注ぐ API ではない —— src/dll/src/pad_extra_win.rs）に要る。
 # Win32_NetworkManagement_IpHelper / Win32_NetworkManagement_Ndis は GetAdaptersAddresses とその構造体（`bind = auto` が外への経路を引けないとき、LAN の
 # アドレスをアダプターの一覧から選ぶ。LAN のホストが自分のアドレスを見せる。読むだけ —— src/dll/src/adapters_win.rs）に要る。
-# Wdk_Storage_FileSystem は NtQueryVirtualMemory（例外ハンドラが、例外の場所のモジュール名を、ローダーロックを取らずに写像から引く。src/crash_win.rs）に要る。
 windows-sys = { version = "0.61", features = [
-    "Wdk_Storage_FileSystem",
     "Win32_Foundation",
     "Win32_Globalization",
     "Win32_Graphics_Gdi",
@@ -82,6 +83,7 @@ windows-sys = { version = "0.61", features = [
     "Win32_System_DataExchange",
     "Win32_System_Diagnostics_Debug",
     "Win32_System_Diagnostics_ToolHelp",
+    "Win32_System_IO",
     "Win32_System_Kernel",
     "Win32_System_LibraryLoader",
     "Win32_System_Memory",

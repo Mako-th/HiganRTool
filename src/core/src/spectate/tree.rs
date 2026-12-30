@@ -1,12 +1,17 @@
-//! 観戦の中継の木。
-//! ホストは中継できる直接の観戦者のうち太い`RELAYS`人を中継役にする。
-//! 新しい観戦者は紹介（INTRO）と受け入れの依頼（ADMIT）で中継役の下へ回す。
-//! 中継役は受けた記録を番号を変えずに自分のリングへ積み、子へ配信する（`SpectateHost`の中継の形）。
-//! 子は親が黙るかREHOMEを受けたら続きの番号で元のホストへ戻る。
-//! 満杯のときは落ちた中継役から戻る子の受け入れ枠を取り置く。
-//! マッチの切れ目には直接の葉を中継役の下へ移す（入れ替え。ホストの上りを減らす）。
-//! どれも受信スレッドで走る。
-//! 確保は作るときだけ。1回の処理は表（数件）を見るだけ。
+//! 観戦の中継の木。ホストの上りを減らすために観戦者の一部がほかの観戦者へ配信する。
+//! - 中継役: ホストから直接受けてほかの観戦者へ配信する観戦者。`RELAYS`人まで
+//! - 子: 中継役から受ける観戦者。中継役1人に`RELAY_CHILDREN`人まで
+//! - 元のホスト: 観戦用のコードを出した対戦者。子がいつでも戻れる先
+//!
+//! 流れ:
+//! 1. ホストは中継できる直接の観戦者から上りの太い人を中継役に選ぶ（`promote_relays`）
+//! 2. 新しい観戦者が来たら観戦者へ紹介（INTRO）を送り、中継役へ受け入れの依頼（ADMIT）を送る（`introduce`）
+//! 3. 観戦者は親を中継役に替えてJOINする。中継役はホストから受けた記録を同じ番号のまま自分のリングバッファに積み、子へ配信する
+//! 4. 親から何も届かなくなるかREHOMEを受けた子は続きの番号で元のホストへ戻る
+//! 5. マッチの切れ目にホストは子のいない直接の観戦者を中継役の下へ移す（入れ替え。`swap_leaves`）
+//!
+//! 観戦者は`MAX_SPECTATORS`人まで。満員でも子が戻れるように、中継役が抜けたらその子の分の受け入れ枠を空けておく（取り置き。`Reserve`）。
+//! どれも受信スレッドで走る。確保するのは作るときだけ。1回の処理で見るのは数件〜数十件の表だけ。
 
 use super::*;
 use crate::candidate::Candidate;
@@ -18,59 +23,53 @@ use crate::wire::{SpectateAdmit, SpectateIntro};
 pub const RELAYS: usize = 2;
 /// 中継役1人の子の上限。
 pub const RELAY_CHILDREN: u8 = 4;
-/// 中継役のACKがこの間来なければ黙ったと見て紹介しない（子孫は外すまで数え続ける）。
+/// ACKがこの時間届かない中継役には新しい観戦者を紹介しない（ms）。子孫の数は中継役を外すまで数え続ける。
 pub const RELAY_QUIET_MS: u32 = 2_500;
-// 生きている中継役でも生存確認（ping）の間隔と再送の上限の間はACKが来ないことがある。
+// 正常な中継役でもACKは生存確認（ping）の間隔に再送の間隔の上限を足した時間まで空くことがある。
 const _: () = assert!(RELAY_QUIET_MS > HEARTBEAT_MS + RESEND_MAX_MS);
-/// 記録の無い間の生存確認（ping）の間隔（ms）。ホストから中継役へと中継役から子への間隔。直接の葉は`HEARTBEAT_MS`。
+/// 送る記録がない間の生存確認（ping）の間隔（ms）。ホスト → 中継役と中継役 → 子で使う。子のいない直接の観戦者へは`HEARTBEAT_MS`。
 pub const RELAY_HEARTBEAT_MS: u32 = 500;
-// 子と中継役は親の沈黙を`REJOIN_MS`で見る。10%落ちる回線でも生存確認（ping）が5通続けて落ちなければ戻らない。
+// 子も中継役も親から`REJOIN_MS`何も届かなければ途切れたとみなす。10%落ちる回線でも生存確認（ping）が5通続けて落ちなければ途切れない。
 const _: () = assert!(REJOIN_MS >= 6 * RELAY_HEARTBEAT_MS);
-/// 受け入れの依頼の寿命（ホストの返事待ちの紹介と、中継役が子のJOINを待つ分）。
+/// 受け入れの依頼の期限（ms）。ホストが中継役の受け取りを待つ時間と中継役が子のJOINを待つ時間の両方に使う。
 pub const ADMIT_TTL_MS: u32 = 10_000;
-/// 紹介した子の送信元からのJOINへ紹介を再送する間隔の下限。
-/// 子の送信元は最初のJOINの検証していない送信元。
-/// そのためJOINの再送を偽った送信元へ紹介を1対1で反射しないようにする。
-/// 正直な子は`JOIN_RESEND_MS`ごとに再送するので半分なら毎回通る。
+/// 紹介した子がまたJOINを送ってきたときに紹介を再送する間隔の下限（ms）。
+/// 最初のJOINの送信元は本物かどうか分からない。JOINのたびに再送すると偽の送信元へ紹介を送りつける反射に使われる。
+/// 本物の子は`JOIN_RESEND_MS`ごとにJOINを送るのでその半分なら毎回再送できる。
 pub const CHILD_RESEND_GAP_MS: u32 = JOIN_RESEND_MS / 2;
-/// 外した中継役の子孫のための取り置きの寿命。子は`REJOIN_MS`かREHOMEですぐ戻る。
+/// 外した中継役の子孫のために受け入れ枠を空けておく時間（ms）。子は`REJOIN_MS`何も届かないかREHOMEを受けるとすぐ戻ってくる。
 pub const RESERVE_MS: u32 = REJOIN_MS + 2_000;
-/// 中継役が子を外したACKの後にその子のJOINを待つ長さ（前払い）。
-/// REHOMEは中継役 → 子 → ホストの2区間。ACKは中継役 → ホストの1区間。
-/// そのため子のJOINはACKより遅れて着きうる。
-/// JOINの再送（`JOIN_RESEND_MS`）を数回見込む。
+/// 中継役のACKで子孫の数が減った後に、いなくなった子のJOINを待つ時間（ms）。`settle_relay`の前払いの期限。
+/// 子が戻るには中継役 → 子（REHOME）と子 → ホスト（JOIN）の2区間かかる。ACKは1区間なのでJOINより先に着くことがある。
+/// JOINの再送（`JOIN_RESEND_MS`）数回分を見込んだ。
 pub const PREPAID_MS: u32 = 1_000;
-/// 観戦者が`INTRO_WINDOW_MS`の内に受ける紹介の数の上限。
-/// 紹介のたびに観戦者は中継役の候補（最大`MAX_CANDIDATES`）へ`REJOIN_MS`の間JOINを送る。
-/// そのため敵対的なホストに紹介を繰り返させない。
-/// 越えたら「直接だけ」で元のホストに残る（観戦は続く）。
-/// 正直なホストが紹介するのは、観戦者が入った時と中継役が抜けた時とマッチの切れ目で入れ替えた時だけ。
-/// 同じ観戦者への次の紹介は、中継役の下から元のホストへ戻った後（REHOMEか中継役の`REJOIN_MS`の沈黙）にしか来ない。
+/// 観戦者が`INTRO_WINDOW_MS`の間に受ける紹介の数の上限。越えたら「直接だけ」になって元のホストから受け続ける。
+/// 紹介を受けた観戦者は中継役の候補（最大`MAX_CANDIDATES`個）へ`REJOIN_MS`の間JOINを送る。悪意のあるホストがこれを繰り返させるのを防ぐ。
+/// 正直なホストが紹介するのは観戦者が入ったとき・中継役が抜けたとき・マッチの切れ目で入れ替えるときだけ。
+/// 同じ観戦者への次の紹介は中継役の下から元のホストへ戻った後（REHOMEか中継役の`REJOIN_MS`の沈黙）にしか来ない。
 pub const MAX_INTROS: u64 = 8;
-/// `MAX_INTROS`を数えるウィンドウ（ms）。正直な観戦で1分に8回の紹介を受けるのは中継役が数秒ごとに抜け続けるときだけ（推定）。
+/// `MAX_INTROS`を数える時間（ms）。正直なホストの下で1分に8回紹介されるのは中継役が数秒ごとに抜け続けるときだけ（推定）。
 pub const INTRO_WINDOW_MS: u32 = 60_000;
-/// 観戦者が中継の配信側へ渡す前に控える受け入れの依頼の数。
+/// 観戦者が受けた依頼を中継の配信側へ渡すまで持っておく数。
 pub const ADMIT_QUEUE: usize = RELAY_CHILDREN as usize;
-/// ホストの紹介（と置き場所）の表。中継役2人 × 子4人の倍。
-/// 中継役が受け取った後も子が戻るか中継役を外すまで持つ。
-/// 満ちたら最も古い置き場所を空ける。
+/// ホストの紹介の表（`Intro`）の大きさ。中継役2人 × 子4人の2倍。
+/// 中継役が依頼を受け取った後も子が戻るか中継役を外すまで残す。埋まったら古いものから消す（`intro_slot`）。
 const INTRO_CAP: usize = 2 * RELAYS * RELAY_CHILDREN as usize;
-/// 取り置きの表（外した中継役ごと）。中継役の入れ替わりを見込んで同時の中継役の倍。
+/// 取り置きの表の大きさ。1件が外した中継役1人分。中継役の入れ替わりを見込んで同時の中継役の2倍。
 const RESERVE_CAP: usize = 2 * RELAYS;
-/// 中継役へ回した子の名前（中継役のnonce・子のnonce・公開鍵）を覚える数。
-/// 紹介の表（`INTRO_CAP`）から空けた子も戻ったときに受け入れ枠を返せるよう倍を持つ。
-/// 満ちたら最も古いものを忘れる。
+/// 中継役へ回した子の記録（`Kid`）の数。紹介の表から消した子も戻ったときに見分けられるように紹介の表の2倍持つ。
+/// 埋まったら最も古いものを消す。
 const KIDS_CAP: usize = 2 * INTRO_CAP;
 
-/// `a`が`b`より後のepochか（u16の折り返しを越えて比べる）。
+/// `a`が`b`より後のepochかどうか。u16が一周しても比べられる。
 pub(super) fn epoch_after(a: u16, b: u16) -> bool {
     let d = a.wrapping_sub(b);
     d != 0 && d < 0x8000
 }
 
-/// 中継役の使い捨ての鍵と、中継役が子へ送る記録の送り手`Sender::SpectateHost`の通し番号。
-/// 複製できない。中継の配信側（[`SpectateHost::relay`]）へ1回だけ渡す。
-/// 同じ子が同じ中継役へ入り直すと鍵は同じになる。通し番号は続きから取るのでnonceは重ならない。
+/// 中継役が子へ配信するときに使う鍵と送信者`Sender::SpectateHost`の通し番号。
+/// 同じ子が同じ中継役へ入り直すと同じ鍵になる。通し番号を0に戻すと暗号のnonceが重なる。そのため鍵と通し番号を一緒に持ち、続きから使う。
+/// 2か所で使われないように複製できない型にした。中継の配信側（[`SpectateHost::relay_with_capacity`]）へ1回だけ渡す。
 pub struct RelayKey {
     eph: Ephemeral,
     seq: Seq,
@@ -93,13 +92,13 @@ impl RelayKey {
     }
 }
 
-/// ホストが中継役へ回した子1人分（紹介とその子の置き場所）。
-/// 中継役が依頼の番号を受け取った後も、子が戻ってくるか中継役を外して`RESERVE_MS`経つまで持つ。
-/// 戻った子を名前（nonce・公開鍵）で見分けて、中継役の子孫の受け入れ枠と入れ替える。
+/// ホストが中継役へ回した子1人分の記録。
+/// 中継役が依頼を受け取った後も残す。子が戻ってきたときにnonceと公開鍵で見分け、中継役の子孫として数えていた分と入れ替えるため。
+/// 消すのは子が戻ったときと、中継役を外して`RESERVE_MS`経ったとき。表が埋まったときも古いものから消す。
 #[derive(Debug, Clone, Copy)]
 pub(super) struct Intro {
     child: Joiner,
-    /// 子のJOINのepoch（紹介に載せる。子は受けたら1進めて中継役へJOINする）。
+    /// 子のJOINのepoch。紹介に載せる。子は紹介を受けると1進めて中継役へJOINする。
     epoch: u16,
     relay_at: usize,
     relay_nonce: u64,
@@ -108,24 +107,24 @@ pub(super) struct Intro {
     cands: Candidates,
     at: u32,
     admit_at: u32,
-    /// 返事待ちとして人数に数える（中継役が番号を受け取ると中継役の子孫の数に移る）。
+    /// 観戦者の人数に数えるかどうか。中継役が依頼を受け取ると中継役の子孫の数の方で数える。
     counted: bool,
-    /// 中継役が番号を受け取った（依頼の再送をやめる）。受け取るまでは数えなくなっても再送する（番号を飛ばさない）。
+    /// 中継役が依頼を受け取ったかどうか。受け取るまでは`counted`がfalseになっても依頼を再送する。中継役は依頼を番号の順にしか受けないため。
     admitted: bool,
-    /// 子が別のepochでJOINした（紹介を再送しない。戻った子）。
+    /// 子が別のepochでJOINしてきたかどうか。戻った子なので紹介は再送しない。
     child_moved: bool,
-    /// 中継役を外した後の受け入れ枠の取り置きが切れる時刻。
+    /// 中継役を外したときに入れる。取り置きが切れる時刻。
     gone_until: Option<u32>,
-    /// 入れ替え（直接の葉を中継役へ回した）。
-    /// 葉は元の枠で数える。中継役が依頼を受け取ったら元の枠を空ける。
+    /// 入れ替え（直接の観戦者を中継役へ移す）の紹介かどうか。
+    /// 移るまでは元の枠で人数に数える。中継役が依頼を受け取ったら元の枠を空ける。
     swap: bool,
-    /// 子の送信元（`child.addr`）でないアドレスへ紹介を再送した最後の時刻（`JOIN_RESEND_MS`に1回まで）。
+    /// 子の送信元（`child.addr`）とは別のアドレスへ紹介を最後に再送した時刻。`JOIN_RESEND_MS`に1回まで。
     other_at: Option<u32>,
-    /// 子の送信元へ紹介を再送した最後の時刻（`CHILD_RESEND_GAP_MS`に1回まで）。
+    /// 子の送信元へ紹介を最後に再送した時刻。`CHILD_RESEND_GAP_MS`に1回まで。
     child_at: Option<u32>,
 }
 
-/// 中継役がまだ受け取っていない`ADMIT_TTL_MS`の内の入れ替えの紹介かどうか（中継役の空きに数えて次の入れ替えを待たせる）。
+/// 中継役の受け取りを待っている入れ替えの紹介かどうか（`ADMIT_TTL_MS`まで）。待っている間は中継役の空きを1つ使っているとみなし、次の入れ替えもしない。
 fn swap_pending(x: &Intro, now: u32) -> bool {
     x.swap
         && !x.admitted
@@ -134,7 +133,7 @@ fn swap_pending(x: &Intro, now: u32) -> bool {
         && elapsed(now, x.at) < ADMIT_TTL_MS
 }
 
-/// ホストが中継役へ回した子（戻りの受け入れ枠を渡してよい相手）。
+/// 中継役へ回した子の控え。戻ってきたJOINに受け入れ枠を渡してよいかの判定に使う。
 #[derive(Debug, Clone, Copy)]
 pub(super) struct Kid {
     relay_nonce: u64,
@@ -143,7 +142,7 @@ pub(super) struct Kid {
     at: u32,
 }
 
-/// 外した中継役の子孫のための取り置き。
+/// 外した中継役の子孫が戻ってくるまで空けておく受け入れ枠。
 #[derive(Debug, Clone, Copy)]
 pub(super) struct Reserve {
     relay_nonce: u64,
@@ -151,34 +150,34 @@ pub(super) struct Reserve {
     until: u32,
 }
 
-/// `until`がまだ来ていないかどうか（`now` < `until`。u32の折り返しを越えて比べる）。
+/// `now`が`until`より前かどうか。u32が一周しても比べられる。
 pub(super) fn before(now: u32, until: u32) -> bool {
     let d = until.wrapping_sub(now);
     d != 0 && d <= u32::MAX / 2
 }
 
-/// 中継役の配信側が持つ状態。
+/// 中継役の配信側だけが持つ状態。
 pub(super) struct RelaySide {
-    /// 受けた依頼と受けた時刻（子のJOINを待つ）。
+    /// 受けた依頼と受けた時刻。子のJOINが来たら消す。
     admits: [Option<(SpectateAdmit, u32)>; ADMIT_QUEUE],
-    /// 最初の記録を積んだ。
+    /// 記録を1つでも積んだかどうか。
     started: bool,
-    /// 上（ホスト）から聞こえている（`tend_relay`が渡す）。
+    /// ホストから届いているかどうか（`tend_relay`が渡す）。
     upstream_ok: bool,
-    /// 配信をやめた（観戦を終えた。作り直さない）。
+    /// 配信をやめたかどうか。観戦を終えたときにtrueにし、falseには戻さない。
     stopped: bool,
-    /// `admits`の同じ添字の子の候補への穴あけ。
+    /// `admits`の同じ添字の子へ送る穴あけの予定。
     punch: [PunchPlan; ADMIT_QUEUE],
 }
 
 pub(super) struct Tree {
     relay: Option<RelaySide>,
-    /// ホストの紹介と置き場所（`INTRO_CAP`枠。中継役の形では空）。
+    /// ホストの紹介の表（`INTRO_CAP`枠）。中継役では空。
     intros: Vec<Option<Intro>>,
     reserves: [Option<Reserve>; RESERVE_CAP],
-    /// ホストが外した中継役の子孫へ送る穴あけ（`INTRO_CAP`枠。中継役の形では空）。
+    /// 外したか黙った中継役の子孫へホストが送る穴あけの予定（`INTRO_CAP`枠）。中継役では空。
     punch: Vec<PunchPlan>,
-    /// 中継役へ回した子（`KIDS_CAP`枠。中継役の形では空）。
+    /// 中継役へ回した子の控え（`KIDS_CAP`枠）。中継役では空。
     kids: Vec<Option<Kid>>,
 }
 
@@ -209,7 +208,7 @@ impl Tree {
         }
     }
 
-    /// 中継役`relay_nonce`へ子（nonce・公開鍵）を回したことを覚える（同じペアなら時刻だけ新しくする）。
+    /// 中継役`relay_nonce`へ子を回したことを記録する。同じ組み合わせがあれば時刻だけ更新する。
     fn note_kid(&mut self, relay_nonce: u64, nonce: u64, public: &[u8; PUBLIC_LEN], now: u32) {
         let same =
             |k: &Kid| k.relay_nonce == relay_nonce && k.nonce == nonce && k.public == *public;
@@ -245,7 +244,7 @@ impl Tree {
             .any(|k| k.relay_nonce == relay_nonce && k.nonce == j.nonce && k.public == j.public)
     }
 
-    /// 戻りの受け入れ枠を使った子を忘れる（同じ枠をもう一度取らせない）。
+    /// 受け入れ枠を使った子の控えを消す。同じ子が枠を2回使うのを防ぐ。
     fn forget_kid(&mut self, relay_nonce: u64, nonce: u64, public: &[u8; PUBLIC_LEN]) {
         for k in self.kids.iter_mut() {
             if k.is_some_and(|k| {
@@ -256,7 +255,7 @@ impl Tree {
         }
     }
 
-    /// `from`からJOINが来た: そこへの穴あけを止める（穴は開いている）。
+    /// `from`への穴あけを止める。`from`からJOINが届いたのでもう通信できている。
     pub(super) fn stop_punch(&mut self, from: SocketAddr) {
         let relay = self.relay.iter_mut().flat_map(|r| r.punch.iter_mut());
         for p in relay.chain(self.punch.iter_mut()) {
@@ -269,29 +268,29 @@ impl Tree {
     }
 }
 
-/// 新しい観戦者を受け入れる余地。
+/// 新しくJOINした観戦者を受け入れられるかどうか。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum Room {
     Free,
-    /// 中継役の子が戻ってきた。受け入れ枠`Seat`と入れ替える（満杯でも受け入れる）。
-    Back(Seat),
+    /// 中継役から戻ってきた子。前に数えていた分（`BackSlot`）と入れ替えるので満員でも受け入れる。
+    Back(BackSlot),
     Full,
 }
 
-/// 戻ってきた子と入れ替える受け入れ枠。
+/// 戻ってきた子の分を前にどこで数えていたか。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum Seat {
-    /// 置き場所の表の添字（名前で見分けた）。
+pub(super) enum BackSlot {
+    /// 紹介の表の添字。表に子の記録が残っていた。
     Placement(usize),
-    /// 中継役の枠（添字）の前払い（中継役がもう数えていない子）。
+    /// 中継役の枠の添字。中継役のACKで先に子孫の数が減っていた（前払い）。
     Prepaid(usize),
-    /// 外した中継役の取り置き（添字）。
+    /// 取り置きの添字。子のいた中継役はもう外した。
     Reserve(usize),
-    /// 黙っている中継役の枠（添字）の子孫。
+    /// 中継役の枠の添字。中継役が黙っていてまだ子孫として数えている。
     Quiet(usize),
 }
 
-/// `addr`への穴あけを始める。送り終えた枠が無ければいちばん先まで送った枠を使う。
+/// `addr`への穴あけを始める。空いた予定がなければ最も送り進んだものを上書きする。
 fn start_punch(plans: &mut [PunchPlan], addr: SocketAddr, now: u32) {
     let mut c = Candidates::EMPTY;
     if let Ok(x) = Candidate::guess(addr) {
@@ -305,15 +304,16 @@ fn start_punch(plans: &mut [PunchPlan], addr: SocketAddr, now: u32) {
     }
 }
 
-/// 穴あけの予定を進める。送った通数。
+/// 時刻の来た穴あけを送る。戻り値は送った通数。
 fn poll_punch<O: Outlet>(plans: &mut [PunchPlan], now: u32, out: &mut O) -> u64 {
     plans.iter_mut().map(|p| p.poll(now, out) as u64).sum()
 }
 
-/// 中継役のACKに載った中継の状態を反映する。
-/// 子孫が減った分は、まず戻って入り直した子の数（`owed`）から引く。
-/// 残りはまだ戻っていない子の分として`RESERVE_MS`だけ前払いに持つ。
-/// 子のJOINより中継役のACKが先に着いたときに二重に引かないため。
+/// 中継役のACKに載っている子孫の数を反映する。
+/// 子がホストへ戻るとき、ホストには子のJOINと子孫の数が減った中継役のACKが届く。どちらが先に着くかは決まっていない。
+/// 同じ子を2回引かないように先に着いた方を覚えておいて後の方と打ち消し合わせる。
+/// - JOINが先: `owed`に1足す（`owe`）。次に数が減ったときに`owed`から引く
+/// - ACKが先: 減った数を`prepaid`（前払い）に`PREPAID_MS`の間持つ。JOINが来たらそこから引く
 pub(super) fn settle_relay(
     w: &mut Watching,
     relay: RelayState,
@@ -334,26 +334,26 @@ pub(super) fn settle_relay(
             w.prepaid_until = now.wrapping_add(PREPAID_MS);
         }
     } else if new > old {
-        // 届く順が入れ替わった古いACKで減って見えた分は次のACKで戻る。
+        // 順が入れ替わって届いた古いACKで減ったように見えた分は次のACKで元に戻る。
         w.prepaid = prepaid(w, now).saturating_sub(new - old);
     }
     w.relay = relay;
     w.admit_ack = admit_ack;
-    // ホストが外した中継役が入り直すと番号は観戦者の側の続きから。
+    // 外された中継役が入り直したときはその観戦者が最後に受け取った番号の続きから依頼を出す。
     w.admit_next = w.admit_next.max(admit_ack);
 }
 
-/// 数える子孫の数（偽りの値は`RELAY_CHILDREN`に切り詰める）。
+/// ACKの子孫の数。`RELAY_CHILDREN`を越える偽りの値は切り詰める。
 fn counted(r: &RelayState) -> u8 {
     r.descendants.min(RELAY_CHILDREN)
 }
 
-/// 二重に数えない子孫の数。
+/// 人数に数える子孫の数。もうホストに戻った分（`owed`）は直接の観戦者として数えるので引く。
 fn descendants(w: &Watching) -> u8 {
     counted(&w.relay).saturating_sub(w.owed)
 }
 
-/// 切れていない前払い。
+/// 期限の切れていない前払いの数。
 fn prepaid(w: &Watching, now: u32) -> u8 {
     if before(now, w.prepaid_until) {
         w.prepaid
@@ -362,9 +362,8 @@ fn prepaid(w: &Watching, now: u32) -> u8 {
     }
 }
 
-/// 中継役`w`の子が1人ホストへ戻って入り直した。
-/// 前払いがあればそれを使い、無ければ子孫の数から1引く（`owed`）。
-/// 中継役が数えている数より多くは引かない。
+/// 中継役`w`の子が1人ホストへ戻って入り直したことを反映する。
+/// 前払いがあればそこから引き、なければ`owed`に足す。`owed`は中継役が数えている子孫の数を越えない。
 fn owe(w: &mut Watching, now: u32) {
     if prepaid(w, now) > 0 {
         w.prepaid -= 1;
@@ -373,9 +372,9 @@ fn owe(w: &mut Watching, now: u32) {
     }
 }
 
-/// 紹介・依頼に載せる相手の候補: 相手のJOINの候補とホストに見えた送信元。
-/// loopback・LANのアドレスは受け手と公開アドレス（ホストに見えた送信元のIP）が同じときだけ載せる。
-/// 区分は申告の種類でなくアドレスで見る（種類はJOINの送り手が書ける）。
+/// 紹介と依頼に載せる相手の候補。相手がJOINに載せた候補とホストに見えた相手の送信元`seen`。
+/// loopbackとLANのアドレスは相手と受け手（`other_seen`）の公開アドレスが同じときだけ載せる。公開アドレスはホストに見えた送信元のIP。
+/// 区分は候補の種類でなくアドレスで判定する。種類はJOINの送信者が自由に書ける。
 fn tree_cands(own: &Candidates, seen: SocketAddr, other_seen: SocketAddr) -> Candidates {
     let same_public = seen.ip() == other_seen.ip();
     let mut c = Candidates::EMPTY;
@@ -401,7 +400,7 @@ fn reach_at_least(c: &Candidates, floor: Scope) -> Candidates {
     out
 }
 
-/// 候補の区分のうちいちばん広いもの（候補が無ければloopback）。
+/// 候補の区分のうちいちばん広いもの（候補がなければloopback）。
 fn widest(c: &Candidates) -> Scope {
     c.as_slice()
         .iter()
@@ -411,13 +410,8 @@ fn widest(c: &Candidates) -> Scope {
 }
 
 impl SpectateHost {
-    /// 中継役の配信側（リングバッファ`RING_CAP`。確保はここだけ）。
-    /// sessionと秘密の乱数は観戦用のコードのもの（子のJOINのタグを検証する）。
-    pub fn relay(session_id: u32, secret: Secret, key: RelayKey) -> Self {
-        Self::relay_with_capacity(session_id, secret, key, RING_CAP)
-    }
-
-    /// 検査の小さいリングバッファ。
+    /// 中継役の配信側を作る。確保するのはここだけ。`cap`はリングバッファに入る記録の数。
+    /// `session_id`と`secret`は観戦用のコードのものを渡す。子のJOINのタグを検証するのに使う。
     pub fn relay_with_capacity(session_id: u32, secret: Secret, key: RelayKey, cap: usize) -> Self {
         Self::build(
             session_id,
@@ -435,22 +429,19 @@ impl SpectateHost {
         self.tree.is_relay()
     }
 
-    /// 送信元`addr`の観戦者の上りの太さの見積もり（B/s）。中継役を選ぶのに使う。
+    /// 送信元`addr`の観戦者の上りの見積もり（B/s）を入れる。中継役を選ぶのに使う。
     pub fn note_uplink(&mut self, addr: SocketAddr, bps: u32) {
         for w in self.slots.iter_mut().flatten().filter(|w| w.addr == addr) {
             w.uplink = bps;
         }
     }
 
-    /// 送信元`addr`の観戦者を中継役に選んだかどうか。
+    /// 送信元`addr`の観戦者を中継役に選んでいるかどうか。
     pub fn is_relay_of(&self, addr: SocketAddr) -> bool {
-        self.slots
-            .iter()
-            .flatten()
-            .any(|w| w.addr == addr && w.relay_role)
+        self.watching(addr).is_some_and(|w| w.relay_role)
     }
 
-    /// 返事待ちの紹介の数（人数に数えているもの）。
+    /// 観戦者の人数に数えている紹介の数。
     pub fn pending_intros(&self) -> usize {
         self.tree
             .intros
@@ -460,7 +451,7 @@ impl SpectateHost {
             .count()
     }
 
-    /// 戻る観戦者のために取り置いている受け入れ枠の数（外した中継役の取り置きと中継役の前払い）。
+    /// 戻ってくる子のために空けている受け入れ枠の数。取り置きと前払いの合計。
     pub fn reserved(&self, now: u32) -> usize {
         let removed: usize = self
             .tree
@@ -474,7 +465,7 @@ impl SpectateHost {
         removed + prepaid
     }
 
-    /// 中継役の配信側の中継の状態（観戦者のACKに載せる）。ホストの形では「紹介しないで」。
+    /// 中継役の配信側の状態。この観戦者がホストへ返すACKに載せる。ホストでは「紹介しないで」を返す。
     pub fn relay_state(&self) -> RelayState {
         match &self.tree.relay {
             Some(side) => RelayState {
@@ -487,10 +478,9 @@ impl SpectateHost {
         }
     }
 
-    /// 中継役: 受けた記録を番号を変えずに積む。
-    /// `idx`が次の番号より先なら自分が飛んでいる。そのため持っているものを捨ててそこから積み直す（続きを持たなくなった子は次の`poll`がREHOMEで戻す）。
-    /// 前の番号（もう持っている番号）の記録は積まずに捨てる。
-    /// 積んだらtrue。
+    /// 中継役: ホストから受けた記録を同じ番号で積む。戻り値: 積んだかどうか。
+    /// - `idx`が次の番号より先: 自分がホストに飛ばされた。持っている記録を捨てて`idx`から積み直す。続きがなくなった子は次の`poll`がREHOMEで戻す
+    /// - `idx`が次の番号より前: もう過ぎた番号なので捨てる
     pub fn push_at(&mut self, idx: u32, rec: Record) -> bool {
         let Some(side) = self.tree.relay.as_mut() else {
             return false;
@@ -521,7 +511,8 @@ impl SpectateHost {
         true
     }
 
-    /// 中継役: 受け入れの依頼を控える（子は`RELAY_CHILDREN`人まで。同じ子の依頼の重複は受けたことにする）。受けたらtrue。
+    /// 中継役: 受け入れの依頼を覚えて子への穴あけを始める。戻り値: 受けたかどうか。
+    /// 子は依頼の分も含めて`RELAY_CHILDREN`人まで。同じ子の依頼がまた来たら受けたことにする。
     pub fn admit(&mut self, a: SpectateAdmit, now: u32) -> bool {
         let children = self.direct_count();
         let Some(side) = self.tree.relay.as_mut() else {
@@ -549,10 +540,21 @@ impl SpectateHost {
         }
     }
 
-    /// 中継役: 子の全員へREHOMEを送って外す。控えた依頼を捨てる（配信側は残る）。
+    /// 中継役: 子を全員REHOMEで元のホストへ戻し、覚えている依頼を捨てる。この後も新しい依頼は受けられる。
     pub fn rehome_children<O: Outlet>(&mut self, out: &mut O) {
+        self.rehome_where(|_| true, out);
+        if let Some(side) = self.tree.relay.as_mut() {
+            side.admits = [None; ADMIT_QUEUE];
+            side.punch = [PunchPlan::none(); ADMIT_QUEUE];
+        }
+    }
+
+    /// `gone`がtrueを返す子へREHOMEを送って枠を空ける。
+    fn rehome_where<O: Outlet>(&mut self, gone: impl Fn(&Watching) -> bool, out: &mut O) {
         for slot in self.slots.iter_mut() {
-            if let Some(w) = slot.as_ref() {
+            if let Some(w) = slot.as_ref()
+                && gone(w)
+            {
                 emit_sealed(
                     &w.keys,
                     Sender::SpectateHost,
@@ -563,16 +565,12 @@ impl SpectateHost {
                     out,
                 );
                 self.counts.rehomes_sent += 1;
+                *slot = None;
             }
-            *slot = None;
-        }
-        if let Some(side) = self.tree.relay.as_mut() {
-            side.admits = [None; ADMIT_QUEUE];
-            side.punch = [PunchPlan::none(); ADMIT_QUEUE];
         }
     }
 
-    /// 中継役: 配信をやめる（観戦を終えるとき。子へREHOMEを送る。作り直さない）。
+    /// 中継役: 観戦を終えるときに配信をやめる。子をREHOMEで戻す。もう再開しない。
     pub fn stop_relay<O: Outlet>(&mut self, out: &mut O) {
         self.rehome_children(out);
         if let Some(side) = self.tree.relay.as_mut() {
@@ -580,7 +578,8 @@ impl SpectateHost {
         }
     }
 
-    /// 上（ホスト）が聞こえているかどうかを渡す。聞こえなくなったら子をREHOMEで戻す（空の生存確認（ping）が続いて子が沈黙に気づかないのを防ぐ）。
+    /// 中継役: ホストから届いているかどうかを渡す。届かなくなったら子をREHOMEで戻す。
+    /// 戻さないと中継役の生存確認（ping）だけが届き続け、子は記録が止まったことに気づかない。
     fn set_upstream<O: Outlet>(&mut self, ok: bool, out: &mut O) {
         let Some(side) = self.tree.relay.as_mut() else {
             return;
@@ -592,11 +591,10 @@ impl SpectateHost {
         }
     }
 
-    /// 中継役の配信側が子へ記録を渡し始めてよい番号かどうか。
-    /// 積んだ範囲が対象。受けたまま積んでいない分を見込んで、積んだ終わりの先1ウィンドウまで。
-    /// まだ1つも積んでいなければ受ける。
-    /// ホストは中継役のackまでの番号しか頼まない。
-    /// 最初に積んだ番号が子の始まりより先なら、`poll`がREHOMEで戻す。
+    /// 中継役が番号`idx`から子へ配信を始めてよいかどうか。
+    /// 持っている範囲と、その終わりから`SEND_WINDOW`先までならよい。ホストから届いていてもまだ積んでいない記録があるため。
+    /// 1つも積んでいなければいつもtrue。ホストは中継役のackまでの番号しか頼まないため。
+    /// それでも最初に積んだ番号の方が先だったときは`poll`が子をREHOMEで戻す。
     fn relay_has(&self, idx: u32) -> bool {
         let Some(side) = self.tree.relay.as_ref() else {
             return false;
@@ -604,10 +602,10 @@ impl SpectateHost {
         !side.started || (self.head <= idx && idx <= self.next.saturating_add(SEND_WINDOW))
     }
 
-    /// 中継役の配信側のJOIN: 依頼で名指しされた子（nonce・epoch・公開鍵）だけを受ける。
-    /// 記録は子の続きの番号から渡す。無ければ依頼の始める番号から渡す。
-    /// どちらも持っていなければREHOMEを返す（子の記録に飛びを作らない）。
-    /// 同じ子の別の経路の2つ目の枠は、1つ目と同じ所から渡す。
+    /// 中継役: 子のJOINを処理する。依頼にある子（nonce・epoch・公開鍵が一致）だけを受け入れる。
+    /// 子が載せた続きの番号から配信する。それを持っていなければ依頼に書かれた番号から始める。
+    /// どちらも持っていなければREHOMEを返す。途中から始めると子の記録が抜けるため。
+    /// 同じ子がIPv4とIPv6の両方からJOINすると2つ目の枠を作る。2つ目は1つ目と同じ番号から配信する。
     pub(super) fn relay_join<O: Outlet>(
         &mut self,
         from: SocketAddr,
@@ -631,9 +629,8 @@ impl SpectateHost {
             .and_then(|i| side.admits.get(i).copied().flatten())
             .map(|(a, _)| a);
         let same = |w: &&Watching| w.addr != from && w.nonce == j.nonce && w.public == j.public;
-        // 別の経路の枠がACKを返していて聞こえている（`REJOIN_MS`の内にACKを受けた）なら、観戦者はそちらを選択済み。
-        // そのため双子の枠は追加しない（ホストの`twin_is_live`と同じ向き）。
-        // JOINは誰でも再送できるので、聞こえているかはACKの受信で見る。
+        // もう片方の経路の枠に最近ACKが返っていれば（`REJOIN_MS`以内）子はそちらの経路を選んでいる。2つ目の枠は作らない（ホストの`twin_is_live`と同じ）。
+        // JOINは誰でも再送できるのでACKで判定する。
         let twin_live = self
             .slots
             .iter()
@@ -654,28 +651,17 @@ impl SpectateHost {
                 return Err(DropReason::NotAdmitted);
             }
         };
-        // この送信元の枠（あれば作り直す）を除いた同じ観戦者の枠。これが上限なら1つ増やすと越える。
+        // この送信元の枠は作り直すので数えない。ほかの経路の枠だけで上限なら断る。
         if self.slots.iter().flatten().filter(|w| same(w)).count() >= SLOTS_PER_IDENTITY {
             self.counts.twin_refused += 1;
             return Err(DropReason::NotAdmitted);
         }
-        let held = known
-            .and_then(|i| self.slots.get(i))
-            .and_then(Option::as_ref);
-        if held.is_some_and(|w| acked_recently(w, now)) {
-            self.counts.rekey_held += 1;
+        if self.hold_known(known, now) {
             return Ok(HostEvent::Throttled);
         }
-        if held.is_some_and(|w| elapsed(now, w.keyed_at) < REKEY_GAP_MS) {
-            self.counts.join_throttled += 1;
-            return Ok(HostEvent::Throttled);
-        }
-        if !self.take_agree_slot(now) {
-            self.counts.join_throttled += 1;
-            return Ok(HostEvent::Throttled);
-        }
-        let Some(keys) = self.agree(&j.public) else {
-            return Err(DropReason::WeakKey);
+        let keys = match self.join_keys(&j.public, now) {
+            Ok(k) => k,
+            Err(r) => return r,
         };
         if let Some(side) = self.tree.relay.as_mut()
             && let Some(i) = admit
@@ -697,17 +683,8 @@ impl SpectateHost {
             self.counts.rehomes_sent += 1;
             return Ok(HostEvent::Rehomed);
         };
-        let name = Name::new(
-            std::str::from_utf8(j.name.get(..usize::from(j.name_len)).unwrap_or(&[])).unwrap_or(""),
-        );
-        let id = Joiner {
-            addr: from,
-            nonce: j.nonce,
-            public: j.public,
-            keys,
-        };
         let cookie = self.next_cookie();
-        let fresh = Self::fresh(id, name, j.ff_max, j.tree, start, cookie, now);
+        let fresh = Self::fresh(Joiner::new(from, j, keys), j, start, cookie, now);
         let slot = match known {
             Some(i) => self.slots.get_mut(i),
             None => self.slots.iter_mut().find(|w| w.is_none()),
@@ -722,24 +699,18 @@ impl SpectateHost {
         Ok(HostEvent::Joined)
     }
 
-    /// 中継役の子孫と返事待ちの紹介の数（`spectator_count`の木の分）。
+    /// 中継役の子孫と、人数に数えている紹介の数。`spectator_count`のうち直接の観戦者でない分。
     pub(super) fn tree_count(&self) -> usize {
         let descendants: usize = self.reps().map(|(_, w)| usize::from(descendants(w))).sum();
         descendants + self.pending_intros()
     }
 
-    /// 代表の枠（添字と観戦者）。
-    fn reps(&self) -> impl Iterator<Item = (usize, &Watching)> + '_ {
-        (0..SLOT_CAP)
-            .filter(|&i| self.is_representative(i))
-            .filter_map(|i| self.slots.get(i).and_then(Option::as_ref).map(|w| (i, w)))
-    }
-
-    /// JOINの観戦者を受け入れる余地。
-    /// 中継役の子が戻ってきたなら、その受け入れ枠と入れ替える（満杯でも受け入れる）。
-    /// 戻った子は名前（置き場所の表）で見分ける。
-    /// 表から空けられて表に無くても、続きの番号があって親を替えたことのあるJOINなら、前払い・外した中継役の取り置き・黙っている中継役の子孫の順に使う。
-    /// 新しい観戦者が満杯かどうかの判定には、取り置きと前払いも数える。
+    /// JOINしてきた観戦者を受け入れられるかどうか。
+    /// 中継役から戻ってきた子は前に数えていた分と入れ替えるので満員でも受け入れる。次の順に探す:
+    /// 1. 紹介の表にある子（nonceと公開鍵が一致）
+    /// 2. 表から消えた子。続きの番号があり、親を替えたことがあり、子を持たないJOINだけ。前払い → 取り置き → 黙っている中継役の子孫の順に探す
+    ///
+    /// 新しい観戦者は取り置きと前払いも数に入れて満員かどうかを決める。
     pub(super) fn room(&self, j: &SpectateJoin, now: u32) -> Room {
         let placed = self
             .tree
@@ -752,9 +723,9 @@ impl SpectateHost {
             })
             .max_by_key(|(_, x)| x.at);
         if let Some((i, _)) = placed {
-            return Room::Back(Seat::Placement(i));
+            return Room::Back(BackSlot::Placement(i));
         }
-        // 表から空けられた子の受け入れ枠は、その中継役へ回したと覚えている子（`kids`）にだけ渡す（JOINの木のフィールドは送り手が書ける）。
+        // JOINの木のフィールドは送信者が自由に書ける。その中継役へ回した記録（`kids`）のある子にだけ枠を渡す。
         let t = &j.tree;
         if t.resume_from.is_some() && t.epoch != 0 && !t.has_children {
             let kid = |relay_nonce: u64| self.tree.is_kid(relay_nonce, j);
@@ -762,17 +733,17 @@ impl SpectateHost {
                 .reps()
                 .find(|(_, w)| prepaid(w, now) > 0 && kid(w.nonce))
             {
-                return Room::Back(Seat::Prepaid(i));
+                return Room::Back(BackSlot::Prepaid(i));
             }
             if let Some(i) = self.tree.reserves.iter().position(|r| {
                 r.is_some_and(|r| r.count > 0 && before(now, r.until) && kid(r.relay_nonce))
             }) {
-                return Room::Back(Seat::Reserve(i));
+                return Room::Back(BackSlot::Reserve(i));
             }
             if let Some((i, _)) = self.reps().find(|(_, w)| {
                 elapsed(now, w.last_ack_at) > RELAY_QUIET_MS && descendants(w) > 0 && kid(w.nonce)
             }) {
-                return Room::Back(Seat::Quiet(i));
+                return Room::Back(BackSlot::Quiet(i));
             }
         }
         if self.spectator_count() + self.reserved(now) < MAX_SPECTATORS {
@@ -782,23 +753,23 @@ impl SpectateHost {
         }
     }
 
-    /// 戻った子`room`が元いた中継役のnonce（分かれば）。
+    /// 戻った子がいた中継役のnonce。戻った子でなければ`None`。
     pub(super) fn came_from(&self, room: Room) -> Option<u64> {
-        let Room::Back(seat) = room else {
+        let Room::Back(back) = room else {
             return None;
         };
-        match seat {
-            Seat::Placement(i) => self
+        match back {
+            BackSlot::Placement(i) => self
                 .tree
                 .intros
                 .get(i)
                 .copied()
                 .flatten()
                 .map(|x| x.relay_nonce),
-            Seat::Prepaid(i) | Seat::Quiet(i) => {
+            BackSlot::Prepaid(i) | BackSlot::Quiet(i) => {
                 self.slots.get(i).and_then(Option::as_ref).map(|w| w.nonce)
             }
-            Seat::Reserve(i) => self
+            BackSlot::Reserve(i) => self
                 .tree
                 .reserves
                 .get(i)
@@ -808,7 +779,7 @@ impl SpectateHost {
         }
     }
 
-    /// 戻った子`room`（nonce・公開鍵）を受け入れた。入れ替えた受け入れ枠を1つ使う。
+    /// 戻った子を受け入れたときに前に数えていた分を1つ減らす。
     pub(super) fn take_room(
         &mut self,
         room: Room,
@@ -816,22 +787,22 @@ impl SpectateHost {
         public: &[u8; PUBLIC_LEN],
         now: u32,
     ) {
-        let Room::Back(seat) = room else {
+        let Room::Back(back) = room else {
             return;
         };
         if let Some(r) = self.came_from(room) {
             self.tree.forget_kid(r, nonce, public);
         }
         self.counts.reserved_used += 1;
-        match seat {
-            Seat::Placement(i) => self.take_placement(i, now),
-            Seat::Prepaid(i) => {
+        match back {
+            BackSlot::Placement(i) => self.take_placement(i, now),
+            BackSlot::Prepaid(i) => {
                 if let Some(w) = self.slots.get_mut(i).and_then(Option::as_mut) {
                     w.prepaid = w.prepaid.saturating_sub(1);
                 }
             }
-            Seat::Reserve(i) => self.take_reserve(None, Some(i), now),
-            Seat::Quiet(i) => {
+            BackSlot::Reserve(i) => self.take_reserve(None, Some(i), now),
+            BackSlot::Quiet(i) => {
                 if let Some(w) = self.slots.get_mut(i).and_then(Option::as_mut) {
                     owe(w, now);
                 }
@@ -839,10 +810,12 @@ impl SpectateHost {
         }
     }
 
-    /// 置き場所`i`の子が戻った。
-    /// 中継役を外した後なら取り置き、中継役が依頼を受け取っていればその子孫の数を、それぞれ1つ使う。
-    /// 中継役がまだ受け取っていなければ、受け取ったときに引く（`drop_admitted`）。
-    /// 同じ名前の古い置き場所で中継役が受け取ったものは消す（その中継役はやがて子を外して前払いで数え直す）。
+    /// 紹介の表の`i`番目の子が戻ったときに数えていた分を1つ減らす。
+    /// - 中継役を外した後: 取り置きから引く
+    /// - 中継役が依頼を受け取っている: その子孫の数から引く
+    /// - まだ受け取っていない: ここでは引かず、受け取ったときに引く（`drop_admitted`）
+    ///
+    /// 同じ子の古い記録で中継役が受け取り済みのものも消す。その中継役はやがて子を外し、そのときに前払いで数え直す。
     fn take_placement(&mut self, i: usize, now: u32) {
         let Some(x) = self.tree.intros.get(i).copied().flatten() else {
             return;
@@ -876,7 +849,7 @@ impl SpectateHost {
         }
     }
 
-    /// 取り置きを1つ使う。添字`at`か中継役`nonce`の分を使い、無ければ切れていないどれかを使う。
+    /// 取り置きを1つ使う。添字`at` → 中継役`nonce`のもの → 期限内のどれかの順に探す。
     fn take_reserve(&mut self, nonce: Option<u64>, at: Option<usize>, now: u32) {
         let pick = at
             .filter(|&i| {
@@ -906,9 +879,9 @@ impl SpectateHost {
         }
     }
 
-    /// 枠`i`を空ける（BYE・黙った）。
-    /// 中継役だったなら、その子孫・前払い・返事待ちの紹介の数だけ受け入れ枠を`RESERVE_MS`取り置く。
-    /// 取り置きの表が埋まっていればいちばん新しい取り置きに足す（黙って捨てない）。
+    /// 枠`i`を空ける（観戦者がBYEを送ったか黙ったとき）。
+    /// 中継役だったときは子孫・前払い・人数に数えている紹介の合計を`RESERVE_MS`の間取り置く。戻ってくる子への穴あけも始める。
+    /// 取り置きの表が埋まっていれば最も新しい取り置きに足す。捨てると満員のときに子が戻れない。
     pub(super) fn release(&mut self, i: usize, now: u32) {
         let Some(slot) = self.slots.get_mut(i) else {
             return;
@@ -972,13 +945,13 @@ impl SpectateHost {
         }
     }
 
-    /// 紹介した子からJOINが再送されてきた（紹介が落ちた）場合の処理。
-    /// 同じepochで`ADMIT_TTL_MS`の内なら、計算せずに紹介を再送する。
-    /// 中継役が依頼を受け取った後も再送する。受け取りで紹介を忘れると、子は改めて直接受けられ、中継役は来ない子を寿命まで数えてしまう。
-    /// 違うepochか寿命の後なら、子は戻ってきている。数えるのをやめ、JOINの受け入れは改めて判定する（受け入れ枠は`room`が入れ替える）。
-    /// 平文のJOINは送信元を偽って再送できる。
-    /// そのため紹介した子の送信元でないJOIN（子のもう1つの経路など）へは`JOIN_RESEND_MS`に1回だけ返す。
-    /// 子の送信元（最初のJOINの検証していない送信元）へも`CHILD_RESEND_GAP_MS`に1回だけ返す。
+    /// 紹介した子からまたJOINが来たときの処理。`None`なら呼び手が新しいJOINとして扱う。
+    /// - epochが同じで`ADMIT_TTL_MS`以内: 紹介が届いていない。鍵の計算をせずに紹介を再送する
+    /// - epochが違う・期限を過ぎた・中継役を外したのどれか: 子が戻ってきた。人数に数えるのをやめて`None`を返す（受け入れ枠は`room`が入れ替える）
+    ///
+    /// 中継役が依頼を受け取った後も再送する。再送しないと子を直接受け入れることになり、中継役は来ない子を期限まで数えてしまう。
+    /// JOINは誰でも送信元を偽って再送できるので再送の間隔に下限を付ける。
+    /// 子の送信元へは`CHILD_RESEND_GAP_MS`に1回、それ以外（子のもう1つの経路など）へは`JOIN_RESEND_MS`に1回まで。
     pub(super) fn intro_rejoin<O: Outlet>(
         &mut self,
         from: SocketAddr,
@@ -1035,7 +1008,11 @@ impl SpectateHost {
         Some(HostEvent::Introduced)
     }
 
-    /// 中継役に向く直接の観戦者かどうか。次が全部揃っているとき: 中継を許可している・ネットワーク種別のフラグが届く側・上りが`RELAY_MIN_BPS`以上・「紹介しないで」でない。
+    /// 中継役にできる直接の観戦者かどうか。次の全部を満たすとき:
+    /// - ACKを返していて中継を許可している（中継用の公開鍵を載せている）
+    /// - ほかの観戦者からの通信が届く種類のネットワークにいる
+    /// - 上りが`RELAY_MIN_BPS`以上
+    /// - ACKで「紹介しないで」と言っていない
     pub(super) fn fit_for_relay(w: &Watching) -> bool {
         w.acked
             && w.tree.relay_public.is_some()
@@ -1044,7 +1021,7 @@ impl SpectateHost {
             && !w.relay.no_intro
     }
 
-    /// 中継役が`RELAYS`人に満たなければ向く直接の観戦者を太い順に足す。
+    /// 中継役が`RELAYS`人に足りない分を、中継役にできる観戦者から上りの太い順に選ぶ。
     fn promote_relays(&mut self) {
         for _ in 0..RELAYS {
             let active = self.slots.iter().flatten().filter(|w| w.relay_role).count();
@@ -1052,13 +1029,7 @@ impl SpectateHost {
                 return;
             }
             let mut best: Option<(usize, u32)> = None;
-            for i in 0..SLOT_CAP {
-                if !self.is_representative(i) {
-                    continue;
-                }
-                let Some(w) = self.slots.get(i).and_then(Option::as_ref) else {
-                    continue;
-                };
+            for (i, w) in self.reps() {
                 if !w.relay_role && Self::fit_for_relay(w) && best.is_none_or(|(_, u)| w.uplink > u)
                 {
                     best = Some((i, w.uplink));
@@ -1071,7 +1042,7 @@ impl SpectateHost {
         }
     }
 
-    /// 中継役`i`（nonce `nonce`）への返事待ちの紹介の数（人数に数えているものと受け取り待ちの入れ替え）。
+    /// 中継役`i`がまだ受け取っていない紹介の数。人数に数えているものと、受け取り待ちの入れ替え。
     fn pending_for(&self, i: usize, nonce: u64, now: u32) -> u8 {
         self.tree
             .intros
@@ -1083,11 +1054,13 @@ impl SpectateHost {
             .count() as u8
     }
 
-    /// 新しい観戦者（記録を渡し始める番号`start`）を回す中継役を選ぶ。
-    /// 「直接だけ」と「子がいる」の人は回さない。
-    /// 中継役は次が全部揃っている人のうち上りの太い人: ACKが`RELAY_QUIET_MS`以内・子孫 ＋ 返事待ちが`RELAY_CHILDREN`未満・「紹介しないで」でない・`start`を持っている（その中継役の`base` ≤ `start` ≤ ホストが知るその中継役のack）。
-    /// 戻ってきた子は、元の中継役（nonce `avoid`）へは回さない。
-    /// その中継役のBYEより子のJOINが先に着くことがある。
+    /// 新しい観戦者に紹介する中継役を選ぶ。`start`はその観戦者に最初に配信する記録の番号。
+    /// 「直接だけ」の観戦者と子のいる観戦者には紹介しない。
+    /// 次の全部を満たす中継役のうち上りの最も太い人を選ぶ:
+    /// - 最後のACKから`RELAY_QUIET_MS`以内で「紹介しないで」と言っていない
+    /// - 子孫と返事待ちの紹介の合計が`RELAY_CHILDREN`未満
+    /// - `start`の記録を持っている（中継役の`base` ≤ `start` ≤ ホストが知っている中継役のack）
+    /// - `avoid`（戻ってきた子が元いた中継役のnonce）でない。その中継役が抜けたBYEより子のJOINが先に着くことがある
     fn pick_relay(
         &mut self,
         tree: &JoinTree,
@@ -1100,13 +1073,7 @@ impl SpectateHost {
         }
         self.promote_relays();
         let mut best: Option<(usize, u32)> = None;
-        for i in 0..SLOT_CAP {
-            if !self.is_representative(i) {
-                continue;
-            }
-            let Some(w) = self.slots.get(i).and_then(Option::as_ref) else {
-                continue;
-            };
+        for (i, w) in self.reps() {
             let ok = w.relay_role
                 && avoid != Some(w.nonce)
                 && !w.relay.no_intro
@@ -1122,8 +1089,8 @@ impl SpectateHost {
         best.map(|(i, _)| i)
     }
 
-    /// 紹介の表の空き。無ければ中継役が受け取って子が移った置き場所のうち最も古いものを空ける。
-    /// その子が戻ったときは新しい観戦者と同じに扱う。
+    /// 紹介の表の空き。なければ、中継役が受け取り済みで子がまだ戻っていないもののうち最も古い記録を消して空ける。
+    /// 消した子は後で戻っても紹介の表では見分けられず、控え（`kids`）で見分ける。
     fn intro_slot(&mut self) -> Option<usize> {
         if let Some(i) = self.tree.intros.iter().position(Option::is_none) {
             return Some(i);
@@ -1142,7 +1109,7 @@ impl SpectateHost {
         Some(i)
     }
 
-    /// 中継役を選べたら子へ紹介を、中継役へ受け入れの依頼を送り、返事待ちの紹介を持つ。選べなければfalse（直接受ける）。
+    /// 中継役を選んで紹介する。戻り値: 紹介したかどうか。falseなら呼び手が直接受け入れる。
     pub(super) fn introduce<O: Outlet>(
         &mut self,
         child: Joiner,
@@ -1165,8 +1132,8 @@ impl SpectateHost {
         true
     }
 
-    /// 子`child`（JOINの木のフィールド`tree`）へ中継役`at`の紹介を、中継役へ受け入れの依頼を送り、紹介の表に持つ。
-    /// 入れ替え（`swap`）の紹介は人数に数えない（葉は元の枠で数えている）。
+    /// 子へ中継役`at`の紹介を送り、中継役へ受け入れの依頼を送り、紹介の表に入れる。
+    /// 入れ替え（`swap`）なら人数に数えない。その観戦者はまだ直接の枠で数えているため。
     #[allow(clippy::too_many_arguments)] // 紹介の表の1行を作る値をそのまま受ける。
     fn send_intro<O: Outlet>(
         &mut self,
@@ -1240,7 +1207,8 @@ impl SpectateHost {
         true
     }
 
-    /// マッチの切れ目（最後に積んだ`Seg`・`Frame`・`End`が`Seg`）なら、その`Seg`の番号。
+    /// マッチの切れ目なら始まったマッチの`Seg`の番号。
+    /// 切れ目は`Seg`を積んでから最初の`Frame`か`End`を積むまで。名前と選択の記録は積んでいてもよい。
     fn cut_point(&self) -> Option<u32> {
         let seg = self.preamble_start.checked_sub(1)?;
         if seg < self.head || seg >= self.next {
@@ -1250,7 +1218,7 @@ impl SpectateHost {
         matches!(rec, Record::Seg { .. }).then_some(seg)
     }
 
-    /// `nonce`・公開鍵`public`の観戦者への紹介が表にあるかどうか（戻った子の置き場所は数えない）。
+    /// この観戦者への紹介が表にあるかどうか。戻ってきた子の記録は数えない。
     fn has_intro(&self, nonce: u64, public: &[u8; PUBLIC_LEN]) -> bool {
         self.tree
             .intros
@@ -1259,11 +1227,15 @@ impl SpectateHost {
             .any(|x| !x.child_moved && x.child.nonce == nonce && x.child.public == *public)
     }
 
-    /// 入れ替え: マッチの切れ目で直接の観戦者が`RELAYS`人を越えていれば、紹介の条件を満たす中継役へ直接の葉を1人回す。
-    /// 中継役が受け取るか`ADMIT_TTL_MS`経つまで、次の葉は回さない。
-    /// 回す葉は枠の番号の小さい方から選ぶ。
-    /// 次の人を除き、ackがその`Seg`の番号以上で黙っていない葉に限る: 中継役・中継役に向く予備・子がいる人・測りの番を持つ人・紹介が表にある人。
-    /// 「直接だけ」とJOINの「子がいる」の人は`pick_relay`が断る。
+    /// 入れ替え。マッチの切れ目に直接の観戦者が`RELAYS`人を越えていれば1人を中継役の下へ移す。
+    /// 前に移した人の依頼を中継役が受け取るか`ADMIT_TTL_MS`経つまで次の人は移さない。
+    /// 枠の番号の小さい方から探す。次の人は移さない:
+    /// - 中継役・中継役にできる人
+    /// - 子がいる人・「直接だけ」の人
+    /// - 上りを測っている途中の人
+    /// - もう紹介が表にある人
+    /// - 前のマッチの記録をまだ受け取り終えていない人（ackが切れ目の`Seg`より前）
+    /// - `RELAY_QUIET_MS`黙っている人
     fn swap_leaves<O: Outlet>(&mut self, now: u32, out: &mut O) {
         let Some(seg) = self.cut_point() else {
             return;
@@ -1313,10 +1285,9 @@ impl SpectateHost {
         }
     }
 
-    /// 中継役`i`（nonce `nonce`）が番号`upto`までの依頼を受け取った。
-    /// その紹介は中継役の子孫の数に移った。
-    /// 子がもう戻っていれば、中継役の数える子孫から1引いて表から消す。
-    /// 入れ替えの葉なら元の直接の枠を空ける（人数は中継役の子孫へ移った）。
+    /// 中継役`i`が`upto`番までの依頼を受け取ったことを反映する。紹介の分は中継役の子孫の数で数えるようになる。
+    /// - 子がもう戻ってきていた: 子孫の数から1引いて表から消す
+    /// - 入れ替え: 移った観戦者の直接の枠を空ける
     pub(super) fn drop_admitted(&mut self, i: usize, nonce: u64, upto: u16, now: u32) {
         let Some(w) = self
             .slots
@@ -1360,9 +1331,8 @@ impl SpectateHost {
         }
     }
 
-    /// 直接の枠が残っている観戦者が親を替えて戻った（epochの進んだJOIN）。
-    /// その観戦者の紹介を、戻った子として付ける（`intro_rejoin`と同じ）。
-    /// 中継役がもう依頼を受け取っていれば、その受け入れ枠を使う（`take_placement`）。
+    /// 直接の枠が残っている観戦者が、入れ替えで移った先の中継役から戻ってきたときの処理（epochの進んだJOIN）。
+    /// 紹介の表に「戻った」と記録する。中継役が依頼を受け取っていれば数えていた分も減らす（`take_placement`）。
     pub(super) fn back_while_direct(&mut self, nonce: u64, public: &[u8; PUBLIC_LEN], now: u32) {
         for k in 0..INTRO_CAP {
             let Some(x) = self.tree.intros.get_mut(k).and_then(Option::as_mut) else {
@@ -1379,8 +1349,8 @@ impl SpectateHost {
         }
     }
 
-    /// ACKが`RELAY_QUIET_MS`来ない中継役の子孫へ穴あけを始める（中継役が落ちると子はホストのNATの穴が閉じた後にJOINを送る）。
-    /// 次のACKが来るまで1回だけ。
+    /// `RELAY_QUIET_MS`黙っている中継役の子孫へホストから穴あけを始める。
+    /// 中継役が落ちると、子はホストのNATの穴が閉じた後にJOINを送ってくる。先に穴を開けて届くようにする。次にACKが来るまで1回だけ。
     fn punch_quiet_relays(&mut self, now: u32) {
         for (i, slot) in self.slots.iter_mut().enumerate() {
             let Some(w) = slot.as_mut() else {
@@ -1403,7 +1373,9 @@ impl SpectateHost {
         }
     }
 
-    /// `poll`の頭の処理。中継役の形なら子を外す処理と依頼の寿命切れの処理。ホストの形なら取り置きの寿命切れの処理と依頼の再送。配信側をやめていればfalse。
+    /// `poll`の最初の処理。戻り値: 続けてよいかどうか。配信をやめた中継役ならfalse。
+    /// - 中継役: 期限の切れた依頼を捨てる。穴あけを送る。続きを持っていない子を元のホストへ戻す
+    /// - ホスト: 期限の切れた取り置きと紹介を片付ける。穴あけと依頼の再送を送る。入れ替えをする
     pub(super) fn tree_poll<O: Outlet>(&mut self, now: u32, out: &mut O) -> bool {
         if let Some(side) = self.tree.relay.as_mut() {
             if side.stopped {
@@ -1416,24 +1388,9 @@ impl SpectateHost {
                 }
             }
             self.counts.punches_sent += poll_punch(&mut side.punch, now, out);
-            // 自分が飛んだかリングから落ちて続きを持たなくなった子は元のホストへ戻す。
-            for slot in self.slots.iter_mut() {
-                if let Some(w) = slot.as_ref()
-                    && w.ack < self.head
-                {
-                    emit_sealed(
-                        &w.keys,
-                        Sender::SpectateHost,
-                        &self.seq,
-                        self.session_id,
-                        w.addr,
-                        &Message::SpectateRehome,
-                        out,
-                    );
-                    self.counts.rehomes_sent += 1;
-                    *slot = None;
-                }
-            }
+            // 自分がホストに飛ばされたかリングバッファからあふれて続きの記録がなくなった子を元のホストへ戻す。
+            let head = self.head;
+            self.rehome_where(|w| w.ack < head, out);
             return true;
         }
         for r in self.tree.reserves.iter_mut() {
@@ -1464,7 +1421,7 @@ impl SpectateHost {
                 continue;
             };
             if !intro.admitted && relay.admit_ack >= intro.no {
-                // ACKの後に届いた、中継役が依頼を受け取ったという情報（`drop_admitted`が見ていない）。
+                // 中継役が受け取ったことはACKで分かっているが`drop_admitted`がまだ反映していない。下でまとめて反映する。
                 if let Some(a) = admitted.get_mut(k) {
                     *a = Some((intro.relay_at, intro.relay_nonce, intro.no));
                 }
@@ -1496,7 +1453,7 @@ impl SpectateHost {
     }
 }
 
-/// 紹介`intro`の受け入れの依頼。子のepochは子が紹介を受けて1進めた後の値（中継役へのJOINの値）。
+/// 紹介`intro`についての中継役への依頼。epochは子が紹介を受けて1進めた後の値。子はこの値で中継役へJOINする。
 fn admit_msg(intro: &Intro) -> Message {
     Message::SpectateAdmit(SpectateAdmit {
         no: intro.no,
@@ -1510,66 +1467,66 @@ fn admit_msg(intro: &Intro) -> Message {
 
 // ============================ 観戦者 ============================
 
-/// 紹介された中継役（観戦者のいまの親）。
+/// 観戦者が親にしている中継役。
 #[derive(Debug, Clone, Copy)]
 pub(super) struct RelayParent {
     pub(super) cands: Candidates,
     pub(super) keys: DirKeys,
     /// 最初のSTREAMを送ってきた送信元。
     pub(super) addr: Option<SocketAddr>,
-    /// 最後にSTREAMを受けた時刻。
+    /// 最後にSTREAMを受けた時刻。まだなら`None`。
     pub(super) heard: Option<u32>,
     /// 紹介を受けた時刻。
     pub(super) since: u32,
 }
 
-/// 観戦者の木のカウンタ。
+/// 観戦者の側の中継の木のカウンタ。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct TreeCounts {
-    /// 元のホストから受けた紹介（親を中継役に替えた）。
+    /// 紹介を受けて親を中継役に替えた数。
     pub intros_taken: u64,
-    /// 受けなかった紹介（古いepoch・親が中継役・子がいる・鍵を作れない）。
+    /// 受けなかった紹介。epochが違う・親がもう中継役・「直接だけ」・子がいる・紹介が多すぎる・使える候補がない・鍵を作れない。
     pub intros_ignored: u64,
     pub admits_taken: u64,
-    /// 元のホストから受けなかった依頼（番号が前 ＋ 1でない・中継しない・控えが満杯）。
+    /// 受けなかった依頼。番号が前の次でない・中継できない・空きがない。
     pub admits_ignored: u64,
-    /// 元のホストの鍵で開けなかった紹介・依頼（偽の紹介など）。
+    /// 開けなかったか種類の違う紹介・依頼・測定の依頼。元のホストのふりをした偽物など。
     pub control_dropped: u64,
-    /// 中継役から受けたREHOME。
+    /// 中継役から受けたREHOMEの数。
     pub rehomes: u64,
-    /// 紹介から`REJOIN_MS`の内に中継役からSTREAMが来ずに「直接だけ」で戻った。
+    /// 紹介から`REJOIN_MS`経っても中継役からSTREAMが来ず、「直接だけ」になって戻った数。
     pub unreached: u64,
-    /// 中継役の流れが`REJOIN_MS`途切れて戻った。
+    /// 中継役のSTREAMが`REJOIN_MS`途切れて戻った数。
     pub parent_silent: u64,
-    /// 始めた測りの番（元のホストのMEASURE。同じ番号の再送は数えない）。
+    /// 始めた上りの測定の数。同じ番号のMEASUREの再送は数えない。
     pub measures_taken: u64,
-    /// 元のホストから受けなかった測りの番（中継しない・親が中継役・子がいる）。
+    /// 受けなかった測定の数。中継できない・親が中継役・子がいる・前の測定から間がない。
     pub measures_ignored: u64,
-    /// 元のホストへ送った測りのペアの数（1ペア2通）。
+    /// 送った測定のパケット（PAIR）の数。1ペアで2。
     pub pairs_sent: u64,
-    /// 照合のずれで中継役の下から「直接だけ」で戻った（[`Watcher::return_on_mismatch`]）。
+    /// CHECKの照合が合わず、中継役の下から「直接だけ」になって戻った数（[`Watcher::return_on_mismatch`]）。
     pub mismatch_returns: u64,
 }
 
-/// 観戦者の中継の木の状態。
+/// 観戦者の側の中継の木の状態。
 pub(super) struct WatchTree {
-    /// いまの親が中継役ならSome（Noneは元のホスト）。
+    /// 親の中継役。`None`なら親は元のホスト。
     pub(super) parent: Option<RelayParent>,
-    /// いまの親に替えた時刻（一度も替えていなければNone）。
+    /// 今の親に替えた時刻。一度も替えていなければ`None`。
     parent_at: Option<u32>,
     pub(super) epoch: u16,
     relay_public: Option<[u8; PUBLIC_LEN]>,
-    /// 中継の配信側の状態（dllが`set_relay_state`で渡す）。
+    /// 自分の中継の配信側の状態（`set_relay_state`で受け取る）。
     relay_state: RelayState,
     own: Candidates,
     direct_only: bool,
-    /// 受けた紹介の時刻（直近`MAX_INTROS`回。`counts.intros_taken`を`MAX_INTROS`で割った余りの位置が最も古い）。
+    /// 最近`MAX_INTROS`回の紹介を受けた時刻（リングバッファ）。最も古いのは`counts.intros_taken % MAX_INTROS`の位置。
     intro_at: [u32; MAX_INTROS as usize],
     admits: [Option<SpectateAdmit>; ADMIT_QUEUE],
-    /// 最後に受けた依頼の番号。
+    /// 最後に受けた依頼の番号。ACKに載せてホストに知らせる。
     pub(super) admit_no: u16,
     pub(super) joined_once: bool,
-    /// 一度接続した後に元のホストからBYE(取消)を受けた。
+    /// 観戦を始めた後に元のホストからBYE（取消）を受けたかどうか。
     pub(super) refused: bool,
     pub(super) counts: TreeCounts,
 }
@@ -1597,7 +1554,7 @@ impl WatchTree {
         self.admits.iter().flatten().count()
     }
 
-    /// 直近`INTRO_WINDOW_MS`の内に`MAX_INTROS`回の紹介を受けているかどうか。
+    /// `INTRO_WINDOW_MS`の間に`MAX_INTROS`回の紹介を受けているかどうか。
     fn intros_crowded(&self, now: u32) -> bool {
         let taken = self.counts.intros_taken;
         taken >= MAX_INTROS
@@ -1619,37 +1576,37 @@ impl WatchTree {
 }
 
 impl Watcher {
-    /// 中継できるなら中継用の公開鍵（[`RelayKey::public`]。JOINに載せる）。Noneは中継しない。
+    /// 中継用の公開鍵（[`RelayKey::public`]）を設定する。JOINに載せて中継できることをホストに知らせる。`None`なら中継しない。
     pub fn set_relay_public(&mut self, public: Option<[u8; PUBLIC_LEN]>) {
         self.tree.relay_public = public;
     }
 
-    /// 中継の配信側の状態（[`SpectateHost::relay_state`]）。ACKに載せる。子がいる間は紹介を受けない。
+    /// 自分の中継の配信側の状態（[`SpectateHost::relay_state`]）を渡す。ACKに載せる。子がいる間は紹介を受けない。
     pub fn set_relay_state(&mut self, state: RelayState) {
         self.tree.relay_state = state;
     }
 
-    /// JOINに載せる自分の候補（ホストが中継役の穴あけの宛先として渡す）。
+    /// JOINに載せる自分の候補を設定する。ホストはこれを中継役に渡し、中継役は穴あけの宛先に使う。
     pub fn set_candidates(&mut self, own: Candidates) {
         self.tree.own = own;
     }
 
-    /// 受けた受け入れの依頼を1つ渡す（中継の配信側の[`SpectateHost::admit`]へ）。
+    /// 受けた依頼を1つ取り出す。呼び手が中継の配信側の[`SpectateHost::admit`]へ渡す。
     pub fn take_admit(&mut self) -> Option<SpectateAdmit> {
         self.tree.admits.iter_mut().find_map(Option::take)
     }
 
-    /// 親を替えた回数。
+    /// 親を替えるたびに1進む番号。紹介を断って「直接だけ」になったときも進む。
     pub fn epoch(&self) -> u16 {
         self.tree.epoch
     }
 
-    /// いまの親が元のホストかどうか。
+    /// 今の親が元のホストかどうか。
     pub fn parent_is_home(&self) -> bool {
         self.tree.parent.is_none()
     }
 
-    /// 上りの太さを測ってよいかどうか。次が全部揃っているとき: 中継できる・親が元のホスト・子（控えた依頼を含む）がいない。
+    /// ホストのために上りを測ってよいかどうか。中継できて、親が元のホストで、子も受け入れ待ちの子もいないとき。
     pub(super) fn measurable(&self) -> bool {
         let t = &self.tree;
         t.relay_public.is_some()
@@ -1658,17 +1615,18 @@ impl Watcher {
             && t.queued() == 0
     }
 
-    /// 紹介された中継役へ届かず、元のホストへ「直接だけ」で戻ったかどうか。
+    /// 「直接だけ」かどうか。元のホストからだけ受けて紹介も入れ替えも受けない。
     pub fn direct_only(&self) -> bool {
         self.tree.direct_only
     }
 
-    /// 一度接続した後に元のホストに断られた（満杯）かどうか。観戦を終える条件。
+    /// 観戦を始めた後に元のホストに満員で断られたかどうか。trueなら観戦を終える。
     pub fn refused_after_join(&self) -> bool {
         self.tree.refused
     }
 
-    /// いまの親から最後にSTREAM（元のホストならBYEも）を聞いてからのms（何も聞いていなければNone）。
+    /// 今の親から最後に聞いてからのms。まだ何も聞いていなければ`None`。
+    /// 中継役からはSTREAM、元のホストからはSTREAMとBYEを数える。
     pub fn parent_silent_ms(&self, now: u32) -> Option<u32> {
         self.parent_link().1.map(|t| elapsed(now, t))
     }
@@ -1677,7 +1635,7 @@ impl Watcher {
         self.tree.counts
     }
 
-    /// ACKに載せる中継の状態（控えた依頼も子孫に数える）。中継しない観戦者は「紹介しないで」。
+    /// ACKに載せる中継の状態。まだ配信側へ渡していない依頼も子孫に数える。中継しない観戦者は「紹介しないで」を返す。
     pub(super) fn ack_relay_state(&self) -> RelayState {
         if self.tree.relay_public.is_none() {
             return RelayState::NO_INTRO;
@@ -1690,11 +1648,12 @@ impl Watcher {
         }
     }
 
-    /// JOINの木の欄。続きの番号は、木に加わった観戦者（中継できる・親を替えた）がSTREAMを1つ受けた後だけ載せる。
+    /// JOINの木のフィールド。
+    /// 続きの番号を載せるのは、STREAMを1つ以上受けていて、中継できるか親を替えたことのある観戦者だけ。
     pub(super) fn join_tree(&self) -> JoinTree {
         let t = &self.tree;
         let resume = t.joined_once && (t.epoch != 0 || t.relay_public.is_some());
-        // 中継役へはその中継役の区分より狭い自分の候補（インターネット越しの中継役へLANのアドレス）を知らせない。
+        // 中継役より狭い区分の候補は知らせない。インターネット越しの中継役にLANのアドレスを教えないため。
         let candidates = match &t.parent {
             Some(p) => reach_at_least(&t.own, widest(&p.cands)),
             None => t.own,
@@ -1710,7 +1669,7 @@ impl Watcher {
         }
     }
 
-    /// JOIN（再送と通知で同じ中身）。
+    /// JOINを作る。再送でも`announce`でも同じ中身。
     pub(super) fn join_message(&self) -> Message {
         let mut name = [0u8; NAME_MAX];
         let bytes = self.name.as_bytes();
@@ -1728,8 +1687,8 @@ impl Watcher {
         })
     }
 
-    /// 接続した後に、変わった木のフィールド（候補・ネットワーク種別のフラグ）を元のホストへJOINで通知する（ホストは同じ観戦者のJOINを読み直す）。
-    /// 親が元のホストでそのアドレスが決まっているときだけ送り、送ったらtrue。
+    /// 木のフィールド（候補やネットワーク種別のフラグ）が変わったことを元のホストに知らせるためにJOINを送る。ホストは観戦中の人のJOINから木のフィールドを読み直す。
+    /// 親が元のホストでそのアドレスが決まっているときだけ送る。戻り値: 送ったかどうか。
     pub fn announce<O: Outlet>(&mut self, out: &mut O) -> bool {
         let Some(a) = self.host_addr.filter(|_| self.tree.parent.is_none()) else {
             return false;
@@ -1740,15 +1699,14 @@ impl Watcher {
         true
     }
 
-    /// いまの親に替えた時刻（ms。一度も替えていなければNone ＝ 最初から元のホスト）。
-    /// 時計は`poll`・`on_datagram`に渡す`now`と同じ。
-    /// 検査と、親を替えた時刻を読むための関数（dllはずれた記録の出どころを、時刻でなく受け渡しのリングの位置で見る）。
+    /// 今の親に替えた時刻（ms）。最初から元のホストのままなら`None`。`poll`と`on_datagram`に渡す`now`と同じ時計。
+    /// 検査と診断用。DLLが食い違った記録の送り主を調べるときは時刻ではなく受け渡しのリングバッファの位置を使う。
     pub fn parent_since(&self) -> Option<u32> {
         self.tree.parent_at
     }
 
-    /// 照合がずれた。親が中継役ならその中継役へBYEを送り、「直接だけ」で元のホストへ戻る（以後は紹介も入れ替えもされない）。
-    /// 戻ったらtrue。親が元のホストなら何もしない。
+    /// CHECKの照合が合わなかったときに呼ぶ。中継役が違う記録を流したかもしれないので中継役へBYEを送って元のホストへ戻る。
+    /// 「直接だけ」になり、もう紹介も入れ替えもされない。戻り値: 戻ったかどうか。親が元のホストなら何もしない。
     pub fn return_on_mismatch<O: Outlet>(&mut self, now: u32, out: &mut O) -> bool {
         if self.tree.parent.is_none() {
             return false;
@@ -1759,7 +1717,7 @@ impl Watcher {
         true
     }
 
-    /// 元のホストへ戻る（epochを1進めてすぐJOINする）。
+    /// 親を元のホストに戻す。epochを1進め、次の`poll`ですぐJOINする。
     pub(super) fn go_home(&mut self, direct_only: bool, now: u32) {
         self.tree.parent = None;
         self.tree.parent_at = Some(now);
@@ -1770,9 +1728,9 @@ impl Watcher {
         self.cookie = None;
     }
 
-    /// 紹介をもう受けない（上限を越えた・使える候補が無い）。「直接だけ」にしてepochを進め、すぐ元のホストへJOINする。
-    /// ホストはepochの違うJOINで返事待ちの紹介を捨てる。
-    /// 「直接だけ」の観戦者は中継役へ回さないので、元のホストから流れを受け続ける。
+    /// これ以上紹介を受けないことをホストに知らせる。紹介が多すぎるときと使える候補がないときに呼ぶ。
+    /// 「直接だけ」にしてepochを進め、次の`poll`ですぐJOINする。ホストはepochの違うJOINを見て返事待ちの紹介を捨てる。
+    /// 「直接だけ」の観戦者は中継役へ回されないので元のホストからの配信が続く。
     fn decline_intros(&mut self) {
         self.tree.epoch = self.tree.epoch.wrapping_add(1);
         self.tree.direct_only = true;
@@ -1780,15 +1738,15 @@ impl Watcher {
         self.last_join = None;
     }
 
-    /// 元のホストの区分。観戦用のコードの候補と、紹介・依頼の送信元`from`のうちいちばん広いもの。
-    /// インターネット越しのホストなら中継役と子のloopback・LANの候補へは送らない（ホストが選んだ宛先へ自分の送信元で送らされないため）。
+    /// 元のホストのアドレスの区分。観戦用のコードの候補と`from`（紹介や依頼の送信元）のうち最も広いもの。
+    /// インターネット越しのホストが渡したloopbackやLANの候補には送らない。ホストの選んだ宛先へこの観戦者のPCからパケットを送らされるのを防ぐ。
     fn home_floor(&self, from: SocketAddr) -> Scope {
         widest(&self.host).max(reach(from.ip()).unwrap_or(Scope::Loopback))
     }
 
-    /// 親が中継役のときに元のホストへ戻る条件を見る。
-    /// 紹介から`REJOIN_MS`の内にSTREAMが来なければ「直接だけ」で戻る。
-    /// 流れが`REJOIN_MS`途切れたら「直接だけ」にせずに戻る。
+    /// 親の中継役から届いていなければ元のホストへ戻る。
+    /// - 紹介から`REJOIN_MS`経っても1通も来ない: 「直接だけ」になって戻る。この中継役とは通信できない
+    /// - 届いていたSTREAMが`REJOIN_MS`途切れた: 戻るだけ。また紹介を受けられる
     pub(super) fn check_parent(&mut self, now: u32) {
         let Some(p) = &self.tree.parent else {
             return;
@@ -1806,9 +1764,9 @@ impl Watcher {
         }
     }
 
-    /// 元のホストからの紹介・依頼・測りの番。元のホストの鍵でだけ開き、送信元は問わない。
-    /// ホストのアドレスが決まる前でもホストのNATが宛先ごとにポートを変える型でも受ける。
-    /// 他人の中継役は鍵を持たないので子の行き先を偽れない。
+    /// 元のホストからの紹介・依頼・測定の依頼を処理する。元のホストの鍵で開けたものだけを受け、送信元のアドレスは見ない。
+    /// ホストのアドレスが決まる前と、ホストのNATが宛先ごとにポートを変える型のときにも受けられるようにするため。
+    /// ほかの観戦者はこの鍵を持たないので偽の紹介で行き先を変えさせることはできない。
     pub(super) fn on_home_control(&mut self, from: SocketAddr, bytes: &[u8], now: u32) {
         let Some(keys) = self.keys else {
             self.tree.counts.control_dropped += 1;
@@ -1831,10 +1789,13 @@ impl Watcher {
         }
     }
 
-    /// 紹介: 次が全部揃ったときだけ受ける。JOINのnonceとepochが今の値と合う・親が元のホスト・子がいない・「直接だけ」でない。
-    /// 中継役の候補は元のホストの区分`floor`以上のものだけを使う。
-    /// 直近`INTRO_WINDOW_MS`の内に`MAX_INTROS`回の紹介を受けているか使える候補が無ければ、紹介をもう受けない（`decline_intros`）。
-    /// 中継役の公開鍵で鍵を作り直す。組み立てと通し番号はそのまま持ち越す。
+    /// 紹介を受けて親を中継役に替える。次の全部を満たすときだけ:
+    /// - nonceとepochが今の自分のJOINと同じ
+    /// - 親が元のホストで「直接だけ」でない
+    /// - 子も受け入れ待ちの子もいない
+    ///
+    /// 中継役の候補のうち元のホストの区分`floor`以上のものだけを使う。使える候補がないか紹介が多すぎるときは断る（`decline_intros`）。
+    /// 鍵は中継役の公開鍵で作り直す。組み立てた記録と通し番号はそのまま続ける。
     fn on_intro(&mut self, i: &SpectateIntro, floor: Scope, now: u32) {
         let t = &self.tree;
         let fits = i.nonce == self.nonce
@@ -1874,9 +1835,9 @@ impl Watcher {
         self.tree.note_intro(now);
     }
 
-    /// 受け入れの依頼: 次が全部揃ったときだけ控える。中継できる・親が元のホスト・配信側に空きがある（子 ＋ 控えが`RELAY_CHILDREN`未満）・番号が前 ＋ 1。
-    /// 空きが無ければ番号を受け取らない（ホストは返事待ちのまま数え、寿命で数えなくなる）。
-    /// 子の候補（穴あけの宛先）は元のホストの区分`floor`以上のものだけを控える。
+    /// 受け入れの依頼を受ける。中継できる・親が元のホスト・子と依頼の合計が`RELAY_CHILDREN`未満・番号が前の次、の全部を満たすときだけ。
+    /// 空きがなければ番号を受け取ったことにしない。ホストは返事待ちのまま数え、期限が来ると数えるのをやめる。
+    /// 子の候補（穴あけの宛先）は元のホストの区分`floor`以上のものだけを残す。
     fn on_admit(&mut self, mut a: SpectateAdmit, floor: Scope) {
         a.candidates = reach_at_least(&a.candidates, floor);
         let t = &mut self.tree;
@@ -1897,10 +1858,10 @@ impl Watcher {
     }
 }
 
-/// 中継役の受信スレッドの1周分の処理（観戦者`w`の組み立てから記録を`push_at`で積んだ後に呼ぶ）。
-/// 受けた依頼を配信側へ渡す。
-/// 上が`REJOIN_MS`黙っている間（または親が元のホストでない間）は子をREHOMEで戻して依頼を受けない。
-/// 配信側の状態をACKに載せる。
+/// 中継役の受信スレッドで1周ごとに観戦者`w`と中継の配信側`relay`をつなぐ。`w`が組み立てた記録を`push_at`で積んだ後に呼ぶ。
+/// 1. 元のホストから`REJOIN_MS`届いていないか親が元のホストでなければ子をREHOMEで戻す
+/// 2. 受けた依頼を配信側へ渡す。1の状態の間は配信側が受けない
+/// 3. 配信側の状態を`w`のACKに載せる
 pub fn tend_relay<O: Outlet>(w: &mut Watcher, relay: &mut SpectateHost, now: u32, out: &mut O) {
     let quiet = !w.parent_is_home() || w.parent_silent_ms(now).is_some_and(|ms| ms >= REJOIN_MS);
     relay.set_upstream(!quiet, out);
@@ -1910,7 +1871,8 @@ pub fn tend_relay<O: Outlet>(w: &mut Watcher, relay: &mut SpectateHost, now: u32
     w.set_relay_state(relay.relay_state());
 }
 
-/// 観戦を終える（どの理由でも）。親へのBYEを先に、子へのREHOMEを後に送る（ホストが中継役を先に外し、戻る子の受け入れ枠を取り置くため）。
+/// 観戦を終えるときに親へBYEを送ってから子へREHOMEを送る。
+/// この順ならホストは先に中継役を外して受け入れ枠を取り置く。戻ってきた子が満員で断られない。
 pub fn leave_tree<O: Outlet>(
     w: &mut Watcher,
     relay: Option<&mut SpectateHost>,

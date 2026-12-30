@@ -1,5 +1,5 @@
-// 共通の見本（tests/fixtures/room/）とrules.tsの突き合わせ。
-// Rustの側も同じ見本をinclude_str! で読むのでrules.tsとRustのコピーのずれを防げる。
+// 共通の見本（tests/fixtures/room/）とrules.tsが一致するかの検査。
+// Rustの検査も同じ見本を読むのでrules.tsとRustの値がずれると分かる。
 import { describe, expect, it } from "vitest";
 import namesJson from "../../../tests/fixtures/room/names.json";
 import rulesJson from "../../../tests/fixtures/room/rules.json";
@@ -70,7 +70,7 @@ import { connect, rawConnect } from "./helpers";
 const rules = rulesJson as Record<string, string | number>;
 const names = namesJson as Record<string, string>;
 
-/** 見本の鍵を読む（無い・型が違うなら失敗する）。最後に読まなかった鍵が無いことを見る。 */
+/** 見本から読んだ値の名前。読み忘れた値がないかを最後に見る。numとtextは値がないか型が違えば失敗する。 */
 const used = new Set<string>(["about", "about_lines"]);
 function num(k: string): number {
   used.add(k);
@@ -93,7 +93,7 @@ function parseRanges(s: string): [number, number][] {
   });
 }
 
-/** 見本のroom_name_foldの順に揃える（rules.tsの実装とは別に組み立てる）。 */
+/** 見本に書かれた手順（room_name_fold）でルーム名を正規化する。比べる相手のrules.tsの実装は使わない。 */
 function foldByFixture(raw: string): string {
   let s = raw;
   for (const step of (rules.room_name_fold as string).split(",")) {
@@ -130,7 +130,7 @@ function classify() {
   return { ok, bad, serverBad, pairs: [...pairs].map(([n, p]) => ({ n, kind: p.kind, a: p.a!, b: p.b! })) };
 }
 
-/** パスに載せたときに404になる名（パスの読み方で区切りが消える）。ほかのbad_ は400。 */
+/** パスに入れると404になる名前かどうか（パスの読み方で区切りが消える）。ほかのbad_は400。 */
 function expected404(key: string): boolean {
   return key === "bad_empty" || key.startsWith("bad_dot_");
 }
@@ -266,7 +266,7 @@ describe("names.json と normalizeRoomName", () => {
     const { ok, bad, serverBad, pairs } = classify();
     const same = pairs.filter((p) => p.kind === "same");
     const diff = pairs.filter((p) => p.kind === "diff");
-    // 母数（どの頭も0件で素通りにならないように。件数そのものは固定しない）。
+    // どの種類も1件はあること。0件だと下の検査が何も見ずに通る。
     for (const [what, n] of [["ok", ok.length], ["bad", bad.length], ["server_bad", serverBad.length], ["same", same.length], ["diff", diff.length]] as const) {
       expect(n, what).toBeGreaterThan(0);
     }
@@ -289,7 +289,10 @@ describe("names.json と normalizeRoomName", () => {
       }
     }
     expect(keys.size).toBe(same.length + diff.length * 2);
-    // 効く場合が見本にあること: 揃える前は33文字以上でも揃えると32文字以下になる名、逆に揃えると33文字以上になる名、32文字以下で128 Bだけを越える名。
+    // 次の3種類の名前が見本にあること:
+    // - 正規化の前は33文字以上、後は32文字以下
+    // - 正規化の前は32文字以下、後は33文字以上
+    // - 正規化の後は32文字以下だが、前が128 Bを超える
     const chars = (s: string) => [...s].length;
     const bytes = (s: string) => new TextEncoder().encode(s).byteLength;
     expect(ok.some(([, v]) => chars(v) > ROOM_NAME_MAX), "揃えると縮む・空白を除く ok").toBe(true);

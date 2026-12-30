@@ -1,8 +1,7 @@
-//! MSVCでリンクするときだけコモンコントロールv6を使うマニフェストとバージョン情報をexeに埋める。
-//! マニフェストが無いとWindows標準の部品（BUTTON・COMBOBOX）が古い灰色の立体の見た目になる。
-//! 外のクレートは使わず、リンカー（link.exe）の`/MANIFEST:EMBED`と`/MANIFESTDEPENDENCY`に任せる。
-//! `windows_subsystem`やUACの設定はlink.exeの既定のまま（requestedExecutionLevelはasInvoker）。
-//! mingw（Linuxでの検査用）は別のリンカーで、v6を指定しなくてもウィンドウは動くので何も渡さない。
+//! リプレイ修復ツールのexeにバージョン情報と、コモンコントロールv6を使うマニフェストを付ける。
+//! このマニフェストがないとWindows標準の部品（BUTTON・COMBOBOX）が古い灰色の立体の見た目になる。
+//! マニフェストはlink.exeの`/MANIFEST:EMBED`と`/MANIFESTDEPENDENCY`で作る。ほかの設定はlink.exeの既定のまま（requestedExecutionLevelはasInvoker）。
+//! Linuxでの検査に使うmingwはリンカーが違うので何も渡さない。v6でなくてもウィンドウは動く。
 
 use higanr_build_res::{Artifact, FileKind, VersionInfo, emit};
 

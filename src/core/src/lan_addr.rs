@@ -1,28 +1,26 @@
-//! LANのホストのアドレス（`IPv4:ポート`）の入力と読み方（pure。確保しない）。
-//!
-//! メニューの「クライアント」「観戦」で対戦のホストが画面に出したアドレスをキーボードで打つ。
-//! 文字の受け方はルーム名・プレイヤー名の入力と同じ（`room_input::classify_by`。全角の数字・記号は半角に直して受ける）。
-//! 違うのは受ける文字だけ（数字・`.`・`:`）。
-//! 決定したアドレスはiniの`[netplay] lan_host`に書き戻し、次に打つときの初めの値にする（書き戻すのはdllの仕事）。
+//! LAN対戦のホストのアドレス（`IPv4:ポート`）の入力と解析。
+//! メニューの「クライアント」と「観戦」でホストの画面に出ているアドレスをキーボードで打つときに使う。
+//! 入力の処理はルーム名やプレイヤー名と同じ`text_field`。全角の数字と記号も半角にして受ける。受ける文字だけが違う（数字・`.`・`:`）。
+//! 決定したアドレスはDLLがiniの`[netplay] lan_host`へ書き、次に打つときの初めの値にする。
+//! 入力はゲームのスレッドで処理するので確保しない。
 
 use core::net::{Ipv4Addr, SocketAddrV4};
 
 use crate::guard::{self, Scope};
-use crate::room_input::{Edit, TextKey, classify_by};
+use crate::text_field::{FieldKind, TextBuf, TextInput};
 use crate::vpn_net::VpnSet;
 
-/// ポートを省いたときのポート。ホストが待つポートの既定でもある（対戦用受信ソケットの既定`bind = auto:17723`と同じ数）。
+/// ポートを省いたときのポート。ホストが待つポートの既定（`bind = auto:17723`）と同じ値にする。
 pub const DEFAULT_PORT: u16 = 17723;
 
-/// 入力できる長さ。`255.255.255.255:65535`の21文字。
+/// 入力できる文字数。一番長い`255.255.255.255:65535`が21文字。
 pub const ADDR_MAX: usize = 21;
 
-/// 打てる文字（数字・`.`・`:`）。
 pub fn accepts_char(c: char) -> bool {
     c.is_ascii_digit() || c == '.' || c == ':'
 }
 
-/// LANのホストの待ち受けの場所。
+/// LAN対戦のホストが申し込みを待つアドレスとポート。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct LanAddr {
     pub ip: Ipv4Addr,
@@ -34,7 +32,7 @@ impl LanAddr {
         SocketAddrV4::new(self.ip, self.port)
     }
 
-    /// `ADDR_MAX`文字までの入力の形（初めの値にするとき）。ポートが既定なら省く。
+    /// 入力欄に入れる形にする。ポートが既定の値なら省く。
     pub fn to_buf(self) -> AddrBuf {
         let mut b = AddrBuf::new();
         let mut tmp = [0u8; ADDR_MAX];
@@ -46,7 +44,7 @@ impl LanAddr {
     }
 }
 
-/// `addr`を`tmp`に書いた文字列（`192.168.0.2`か`192.168.0.2:19000`。ポートが既定なら省く）。確保しない。
+/// `a`を`tmp`に書いて文字列で返す（`192.168.0.2`か`192.168.0.2:19000`）。ポートが既定の値なら省く。
 fn write_addr(tmp: &mut [u8; ADDR_MAX], a: LanAddr) -> &str {
     let mut n = 0;
     let mut put = |b: u8| {
@@ -87,69 +85,27 @@ fn put_decimal(put: &mut impl FnMut(u8), mut v: u32) {
     }
 }
 
-/// 打っているアドレス（ASCII）。
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub struct AddrBuf {
-    buf: [u8; ADDR_MAX],
-    len: usize,
+/// `text_field`にアドレスの入力欄の規則を渡すための型。
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct AddrKind;
+
+impl FieldKind for AddrKind {
+    const EMPTY: Self = AddrKind;
+    fn accepts(c: char) -> bool {
+        accepts_char(c)
+    }
 }
 
-impl Default for AddrBuf {
-    fn default() -> Self {
-        AddrBuf::new()
+/// 入力中のアドレス（ASCII）。
+pub type AddrBuf = TextBuf<AddrKind, ADDR_MAX>;
+
+impl core::fmt::Debug for AddrBuf {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_tuple("AddrBuf").field(&self.as_str()).finish()
     }
 }
 
 impl AddrBuf {
-    pub const fn new() -> AddrBuf {
-        AddrBuf {
-            buf: [0; ADDR_MAX],
-            len: 0,
-        }
-    }
-
-    pub fn is_empty(&self) -> bool {
-        self.len == 0
-    }
-
-    pub fn as_str(&self) -> &str {
-        core::str::from_utf8(self.buf.get(..self.len).unwrap_or(&[])).unwrap_or("")
-    }
-
-    /// 受けない文字か上限なら足さずにfalse。
-    pub fn push(&mut self, c: char) -> bool {
-        if !accepts_char(c) {
-            return false;
-        }
-        match self.buf.get_mut(self.len) {
-            Some(slot) => {
-                *slot = c as u8;
-                self.len += 1;
-                true
-            }
-            None => false,
-        }
-    }
-
-    pub fn pop(&mut self) -> bool {
-        if self.len == 0 {
-            return false;
-        }
-        self.len -= 1;
-        if let Some(slot) = self.buf.get_mut(self.len) {
-            *slot = 0;
-        }
-        true
-    }
-
-    /// iniの値から（読めなければ空）。決まりの外のアドレスは捨てて空にする。
-    pub fn from_ini(s: Option<&str>) -> AddrBuf {
-        match s.map(str::trim).and_then(|t| parse(t).ok()) {
-            Some(a) => a.to_buf(),
-            None => AddrBuf::new(),
-        }
-    }
-
     pub fn parse(&self) -> Result<LanAddr, AddrWhy> {
         parse(self.as_str())
     }
@@ -159,24 +115,24 @@ impl AddrBuf {
     }
 }
 
-/// 打ったアドレスを断る理由。
+/// 打ったアドレスを受け付けない理由。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AddrWhy {
     Empty,
-    /// `192.168.0.2`か`192.168.0.2:17723`の形でない。
+    /// `192.168.0.2`か`192.168.0.2:17723`の形ではない。
     Form,
-    /// ポートが1〜65535でない。
+    /// ポートが1〜65535ではない。
     Port,
-    /// LANのアドレス（私設・リンクローカル・自分のPCのVPNのネットワークの中。試験用にloopbackも）でない。
+    /// LANのアドレスではない。LANとして受けるのは私設・リンクローカル・自分のPCのVPNのネットワークの中・試験用のloopback。
     NotLan,
 }
 
-/// 打ったアドレスを読む。`IPv4`か`IPv4:ポート`（前後の空白は除く）。ポートを省けば`DEFAULT_PORT`。LANの範囲の外は`NotLan`。
+/// 打ったアドレスを読む。`IPv4`か`IPv4:ポート`。前後の空白は除く。ポートを省いたら`DEFAULT_PORT`。LANの範囲の外は`NotLan`にする。
 pub fn parse(s: &str) -> Result<LanAddr, AddrWhy> {
     parse_with(s, &VpnSet::NONE)
 }
 
-/// `parse`に自分のPCのVPNのネットワーク`vpn`の中のアドレスも通すもの。
+/// `parse`に自分のPCのVPNのネットワーク`vpn`の中のアドレスも受けるようにしたもの。
 pub fn parse_with(s: &str, vpn: &VpnSet) -> Result<LanAddr, AddrWhy> {
     let a = parse_form(s)?;
     let in_lan = guard::reach(core::net::IpAddr::V4(a.ip)).is_some_and(|r| r <= Scope::Lan);
@@ -187,8 +143,9 @@ pub fn parse_with(s: &str, vpn: &VpnSet) -> Result<LanAddr, AddrWhy> {
     }
 }
 
-/// 形とポートだけを検証し、範囲は見ない（どの範囲でも使えないアドレス = 未指定・マルチキャスト・ブロードキャスト・0.xは`NotLan`）。
-/// iniの`lan_host`にはVPNの範囲のアドレスも書かれる。VPNが接続しているかどうかは起動時に分からないのでこれで読む。
+/// 形とポートだけを調べる。LANの中かどうかは見ない。
+/// iniの`lan_host`を読むときに使う。VPNのアドレスも書かれるが起動時はVPNが接続しているかどうか分からないため。
+/// 未指定・マルチキャスト・ブロードキャスト・0.xはどの範囲でも使えないのでここでも`NotLan`にする。
 pub fn parse_form(s: &str) -> Result<LanAddr, AddrWhy> {
     let t = s.trim();
     if t.is_empty() {
@@ -217,47 +174,13 @@ pub fn parse_form(s: &str) -> Result<LanAddr, AddrWhy> {
     Ok(LanAddr { ip, port })
 }
 
-/// アドレスの入力（ウィンドウから来た文字を受けて編集する）。
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub struct AddrInput {
-    buf: AddrBuf,
-}
-
-impl AddrInput {
-    pub fn new(initial: AddrBuf) -> AddrInput {
-        AddrInput { buf: initial }
-    }
-
-    pub fn text(&self) -> &AddrBuf {
-        &self.buf
-    }
-
-    pub fn feed(&mut self, unit: u16) -> Edit {
-        match classify_by(unit, accepts_char) {
-            TextKey::Char(c) => {
-                if self.buf.push(c) {
-                    Edit::Changed
-                } else {
-                    Edit::Nothing
-                }
-            }
-            TextKey::Backspace => {
-                if self.buf.pop() {
-                    Edit::Changed
-                } else {
-                    Edit::Nothing
-                }
-            }
-            TextKey::Enter => Edit::Enter,
-            TextKey::Rejected => Edit::Rejected,
-            TextKey::Ignore => Edit::Nothing,
-        }
-    }
-}
+/// アドレスの入力欄。
+pub type AddrInput = TextInput<AddrBuf>;
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::room_input::Edit;
 
     fn ip(a: u8, b: u8, c: u8, d: u8) -> Ipv4Addr {
         Ipv4Addr::new(a, b, c, d)
@@ -358,7 +281,7 @@ mod tests {
             if !ok {
                 assert_eq!(got, Err(AddrWhy::NotLan), "{text}");
             }
-            // VPNのネットワークが無ければ今までどおり私設とloopbackだけ。
+            // VPNのネットワークがなければ今までどおり私設とloopbackだけ。
             assert_eq!(
                 parse(text).is_ok(),
                 text.starts_with("192.168.") || text.starts_with("10.") || text.starts_with("127."),
@@ -438,7 +361,6 @@ mod tests {
         ] {
             let b = a.to_buf();
             assert_eq!(b.parse(), Ok(a), "{}", b.as_str());
-            assert_eq!(AddrBuf::from_ini(Some(b.as_str())).parse(), Ok(a));
         }
         // 既定のポートは書かない。
         let a = LanAddr {
@@ -446,15 +368,5 @@ mod tests {
             port: DEFAULT_PORT,
         };
         assert_eq!(a.to_buf().as_str(), "192.168.1.20");
-        // iniの値が決まりの外なら空から始める。
-        for bad in [
-            None,
-            Some(""),
-            Some("8.8.8.8"),
-            Some("x"),
-            Some("1.2.3.4:0"),
-        ] {
-            assert!(AddrBuf::from_ini(bad).is_empty(), "{bad:?}");
-        }
     }
 }

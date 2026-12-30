@@ -1,11 +1,12 @@
-//! 素の花映塚でのリプレイの再生を監視し、各ラウンドの決着のtickの値をログへ1行残す（pure。unsafe無し）。
-//! リプレイの印の`rN`と突き合わせて、生きた試合どおりに再生できたかを機械的に検証するため（ツールは`higanr_core::replay_playcheck`）。
-//! - ゲームのスレッドの判断（`PlayWatch::tick`）: 入力の地点で毎tick、Matchの場面かどうかと再生の側かどうか（`+0x114`が0でない）を見る。
-//!   生きた試合と同じ`MatchLog` / `read_boundary`で境目の値を積む。
-//!   再生を出たとき（場面を出る・生きた側になる）は1回分を`PlayHandoff`に書く。
-//!   確保・ファイル・ロック待ち・パニックしうる添字を持たない。生きた試合とネットワークの経路の状態には触らない。
-//!   1ラウンドも決着しなかった再生（タイトルのデモなど）と直前と同じ中身の再生は書かない。
-//! - 受け渡し（`PlayHandoff`。アトミック変数の小さなリング）: 書き手はゲームのスレッド1本、読み手は本ログへ行を頼むスレッド1本。
+//! 素の花映塚でのリプレイの再生を監視し、ラウンドごとの決着のtickの値を再生1回につき1行ログに書く。
+//! 元のマッチと同じ結果に再生できたかをリプレイの印に入っている値（`rN`）と比べて調べるため。比べるのは`higanr_core::replay_playcheck`。
+//!
+//! 1. ゲームのスレッド（`PlayWatch::tick`、毎tick）: Matchの場面でReplayManagerの`+0x114`が0でなければ再生とみなす。自動保存と同じ`MatchLog`・`read_boundary`でラウンドの値を積む
+//! 2. 再生が終わったら（場面を出たか、記録の側に変わったら）1回分を`PlayHandoff`に書く
+//! 3. 別のスレッドが`PlayHandoff`から読み、1行にして本ログへ渡す
+//!
+//! 1ラウンドも決着しなかった再生（タイトルのデモなど）と直前と同じ中身の再生は書かない。
+//! 1と2はゲームのスレッドで走るので確保・ファイル・ロック待ち・パニックしうる添字を使わない。自動保存とネットワークの状態にも触らない。
 #![forbid(unsafe_code)]
 
 use core::sync::atomic::{AtomicU32, Ordering, fence};
@@ -15,9 +16,10 @@ use higanr_core::replay_rounds::{MatchLog, MatchSummary, SUMMARY_WORDS};
 
 use crate::netplay::SCENE_MATCH;
 use crate::replay_save::SaveIo;
+use crate::seq_box::{load_words, pack_bytes, store_words, unpack_bytes};
 use crate::th09_addr::GAME_MODE_MATCH;
 
-/// 再生したヘッダの日付と名前の生のバイト（`+0xC4` / `+0xCE`の各9バイト）。行に書き込み可能な文字にするのは読み手（`Ident::from_header`）。
+/// 再生したリプレイのヘッダの日付と名前（`+0xC4` / `+0xCE`の各9バイト）。生のバイトのまま持つ。ログに書ける文字にするのは読み手（`Ident::from_header`）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct HeaderIdent {
     pub date: [u8; HEADER_FIELD_LEN],
@@ -28,7 +30,7 @@ pub struct HeaderIdent {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PlayReport {
     pub ident: Option<HeaderIdent>,
-    /// 勝ちに要る数に届いた最後のラウンドまで見た（falseは途中で抜けた）。
+    /// 最後のラウンドまで見たかどうか。勝つのに要る数にどちらかが届いたらtrue。途中で抜けたらfalse。
     pub complete: bool,
     pub summary: MatchSummary,
 }
@@ -48,7 +50,7 @@ impl PlayReport {
     }
 }
 
-/// リングの枠の数。読み手は100 msごとに空にするのでその間に3回再生が終わることは無い。溢れたら読み手が数える。
+/// リングバッファの枠の数。読み手は100 msごとに空にするのでその間に再生が3回終わることはない。溢れたら読み手が数える。
 pub const SLOTS: usize = 4;
 const IDENT_BYTES: usize = 2 * HEADER_FIELD_LEN;
 const IDENT_WORDS: usize = IDENT_BYTES.div_ceil(4);
@@ -60,12 +62,10 @@ fn to_words(r: &PlayReport) -> [u32; SLOT_WORDS] {
     let mut w = [0u32; SLOT_WORDS];
     w[0] = if r.complete { F_COMPLETE } else { 0 } | if r.ident.is_some() { F_IDENT } else { 0 };
     if let Some(id) = r.ident {
-        let mut b = [0u8; IDENT_WORDS * 4];
+        let mut b = [0u8; IDENT_BYTES];
         b[..HEADER_FIELD_LEN].copy_from_slice(&id.date);
-        b[HEADER_FIELD_LEN..IDENT_BYTES].copy_from_slice(&id.name);
-        for (i, c) in b.as_chunks::<4>().0.iter().enumerate() {
-            w[1 + i] = u32::from_le_bytes(*c);
-        }
+        b[HEADER_FIELD_LEN..].copy_from_slice(&id.name);
+        pack_bytes(&mut w[1..=IDENT_WORDS], &b);
     }
     w[1 + IDENT_WORDS..].copy_from_slice(&r.summary.to_words());
     w
@@ -73,14 +73,12 @@ fn to_words(r: &PlayReport) -> [u32; SLOT_WORDS] {
 
 fn from_words(w: &[u32; SLOT_WORDS]) -> PlayReport {
     let ident = (w[0] & F_IDENT != 0).then(|| {
-        let mut b = [0u8; IDENT_WORDS * 4];
-        for (i, c) in b.as_chunks_mut::<4>().0.iter_mut().enumerate() {
-            *c = w[1 + i].to_le_bytes();
-        }
+        let mut b = [0u8; IDENT_BYTES];
+        unpack_bytes(&mut b, &w[1..=IDENT_WORDS]);
         let mut date = [0u8; HEADER_FIELD_LEN];
         let mut name = [0u8; HEADER_FIELD_LEN];
         date.copy_from_slice(&b[..HEADER_FIELD_LEN]);
-        name.copy_from_slice(&b[HEADER_FIELD_LEN..IDENT_BYTES]);
+        name.copy_from_slice(&b[HEADER_FIELD_LEN..]);
         HeaderIdent { date, name }
     });
     let mut s = [0u32; SUMMARY_WORDS];
@@ -110,28 +108,24 @@ impl PlayHandoff {
     /// 1回分を書く（書き手）。枠を埋めてから回数を`Release`で進める。
     pub fn publish(&self, r: &PlayReport) {
         let n = self.written.load(Ordering::Relaxed);
-        let slot = &self.slots[n as usize % SLOTS];
-        for (a, v) in slot.iter().zip(to_words(r)) {
-            a.store(v, Ordering::Relaxed);
-        }
+        store_words(&self.slots[n as usize % SLOTS], &to_words(r));
         self.written.store(n.wrapping_add(1), Ordering::Release);
     }
 
-    /// 書かれた分を古い順に`f`へ渡す（読み手）。`read`は読み終えた回数（呼び出し元が持つ）。書き手に追い越された分は数えて返す。
+    /// 書かれた分を古い順に`f`へ渡す（読み手用）。`read`は読み終えた回数で呼び出し元が持つ。
+    /// 戻り値: 書き手に追い越されて読めなかった回数。
     pub fn drain(&self, read: &mut u32, mut f: impl FnMut(PlayReport)) -> u32 {
         let mut lost = 0u32;
         let w = self.written.load(Ordering::Acquire);
         let behind = w.wrapping_sub(*read);
-        // 書き手が次に書く枠は読めない。そのため信じるのは新しい`SLOTS - 1`回分まで。
+        // 書き手が次に書く枠は途中で変わりうるので読まない。読むのは新しい`SLOTS - 1`回分まで。
         let keep = SLOTS as u32 - 1;
         if behind > keep {
             lost += behind - keep;
             *read = w.wrapping_sub(keep);
         }
         while *read != w {
-            let slot = &self.slots[*read as usize % SLOTS];
-            let words: [u32; SLOT_WORDS] =
-                core::array::from_fn(|i| slot[i].load(Ordering::Relaxed));
+            let words = load_words(&self.slots[*read as usize % SLOTS]);
             fence(Ordering::Acquire);
             // 書き手が1周して同じ枠を書き始めていたら、いま読んだ中身は混ざっている。
             let overrun = self.written.load(Ordering::Relaxed).wrapping_sub(*read) >= SLOTS as u32;
@@ -156,12 +150,12 @@ impl Default for PlayHandoff {
 #[derive(Debug)]
 pub struct PlayWatch {
     log: MatchLog,
-    /// 再生の試合を監視している最中。
+    /// 再生中のマッチを監視しているかどうか。
     active: bool,
-    /// 勝ちに要る数（境目を積むたびに読み直す。0なら決着の判定をしない）。
+    /// 勝つのに要るラウンドの数。ラウンドが決着するたびに読み直す。0なら最後まで見たとはみなさない。
     required: u32,
     ident: Option<HeaderIdent>,
-    /// このMatchの場面で調べたReplayManagerと再生の側かどうか。場面を出るまで取得し直さない（`+0x114`の読みは1試合に1回）。
+    /// 調べたReplayManagerのアドレスと再生かどうか。Matchの場面を出るまで使い回す（`+0x114`を読むのは1マッチに1回）。
     mode: Option<(u32, bool)>,
     /// 最後に書いた再生（同じ中身を続けて書かないため）。
     last: Option<PlayReport>,
@@ -185,7 +179,7 @@ impl PlayWatch {
         }
     }
 
-    /// 再生の側かどうか。ReplayManagerが替われば取得し直す。読み取れなければ偽（次のtickにもう1回）。
+    /// 再生かどうか。ReplayManagerが変われば調べ直す。読み取れなければfalseを返し、次のtickにもう一度調べる。
     fn is_playback(&mut self, io: &mut dyn SaveIo, rm: u32) -> bool {
         if rm == 0 {
             self.mode = None;
@@ -213,7 +207,7 @@ impl PlayWatch {
             self.leave(h);
             return;
         }
-        // 読み込みの間は始めも終わりもしない（読み込みの途中でReplayManagerのフィールドは揃っていない）。
+        // 読み込み中は監視を始めも終わりもしない。ReplayManagerのフィールドがまだ揃っていないため。
         if io.loading() != 0 {
             return;
         }
@@ -236,7 +230,7 @@ impl PlayWatch {
         }
     }
 
-    /// 再生の側でなくなった（場面を出た・生きた試合になった）。監視していたなら1回分を`PlayHandoff`に書く（本ログへは読み手のスレッドが書く）。
+    /// 再生が終わったときの処理（場面を出たか、記録の側に変わった）。監視していたなら1回分を`PlayHandoff`に書く。
     fn leave(&mut self, h: &PlayHandoff) {
         if !self.active {
             return;
@@ -256,8 +250,8 @@ impl PlayWatch {
             summary,
         };
         self.log.begin_seg();
-        // 1ラウンドも決着しなかった再生と直前の行と中身が同じ再生は書かない。
-        // タイトルで放っておくと流れるデモはMatchの再生（game_mode 2・`+0x114`が1）なので、書くと何もしていないログが毎回増える。
+        // 1ラウンドも決着しなかった再生と直前と中身が同じ再生は書かない。
+        // タイトルで放っておくと流れるデモもMatchの再生（game_mode 2・`+0x114`が1）なので書くと意味のない行が毎回増える。
         if report.summary.rounds[0].is_none() || self.last == Some(report) {
             return;
         }

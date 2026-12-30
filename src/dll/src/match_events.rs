@@ -1,15 +1,13 @@
-//! マッチの始まりと終わりをネットワークの数の変わり目から本ログの1行にする（pure。unsafe無し）。
-//!
+//! マッチの始まりと終わりを本ログに1行ずつ書く。簡潔なログにもマッチごとの節目を残すため。
 //! 読み取りのスレッドが1秒ごとにネットワークの数（`NetSnapshot`）を`MatchWatch::step`に渡す。
-//! 簡潔なログでもマッチごとの節目が残るよう、次のときに1行ずつ返す。
-//! - 始まったマッチの数が増えたとき（始まり）。
-//! - マッチの最中の段階（`PHASE_LOCKSTEP`）を出たとき（終わり）。
+//! - 始まり: 始まったマッチの数が増えたとき
+//! - 終わり: マッチの最中の段階（`Phase::Lockstep`）を出たとき
 //!
-//! 終わりの番号は始まりの番号と同じ（「N マッチ目が始まりました」に必ず「N マッチ目が終わりました」が対応する）。
-//! 次の場合は理由つきで同じ番号の終わりを書く。
-//! - 1秒の間に段階を見逃した（次の試合がすぐ始まった）。
-//! - 接続が終わった。
-//! - 接続が替わった。
+//! 「N マッチ目が始まりました」には必ず同じ番号の「N マッチ目が終わりました」を対応させる。
+//! 1秒ごとに見るので段階を出た所を見られないことがある。次のときは理由を付けて終わりを書く。
+//! - 次のマッチがもう始まっていた
+//! - 接続が終わった
+//! - 接続が替わった
 #![forbid(unsafe_code)]
 
 use crate::net_watch::{NetSnapshot, phase_code};
@@ -18,21 +16,22 @@ use crate::trial_summary::{N_END, end_item};
 
 #[derive(Debug, Default)]
 pub struct MatchWatch {
-    /// 前の秒までに始まりを書いたマッチの数（この接続の中の番号。接続が替わったら数え直す）。
+    /// 前の秒までに始まりを書いたマッチの数。この接続の中の番号になる。接続が替わったら0から数え直す。
     segs: u32,
-    /// 始まりを書いたが、終わりをまだ書いていないマッチがある（その番号は`segs`）。
+    /// 始まりを書いて終わりをまだ書いていないマッチがあるかどうか。あればその番号は`segs`。
     open: bool,
-    /// 開いているマッチでマッチの最中の段階を見たかどうか。見る前の段階の変わりは終わりと読まない。
+    /// そのマッチで`Phase::Lockstep`を見たかどうか。見る前に段階が変わっても終わりとみなさない。
     seen_lockstep: bool,
-    /// 前の秒のセッションを作った時刻（`NetSnapshot::link_started_ms`）。変わったら新しい接続。
+    /// 前の秒の`NetSnapshot::link_started_ms`（セッションを作った時刻）。変わったら新しい接続。
     link: u32,
-    /// 観戦者の今のマッチで対戦する側の値の行を出したかどうか。
+    /// 観戦者の実行で今のマッチの対戦する2人の同期方式とディレイを行に出したかどうか。
     peer_shown: bool,
-    /// 前の秒の「この接続の合計」（使ったフレーム・stall・CHECKの一致）。見逃した終わりは次の試合や新しい接続の数でなくこちらで書く。
+    /// 前の秒の時点でのこの接続の合計（使ったフレーム, stall, CHECKの一致）。
+    /// 見逃した終わりの行にはこの値を書く。今の秒の値には次のマッチや新しい接続の分が入っている。
     last: (u32, u32, u32),
 }
 
-/// 観戦者の実行で観戦の流れから対戦する側の値を受けていれば「対戦する2人: rollback・delay N」/「対戦する2人: delay 方式 N」。
+/// 観戦者の実行で対戦する2人の同期方式とディレイの文を作る。観戦の流れでまだ受けていなければ`None`。
 fn peer_text(snap: &NetSnapshot) -> Option<String> {
     let p = snap.peer.filter(|_| snap.watcher)?;
     Some(if p.rollback.is_some() {
@@ -43,7 +42,8 @@ fn peer_text(snap: &NetSnapshot) -> Option<String> {
 }
 
 impl MatchWatch {
-    /// 開いているマッチの終わりの行を書いて閉じる。`why`は通常の終わり（段階を出た）以外の理由。`totals`はこの接続の合計。
+    /// マッチの終わりの行を作る。
+    /// `why`: 段階を出たのを見て終えたのではないときの理由 / `totals`: この接続の合計（並びは`last`と同じ） / `k`: 計測の経過秒
     fn close(&mut self, why: Option<&str>, totals: (u32, u32, u32), k: u32) -> String {
         self.open = false;
         let why = why.map_or(String::new(), |w| format!("{w}。"));
@@ -53,11 +53,11 @@ impl MatchWatch {
         )
     }
 
-    /// 1秒ごとに呼ぶ。`k`は計測の経過秒。書く行を返す（無ければ空）。
+    /// 1秒ごとに呼ぶ。`k`は計測の経過秒。戻り値: 書く行。
     pub fn step(&mut self, snap: &NetSnapshot, k: u32) -> Vec<String> {
         let mut lines = Vec::new();
-        // ネットワークの数は接続ごとに0から数え直される（再接続）。セッションを作り直した（時刻が変わった）か数が減ったら新しい接続。
-        // 前の接続のマッチの数と同じ数のまま次の接続の最初のマッチが始まっても数え直しを逃さない。
+        // ネットワークの数は接続ごとに0から数え直す。セッションを作った時刻が変わったか、数が減ったら新しい接続とみなす。
+        // 数だけでは次の接続の最初のマッチがもう始まっていて前と同じ数になったときに見落とす。
         if snap.link_started_ms != self.link || snap.segs_started < self.segs {
             if self.open {
                 lines.push(self.close(Some("接続が替わるまで終わりを見なかった"), self.last, k));
@@ -80,7 +80,7 @@ impl MatchWatch {
             self.seen_lockstep = false;
             self.peer_shown = false;
             let what = if snap.watcher {
-                // 観戦者は遅延とrollbackのフィールドを書かないので対戦する側の値は観戦の流れで受けた分だけを出す。
+                // 観戦者の実行では`delay`と`rollback`に値が入らない。対戦する2人の値は観戦の流れで受けていれば出す。
                 match peer_text(snap) {
                     Some(t) => {
                         self.peer_shown = true;
@@ -113,7 +113,7 @@ impl MatchWatch {
             lines.push(format!("マッチ: {t}（{k} 秒の時点）"));
         }
         let totals = (snap.played, snap.stalls, snap.check_matches);
-        // 接続が終わった秒は終わりの理由を添える（中断・相手が切った・自分から終えた など）。マッチの最中の段階を一度も見ないまま終わった試合も閉じる。
+        // 接続が終わった秒は理由（中断・相手が切った・自分から終えたなど）を付けて閉じる。`Phase::Lockstep`を一度も見ないまま終わったマッチもここで閉じる。
         if self.open && snap.link_ended() {
             let reason = end_item(N_END, snap.end, snap.end_detail).text;
             lines.push(self.close(Some(&format!("接続が終わったため（{reason}）")), totals, k));
@@ -263,7 +263,7 @@ mod tests {
         assert!(end[0].contains("1 マッチ目が終わりました"), "{end:?}");
     }
 
-    /// 「N マッチ目が始まりました」「N マッチ目が終わりました」の番号を行から拾う。
+    /// 「N マッチ目が始まりました」「N マッチ目が終わりました」の番号を行から取り出す。
     fn numbers(lines: &[String], word: &str) -> Vec<u32> {
         lines
             .iter()

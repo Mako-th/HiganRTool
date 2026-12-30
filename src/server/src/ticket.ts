@@ -1,6 +1,9 @@
-// 席のチケットの作成と検証。形は`<発行の UNIX 秒>.<期限の UNIX 秒>.<MAC>`。
-// MACはSEAT_KEYのUTF-8を鍵にしたHMAC-SHA256をbase64url（パディングなし。TICKET_MAC_CHARS文字）で書いたもの。
-// 署名する文は用途のタグ・観戦用のルーム名w.…・発行・期限を改行でつないだもの。
+// チケットを作って検証する。チケットは対戦が成立した2人に渡す。
+// 観戦用のルームのhostになるときと、対戦を一覧に載せるときに要る。対戦していない人にさせないため。
+//
+// 形: `<発行のUNIX秒>.<期限のUNIX秒>.<MAC>`
+// MACはSEAT_KEY（UTF-8）を鍵にしたHMAC-SHA256。base64url（パディングなし。TICKET_MAC_CHARS文字）で書く。
+// 署名する文は、用途のタグ・観戦用のルーム名（w.…）・発行・期限を改行でつないだもの。
 // チケットも鍵もログ（console）に出さない。
 
 import { SEAT_KEY_MIN_CHARS, TICKET_MAC_CHARS, TICKET_NUM_MAX_DIGITS, TICKET_PURPOSE, TICKET_TTL_SECS } from "./rules";
@@ -8,9 +11,10 @@ import { SEAT_KEY_MIN_CHARS, TICKET_MAC_CHARS, TICKET_NUM_MAX_DIGITS, TICKET_PUR
 const TICKET_NUM = `(0|[1-9][0-9]{0,${TICKET_NUM_MAX_DIGITS - 1}})`;
 const TICKET_RE = new RegExp(`^${TICKET_NUM}\\.${TICKET_NUM}\\.([A-Za-z0-9_-]{${TICKET_MAC_CHARS}})$`);
 
+/** 前に作った鍵。SEAT_KEYが変わらない間は使い回す。 */
 let cached: { raw: string; key: Promise<CryptoKey> } | null = null;
 
-/** SEAT_KEYからHMACの鍵を作る。無い・SEAT_KEY_MIN_CHARSより短いならnull（チケットを作らず席と投稿は断る）。 */
+/** SEAT_KEYからHMACの鍵を作る。設定がないかSEAT_KEY_MIN_CHARSより短ければnull。nullのときはチケットを作らず、チケットが要る操作を断る。 */
 export function seatKey(raw: string | undefined): Promise<CryptoKey> | null {
   if (typeof raw !== "string" || raw.length < SEAT_KEY_MIN_CHARS) return null;
   if (cached === null || cached.raw !== raw) {
@@ -56,12 +60,15 @@ export async function mintTicket(
 }
 
 /**
- * noneはチケットが無い（鍵が無くて検証できないものも含む）。badは形・MACが合わない（別のw. の名のチケットも）。
- * expiredは署名は正しいが期限を過ぎた。validは正しく期限内（issuedは発行のUNIX秒）。
+ * チケットを検証した結果。
+ * - none: チケットがない。鍵がなくて検証できないときも含む
+ * - bad: 形かMACが合わない。別のルームのチケットもここに入る
+ * - expired: MACは正しいが期限を過ぎた
+ * - valid: 正しくて期限内。issuedは発行のUNIX秒
  */
 export type TicketVerdict = { kind: "none" } | { kind: "bad" } | { kind: "expired" } | { kind: "valid"; issued: number };
 
-/** チケットticketが観戦用のルーム名watchNameについて正しく、nowSecsの時点で期限内かどうか。 */
+/** チケットが観戦用のルームwatchNameのものでnowSecs（UNIX秒）の時点で期限内かを調べる。 */
 export async function judgeTicket(
   key: CryptoKey | null,
   watchName: string,
@@ -75,7 +82,7 @@ export async function judgeTicket(
   const issued = Number(m[1]);
   const expires = Number(m[2]);
   const mac = fromBase64Url(m[3]);
-  // 最後の文字の使わないビットを変えた別の書き方を通さない（同じチケットが1通りの文字になるように）。
+  // base64urlの最後の文字には使わないビットがあり、そこだけが違う文字も同じMACに戻る。1つのチケットの書き方を1通りにするため断る。
   if (mac === null || toBase64Url(mac) !== m[3]) return { kind: "bad" };
   if (!(await crypto.subtle.verify("HMAC", key, mac, signedText(watchName, issued, expires)))) return { kind: "bad" };
   if (nowSecs >= expires) return { kind: "expired" };

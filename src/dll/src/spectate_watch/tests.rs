@@ -5,7 +5,9 @@ use higanr_core::auth::Secret;
 use higanr_core::candidate::Candidates;
 use higanr_core::handshake::Name;
 
+use super::status::ENDS;
 use super::*;
+use higanr_core::spectate::WatcherConfig;
 
 fn cfg(session: u32) -> WatcherConfig {
     WatcherConfig {
@@ -303,7 +305,7 @@ fn a_give_up_ends_a_watch_that_has_a_watcher_but_is_not_joined() {
     assert_eq!(wp.phase(), Phase::Ended);
     assert!(slot.is_done());
     assert!(wp.bye.is_none(), "繋がっていないのに BYE を積んだ");
-    // 接続した後の`give_up`は観戦を切らない（別のslotと別のWatchPlayを使う。`Watcher`が接続した状態を作れないので、段階で見る）。
+    // 接続した後の`give_up`では観戦を終えない。検査では`Watcher`を接続した状態にできないので別の`WatchSlot`と`WatchPlay`の段階だけを接続した後にする。
     let slot2 = Arc::new(WatchSlot::new());
     let mut wp2 = WatchPlay::new(
         Arc::clone(&slot2),
@@ -580,7 +582,7 @@ fn match_frame_words_are_masked_before_the_game_and_the_pause_memory() {
     );
 }
 
-/// マッチの途中でワードが届かず止まったら次に使う前に溜まりが余裕（3）に戻るのを待つ。止まっていなければ溜まりが1でも待たない。
+/// マッチの途中で入力が届かずに止まったら溜まりが余裕（3）に戻るまで次の入力を使わない。止まっていなければ溜まりが1でも使う。
 #[test]
 fn a_stall_in_the_match_waits_for_the_margin_before_playing_again() {
     use crate::netplay::fake::FakeNet;
@@ -621,7 +623,7 @@ fn a_stall_in_the_match_waits_for_the_margin_before_playing_again() {
     let mut wp = WatchPlay::new(
         Arc::new(WatchSlot::new()),
         WatchConfig {
-            // ワードを待たずに止まる（描画だけのフレームにする）。
+            // 入力を待たずにすぐ止まる（描画だけのフレームにする）。
             wait_budget_us: 0,
             margin_frames: 3,
             require_net_selection: true,
@@ -648,7 +650,7 @@ fn a_stall_in_the_match_waits_for_the_margin_before_playing_again() {
         wp.dispatch(&mut g, &mut net, false),
         Action::Played(_)
     ));
-    // ワードが無くて止まった。
+    // 入力が届いていないので止まった。
     wp.test_backlog = None;
     assert_eq!(wp.dispatch(&mut g, &mut net, false), Action::RenderOnly);
     assert_eq!(wp.stats().stalls, 1);
@@ -680,4 +682,128 @@ fn a_stall_in_the_match_waits_for_the_margin_before_playing_again() {
         "{}",
         st.text()
     );
+}
+
+/// 選択の画面とその外（タイトルなど）を行き来するゲーム。
+struct AtMenu {
+    view: Option<MenuView>,
+    fed: Vec<(u32, u16)>,
+}
+
+impl Game for AtMenu {
+    fn scenes(&mut self) -> (u32, u32) {
+        (SCENE_MENU, 0)
+    }
+    fn menu_view(&mut self) -> Option<MenuView> {
+        self.view
+    }
+    fn local_input(&mut self, _s: Seat) -> u16 {
+        0
+    }
+    fn feed(&mut self, i: u32, w: u16) {
+        self.fed.push((i, w));
+    }
+    fn own_select(&mut self, _s: Seat, _r: higanr_core::lockstep::Role) -> Select {
+        unreachable!()
+    }
+    fn apply_agreed(
+        &mut self,
+        _p: Seat,
+        _a: &higanr_core::selection::Agreed,
+    ) -> Result<(), BadValue> {
+        unreachable!()
+    }
+    fn write_charge(&mut self, _p1: u8, _p2: u8) -> bool {
+        true
+    }
+    fn check_values(&mut self) -> (u16, u32, u8, u8) {
+        (0, 0, 0, 0)
+    }
+}
+
+/// マッチを出た後の観戦者（選択の画面の外）とそのネットワーク。
+fn watcher_outside_the_selection() -> (WatchPlay, AtMenu, crate::netplay::fake::FakeNet) {
+    let a = std::net::SocketAddr::from(([127, 0, 0, 1], 41_305));
+    let h = std::net::SocketAddr::from(([127, 0, 0, 1], 47_005));
+    let (net, _other, _clock) = crate::netplay::fake::FakeNet::pair(a, h, 0);
+    let mut wp = WatchPlay::new(
+        Arc::new(WatchSlot::new()),
+        WatchConfig {
+            wait_budget_us: 0,
+            margin_frames: 3,
+            require_net_selection: true,
+            ff_fps: higanr_core::spectate_pace::FF_FPS_DEFAULT,
+        },
+    );
+    wp.set_phase_for_test(Phase::Selecting);
+    let g = AtMenu {
+        view: None,
+        fed: Vec::new(),
+    };
+    (wp, g, net)
+}
+
+/// マッチを出るときにホストが積む並び（`higanr_core::spectate::seg_head`と同じ順）。
+fn next_seg_head() -> [Record; 3] {
+    [
+        Record::Seg { seg: 1 },
+        Record::name(Seat::P1, b"p1"),
+        Record::name(Seat::P2, b"p2"),
+    ]
+}
+
+#[test]
+fn a_watcher_outside_the_selection_ends_at_once_when_the_next_seg_is_followed_by_the_end() {
+    let (mut wp, mut g, mut net) = watcher_outside_the_selection();
+    for r in next_seg_head() {
+        assert!(wp.push_for_test(&r));
+    }
+    assert!(wp.push_for_test(&Record::End(ByeReason::Finished)));
+    assert_eq!(wp.dispatch(&mut g, &mut net, false), Action::Local);
+    assert_eq!(wp.end(), Some(WatchEnd::HostEnded(ByeReason::Finished)));
+    assert_eq!(wp.phase(), Phase::Ended);
+    assert!(g.fed.is_empty(), "選択の画面の外で feed した");
+}
+
+#[test]
+fn a_watcher_outside_the_selection_ends_when_the_end_arrives_after_the_next_seg() {
+    let (mut wp, mut g, mut net) = watcher_outside_the_selection();
+    for r in next_seg_head() {
+        assert!(wp.push_for_test(&r));
+    }
+    wp.dispatch(&mut g, &mut net, false);
+    assert_eq!(wp.end(), None);
+    assert!(wp.push_for_test(&Record::End(ByeReason::Cancelled)));
+    wp.dispatch(&mut g, &mut net, false);
+    assert_eq!(wp.end(), Some(WatchEnd::HostEnded(ByeReason::Cancelled)));
+}
+
+#[test]
+fn a_watcher_outside_the_selection_keeps_the_next_seg_until_it_enters_the_selection() {
+    for with_menu in [false, true] {
+        let (mut wp, mut g, mut net) = watcher_outside_the_selection();
+        for r in next_seg_head() {
+            assert!(wp.push_for_test(&r));
+        }
+        let menu = Record::Menu { p1: 0, p2: 0 };
+        if with_menu {
+            assert!(wp.push_for_test(&menu));
+        }
+        for _ in 0..5 {
+            assert_eq!(wp.dispatch(&mut g, &mut net, false), Action::Local);
+        }
+        assert_eq!(wp.end(), None, "続きの記録 {with_menu}");
+        assert_eq!(wp.head(), Some(Record::Seg { seg: 1 }));
+        assert_eq!(wp.second(), with_menu.then_some(menu));
+        assert_eq!(wp.stats().segs, 0, "選択の画面の外で次のマッチを始めた");
+        g.view = Some(MenuView {
+            screen: u32::from(SCREEN_CHARA),
+            sub: 1,
+            ..MenuView::default()
+        });
+        assert_eq!(wp.dispatch(&mut g, &mut net, false), Action::Menu);
+        assert_eq!((wp.stats().segs, wp.seg), (1, Some(1)));
+        assert_eq!(wp.stats().menu_frames, u64::from(with_menu));
+        assert_eq!(wp.end(), None);
+    }
 }

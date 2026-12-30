@@ -1,16 +1,17 @@
-// 一覧のDurable Object（watch_list.ts・lobby.ts）が共有するWebSocketまわりの小さな部品。
-// どちらも状態をattachmentにだけ持ち、その`done`が真なら閉じ済みとして扱う。
+// 一覧のDurable Object（watch_list.ts・lobby.ts）が共有するWebSocketの関数。
+// どちらも状態をattachmentにだけ持つ。その`done`がtrueの接続は閉じたものとして扱う。
 
 import { CLOSE_NAME, Close, MESSAGE_MAX_BYTES, type ServerMessage, WATCH_VIEW_SWEEP_MS } from "./rules";
 
+/** WebSocketのreadyStateの「開いている」。 */
 export const OPEN = 1;
 
-/** 作ってからttlMs後を掃除の間隔（WATCH_VIEW_SWEEP_MS）に切り上げた時刻。アラームの書き込みをまとめる。 */
+/** 接続の期限。作ってからttlMs後をWATCH_VIEW_SWEEP_MSの単位に切り上げる。期限がそろうのでアラームの書き込みが減る。 */
 export function sweepDeadline(created: number, ttlMs: number): number {
   return Math.ceil((created + ttlMs) / WATCH_VIEW_SWEEP_MS) * WATCH_VIEW_SWEEP_MS;
 }
 
-/** 届いた1通をJSONとして読む。大きさを最初に見る（大きなものをJSONとして解かない）。 */
+/** 届いた1通をJSONのオブジェクトとして読む。読めなければ閉じるコードを返す。大きなものを解析しないように先に大きさを見る。 */
 export function parseObject(data: string | ArrayBuffer): Record<string, unknown> | typeof Close.TooLarge | typeof Close.BadMessage {
   if (typeof data !== "string") return Close.BadMessage;
   if (new TextEncoder().encode(data).byteLength > MESSAGE_MAX_BYTES) return Close.TooLarge;
@@ -28,11 +29,11 @@ export function send(ws: WebSocket, m: ServerMessage): void {
   try {
     ws.send(JSON.stringify(m));
   } catch {
-    // 相手が先に切れた。
+    // 相手が先に切れていた。
   }
 }
 
-/** attachmentのdoneを立ててから閉じる。withErrorなら閉じる前にerrorを1通送る（doneの閉じ方は送らない）。 */
+/** attachmentのdoneをtrueにしてから閉じる。withErrorなら閉じる前にerrorを1通送る。Close.Doneで閉じるときは送らない。 */
 export function closeWith(ws: WebSocket, code: number, withError: boolean): void {
   const a = ws.deserializeAttachment() as { done: boolean };
   a.done = true;
@@ -46,6 +47,6 @@ export function closeWith(ws: WebSocket, code: number, withError: boolean): void
   try {
     ws.close(code, name);
   } catch {
-    // 二重のclose。
+    // すでに閉じている。
   }
 }

@@ -1,25 +1,30 @@
-//! iniの`[log]`（ログを簡潔にするか詳細にするか）の読み方。
+//! iniの`[log]`を読んでログを簡潔にするか詳細にするかを決める。
+//! - `detail = 0`: 簡潔。本ログ1本だけを書く
+//! - `detail = 1`: 詳細。CSVなども書く
+//! - 書いていない: 呼び手が渡した既定
 //!
-//! `detail = 0`は簡潔（本ログ1本だけ）。`1`は詳細（CSVなども書く）。書かなければ呼び出し側の既定。
-//! 知らないキー・読めない値は`[netplay]`などと同じく節ごと使わず既定に戻す。その理由を`note`に返す。
+//! 知らないキーや使えない値があれば`[log]`全体を使わずに既定へ戻し、その理由を`note`に入れる。
 
 #![forbid(unsafe_code)]
 
 use crate::ini;
 
 pub const SECTION: &str = "log";
-/// DLLが簡潔なログの先頭近くに書く行の先頭。ローダーがこれで「CSVが無いのは正常」と知る。
+/// DLLが本ログの先頭近くに書く行の始まり。ローダーはこの行で簡潔なログかどうかを見分ける。
 pub const BRIEF_MARK: &str = "ログ: 簡潔";
 pub const DETAIL_MARK: &str = "ログ: 詳細";
 
-/// 簡潔なログの本文かどうか（先頭近くに印の行がある）。
+/// 本ログの文`text`が簡潔なログかどうか。
 pub fn is_brief_log(text: &str) -> bool {
     text.lines().any(|l| l.starts_with(BRIEF_MARK))
 }
 
-/// 簡潔なログに「うまくいかなかった」印の行があるかどうか。
-/// 該当する行は次のとおり: 試験のまとめ・状態の変化の × 項目、★の行、読み取りのスレッドのパニック、CHECKのズレ。
-/// ローダーが「詳しい記録の頼み方」を出す回を選ぶのに使う。
+/// うまくいかなかったことを示す行が簡潔なログにあるかどうか。
+/// ローダーはこの結果でもっと詳しい記録の取り方を案内するかどうかを決める。
+/// - `× `で始まる行: 試験のまとめと状態の変化のうち、うまくいかなかった項目
+/// - `★`で始まる行
+/// - `終了: パニック`: 読み取りのスレッドのパニック
+/// - `CHECK のズレ`: 2台の状態の食い違い
 pub fn brief_log_has_trouble(text: &str) -> bool {
     text.lines().any(|l| {
         l.starts_with("× ")
@@ -29,13 +34,13 @@ pub fn brief_log_has_trouble(text: &str) -> bool {
     })
 }
 const KEYS: [&str; 1] = ["detail"];
-/// `note`に値をコピーするときの長さの上限（長い値でログが膨らまないように）。
+/// `note`に載せる値の長さの上限。長い値でログが膨らまないようにする。
 const ECHO_MAX: usize = 24;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LogChoice {
     pub detail: bool,
-    /// 既定へ戻したときの理由（本ログに1行書く）。iniを使えた・書いていないときはNone。
+    /// 既定へ戻した理由。本ログに1行で書く。iniのとおりに決めたときと書いていなかったときは`None`。
     pub note: Option<String>,
 }
 
@@ -51,7 +56,7 @@ fn echo(v: &str) -> String {
     s
 }
 
-/// iniの本文（読めなければNone）から詳細にするかどうかを決める。`default_detail`は書いていないときの値。
+/// ログを詳細にするかどうかを決める。`text`はiniの本文（読めなければ`None`）、`default_detail`は既定。
 pub fn choose(text: Option<&str>, default_detail: bool) -> LogChoice {
     let fallback = |why: String| LogChoice {
         detail: default_detail,
@@ -182,7 +187,7 @@ mod tests {
         // [log]がある配布用のini: detail = 0 を1に変える。
         assert_eq!(dist.matches("detail = 0").count(), 1);
         let changed = dist.replace("detail = 0", "detail = 1");
-        // [log]が無い古いini: 2行を足す。
+        // [log]がない古いini: 2行を足す。
         let old = dist
             .replace("[log]", "[nolog]")
             .replace("detail = 0", "detail_x = 0");
@@ -200,7 +205,7 @@ mod tests {
                 assert_eq!(c.note, None, "{what}");
             }
         }
-        // 古い案内（足すだけ）だと配布用のiniでは節が2回になってini全体が読めない。
+        // [log]がもうあるiniに2行を足すと[log]が2回になってini全体が読めない。
         let doubled = format!("{dist}\n[log]\ndetail = 1\n");
         assert!(choose(Some(&doubled), false).note.is_some());
     }

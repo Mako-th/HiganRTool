@@ -1,19 +1,19 @@
-//! 選ばれたファイルとフォルダから直す対象のリプレイ（`.rpy`）の一覧を作る。
+//! 選ばれたファイルとフォルダからリプレイ（`.rpy`）を集める。
 
 use std::path::{Path, PathBuf};
 
 use crate::model::{is_fix_dir, is_pair_dir};
 
-/// フォルダの中を下へたどる深さ（選んだフォルダが0）。
+/// フォルダを下へたどる深さの上限。選んだフォルダが0。
 pub const MAX_DEPTH: usize = 4;
-/// 集めるリプレイの上限（指定の間違いで大きなフォルダを全部たどらないため）。
+/// 集める本数の上限。間違って大きなフォルダを選んだときに途中で止める。
 pub const MAX_FILES: usize = 20_000;
 
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct Found {
     /// パスの順。重複なし。
     pub files: Vec<PathBuf>,
-    /// 上限で打ち切った。
+    /// 上限に達して打ち切ったかどうか。
     pub truncated: bool,
 }
 
@@ -21,9 +21,11 @@ fn is_replay(p: &Path) -> bool {
     p.extension().is_some_and(|x| x.eq_ignore_ascii_case("rpy"))
 }
 
-/// 選ばれたもの（ファイルかフォルダ）から集める。
-/// フォルダは中を下へたどる。ただし出力先の名前（`fix_replay`・`slow-charge`など）のフォルダの中は読まない。
-/// ファイルは`.rpy`だけ。無いパス・読み取れないフォルダは黙って飛ばす。
+/// 選ばれたファイルとフォルダからリプレイを集める。
+/// - フォルダ: 下のフォルダもたどる。途中にある出力先の名前（`fix_replay`・`slow-charge`など）のフォルダには入らない。選ばれたフォルダそのものの名前は見ない
+/// - ファイル: `.rpy`だけ
+///
+/// 存在しないパスと読めないフォルダは何も知らせずに飛ばす。
 pub fn collect(inputs: &[PathBuf]) -> Found {
     let mut found = Found::default();
     for input in inputs {

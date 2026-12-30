@@ -1,22 +1,22 @@
-//! 配布側（インターネット越しの観戦）: マッチのホストのdllが観戦用のルーム（`RoomName::spectate_of`）に役hostで入って待つ。
-//! 観戦者の返答（種別4）を受け取り、受信スレッドに穴あけ（`spectate::PunchPlan`）を頼む。
+//! 観戦者へ配信する側の受付。対戦のホストが観戦用のルーム（`RoomName::spectate_of`）で観戦者を待ち、接続できるようにする。
+//! 接続した観戦者へ試合の記録を送るのは`spectate_host.rs`。
 //!
-//! - 監視のスレッド（`net_code_game::GameWatcher`）が`spawn`する。条件は次が全部揃ったとき: 接続済み・マッチのホスト・ルームで会った相手・観戦の用意あり。
-//!   配布側のスレッド（`higanr-offer`。ここ）はcoreの`Caster`を50 msごとに回し、次を受け持つ。
-//!   観戦用のルームへの接続（`RoomConn::start_as_host`。対戦の成立で受け取った席のチケットでhostの席を取る）。
-//!   観戦用のコード（同じsessionと秘密の乱数・新しい期限。候補はSTUNの聞き直しで外側のアドレスが変わったら作り直す）のoffer。
-//!   返答（`read_spectate_reply`）の検証と候補の絞り込み。`Shared::request_punch`。
-//!   受信スレッド（`net_udp::recv_loop` → `SpectateSender::tick`）は穴あけの依頼を見て`PunchPlan`を持ち替え、候補へ4 Bの印を送る。
-//! - ゲームのスレッドは何も呼ばない。確保・ブロッキングI/Oは全部このスレッドと`RoomConn`の受信スレッドの側。
-//! - ルーム名・席のチケット・秘密の乱数・コードは本ログに書かず、`Debug`にも出さない。
-//!   数は`Shared`のアトミック変数に積み、本ログの観戦の集計の行（`spectate_host::Snapshot::text`）に出す。
-//!   止めるのは`spectate_host::Shared::stop_offer`（接続の後始末）。止まったらルームの接続を手放す。閉じ始めるだけで待たない。
+//! 観戦用のルームでの流れ:
+//! 1. 対戦が成立したときに受け取ったチケットを使って`host`の役で入り、観戦用のコード（種別3）を登録する
+//! 2. 観戦者の返答（種別4）を検証し、返答にあるアドレスへの穴あけを受信スレッドに頼む（`Shared::request_punch`）
+//! 3. 観戦者1人の手順が終わるとサーバーがルームを閉じる。次の観戦者のために入り直す。入り直す時刻は`Caster`が決める
 //!
-//! 観戦コード（ルームを使わない観戦。`OnewayCode`）: 同じ観戦のホストのsession・秘密の乱数・鍵で、ホストが頼まれるたびに新しい期限のコードを書く（書くのは`net_code_game`の監視の処理）。
-//! ルームサーバーが無い設定でも用意する。観戦者は返答を出さず、ホストは穴をあけない。
-//! 観戦用のコードのsessionと対戦のsessionは別に生成する（`spectate_host::pick_session`）。
-//! ゲーム内のメニューの経路では対戦のsessionをルームで相手と会ってから生成するので、両者が等しくならない保証は無い。
-//! 偶然に同じになる確率は2^-32。同じになると対戦の相手のパケットが観戦のホストへ回る。
+//! 接続したときに監視のスレッド（`net_code_game::GameWatcher::start_casting`）が`spawn`する。
+//! 条件は、対戦のホストであること・ルームマッチかランダムマッチで会った相手であること・2人とも観戦を許可していること・観戦の用意ができていること。
+//! ランダムマッチなら進行中の一覧にも載せる（`ListingInfo`）。
+//!
+//! 観戦コード（`OnewayCode`）はルームを使わない経路。ホストが頼むたびに新しい期限のコードを作る。ルームサーバーのない設定でも使える。
+//! 観戦者は返答を出さず、ホストも穴あけをしない。
+//!
+//! 守る前提:
+//! - 専用のスレッド（`higanr-offer`）で動かし、ゲームのスレッドでは呼ばない。確保とブロッキングI/Oはこのスレッドと`RoomConn`の受信スレッドでする
+//! - 止めるのは接続の後始末（`spectate_host::Shared::stop_offer`）。ルームの接続は閉じ始めるだけで待たない
+//! - ルーム名・チケット・秘密の乱数・コードは本ログにも`Debug`にも出さない。本ログの観戦の集計の行（`spectate_host::Snapshot::text`）に出すのは数だけ
 #![forbid(unsafe_code)]
 
 use std::net::SocketAddr;
@@ -28,7 +28,7 @@ use std::time::{Duration, Instant};
 
 use higanr_core::auth::Secret;
 use higanr_core::candidate::Candidates;
-use higanr_core::code::{self, Code, CodeError};
+use higanr_core::code::{self, CodeError};
 use higanr_core::guard::{self, Scope};
 use higanr_core::handshake::Name;
 use higanr_core::room::{Event, Failure, Role, RoomName, SeatTicket, Why};
@@ -42,24 +42,23 @@ use crate::netplay::LinkSlot;
 use crate::spectate_host::{self, Shared, SpectateSender};
 use crate::spectate_ring::SpectateRing;
 
-/// 配布側のスレッドが`Caster`を回す間隔（ms）。監視の処理（`net_code_game::GAME_POLL`）と同じ50 ms。
-/// 観戦者のJOINは250 msごとなので、これより細かくしても早くならない。
+/// `Runner::step`を呼ぶ間隔。観戦者がJOINを送り直すのは250 msごとなのでこれより短くしても接続は早くならない。
 const POLL: Duration = Duration::from_millis(50);
 
 // ---------------- 数 ----------------
 
-/// 数えるイベント（`OfferStats`の添字）。
+/// 数えるイベント。`OfferShared::stats`の添字。
 #[derive(Debug, Clone, Copy)]
 enum Stat {
     Entered,
-    /// 役guestを受けた（観戦者が先に入っていた）ので閉じた。
+    /// 役が`guest`だったので閉じた。自分の前の接続が残っていたか、より新しいチケットの配信側が`host`になっている。
     WrongRole,
     Offered,
     OfferFailed,
-    /// STUNの聞き直しで外側のアドレスが変わり、観戦用のコードの候補を作り直した。
+    /// 自分の外側のアドレスが変わり、観戦用のコードの候補を作り直した。
     Remapped,
     Replies,
-    /// 返答のタグが合わない（観戦用の秘密の乱数を知らない者が作った・書き換えた）。
+    /// 返答のタグが合わない。観戦用の秘密の乱数を知らない人が作ったか、途中で書き換えられた。
     BadTag,
     WrongSession,
     /// 返答の期限が切れている。
@@ -74,15 +73,15 @@ enum Stat {
     FailRate,
     FailUnresponsive,
     FailBadName,
-    /// より新しいチケットの配布側に観戦用のルームの席を渡した。
+    /// より新しいチケットの配信側に`host`の役を取られた。
     Evicted,
-    /// サーバーがチケットを受けなかった（400 `bad_ticket`。以後は入らない）。
+    /// サーバーがチケットを受け付けなかった（400 `bad_ticket`）。もう入らない。
     FailBadTicket,
     ConnectErrors,
-    /// ルームの通信の記録（WinHTTPの失敗・サーバーのバイナリ）。
+    /// ルームと一覧の通信の失敗の記録（`TransportNote`）の数。
     Transport,
     Panicked,
-    /// 進行中のランダム対戦の一覧に載った回数・載せられなかった（切れた・断られた）回数。
+    /// 進行中のランダムマッチの一覧に載った回数と載せられなかった（切れた・断られた）回数。
     Listed,
     ListFailed,
 }
@@ -168,19 +167,19 @@ impl OfferCounts {
 pub struct OfferShared {
     armed: AtomicBool,
     stop: AtomicBool,
-    /// 配布側のスレッドが動いている（作る前に立て、終わるときに倒す）。
-    /// 受信スレッドはこれが立っている間、接続の後もSTUNの聞き直しを続ける。
-    /// いまは`link`の条件と同時にしか立たない。中継役（`link`の条件の外で配布する）のために別に持つ。
+    /// 配信側のスレッドが動いているかどうか。スレッドを作る前にtrueにし、終わるときにfalseにする。
+    /// trueの間は受信スレッドが接続の後もSTUNを聞き直す。
+    /// 今は`link`の条件（`keeps_mapping`）がそろうときにしかtrueにならない。その条件の外で配信する中継役のために別に持つ。
     casting: AtomicBool,
-    /// STUNの聞き直しで直近に見えたIPv4の外側のアドレス。書き手は受信スレッド。読み手は配布側のスレッドと監視の処理。
+    /// STUNの聞き直しで最後に見えた自分の外側のアドレス（IPv4）。受信スレッドが書き、配信側のスレッドと監視のスレッドが読む。
     mapped: MappedSlot,
-    /// この接続の役と観戦の許可（観戦コードだけで配布する試合のフラグ。`start_game`が1回だけ設定する）。
+    /// この接続の役と観戦の許可。観戦コードだけで配信する試合でも`keeps_mapping`が判断できるように持つ。`arm`が1回だけ設定する。
     link: std::sync::OnceLock<Arc<LinkSlot>>,
     thread: Mutex<Option<JoinHandle<()>>>,
     stats: [AtomicU32; STAT_COUNT],
 }
 
-/// `pack_v4`の値（0は未設定）。`Debug`に値を出さない（アドレスを本ログへ持ち出さない）。
+/// `pack_v4`の値。0 = まだない。アドレスを本ログへ出さないように`Debug`には値を書かない。
 #[derive(Default)]
 struct MappedSlot(AtomicU64);
 
@@ -190,7 +189,9 @@ impl std::fmt::Debug for MappedSlot {
     }
 }
 
-/// IPv4のアドレスとポートを1ワードに詰める（受信スレッドがロックを取らずに書くため）。IPv6は詰めない（NATの付け替えはIPv4の話）。
+/// IPv4のアドレスとポートを1ワードに詰める。受信スレッドがロックを取らずに書けるようにするため。
+/// bit0〜15 = ポート、bit16〜47 = アドレス、bit48 = 値があれば1
+/// IPv6は`None`。聞き直して追うのはIPv4のNATの割り当ての変化だけ。
 fn pack_v4(a: SocketAddr) -> Option<u64> {
     match a {
         SocketAddr::V4(v) => {
@@ -209,13 +210,13 @@ fn unpack_v4(w: u64) -> Option<SocketAddr> {
 }
 
 impl OfferShared {
-    /// 配布側のスレッドが動いていて止められていない。
+    /// 配信側のスレッドが動いていて止める指示も出ていないかどうか。
     pub(crate) fn casting(&self) -> bool {
         self.casting.load(Ordering::Acquire) && !self.stopped()
     }
 
-    /// 接続の後も外側のアドレスを保つ間: 配布側のスレッドが動いているか、2人とも観戦を許可した試合のホスト（観戦コードを配布できる）。
-    /// 受信スレッドが周回ごとに読む（アトミック変数だけ）。
+    /// 接続の後もSTUNを聞き直して外側のアドレスを保つかどうか。受信スレッドが周回ごとに呼ぶのでアトミック変数だけを読む。
+    /// 配信側のスレッドが動いているか、2人とも観戦を許可した試合のホスト（観戦コードを渡せる）ならtrue。
     pub(crate) fn keeps_mapping(&self) -> bool {
         self.casting()
             || self
@@ -224,19 +225,19 @@ impl OfferShared {
                 .is_some_and(|s| s.is_host() == Some(true) && s.may_list() == Some(true))
     }
 
-    /// 受信スレッド: 聞き直しの答えの外側のアドレス（答えのたびに書く。IPv4だけ）。
+    /// STUNの聞き直しで見えた外側のアドレスを記録する。受信スレッド用。IPv6は無視する。
     pub(crate) fn note_mapped(&self, a: SocketAddr) {
         if let Some(w) = pack_v4(a) {
             self.mapped.0.store(w, Ordering::Release);
         }
     }
 
-    /// 直近の聞き直しの答えの外側のアドレス（まだ無ければNone）。
+    /// 最後に見えた外側のアドレス。まだなければ`None`。
     pub(crate) fn mapped(&self) -> Option<SocketAddr> {
         unpack_v4(self.mapped.0.load(Ordering::Acquire))
     }
 
-    /// 検査だけ: 配布側のスレッドを作らずに「動いている」フラグを立てる。
+    /// 検査だけ: 配信側のスレッドを作らずに`casting`をtrueにする。
     #[cfg(test)]
     pub(crate) fn mark_casting_for_test(&self) {
         self.casting.store(true, Ordering::Release);
@@ -300,7 +301,8 @@ impl OfferShared {
         self.stop.load(Ordering::Acquire)
     }
 
-    /// 止めて配布側のスレッドが終わるのを待つ（接続の後始末。最大でポーリング1回分 —— 50 msとルームへの送信の待ち）。作っていなければ何もしない。
+    /// 配信側のスレッドを止めて終わるのを待つ。作っていなければ何もしない。
+    /// 待つのは最長でポーリング1回分（50 msとルームへの送信の時間）。
     pub fn stop_and_join(&self) {
         self.stop();
         let h = self.lock_thread().take();
@@ -312,58 +314,54 @@ impl OfferShared {
 
 // ---------------- 用意 ----------------
 
-/// 受信スレッドと監視の処理が持つ、観戦のホストの本体（リングバッファと送信側）。
+/// 観戦のホストの本体。ゲームのスレッドが`ring`に記録を書き、受信スレッドが`sender`で観戦者へ送る。
 pub struct Parts {
     pub ring: Arc<SpectateRing>,
     pub sender: SpectateSender,
 }
 
-/// 配布側のスレッドの材料（監視の処理が持ち、接続したとき`spawn`へ渡す）。`Debug`は書かない（秘密の乱数を含む）。
+/// 配信側のスレッドに渡す材料。監視のスレッドが持ち、接続したら`spawn`へ渡す。秘密の乱数を含むので`Debug`を付けない。
 pub struct OfferKit {
     session_id: u32,
     secret: Secret,
-    /// 観戦用の使い捨ての鍵の公開鍵（入るたびに作り直す観戦用のコードへ載せる。配布側のセッションの秘密鍵とペア）。
+    /// 観戦用の使い捨ての鍵の公開鍵。観戦用のコードに載せる。対になる秘密鍵は`SpectateSender`が持つ。
     host_public: [u8; higanr_core::seal::PUBLIC_LEN],
-    /// いま登録する候補（外側のアドレスが変わったら`sources`から作り直す）。
+    /// 今の候補。外側のアドレスが変わったら`sources`から作り直す。
     candidates: Candidates,
     sources: Sources,
     name: Name,
     scope: Scope,
-    /// 受信ソケットのアドレスファミリ（観戦者の候補のうち受信スレッドのソケットから送れるファミリだけに穴をあける）。
+    /// 受信スレッドのソケットで送れるアドレスファミリ。観戦者の候補のうちこのファミリのものにだけ穴あけをする。
     families: Families,
-    /// ルームサーバー。無ければ観戦用のルームへは入らない（観戦コードの経路だけ）。
+    /// ルームサーバー。`None`なら観戦用のルームへは入らない。使えるのは観戦コードだけ。
     room: Option<RoomOptions>,
     shared: Arc<Shared>,
 }
 
-/// 観戦コード（ルームを使わない観戦）の材料。ホストが「観戦コードをコピー」するたびに、いまから新しい期限の観戦用のコード（種別3）を書く。
-/// session・秘密の乱数・鍵は配布側と同じ（受信スレッドの観戦のホストは1つ）。`Debug`は書かない（秘密の乱数を含む）。
+/// 観戦コード（ルームを使わない観戦）の材料。ホストが「観戦コードをコピー」を選ぶたびに`write`でコード（種別3）を作る。
+/// 受信スレッドの観戦のホストは1つなのでsession・秘密の乱数・鍵は配信側と同じ値を使う。秘密の乱数を含むので`Debug`を付けない。
 #[derive(Clone)]
 pub struct OnewayCode {
     session_id: u32,
     secret: Secret,
     host_public: [u8; higanr_core::seal::PUBLIC_LEN],
-    /// LANのアドレス・STUNで見えたアドレス・UPnPで開けたポート。観戦者は穴あけの返答を出さないので、ホストのポートへ外から届く候補だけが効く。
+    /// LANのアドレス・STUNで見えたアドレス・UPnPで開けたポート。穴あけをしないので外から届く候補だけが役に立つ。
     candidates: Candidates,
     sources: Sources,
-    /// 聞き直しで見えたいまの外側のアドレスを読む（配布側と同じ観戦のホストの共有）。
+    /// 配信側と共有する状態。今の外側のアドレスを読む。
     shared: Arc<Shared>,
     name: Name,
 }
 
 impl OnewayCode {
-    /// 観戦コードの文字（期限は`unix`から`code::DEFAULT_TTL_SECS`）。
+    /// 観戦コードの文字列を作る。期限は`unix`（今のUNIX秒）から`code::DEFAULT_TTL_SECS`秒後。
     pub fn write(&self, unix: u64) -> Result<String, CodeError> {
-        code::write_spectate(
-            &Code {
-                side: code::Side::Spectate,
-                session_id: self.session_id,
-                secret: Some(self.secret),
-                name: self.name,
-                nat: higanr_core::nat::NatMark::UNKNOWN,
-                candidates: self.current_candidates(),
-                expires: unix.saturating_add(code::DEFAULT_TTL_SECS),
-            },
+        spectate_host::write_code(
+            self.session_id,
+            self.secret,
+            self.name,
+            self.current_candidates(),
+            unix,
             &self.host_public,
         )
     }
@@ -372,12 +370,12 @@ impl OnewayCode {
         self.current_candidates().len()
     }
 
-    /// この接続の`LinkSlot`を渡す（ホストで2人とも許可している間、受信スレッドが接続の後も聞き直しを続ける）。2回目は無視。
+    /// この接続の`LinkSlot`を渡す。2人とも許可した試合のホストなら受信スレッドが接続の後もSTUNを聞き直すようになる。2回目からは無視する。
     pub(crate) fn follow_link(&self, slot: Arc<LinkSlot>) {
         let _ = self.shared.offer.link.set(slot);
     }
 
-    /// 聞き直しで外側のアドレスが変わっていればいまのアドレスで作り直した候補（作れなければ最初の候補）。
+    /// 今の候補。外側のアドレスが変わっていれば今のアドレスで作り直す。作れなければ最初の候補を返す。
     fn current_candidates(&self) -> Candidates {
         match self.shared.offer.mapped() {
             Some(m) if Some(m) != self.sources.mapped => {
@@ -388,19 +386,19 @@ impl OnewayCode {
     }
 }
 
-/// 観戦用のコードの候補の材料（外側のアドレスが変わったとき、同じ並びで作り直すため）。アドレスを持つので`Debug`は書かない。
+/// 観戦用のコードの候補の材料。外側のアドレスが変わったときに同じ並びで作り直すために持つ。アドレスを含むので`Debug`を付けない。
 #[derive(Clone, Copy)]
 struct Sources {
     mode: OwnCandidates,
     local: SocketAddr,
-    /// 候補に載せたSTUNの外側のアドレス。
+    /// 最初の候補に載せた外側のアドレス（STUNで見えたもの）。
     mapped: Option<SocketAddr>,
     v6: Option<SocketAddr>,
     upnp_port: Option<u16>,
 }
 
 impl Sources {
-    /// `upnp`はUPnPで開けたポートの候補も足すかどうか（観戦コードだけ）。
+    /// `mapped`: 今の外側のアドレス / `upnp`: UPnPで開けたポートの候補も足すかどうか（trueにするのは観戦コードだけ）
     fn build(&self, mapped: Option<SocketAddr>, upnp: bool) -> Result<Candidates, String> {
         NetSettings::candidates_with(
             self.mode,
@@ -418,7 +416,7 @@ pub struct Armed {
     pub oneway: OnewayCode,
 }
 
-/// 観戦のホストが送れるアドレスファミリ（受信スレッドが持つソケット）。
+/// 観戦のホストが送れるアドレスファミリ。受信スレッドが持つソケットで決まる。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Families {
     pub v4: bool,
@@ -426,7 +424,7 @@ pub struct Families {
 }
 
 impl Families {
-    /// 主の受信ソケット`local`と足したIPv6のソケット`v6`から。
+    /// `local`: 主の受信ソケット / `v6`: 別に開いたIPv6の受信ソケット
     fn of(local: SocketAddr, v6: Option<SocketAddr>) -> Self {
         Families {
             v4: local.is_ipv4(),
@@ -435,12 +433,16 @@ impl Families {
     }
 }
 
-/// 観戦を使う設定（`[spectate] enable = 1`）のとき、ゲーム内のメニューの経路の観戦のホストを用意する（読み取りのスレッド）。
-/// `local`は受信ソケット。`mapped`はSTUNで見えたアドレス。`v6`は開いたIPv6の受信ソケット。`upnp_port`はUPnPで開けた外側のポート。
-/// 観戦用のルームへ登録するコードの候補は`local`・`mapped`・インターネットに通じる`v6`。観戦コードの候補はそれにUPnPのポートを足したもの。
-/// 観戦者はIPv4とIPv6の両方の候補へJOINを送れる（IPv6のパケットも受信スレッドの観戦のホストが受ける。`net_udp::recv_loop_v6`）。
-/// 秘密の乱数とsessionは接続ごとに生成する。`room`が無くても用意する（観戦コードの経路だけになる）。
-// 自分のアドレスの材料と検査が差し替える乱数の取得元を引数で受ける入口。
+/// ゲーム内のメニューの経路で観戦のホストを用意する。秘密の乱数・session・鍵は接続ごとに作る。
+/// - `local`: 受信ソケットのアドレス
+/// - `mapped`: STUNで見えた外側のアドレス
+/// - `v6`: 開いたIPv6の受信ソケットのアドレス
+/// - `upnp_port`: UPnPで開けた外側のポート
+/// - `room`: ルームサーバー。なくても観戦コードのために用意する
+///
+/// 観戦用のルームに登録するコードの候補は`local`・`mapped`・インターネットに通じる`v6`。観戦コードの候補にはUPnPのポートも足す。
+/// 観戦者はIPv4とIPv6の両方の候補へJOINを送る。IPv6で届いたパケットも観戦のホストが受ける（`net_udp::recv_loop_v6`）。
+// 自分のアドレスの材料と、検査が差し替える乱数の取得元を受け取るので引数が多い。
 #[allow(clippy::too_many_arguments)]
 pub fn arm_with(
     s: &NetSettings,
@@ -452,9 +454,11 @@ pub fn arm_with(
     mut draw_session: impl FnMut() -> Result<u32, String>,
     draw_secret: impl FnOnce() -> Result<Secret, String>,
 ) -> Result<Armed, String> {
+    // 観戦用のsessionは対戦のsessionと別に作る。同じ値だと対戦の相手のパケットが観戦のホストへ回る。
+    // メニューの経路では対戦のsessionが相手と会ってから決まるのでここで避けられるのはiniに書いたsessionだけ。偶然同じになる確率は2^-32。
     let session_id = spectate_host::pick_session(&mut draw_session, s.session_id)?;
     let secret = draw_secret()?;
-    // 観戦用の使い捨ての鍵: 接続ごとにOSの乱数で生成する。公開鍵は観戦用のコード（ルームサーバーへ登録する）に載せる。
+    // 使い捨ての鍵もOSの乱数で作る。公開鍵は観戦用のコードに載せるのでルームサーバーにも渡る。
     let host = HostConfig {
         session_id,
         secret,
@@ -502,9 +506,10 @@ pub fn arm_with(
     })
 }
 
-/// OSの乱数で用意する（本物の経路）。戻り値の文は本ログの「ネットワーク: 開いた」の行に足す（観戦を使わない設定なら空）。
-/// `link`はこの接続の`LinkSlot`（観戦コードだけで配布する試合でも、ホストで2人とも許可している間は受信スレッドが聞き直しを続ける）。
-// 自分のアドレスの材料と接続のslotを引数で受ける入口。
+/// OSの乱数で`arm_with`を呼ぶ。観戦を使わない設定（`[spectate] enable = 1`でない）なら何も用意しない。
+/// 戻り値の文は本ログの「ネットワーク: 開いた」の行に足す。用意に失敗したらその理由、観戦を使わない設定なら空。
+/// `link`はこの接続の`LinkSlot`（`OnewayCode::follow_link`）。
+// 自分のアドレスの材料と`link`を受け取るので引数が多い。
 #[allow(clippy::too_many_arguments)]
 pub fn arm(
     s: &NetSettings,
@@ -525,13 +530,7 @@ pub fn arm(
         v6,
         upnp_port,
         room,
-        || {
-            let mut b = [0u8; 4];
-            if !crate::net_win::os_random(&mut b) {
-                return Err("観戦用の session を OS の乱数で決められません".to_string());
-            }
-            Ok(u32::from_le_bytes(b))
-        },
+        spectate_host::draw_watch_session,
         crate::net_udp::draw_secret,
     ) {
         Ok(a) => {
@@ -559,17 +558,19 @@ impl OfferKit {
     }
 }
 
-/// 進行中のランダム対戦の一覧に載せる材料（ランダム対戦のホストだけ）。割り当てのルーム名は`posting.room`（サーバーが観戦用のルーム名を導く元）。
+/// 進行中のランダムマッチの一覧に載せる内容。`posting.room`は割り当てのルーム名で、サーバーがここから観戦用のルーム名を計算する。
 #[derive(Debug, Clone, Copy)]
 pub struct ListingInfo {
     pub build: u32,
     pub posting: Posting,
 }
 
-/// 配布側のスレッドを作る（監視のスレッドが呼ぶ。条件は接続済み・マッチのホスト・相手がルームで会った相手かランダム対戦の相手）。
-/// `room`は元のルーム名（ランダム対戦は割り当てのルーム名）。観戦用のルームの名を導く元で、サーバーへは送らない。
-/// `ticket`はその対戦の成立で受け取った席のチケット。
-/// `listing`があれば、観戦者の数を載せつつ一覧に載せる。作れなければ理由を返す（観戦だけを使わない。対戦は続く）。
+/// 配信側のスレッドを作る。監視のスレッドで対戦のホストとして接続した後に呼ぶ。
+/// - `room`: 元のルーム名。ランダムマッチでは割り当てのルーム名。観戦用のルームの名前を作るのに使い、入るときにサーバーへ送るのは作った名前だけ
+/// - `ticket`: その対戦が成立したときに受け取ったチケット
+/// - `listing`: あれば一覧に載せ、観戦者の数も知らせる
+///
+/// 作れなければ理由を返す。観戦を受け付けないだけで対戦は続く。
 pub fn spawn(
     kit: OfferKit,
     room: &RoomName,
@@ -584,12 +585,12 @@ pub fn spawn(
     let shared = Arc::clone(&kit.shared);
     let mut runner = Runner::new(kit, *room, ticket, listing);
     let sh = Arc::clone(&shared);
-    // スレッドより先に立てる（スレッドが終わるときに倒すので、倒した後に立てない）。
+    // スレッドを作る前にtrueにする。後にするとすぐ終わったスレッドが書いたfalseをtrueで上書きすることがある。
     shared.offer.casting.store(true, Ordering::Release);
     let h = std::thread::Builder::new()
         .name("higanr-offer".into())
         .spawn(move || {
-            // パニックは捕捉して外へ出さない（スレッドの入口）。捕捉したら配布側だけを止める。
+            // スレッドの入口なのでパニックを外へ出さない。捕捉したら配信側だけを止める。対戦は続く。
             let r = catch_unwind(AssertUnwindSafe(|| runner.run()));
             if r.is_err() {
                 sh.offer.bump(Stat::Panicked);
@@ -608,46 +609,113 @@ pub fn spawn(
 
 pub(crate) struct Runner {
     kit: OfferKit,
-    /// 観戦用のルームの名（元のルーム名のハッシュ。`Debug`に出さない）。
+    /// 観戦用のルームの名前（元のルーム名のハッシュ）。ログにも`Debug`にも出さない。
     room: RoomName,
-    /// 観戦用のルームのhostの席を取るチケット（`Debug`は中身を書かない。ログに出さない）。
+    /// `host`の役で入るためのチケット。ログに出さない。`Debug`も中身を書かない。
     ticket: SeatTicket,
     caster: Caster,
     conn: Option<RoomConn>,
     listing: Option<Listing>,
     t0: Instant,
-    /// 最後に見た聞き直しの答え（同じ答えで作り直さない。作り直せなかった答えも繰り返さない）。
+    /// 最後に見た外側のアドレス。同じアドレスで何度も候補を作り直さないために持つ。作り直しに失敗したアドレスもここに入る。
     seen_mapped: Option<SocketAddr>,
-    /// 席を譲った・チケットを拒否されたことを本ログに書いた（1回だけ）。
+    /// 役を取られたこととチケットを断られたことを本ログに書いたかどうか。それぞれ1回だけ書く。
     told_evicted: bool,
     told_bad_ticket: bool,
 }
 
-/// 一覧に載せる接続（ランダム対戦のホストだけ）。切れたら決まった間隔で入り直す。
+/// 一覧に載せる接続。ランダムマッチのホストだけが持つ。切れたら間隔を空けて載せ直す。
 struct Listing {
     info: ListingInfo,
-    conn: Option<HostListConn>,
-    /// 次に接続し直してよい時刻（単調な時計のms。接続している間は使わない）。
-    retry_at_ms: u64,
-    /// 続けて載せられなかった回数（入り直しの間隔を倍々にする）。
-    fails: u32,
-    /// 載った後に送った観戦者の数（変わったときだけ送る）。
-    watchers: u8,
-    /// 件数の上限で断られた（入り直さない）。
+    relist: Relist,
+    /// 載せるのをやめたかどうか。件数の上限で断られたときとルームがチケットを断ったとき。載せ直しても通らない。
     gave_up: bool,
 }
 
-/// 本ログの1行（配布側ごとに1回だけ）。
+/// 一覧に載せる接続と載せ直す時刻の管理。`lobby_post`でも使う。載せるのを諦める条件は使う側が決める。
+#[derive(Default)]
+pub(crate) struct Relist {
+    pub(crate) conn: Option<HostListConn>,
+    /// 次に接続してよい時刻（スレッドを始めてからのms）。接続している間は使わない。
+    pub(crate) retry_at_ms: u64,
+    /// 続けて載せられなかった回数。多いほど載せ直しの間隔を長くする。
+    fails: u32,
+    /// 最後に送った観戦者の数。変わったときだけ送るために持つ。
+    sent: u8,
+}
+
+impl Relist {
+    /// 接続がなく載せ直す時刻が来ていれば`start`で接続する。
+    /// 戻り値: 接続を始めるのに失敗しなかったかどうか。接続中と時刻を待つ間もtrue。
+    pub(crate) fn connect(
+        &mut self,
+        now_ms: u64,
+        watchers: u8,
+        start: impl FnOnce() -> Option<HostListConn>,
+    ) -> bool {
+        if self.conn.is_some() || now_ms < self.retry_at_ms {
+            return true;
+        }
+        let Some(c) = start() else {
+            self.back_off(now_ms);
+            return false;
+        };
+        self.sent = watchers;
+        self.conn = Some(c);
+        true
+    }
+
+    /// 今の接続を返す。観戦者の数が変わっていれば先に送る。
+    pub(crate) fn live(&mut self, watchers: u8) -> Option<&mut HostListConn> {
+        let conn = self.conn.as_mut()?;
+        if watchers != self.sent {
+            self.sent = watchers;
+            conn.set_watchers(watchers);
+        }
+        Some(conn)
+    }
+
+    pub(crate) fn listed(&mut self) {
+        self.fails = 0;
+    }
+
+    /// 載せられなかったので次に接続する時刻を決める。429（回数の制限）ならサーバーが指定した秒数だけ待つ。
+    pub(crate) fn failed(&mut self, now_ms: u64, f: Failure) {
+        self.back_off(now_ms);
+        if let Failure::RateLimited { retry_after_secs } = f {
+            self.retry_at_ms = now_ms + u64::from(retry_after_secs) * 1000;
+        }
+    }
+
+    fn back_off(&mut self, now_ms: u64) {
+        self.fails = self.fails.saturating_add(1);
+        self.retry_at_ms = now_ms + relist_delay(self.fails);
+    }
+
+    pub(crate) fn drop_finished(&mut self) {
+        if self.conn.as_ref().is_some_and(HostListConn::is_finished) {
+            self.conn = None;
+        }
+    }
+
+    pub(crate) fn close(&mut self) {
+        if let Some(mut c) = self.conn.take() {
+            c.cancel();
+        }
+    }
+}
+
+// 本ログの文。どちらも配信側のスレッドごとに1回だけ書く。
 const EVICTED_LINE: &str = "観戦の受付: 同じルーム名で後から成立した対戦に観戦用のルームを譲りました（入り直しは 5 分ごと）。";
 const BAD_TICKET_LINE: &str =
     "観戦の受付: 停止（ルームサーバーが観戦用のルームの入室許可を拒否）。対戦は続きます。";
 
-/// 一覧へ入り直す最初の間隔と上限。サーバーの回数制限（1 IP 30回 / 分）に触れない長さ。
+// 一覧に載せ直すまでの間隔の最初と上限。サーバーの接続の回数の制限（1つのIPアドレスから1分に30回）に届かない長さ。
 const RELIST_FIRST_MS: u64 = 30_000;
 const RELIST_MAX_MS: u64 = 5 * 60_000;
 
 impl Runner {
-    /// `origin`は元のルーム名（ランダム対戦は割り当てのルーム名）。
+    /// `origin`: 元のルーム名。ランダムマッチでは割り当てのルーム名。
     pub(crate) fn new(
         kit: OfferKit,
         origin: RoomName,
@@ -665,17 +733,14 @@ impl Runner {
             conn: None,
             listing: listing.map(|info| Listing {
                 info,
-                conn: None,
-                retry_at_ms: 0,
-                fails: 0,
-                watchers: 0,
+                relist: Relist::default(),
                 gave_up: false,
             }),
             t0: Instant::now(),
         }
     }
 
-    /// スレッドの本体: 止められるまで50 msごとにポーリングする。止められたらルームの接続を手放す。
+    /// スレッドの本体。止められるまで`POLL`ごとに`step`を呼び、最後に接続を閉じる。
     fn run(&mut self) {
         while !self.kit.shared.offer.stopped() {
             let now = u64::try_from(self.t0.elapsed().as_millis()).unwrap_or(u64::MAX);
@@ -690,10 +755,8 @@ impl Runner {
         if let Some(mut c) = self.conn.take() {
             c.cancel();
         }
-        if let Some(l) = self.listing.as_mut()
-            && let Some(mut c) = l.conn.take()
-        {
-            c.cancel();
+        if let Some(l) = self.listing.as_mut() {
+            l.relist.close();
         }
     }
 
@@ -705,15 +768,15 @@ impl Runner {
         self.step_listing(now_ms);
         match self.caster.poll(now_ms) {
             Some(CasterAction::Connect) => self.connect(now_ms),
-            // 観戦者が来た後に外側のアドレスが変わり、その観戦者の答えの期限を過ぎても席にいた。
+            // 観戦者がコードを受け取った後に外側のアドレスが変わり、返答の期限を過ぎてもルームに残っている。入り直して新しいコードを登録する。
             Some(CasterAction::Close) => self.drop_conn(),
             _ => {}
         }
         self.drain(now_ms, unix);
-        // 届いていた`Matched`を読んだ後に見る（観戦者が受け取ったコードの手順を入り直しで壊さない）。
+        // `drain`の後に呼ぶ。届いている`Matched`を先に読まないとコードを受け取った観戦者がいるのにルームを閉じてしまう。
         self.follow_mapping(now_ms);
-        // ルームサーバーへのofferの送信が失敗すると、その失敗のイベントは次の`poll`で返る。
-        // 捨てる前に1回読まないと`Caster`が入室済みのままになり、二度と入り直さない。
+        // 観戦用のコードの送信が失敗するとその失敗のイベントは次の`poll`で返る。
+        // 接続を捨てる前に読まないと`Caster`がルームにいる状態のままになり、二度と入り直さない。
         if self.conn.as_ref().is_some_and(RoomConn::is_finished) {
             self.drain(now_ms, unix);
             self.conn = None;
@@ -732,14 +795,14 @@ impl Runner {
         }
         for e in evs {
             if self.conn.is_none() {
-                // 手放した接続の残りのイベントは捨てる（`spectate_room`の使い方）。
+                // 手放した接続の残りのイベントは捨てる（`spectate_room`の前提）。
                 break;
             }
             self.on_event(e, now_ms, unix);
         }
     }
 
-    /// 一覧に載せる接続をポーリングする: 切れていれば間隔を空けて接続し直し、観戦者の数が変わったら送信し、届いたイベントで載った回数・載せられなかった回数を数える。
+    /// 一覧に載せる接続のポーリング1回分。切れていれば時刻を見て載せ直し、観戦者の数が変わっていれば送る。
     fn step_listing(&mut self, now_ms: u64) {
         let Some(l) = self.listing.as_mut() else {
             return;
@@ -751,29 +814,17 @@ impl Runner {
         let watchers = u8::try_from(spectators)
             .unwrap_or(u8::MAX)
             .min(l.info.posting.cap);
-        if l.conn.is_none() && now_ms >= l.retry_at_ms {
-            let started = self.kit.room.as_ref().and_then(|r| {
+        let connected = l.relist.connect(now_ms, watchers, || {
+            self.kit.room.as_ref().and_then(|r| {
                 HostListConn::start_post(r, l.info.build, l.info.posting, watchers).ok()
-            });
-            match started {
-                Some(c) => {
-                    l.watchers = watchers;
-                    l.conn = Some(c);
-                }
-                None => {
-                    self.kit.shared.offer.bump(Stat::ConnectErrors);
-                    l.fails = l.fails.saturating_add(1);
-                    l.retry_at_ms = now_ms + relist_delay(l.fails);
-                }
-            }
+            })
+        });
+        if !connected {
+            self.kit.shared.offer.bump(Stat::ConnectErrors);
         }
-        let Some(conn) = l.conn.as_mut() else {
+        let Some(conn) = l.relist.live(watchers) else {
             return;
         };
-        if watchers != l.watchers {
-            l.watchers = watchers;
-            conn.set_watchers(watchers);
-        }
         let evs = conn.poll();
         let notes = conn.take_notes().len();
         for _ in 0..notes {
@@ -783,27 +834,21 @@ impl Runner {
             match e {
                 HostEvent::Listed => {
                     self.kit.shared.offer.bump(Stat::Listed);
-                    l.fails = 0;
+                    l.relist.listed();
                 }
                 HostEvent::Failed(f) => {
                     self.kit.shared.offer.bump(Stat::ListFailed);
-                    l.fails = l.fails.saturating_add(1);
-                    // 件数の上限（全体・1 IPあたり）は入り直しても変わらない。429はサーバーに指定された秒数の後。
-                    match f {
-                        Failure::RoomFull | Failure::ListFull => l.gave_up = true,
-                        Failure::RateLimited { retry_after_secs } => {
-                            l.retry_at_ms = now_ms + u64::from(retry_after_secs) * 1000;
-                        }
-                        _ => l.retry_at_ms = now_ms + relist_delay(l.fails),
+                    l.relist.failed(now_ms, f);
+                    // 件数の上限（全体と1つのIPアドレスごと）で断られたら載せ直さない。載せ直しても変わらない。
+                    if matches!(f, Failure::RoomFull | Failure::ListFull) {
+                        l.gave_up = true;
                     }
-                    l.conn = None;
+                    l.relist.conn = None;
                     break;
                 }
             }
         }
-        if l.conn.as_ref().is_some_and(HostListConn::is_finished) {
-            l.conn = None;
-        }
+        l.relist.drop_finished();
     }
 
     fn connect(&mut self, now_ms: u64) {
@@ -815,7 +860,7 @@ impl Runner {
         match started {
             Some(c) => self.conn = Some(c),
             None => {
-                // スレッドを作れない。`Caster`に「接続できなかった」の入口が無いので、応答しない扱い（30秒から倍々で待つ）にする。
+                // 受信スレッドを作れなかった。`Caster`にはこの失敗を知らせる関数がないので「応答なし」として渡す。30秒から倍々に待って入り直す。
                 self.stats().bump(Stat::ConnectErrors);
                 self.caster
                     .on_failed(now_ms, Failure::Unresponsive(Why::NoAnswer));
@@ -827,15 +872,15 @@ impl Runner {
         self.conn = None;
     }
 
-    /// STUNの聞き直しで外側のアドレスが変わったら観戦用のコードの候補を作り直す。
-    /// 登録したコードを誰も受け取っていなければルームを閉じて入り直し、新しいコードを登録する（サーバーは1回の入室でofferを1回しか受けない）。
+    /// 自分の外側のアドレスが変わっていたら観戦用のコードの候補を作り直す。
+    /// 登録したコードをまだ誰も受け取っていなければルームを閉じて入り直す。サーバーは1回の入室で登録を1回しか受けないため。
     fn follow_mapping(&mut self, now_ms: u64) {
         let now = self.kit.shared.offer.mapped();
         if now.is_none() || now == self.seen_mapped {
             return;
         }
         self.seen_mapped = now;
-        // 作れなければ前の候補のまま（`Candidate::guess`が断るアドレスは来ない筋）。
+        // 作れなければ前の候補を使い続ける。`Candidate::guess`が断るようなアドレスは来ないはず。
         let Ok(c) = self.kit.sources.build(now, false) else {
             return;
         };
@@ -867,7 +912,7 @@ impl Runner {
                     self.punch(&text, unix);
                 }
             }
-            // Heldは対戦のルームだけ（観戦用のルームは成立でサーバーが閉じる）。来たら終わりと同じに扱う。
+            // `Held`は対戦のルームでしか来ない（観戦用のルームは成立するとサーバーが閉じる）。来たら`Done`と同じに扱う。
             Event::Done | Event::Held => {
                 self.stats().bump(Stat::Done);
                 self.caster.on_done(now_ms);
@@ -879,7 +924,7 @@ impl Runner {
                     Failure::PeerLeft => Stat::FailPeerLeft,
                     Failure::RoomFull | Failure::ListFull | Failure::RoomInUse => Stat::FailFull,
                     Failure::RateLimited { .. } => Stat::FailRate,
-                    // 4403は観戦者にしか来ない筋。来たら応答しない扱い（`Caster`も同じ）。
+                    // 4403は観戦者にしか来ないはず。来たら「応答なし」に数える。`Caster`も同じ扱いにする。
                     Failure::Unresponsive(_) | Failure::Refused => Stat::FailUnresponsive,
                     Failure::BadRoomName => Stat::FailBadName,
                     Failure::BadTicket => Stat::FailBadTicket,
@@ -905,28 +950,22 @@ impl Runner {
         }
     }
 
-    /// 一覧に載せるのをやめる（サーバーがチケットを受けないので一覧への投稿も通らない）。
+    /// 一覧に載せるのをやめる。ルームがチケットを断ったなら同じチケットを付ける一覧への投稿も通らない。
     fn give_up_listing(&mut self) {
         if let Some(l) = self.listing.as_mut() {
             l.gave_up = true;
-            if let Some(mut c) = l.conn.take() {
-                c.cancel();
-            }
+            l.relist.close();
         }
     }
 
-    /// 観戦用のコード（同じsessionと秘密の乱数・いまの候補・いまから新しい期限）を作ってofferする。
+    /// 観戦用のコードを作って登録する。候補は今のもの、期限は今から数える。sessionと秘密の乱数はいつも同じ。
     fn make_offer(&mut self, now_ms: u64, unix: u64) {
-        let text = match code::write_spectate(
-            &Code {
-                side: code::Side::Spectate,
-                session_id: self.kit.session_id,
-                secret: Some(self.kit.secret),
-                name: self.kit.name,
-                nat: higanr_core::nat::NatMark::UNKNOWN,
-                candidates: self.kit.candidates,
-                expires: unix.saturating_add(code::DEFAULT_TTL_SECS),
-            },
+        let text = match spectate_host::write_code(
+            self.kit.session_id,
+            self.kit.secret,
+            self.kit.name,
+            self.kit.candidates,
+            unix,
             &self.kit.host_public,
         ) {
             Ok(t) => t,
@@ -937,13 +976,13 @@ impl Runner {
         };
         match conn.submit_code(&text) {
             Ok(()) => self.stats().bump(Stat::Offered),
-            // 送れなかった: 失敗のイベントは`step`の末尾の`drain`で届く（そこで入り直しの待ちに入る）。
+            // 失敗のイベントは`step`の最後の`drain`で届く。次に入り直す時刻はそこで決まる。
             Err(SubmitRefused::NotSent) => self.stats().bump(Stat::OfferFailed),
             Err(SubmitRefused::Core(_)) => self.offer_failed(now_ms),
         }
     }
 
-    /// 観戦用のコードを作れない・ルームが受けない: この接続を閉じてゆっくり入り直す（応答しない扱い。30秒から倍々で上限は5分）。
+    /// 観戦用のコードを作れなかったか、登録を受け付けられなかった。接続を閉じ、「応答なし」と同じ間隔（30秒から倍々、上限5分）で入り直す。
     fn offer_failed(&mut self, now_ms: u64) {
         self.stats().bump(Stat::OfferFailed);
         self.caster
@@ -951,7 +990,7 @@ impl Runner {
         self.drop_conn();
     }
 
-    /// 観戦者の返答（種別4）を観戦用の秘密の乱数・sessionで検証し、通れば候補をネットワークの範囲で絞って穴あけを頼む。
+    /// 観戦者の返答（種別4）を秘密の乱数とsessionで検証し、返答にあるアドレスへの穴あけを受信スレッドに頼む。送れるアドレスがなければ頼まない。
     fn punch(&mut self, text: &str, unix: u64) {
         let st = self.stats();
         st.bump(Stat::Replies);
@@ -973,15 +1012,15 @@ impl Runner {
     }
 }
 
-/// 一覧へ入り直すまでの間隔（失敗が続くほど倍々。上限5分）。
+/// 一覧に載せ直すまでの間隔（ms）。`fails`は続けて失敗した回数。30秒から倍々に延ばし上限は5分。
 pub(crate) fn relist_delay(fails: u32) -> u64 {
     RELIST_FIRST_MS
         .saturating_mul(1u64 << fails.saturating_sub(1).min(4))
         .min(RELIST_MAX_MS)
 }
 
-/// 観戦者の候補から穴あけを送ってよいものだけを残す（ネットワークの範囲`scope`の中で、持っているソケットのアドレスファミリのもの）。
-/// 送る直前のガードでも同じ範囲を見る。ここで除くのは、穴あけの依頼の数と本ログを実際に送る分に合わせるため。
+/// 観戦者の候補から穴あけを送れるものだけを残す。ネットワークの範囲`scope`の中で持っているソケットのアドレスファミリのもの。
+/// 範囲は送る直前にも見る。ここでも除くのは頼んだ数と本ログを実際に送る分に合わせるため。
 pub fn punch_candidates(reply: &Candidates, scope: Scope, families: Families) -> Candidates {
     let mut out = Candidates::EMPTY;
     for c in reply.as_slice() {
@@ -991,7 +1030,7 @@ pub fn punch_candidates(reply: &Candidates, scope: Scope, families: Families) ->
             families.v6
         };
         if guard::allows(scope, c.addr) && family_ok {
-            // 同じ候補は元の列で重ならない。入らなくても（満杯）残りを送れれば足りる。
+            // 元の列に重複はないので断られるとすれば満杯のとき。残りの候補へ送れれば足りる。
             let _ = out.push(*c);
         }
     }

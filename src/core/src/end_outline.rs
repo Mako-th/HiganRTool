@@ -1,7 +1,7 @@
-//! マッチ終了時のメニューの項目に付ける1P・2Pの縁取りの描き方（pure）。
-//! ゲームが項目の絵を描く前に同じ絵を色だけにして描く。
-//! 少しずつずらして何回か描くと文字の外側に縁取りが残る。
-//! ここでは、ずらす量と色（選択中はゆっくり明滅・確定したら速く点滅してから止まる）を決める。描くのはdllの側。
+//! マッチ終了時のメニューで1Pと2Pがどの項目を選んでいるかを文字の縁取りで示す。
+//! 項目の絵を1色にして少しずつずらしながら何回か描き、その上にゲームが元の絵を描く。文字の外にはみ出した分が縁取りに見える。
+//! 選択中はゆっくり明滅する。確定すると速く点滅してから止まる。
+//! このファイルはずらす量と色だけを決める。描くのはdllの`end_outline_win`。
 #![forbid(unsafe_code)]
 
 /// 項目の数（再戦・キャラを変更・リプレイを保存して終了）。
@@ -11,16 +11,16 @@ pub const ITEMS: usize = 3;
 pub const RGB_1P: u32 = 0x00D6_6060;
 pub const RGB_2P: u32 = 0x0060_8CDE;
 /// 確定してから点滅する間のフレーム数（0.5秒）。
-/// 点滅の明るい側・薄い側の1区間のフレーム数（確定の瞬間は明るい側から）。
 pub const FLASH_FRAMES: u32 = 30;
+/// 点滅で明るい・薄いが切り替わるまでのフレーム数。確定した瞬間は明るい。
 pub const FLASH_BLINK_FRAMES: u32 = 5;
-/// 明滅の1往復のフレーム数（1.2秒）と明滅の α の下限・上限。
+/// 選択中の明滅の1往復のフレーム数（1.2秒）と不透明度（α）の下限・上限。
 pub const PULSE_FRAMES: u32 = 72;
 pub const PULSE_ALPHA_MIN: u32 = 64;
 pub const PULSE_ALPHA_MAX: u32 = 230;
-// 確定の点滅（1往復 `FLASH_BLINK_FRAMES` × 2）は選択中の明滅より速い。
+// 確定の点滅の1往復を選択中の明滅の半分より短くして見分けられるようにする。
 const _: () = assert!(FLASH_BLINK_FRAMES * 2 < PULSE_FRAMES / 2);
-/// 縁取りの太さ（画素）の上限。2人が同じ項目にいると外側の人は太さの2倍で描く。
+/// 縁取りの太さ（画素）の上限。2人が同じ項目にいるときの外側の人はこの2倍になる。
 pub const MAX_WIDTH: u8 = 2;
 /// 1項目で描く回数の上限（太さ2の内側 ＋ 太さ4の外側）。
 pub const MAX_PASSES: usize = 128;
@@ -56,7 +56,7 @@ pub struct Pass {
     pub argb: u32,
 }
 
-/// 半径`r`の円に入るずらし（中心は除く）。太さ1は周りの8画素。太さ2以上は角を落とした円。
+/// 半径`r`の円に入るずらし方を1つずつ`f`へ渡す（中心は除く）。`r`が1なら周りの8画素。2以上なら角を落とした円。
 fn offsets(r: i32, mut f: impl FnMut(i8, i8)) {
     let limit = if r <= 1 { 2 } else { r * r + r };
     for dy in -r..=r {
@@ -68,7 +68,7 @@ fn offsets(r: i32, mut f: impl FnMut(i8, i8)) {
     }
 }
 
-/// 状態`pick`のフレーム`frame`での色（ARGB）。印が無ければ`None`。
+/// 印`pick`のフレーム`frame`での色（ARGB）。印がなければ`None`。
 pub fn color(pick: Pick, rgb: u32, frame: u32) -> Option<u32> {
     match pick {
         Pick::None => None,
@@ -89,9 +89,9 @@ pub fn color(pick: Pick, rgb: u32, frame: u32) -> Option<u32> {
     }
 }
 
-/// 1項目ぶんの描き方を`out`に書く。書いた数を返す。後に書いたものほど上に描かれる。
-/// 2人が同じ項目にいるときは2Pを太さの2倍で先に、1Pを太さどおりに後で描く（1Pが内側・2Pが外側）。
-/// 確保もパニックもしない（ゲームのスレッドで毎フレーム呼ぶ）。
+/// 1つの項目の縁取りの描き方を`out`に書く。戻り値は書いた数。後に書いたものほど上に描かれる。`out`に入りきらない分は捨てる。
+/// 2人が同じ項目にいれば2Pを2倍の太さで先に書く。2Pが1Pの外側に見える。
+/// ゲームのスレッドで毎フレーム呼ぶので確保もパニックもしない。
 pub fn passes(m: ItemMarks, frame: u32, width: u8, out: &mut [Pass]) -> usize {
     let w = width.clamp(1, MAX_WIDTH) as i32;
     let both = m.p1 != Pick::None && m.p2 != Pick::None;

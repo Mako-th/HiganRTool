@@ -1,4 +1,4 @@
-// ルーム名ごとの一覧の検査: 入口（index.tsの /v0/lobby/<ビルド番号>/<ルーム名>）→ 一覧（lobby.ts）をローカルのworkerdの上で本物のWebSocketで叩く。
+// ルーム名ごとの一覧の検査。入口（index.tsの /v0/lobby/<ビルド番号>/<ルーム名>）から一覧（lobby.ts）までを、ローカルのworkerdの上で本物のWebSocketを使って通す。
 import { env } from "cloudflare:workers";
 import { runDurableObjectAlarm, runInDurableObject } from "cloudflare:test";
 import { describe, expect, it } from "vitest";
@@ -55,16 +55,23 @@ async function open(l: Lobby, ip?: string): Promise<{ c: Client; items: any[] }>
   return { c, items: m.items };
 }
 
+/** 送った文への返事。ほかの接続の変化をまとめた`list`が先に届くことがあるので読み飛ばす（クライアントも読み捨てる）。 */
+async function reply(c: Client): Promise<any> {
+  let m = await c.next();
+  while (m.t === "list") m = await c.next();
+  return m;
+}
+
 /** 接続して`create`を送り、`created`を受けるところまで。 */
 async function create(l: Lobby, player = "Alice", ip?: string): Promise<{ c: Client; room: string }> {
   const { c } = await open(l, ip);
   c.sendJson({ t: "create", name: player });
-  const m = await c.next();
+  const m = await reply(c);
   expect(m.t, JSON.stringify(m)).toBe("created");
   return { c, room: m.room };
 }
 
-/** 試合中の1件の`post`の文。チケットはその割り当ての名から導いた観戦用の名に作る（検査のSEAT_KEY）。 */
+/** 試合中の対戦を載せる`post`の文。チケットはroomから計算した観戦用のルーム名で作る（検査用のSEAT_KEY）。 */
 async function postMsg(over: Record<string, unknown> = {}): Promise<Record<string, unknown>> {
   const room = "room" in over ? over.room : newLobbyRoomName();
   const ticket = typeof room === "string" ? await ticketFor(await spectateRoomName(room)) : "0.0.x";
@@ -76,7 +83,7 @@ async function post(l: Lobby, over: Record<string, unknown> = {}, ip?: string): 
   const { c } = await open(l, ip);
   const m = await postMsg(over);
   c.sendJson(m);
-  expect(await c.next(), JSON.stringify(over)).toEqual({ t: "listed" });
+  expect(await reply(c), JSON.stringify(over)).toEqual({ t: "listed" });
   return { c, room: m.room as string };
 }
 
@@ -91,7 +98,7 @@ async function nextList(v: Client): Promise<any[]> {
 async function refused(l: Lobby, msg: unknown, code: number, name: string, ip?: string): Promise<void> {
   const { c } = await open(l, ip);
   c.sendJson(msg);
-  expect(await c.next(), JSON.stringify(msg)).toEqual({ t: "error", code: name });
+  expect(await reply(c), JSON.stringify(msg)).toEqual({ t: "error", code: name });
   expect((await c.closed).code, JSON.stringify(msg)).toBe(code);
 }
 
@@ -538,9 +545,7 @@ describe("見る接続の数と寿命", () => {
     expect(v.isClosed).toBe(false);
     await ageViews(l, LOBBY_VIEW_TTL_MS + WATCH_VIEW_SWEEP_MS);
     expect(await runDurableObjectAlarm(lobbyStub(l.build, l.name))).toBe(true);
-    let m = await v.next();
-    while (m.t === "list") m = await v.next();
-    expect(m).toEqual({ t: "error", code: "expired" });
+    expect(await reply(v)).toEqual({ t: "error", code: "expired" });
     expect((await v.closed).code).toBe(Close.Expired);
     expect(host.c.isClosed).toBe(false);
   });

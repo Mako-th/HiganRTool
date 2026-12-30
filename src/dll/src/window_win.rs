@@ -1,16 +1,18 @@
-//! ウィンドウモードのウィンドウを作る呼び出し（`CreateWindowExA`。`0x42D5C2`）の差し替え。iniの`[window]`でウィンドウの大きさ・位置・タイトルバー・最前面を決める。
-//! 作り方は「ウィンドウだけ大きくする」。D3D8の裏の画面は640×480のままで、Presentの引き伸ばしに任せる。
-//! アドレスと期待バイト列は`th09_addr.rs`の「ウィンドウを作る呼び出し」の節にある。
-//! 読み取りと計算は`higanr_core::window_size`（pure）が行う。
+//! iniの`[window]`に従ってウィンドウモードのウィンドウの大きさ・位置・タイトルバー・最前面を変える。
+//! ゲームが`CreateWindowExA`を呼ぶ命令（`0x42D5C2`）を自前の入口（`create_window_entry`）への`call`に差し替え、引数を変えてから元の関数を呼ぶ。
+//! 変えるのはウィンドウだけ。D3D8の裏の画面は640×480のままでPresentの引き伸ばしに任せる。
 //!
-//! **時期**: 差し替えはDllMainの中（`win::on_process_attach`）で書く。
-//! ローダーは`CREATE_SUSPENDED`で作ったゲームに`LoadLibraryW`を呼ばせてから`ResumeThread`する。そのためゲームのメインスレッドはウィンドウを作る地点まで走っていない。
-//! 読み取りのスレッドが書く他のフックは、ウィンドウに間に合う保証が無い。そのためここだけ別にした。
-//! DllMainはローダーロックの下なので **iniはここで読まない**。差し替えた関数が最初に呼ばれたとき（ウィンドウを作る前の1回）に読む。マッチ中に走るコードは無い。
+//! 1. 設置（`install`。DllMainの中）: 命令を差し替える。引数を積む命令からの49バイトを照合し、1バイトでも違えば何も書かない
+//! 2. ウィンドウの作成（ゲームのメインスレッド）: 初めて呼ばれた入口がiniを読み、引数を決める
+//! 3. 作成の直後（`after_create`）: 中身（client）の大きさを測り、指定と違えば外寸を直す
 //!
-//! 書く前に地点の前後49バイトを実バイトで照合する。1バイトでも違えば何も書かない。
-//! iniが無い・`[window]`が無い・読めない値のときは、差し替えた関数は元の`CreateWindowExA`へ引数をそのまま渡すだけ。
-//! ログの行は`main_log::push`で書き込みを依頼する（ファイルを開かず書かないので、DllMainの中でもゲームのメインスレッドでも待たない）。行は設置1・設定1・ウィンドウを作った結果1。
+//! マッチ中に走る処理はない。`[window]`がないか読めない値があれば引数をそのまま渡す。
+//!
+//! 読み取りのスレッドではウィンドウの作成に間に合う保証がないので設置はDllMainでする。
+//! ローダーは`CREATE_SUSPENDED`で作ったゲームに`LoadLibraryW`を呼ばせてから`ResumeThread`するのでDllMainの間はメインスレッドがまだ走っていない。
+//! DllMainはローダーロックの下なのでiniは読まない。ログも`main_log`に頼むだけでファイルを開かない。
+//!
+//! アドレスと期待バイト列は`th09_addr.rs`の「ウィンドウを作る呼び出し」、iniの読み取りと大きさの計算は`higanr_core::window_size`にある。
 
 #[cfg(not(target_arch = "x86"))]
 compile_error!(
@@ -19,11 +21,9 @@ compile_error!(
 
 use core::ffi::c_void;
 use std::panic::{AssertUnwindSafe, catch_unwind};
-use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use higanr_core::patch;
 use higanr_core::window_size::{self, CreateArgs, FrameMetrics, WindowConfig};
 use windows_sys::Win32::Foundation::{HMODULE, HWND, RECT};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
@@ -32,13 +32,12 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     SWP_NOSIZE, SWP_NOZORDER, SetWindowPos,
 };
 
-use crate::hook::HookEnv;
 use crate::hook_win::RealHook;
 use crate::script_win::RealScriptHost;
 use crate::session::ScriptHost;
 use crate::sites::SiteDef;
+use crate::startup_patch::{self, CodeMem};
 use crate::th09_addr::{WINDOW_CREATE_CALL_OFFSET, WINDOW_CREATE_IAT, WINDOW_CREATE_SITES};
-use crate::win::module_path;
 #[cfg(not(test))]
 use crate::win::{module_of_addr, read_own_into};
 
@@ -57,10 +56,10 @@ type CreateWindowFn = unsafe extern "system" fn(
     *const c_void,
 ) -> *mut c_void;
 
-/// 自分のDLLのハンドル（DllMainが保存する。iniの場所 = DLL のフォルダを取得するため）。
+/// 自分のDLLのハンドル。DllMainで保存し、iniを探すフォルダ（DLLのフォルダ）を調べるときに使う。
 static MODULE: AtomicUsize = AtomicUsize::new(0);
 
-/// iniから読んだ設定（初めて呼ばれたときに1回だけ読む）。`None`は「ウィンドウは今のまま」。
+/// iniから読んだ設定。入口が初めて呼ばれたときに1回だけ読む。`None`ならウィンドウを変えない。
 static CONFIG: OnceLock<Option<WindowConfig>> = OnceLock::new();
 
 #[cfg(test)]
@@ -69,18 +68,18 @@ thread_local! {
         const { std::cell::Cell::new(None) };
     static TEST_ORIG: std::cell::Cell<Option<CreateWindowFn>> = const { std::cell::Cell::new(None) };
     static TEST_SKIP_AFTER: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-    /// 検査だけ: この検査のスレッドが依頼した行（本ログのキューは全検査で1つなので、行の中身はこちらで検証する）。
+    /// この検査のスレッドが頼んだ行。本ログのキューは全部の検査で共有なので行の中身はここで見る。
     static TEST_LINES: std::cell::RefCell<Vec<String>> = const { std::cell::RefCell::new(Vec::new()) };
-    /// 検査だけ: 本物のキューにも依頼するかどうか（行の数に上限があるので本物へ届くことを検証する1本だけが立てる）。
+    /// 本物のキューにも頼むかどうか。キューの行の数には上限があるので本物へ届くことを見る検査だけがtrueにする。
     static TEST_TO_QUEUE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
-/// 本ログへ1行書き込みを依頼する（先頭に`ウィンドウ: `を付ける）。失敗と異常の行に使う。
+/// 本ログへの1行を頼む（先頭に`ウィンドウ: `を付ける）。失敗と異常に使う。
 fn log(line: impl Into<String>) {
     emit(line.into(), false);
 }
 
-/// 詳細のときだけ書く行（うまくいった設置・設定の読み）。
+/// 詳細なログにだけ書く1行を頼む。うまくいった設置と設定の読み取りに使う。
 fn log_detail(line: impl Into<String>) {
     emit(line.into(), true);
 }
@@ -101,8 +100,8 @@ fn emit(line: String, detail_only: bool) {
     }
 }
 
-/// ウィンドウを作る呼び出しを自前の関数へ向ける。**DllMainから呼ぶ**（ローダーロックの下でミューテックスを取った後）。
-/// 失敗してもロードは止めない（ウィンドウが今のままなだけ）。
+/// ウィンドウを作る呼び出しを自前の入口へ向ける。DllMainがミューテックスを取った後に呼ぶ（ローダーロックの下）。
+/// 失敗してもウィンドウがゲームのままになるだけなのでDLLの読み込みは止めない。
 pub fn install(module: HMODULE) {
     MODULE.store(module as usize, Ordering::Relaxed);
     let site = WINDOW_CREATE_SITES[0];
@@ -114,72 +113,40 @@ pub fn install(module: HMODULE) {
             entry_address(),
         )
     }));
-    let ok = matches!(r, Ok(Ok(_)));
-    let line = install_line(r);
-    if ok {
-        log_detail(line);
-    } else {
-        log(line);
+    match install_line(r) {
+        (true, line) => log_detail(line),
+        (false, line) => log(line),
     }
 }
 
-/// 設置の結果の1行（本ログに出る）。
-fn install_line(r: std::thread::Result<Result<String, String>>) -> String {
-    let summary = match r {
-        Ok(Ok(s)) => s,
-        Ok(Err(why)) => format!("非差し替え（ウィンドウは今のまま）: {why}"),
-        Err(_) => {
-            "パニックを受けました（ウィンドウは今のまま。書いたかどうかは分からない）。".to_string()
-        }
-    };
-    format!("設置: {summary}")
+/// 設置の結果を本ログの1行にする。戻り値は（差し替えたかどうか, 行）。
+fn install_line(r: std::thread::Result<Result<String, startup_patch::Fail>>) -> (bool, String) {
+    startup_patch::report(r, "ウィンドウは今のまま")
 }
 
 fn entry_address() -> u32 {
     create_window_entry as *const () as usize as u32
 }
 
-/// `site`の範囲を読んで期待バイト列と照合する。
-/// 全部合ったときだけ`site.addr + call_off`の6バイト（`FF 15 abs32`）を`E8 rel32 90`（`target`へのcall）に差し替える。
-/// 書いた後に読み直して検証する。書かなかったときは理由を`Err`で返す。
+/// `site`の範囲が期待バイト列と全部合ったときだけ`site.addr + call_off`の6バイト（`FF 15 abs32`）を`target`への`call`とNOP（`E8 rel32 90`）に差し替える。
+/// 戻り値: 書いたらログの文、書かなかったら理由。
 fn install_at(
-    env: &mut dyn HookEnv,
+    env: &mut dyn CodeMem,
     site: &SiteDef,
     call_off: usize,
     target: u32,
-) -> Result<String, String> {
-    let mut seen = vec![0u8; site.expected.len()];
-    if !env.read_code(site.addr, &mut seen) {
-        return Err(format!(
-            "{:#010X} から {} バイトの読み取り不能（th09.exe のないプロセスの可能性）",
-            site.addr,
-            seen.len()
-        ));
-    }
-    patch::verify(&seen, site.expected).map_err(|e| {
-        format!(
-            "{:#010X} の命令が期待と不一致（{e:?}）。別のバージョンの th09.exe か、vpatch の [Window] enabled がこのフック地点を書き換えています",
-            site.addr
-        )
-    })?;
+) -> Result<String, startup_patch::Fail> {
     let at = site.addr + call_off as u32;
     let new = window_size::call_patch(at, target);
-    let done = env
-        .write_code(at, &new)
-        .map_err(|code| format!("{at:#010X} へ書き込み不能（GetLastError = {code}）"))?;
-    let mut back = [0u8; 6];
-    if !env.read_code(at, &mut back) || back != new {
-        return Err(format!(
-            "{at:#010X} へ書いた後の読み直しが不一致: {back:02X?}"
-        ));
-    }
+    let culprit = "ウィンドウの大きさを変えるほかのツールがこのフック地点を書き換えています";
+    let done = startup_patch::replace(env, site, at, &new, culprit)?;
     Ok(format!(
-        "{at:#010X} の call *{WINDOW_CREATE_IAT:#010X} を {target:#010X} への call に差し替えました（保護を戻せた: {}、命令キャッシュを流せた: {}）",
-        done.protect_restored, done.flushed
+        "{at:#010X} の call *{WINDOW_CREATE_IAT:#010X} を {target:#010X} への call に差し替えました（{}）",
+        startup_patch::done_text(&done)
     ))
 }
 
-/// `GetSystemMetrics`でゲームが外寸を計算する式（`0x42D584` / `0x42D59E`）と同じ3つの値を取得する。
+/// ウィンドウの枠とタイトルバーの大きさ。ゲームが外寸の計算（`0x42D584`・`0x42D59E`）に使うのと同じ3つの値。
 fn frame_metrics() -> FrameMetrics {
     // SAFETY: 引数は定数の索引。ポインタは渡さない。
     unsafe {
@@ -191,7 +158,7 @@ fn frame_metrics() -> FrameMetrics {
     }
 }
 
-/// iniの`[window]`。初めて呼ばれたときに1回だけ読む（ウィンドウを作る前のゲームのメインスレッド。マッチ中は呼ばれない）。
+/// iniの`[window]`。初めて呼ばれたときに1回だけ読む。呼ぶのはウィンドウを作る前のゲームのメインスレッドでマッチ中は呼ばれない。
 fn config() -> Option<WindowConfig> {
     if let Some(c) = test_config() {
         return c;
@@ -199,7 +166,7 @@ fn config() -> Option<WindowConfig> {
     *CONFIG.get_or_init(load_config)
 }
 
-/// 検査だけが指定する設定（製品のビルドでは常に`None`で、呼びは消える）。
+/// 検査が指定した設定。製品のビルドではいつも`None`。
 #[cfg(test)]
 fn test_config() -> Option<Option<WindowConfig>> {
     TEST_CONFIG.with(|c| c.get())
@@ -211,12 +178,7 @@ fn test_config() -> Option<Option<WindowConfig>> {
 
 fn load_config() -> Option<WindowConfig> {
     let module = MODULE.load(Ordering::Relaxed) as HMODULE;
-    let parent = |p: Option<PathBuf>| p.as_deref().and_then(Path::parent).map(Path::to_path_buf);
-    let mut host = RealScriptHost {
-        dll_dir: parent(module_path(module)),
-        run_path: None,
-        exe_dir: parent(module_path(core::ptr::null_mut())),
-    };
+    let mut host = RealScriptHost::at_startup(module);
     let origin = host.ini_origin();
     let text = match host.read_net_ini() {
         Ok(Some(t)) => t,
@@ -265,11 +227,11 @@ fn load_config() -> Option<WindowConfig> {
     }
 }
 
-/// 元の`CreateWindowExA`: 呼ぶ時点のゲームのIATの値（他のツールがIATを書き換えていてもそちらを通す）。
-/// IATの値が読み取れないかどのモジュールにも含まれない値なら、このDLLがimportした`CreateWindowExA`を使う。
+/// 元の`CreateWindowExA`。ゲームのIATに今入っているアドレスを使う。ほかのツールがIATを書き換えていてもそちらを通すため。
+/// IATを読めないときと値がどのモジュールの中も指していないときはこのDLLがimportした`CreateWindowExA`を使う。
 #[cfg(test)]
 fn original() -> CreateWindowFn {
-    // 検査のプロセスの`0x48E1FC`はth09.exeのIATではない（読めても別の値）。そのため読まずに検査が指定した関数かimportを使う。
+    // 検査のプロセスの`0x48E1FC`はth09.exeのIATではないので読まない（読めても別の値）。
     TEST_ORIG.with(|c| c.get()).unwrap_or(CreateWindowExA)
 }
 
@@ -303,7 +265,7 @@ fn decide(orig_style: u32) -> Option<Decision> {
     })
 }
 
-/// 決定済みの引数を表す文字列。ウィンドウを作る前にはログへ書かない。作った結果（`after_create`）と同じ1行にまとめる（行を増やさない）。
+/// ゲームの引数からの変更点の文。ログには作った結果と同じ1行に入れる。
 fn plan_text(d: &Decision) -> String {
     format!(
         "ゲームの style {:#010X} → {:#010X}、外寸 {}×{}、位置 {}",
@@ -319,9 +281,9 @@ fn plan_text(d: &Decision) -> String {
     )
 }
 
-/// 差し替え先。ゲームの`0x42D5C2`の`call *0x48e1fc`の代わりに呼ばれる（stdcall・12引数・`ret 0x30`）。
-/// 設定が無ければ引数をそのまま元へ渡す。パニックは受けて元の引数で元を呼ぶ。
-// 引数の数はWin32の`CreateWindowExA`が12と決めている。
+/// ゲームの`0x42D5C2`の`call *0x48e1fc`の代わりに呼ばれる入口。`CreateWindowExA`と同じ形（stdcall・引数12個・`ret 0x30`）。
+/// 設定がないときと引数を決める間にパニックしたときは引数を変えずに元の関数を呼ぶ。
+// 引数の数は`CreateWindowExA`に合わせる。
 #[allow(clippy::too_many_arguments)]
 extern "system" fn create_window_entry(
     ex_style: u32,
@@ -369,8 +331,8 @@ extern "system" fn create_window_entry(
     hwnd
 }
 
-/// 作った後の測定と修正をするかどうか。製品では常にtrue。
-/// 検査の偽のハンドル（`0x1234`など）は別の本物のウィンドウのハンドルと偶然同じ値になりうる。そのためその検査だけ止める。
+/// 作った後の測定と修正をするかどうか。製品ではいつもtrue。
+/// 偽のハンドル（`0x1234`など）を返す検査ではfalseにする。偶然同じ値の本物のウィンドウを動かさないため。
 #[cfg(test)]
 fn after_create_enabled() -> bool {
     !TEST_SKIP_AFTER.with(|c| c.get())
@@ -380,8 +342,7 @@ fn after_create_enabled() -> bool {
     true
 }
 
-/// 設定が無いとき（引数をそのまま渡したウィンドウ）の、作った後のstyle・外寸・clientをログに残す。
-/// ウィンドウを変えない実行でもclientのピクセル数をログに残す（`[window]`の値を決める手がかり）。
+/// 引数を変えなかったウィンドウのスタイル・外寸・clientの大きさをログに残す。`[window]`の値を決める手がかりになる。
 fn log_unchanged(hwnd: HWND) {
     // SAFETY: ウィンドウのハンドルと定数の索引だけを渡す。無効なら0が返る。
     let style = unsafe { GetWindowLongA(hwnd, GWL_STYLE) } as u32;
@@ -408,14 +369,14 @@ fn window_rect(hwnd: HWND) -> Option<RECT> {
     (unsafe { GetWindowRect(hwnd, &mut r) } != 0).then_some(r)
 }
 
-/// ウィンドウを作った後の処理。clientを測ってログに残し、指定と違えば外寸を修正する。最前面の指定なら最前面にする（前面は奪わない）。
+/// ウィンドウを作った後の処理。clientの大きさを測ってログに残し、指定と違えば外寸を直す。最前面の指定なら最前面にする（前面は奪わない）。
 fn after_create(hwnd: HWND, d: &Decision) {
     let want = (d.cfg.client_w, d.cfg.client_h);
     // SAFETY: ウィンドウのハンドルと定数の索引だけを渡す。無効なら0が返る。
     let style = unsafe { GetWindowLongA(hwnd, GWL_STYLE) } as u32;
     let client = client_size(hwnd);
     let outer = window_rect(hwnd);
-    // 1回のウィンドウで1行にする。外寸の修正（指定のclientに合わせる）か最前面の設定が失敗したら簡潔なログにも残す。
+    // 結果はウィンドウ1つにつき1行にまとめる。外寸の修正か最前面の設定に失敗したら簡潔なログにも残す。
     let mut failed = false;
     let mut text = format!(
         "ウィンドウを作りました: {}。結果 style {style:#010X}、外 {:?}、client {:?}（指定 {}×{}）",
@@ -462,7 +423,6 @@ fn after_create(hwnd: HWND, d: &Decision) {
         failed |= !ok;
         text.push_str(&format!("。最前面にしました（成功: {ok}）"));
     }
-    // 修正や最前面の設定が失敗したときだけ簡潔なログにも残す。
     if failed {
         log(text);
     } else {
@@ -472,52 +432,15 @@ fn after_create(hwnd: HWND, d: &Decision) {
 
 #[cfg(test)]
 mod tests {
-    //! 組み上がりの検査（花映塚は使わない）。
-    //! 差し替えの書き込みは、検査のプロセスが確保したページ上のコピーに行う。
-    //! 書き換えた機械語を実際に呼んで、stdcallの12引数・戻り値・レジスタの保存・後始末が元の`call *mem`と同じに続くかまで検証する。
+    //! 差し替えは検査のプロセスが確保したページに置いた命令のコピーに行う。花映塚は使わない。
+    //! 書き換えた命令を実際に呼び、引数12個・戻り値・レジスタの保存・スタックの後始末が元の`call *mem`と同じになるかまで見る。
     use super::*;
+    use crate::test_code::Page;
     use std::sync::Mutex as StdMutex;
     use windows_sys::Win32::Foundation::TRUE;
-    use windows_sys::Win32::System::Memory::{
-        MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_EXECUTE_READWRITE, VirtualAlloc, VirtualFree,
-    };
     use windows_sys::Win32::UI::WindowsAndMessaging::{
         DestroyWindow, GWL_EXSTYLE, WS_EX_TOPMOST, WS_POPUP,
     };
-
-    struct Page(*mut u8);
-    impl Page {
-        fn new() -> Page {
-            // SAFETY: 新しい1ページを確保するだけ（アドレスはOSが選ぶ）。
-            let p = unsafe {
-                VirtualAlloc(
-                    core::ptr::null(),
-                    4096,
-                    MEM_COMMIT | MEM_RESERVE,
-                    PAGE_EXECUTE_READWRITE,
-                )
-            };
-            assert!(!p.is_null(), "VirtualAlloc");
-            Page(p.cast())
-        }
-        fn addr(&self) -> u32 {
-            self.0 as usize as u32
-        }
-        fn put(&self, at: usize, b: &[u8]) {
-            // SAFETY: 確保した4096バイトのページの中（呼び出し元が at + len <= 4096 を守る）。
-            unsafe { core::ptr::copy_nonoverlapping(b.as_ptr(), self.0.add(at), b.len()) };
-        }
-        fn get(&self, at: usize, len: usize) -> Vec<u8> {
-            // SAFETY: 同上。
-            unsafe { core::slice::from_raw_parts(self.0.add(at), len).to_vec() }
-        }
-    }
-    impl Drop for Page {
-        fn drop(&mut self) {
-            // SAFETY: `new`で確保したページを確保した側が解放する。
-            unsafe { VirtualFree(self.0.cast(), 0, MEM_RELEASE) };
-        }
-    }
 
     fn site_ctx() -> &'static [u8] {
         WINDOW_CREATE_SITES[0].expected
@@ -611,9 +534,9 @@ mod tests {
         0x1234usize as *mut c_void
     }
 
-    /// 書き換えた機械語を呼べる形に組む。
-    /// ゲームの`0x42D597`以降と同じ並び（引数の積み込みとcall）を、ebx = hInstance・edi = 幅・eax = 高さ・ecxの元の値を設定してから実行する。
-    /// 戻ったあとでesi / ebx / ediが呼ぶ前と同じかどうかを`flag`に残す。
+    /// 差し替えた命令を呼べる形に組む。ゲームの`0x42D597`以降と同じ並び（引数を積む命令と`call`）を置く。
+    /// その前でebx = hInstance・edi = 幅・eaxとecx = 高さの計算に使う値を設定する。
+    /// 戻った後のesi・ebx・ediが呼ぶ前と同じなら`flag`は0、違えば0以外になる。
     fn build_harness(page: &Page, flag_addr: u32) -> usize {
         const EBX: u32 = 0xB1B1_B1B1;
         const ESI: u32 = 0xE5E5_E5E5;
@@ -651,7 +574,7 @@ mod tests {
     fn run_harness(page: &Page) -> usize {
         // SAFETY: `build_harness`が書いた機械語（cdeclの引数なし関数と同じ形で戻り値はeax）を、確保した実行可能なページの先頭から呼ぶ。
         // ebx / esi / ediは入口で保存して出口で戻す。
-        let f: extern "C" fn() -> usize = unsafe { core::mem::transmute(page.0) };
+        let f: extern "C" fn() -> usize = unsafe { core::mem::transmute(page.ptr()) };
         f()
     }
 
@@ -753,7 +676,7 @@ mod tests {
         TEST_SKIP_AFTER.with(|c| c.set(false));
     }
 
-    /// 本物の`CreateWindowExA`（組み込みの`STATIC`ウィンドウ。見えない）で、差し替えの関数が指定どおりのclient / 位置 / 最前面のウィンドウを作るかどうか。
+    /// 差し替えの入口に本物の`CreateWindowExA`を呼ばせ、見えないウィンドウ（組み込みの`STATIC`）を作る。戻り値は（ハンドル, 外寸, clientの大きさ, 拡張スタイル）。
     fn create_real(cfg: WindowConfig, game_style: u32) -> (HWND, RECT, (i32, i32), i32) {
         create_real_ex(cfg, game_style, 0)
     }
@@ -824,7 +747,7 @@ mod tests {
 
     #[test]
     fn real_windows_get_the_requested_client_size() {
-        // ゲームのstyle `0x100A0000`と同じ形（見えないウィンドウにするためWS_VISIBLEだけ外す）。WindowsはWS_POPUP / WS_CHILDの
+        // ゲームのスタイル`0x100A0000`から`WS_VISIBLE`だけを外した見えないウィンドウ。`WS_POPUP`でも`WS_CHILD`でもないウィンドウにはWindowsが`WS_CAPTION`を足す。
         let game_like = 0x000A_0000;
         let want = WindowConfig {
             client_w: 1001,
@@ -837,7 +760,7 @@ mod tests {
         let (h, outer, client, _) = create_real(want, game_like);
         assert_eq!(client, (1001, 563));
         assert_eq!((outer.left, outer.top), (30, 40));
-        // 最前面の要求を出してOSが成功を返したことはログに残る。フラグは見えないウィンドウでは当てにならない（全件の検査を実行したときに立たないことがあった）
+        // 最前面にする要求が成功したことはログで見る。見えないウィンドウでは`WS_EX_TOPMOST`が立たないことがあるため。
         assert!(
             logged()
                 .iter()
@@ -879,7 +802,7 @@ mod tests {
         let (h, _, client, _) = create_real(WindowConfig::DEFAULT, game_like);
         assert_eq!(client, (640, 480));
         destroy(h);
-        // 外寸の式（枠の分を足す）が必ず外れるstyle: WS_POPUPは枠が無いので足した分だけclientが大きく出る → 修正が効く。
+        // `WS_POPUP`のウィンドウには枠がない。枠の分を足す計算が必ず外れてclientが指定より大きくなるので作った後の修正が働く。
         TEST_LINES.with(|l| l.borrow_mut().clear());
         let (h, outer, client, _) = create_real(
             WindowConfig {
@@ -988,13 +911,12 @@ mod tests {
         };
         let why = install_at(&mut RealHook::new(), &nowhere, WINDOW_CREATE_CALL_OFFSET, 1)
             .expect_err("読めないアドレスは断る");
-        let line = install_line(Ok(Err(why.clone())));
+        let (_, line) = install_line(Ok(Err(why.clone())));
         assert!(
-            line.starts_with("設置: 非差し替え（ウィンドウは今のまま）: ") && line.contains(&why),
+            line.starts_with("設置: 非差し替え（ウィンドウは今のまま）: ")
+                && line.contains(why.why()),
             "{line}"
         );
-        assert!(install_line(Ok(Ok("書いた".into()))).contains("書いた"));
-        assert!(install_line(Err(Box::new("x"))).contains("パニック"));
         TEST_TO_QUEUE.with(|c| c.set(true));
         log("sidelog_marker_window_queue");
         TEST_TO_QUEUE.with(|c| c.set(false));

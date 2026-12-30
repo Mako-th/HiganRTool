@@ -1,5 +1,6 @@
 //! 組み上がりの検査（花映塚は使わない）。`0x4316B0`の枠と同じ形の偽の関数に差し替えを書き、機械語を実際に呼ぶ。
 use super::*;
+use crate::hook::WriteDone;
 use std::collections::BTreeMap;
 use std::sync::Mutex;
 use windows_sys::Win32::System::Memory::{
@@ -43,11 +44,11 @@ fn decide_falls_back_without_touching_the_meter() {
     let _g = lock();
     reset();
     TEST_START.store(T0, Ordering::SeqCst);
-    // 先頭がまだ呼ばれていない（どのスレッドからも）。
+    // フレームの先頭のフックがまだ呼ばれていない（どのスレッドからも）。
     TEST_TID.store(0, Ordering::SeqCst);
     assert_eq!(decide(0), FALLBACK);
     assert_eq!(REBASE.load(Ordering::SeqCst), 0);
-    // 始めた時刻が無い（ゲーム自身の処理フローの区間）。
+    // 始めた時刻がない（ゲーム自身の処理フローの区間）。
     TEST_TID.store(current_tid(), Ordering::SeqCst);
     TEST_START.store(0, Ordering::SeqCst);
     assert_eq!(decide(0), FALLBACK);
@@ -117,7 +118,7 @@ fn coming_back_after_a_start_less_stretch_does_not_show_one_frame_over_the_gap()
     let _g = lock();
     reset();
     prime_meter();
-    // 始めた時刻が無い間（ゲーム自身の測りの区間）はゲーム自身の測りへ。基点は捨てる。
+    // 始めた時刻がない間（ゲーム自身の測りの区間）はゲーム自身の測りへ。基点は捨てる。
     TEST_START.store(0, Ordering::SeqCst);
     assert_eq!(decide(0), FALLBACK);
     assert_eq!(
@@ -531,7 +532,7 @@ impl Mem {
     }
 }
 
-impl Host for Mem {
+impl CodeMem for Mem {
     fn read(&mut self, addr: u32, buf: &mut [u8]) -> bool {
         for (i, o) in buf.iter_mut().enumerate() {
             match self.bytes.get(&(addr + i as u32)) {
@@ -554,6 +555,9 @@ impl Host for Mem {
             flushed: true,
         })
     }
+}
+
+impl Host for Mem {
     fn alloc(&mut self, _len: usize) -> Result<u32, u32> {
         self.allocs += 1;
         self.alloc_fail.map_or(Ok(TRAMP_AT), Err)
@@ -571,7 +575,7 @@ impl Host for Mem {
 }
 
 fn install(m: &mut Mem) -> Result<String, String> {
-    install_at(m, FPS_SITES, ENTRY, DEV, FORBIDDEN)
+    install_at(m, FPS_SITES, ENTRY, DEV, FORBIDDEN).map_err(|e| e.why().to_string())
 }
 
 #[test]
@@ -621,7 +625,7 @@ fn install_writes_nothing_when_any_byte_of_any_row_differs() {
 }
 
 #[test]
-fn install_refuses_a_site_that_vpatch_already_rewrote() {
+fn install_refuses_a_site_that_another_tool_already_rewrote() {
     let _g = lock();
     reset();
     let mut m = Mem::new();
@@ -630,7 +634,7 @@ fn install_refuses_a_site_that_vpatch_already_rewrote() {
         m.bytes.insert(site + i as u32, *b);
     }
     let e = install(&mut m).expect_err("別のフックがあれば断る");
-    assert!(e.contains("vpatch"), "{e}");
+    assert!(e.contains("ほかのツール"), "{e}");
     assert!(m.writes.is_empty());
 }
 
@@ -695,11 +699,7 @@ fn install_frees_the_page_and_writes_nothing_when_the_trampoline_or_the_write_fa
 fn the_install_result_is_logged_with_the_wording() {
     let _g = lock();
     reset();
-    assert!(
-        !replaced(),
-        "設置していない検査のプロセスで差し替え済みと答えた"
-    );
-    install_log(Ok(Err("理由".to_string())));
+    install_log(Ok(Err("理由".into())));
     install_log(Ok(Ok("成功".to_string())));
     install_log(Err(Box::new("panic")));
     let l = lines();

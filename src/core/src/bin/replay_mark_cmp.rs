@@ -1,28 +1,30 @@
-//! 2〜3台のリプレイの印（`HGRT`）のラウンドの記録（長さ・勝者・ライフ・C2+C3・ボス・リバーサル・スコア）を並べて比べるツール。
-//! rollbackの2台（a・b）と素の花映塚と同じ経路で進む観戦者（c）の印を並べ、a = b ≠ c かどうかを見る（中身は`replay_mark_cmp`）。
+//! 同じ対戦を保存した2〜3台のリプレイの印（`HGRT`）からラウンドの記録（長さ・勝者・ライフ・C2+C3・ボス・リバーサル・スコア）を並べて比べるツール。
+//! a・bはrollbackの2台、cは素の花映塚と同じ経路で進む観戦者。a = b ≠ c ならrollbackの状態が素の花映塚と違う。比べ方は`higanr_core::replay_mark_cmp`。
+//! リプレイは読むだけ。プレイヤー名と日付は出さない（ファイル名だけ）。
 //!
 //! 使い方: `replay_mark_cmp [--since <UNIX 秒>] [--skip-abort] [--inputs] <a> <b> [<c>]`
-//! - `<a>` `<b>` `<c>`はその台のリプレイ（`.rpy`）1本かフォルダ（中を下へたどって`.rpy`を全部集める）。台ごとに印のstartの順に並べ、同じ番目どうしを同じマッチとして比べる。
-//! - `--since`: startがこのUNIX秒より前の印を除く（印が読めないリプレイは理由を標準エラーに出して除く。`--since`が無いときは断る）。startの無い印があれば断る。
-//! - `--skip-abort`: 1Pから見た結果がabortのリプレイ（台本の終わりで途中のまま切れたマッチを保険として保存したもの）を除く。`--inputs`: リプレイの入力ワードも台どうしで比べる。
-//! - 終了コード: 0 = 全部の台に同じ本数があり、全部のマッチが全部の台で一致 / 1 = 違い・本数の差・ラウンドの記録が0件のリプレイがある / 2 = 使い方・読めないファイル。
+//! - `<a>` `<b>` `<c>`: その台のリプレイ（`.rpy`）1本か、フォルダ（中のフォルダもたどって`.rpy`を全部集める）。台ごとに印のstartの順に並べ、同じ番目どうしを同じマッチとして比べる
+//! - `--since`: startがこのUNIX秒より前の印を除く。印が読めないリプレイも理由を標準エラーに出して除く（`--since`がなければ断る）。startのない印があれば断る
+//! - `--skip-abort`: 1Pから見た結果がabortのリプレイ（途中で終わったマッチ）を除く
+//! - `--inputs`: リプレイの入力ワードも台どうしで比べる
 //!
-//! リプレイは読むだけ。プレイヤー名・日付は出さない（ファイル名だけ）。
+//! 終了コード:
+//! - 0: 全部の台に同じ本数があり、全部のマッチが全部の台で一致した
+//! - 1: 違いか本数の差がある。またはラウンドの記録が0件のリプレイがある
+//! - 2: 使い方の誤りか読めないファイル
 #![forbid(unsafe_code)]
 
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
-use higanr_core::replay::MatchResult;
+use higanr_core::replay::{MAX_REPLAY_FILE, MatchResult};
 use higanr_core::replay_mark_cmp::{self as cmp, Device, Entry};
 
 const USAGE: &str = "使い方:\n  replay_mark_cmp [--since <UNIX 秒>] [--skip-abort] [--inputs] <a> <b> [<c>]\n  各引数はリプレイ（.rpy）1 本かフォルダ";
 
-/// これより大きいファイルは読まない（壊れた指定でメモリを食わない）。
-const MAX_FILE: u64 = 64 << 20;
-/// 1台あたりに集めるリプレイの上限（フォルダの指定を間違えて保管庫の全部を読まないため）。
+/// 1台あたりに集めるリプレイの上限。フォルダの指定を間違えたときに保管庫の全部を読まないため。
 const MAX_FILES: usize = 400;
-/// フォルダをたどる深さの上限（保管庫は「相手の名前のフォルダ」の1階層）。
+/// フォルダをたどる深さの上限。保管庫は「相手の名前のフォルダ」の1階層。
 const MAX_DEPTH: usize = 4;
 
 #[derive(Debug, Default)]
@@ -101,7 +103,7 @@ fn load(label: &str, path: &str, a: &Args) -> Result<Device, String> {
     let mut skipped_abort = 0usize;
     for f in &files {
         let meta = std::fs::metadata(f).map_err(|e| format!("{} を読めない: {e}", f.display()))?;
-        if meta.len() > MAX_FILE {
+        if meta.len() > MAX_REPLAY_FILE {
             return Err(format!("{} が大きすぎる（{} B）", f.display(), meta.len()));
         }
         let bytes = std::fs::read(f).map_err(|e| format!("{} を読めない: {e}", f.display()))?;
@@ -110,7 +112,7 @@ fn load(label: &str, path: &str, a: &Args) -> Result<Device, String> {
             .map_or_else(String::new, |n| n.to_string_lossy().into_owned());
         let e = match cmp::entry_from_bytes(&name, &bytes, a.inputs) {
             Ok(e) => e,
-            // 前に実行したときのリプレイ（印が古い・無い）が残っていても今回の分だけを見られるように、除いて続ける。読めなかった事実は残す。
+            // 前に実行したときのリプレイ（印が古いかない）が残っていても今回の分だけを比べられるように除いて続ける。除いたことは標準エラーに出す。
             Err(why) if a.since.is_some() => {
                 eprintln!("{label}: 読めないので除いた — {why}");
                 continue;

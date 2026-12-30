@@ -1,10 +1,13 @@
-//! Win32の層（unsafeはこのファイルに閉じ込める。1つずつ`// SAFETY:`）。
-//! 自分のモジュールのパス・exeの位置・時刻・二重注入のミューテックス・スレッドを1本作ること・デバッガへのメッセージ出力を扱う。
-//! 自分のプロセスのメモリの読み取りも扱う（`VirtualQuery`でページをチェックしてから読む）。
-//! ゲームのメモリに書くAPIはここに無い（書く層は`hook_win.rs`）。
-//! ウィンドウを作らずネットワークにも出ない。
+//! DLLの起動の処理。ほかのファイルも使うWin32の呼び出しもここにある。
+//!
+//! 起動の流れ:
+//! 1. `on_process_attach`（DllMain。ローダーロックの下）: 二重注入を断り、ゲームのメインスレッドが走り出す前に書くフックを書いてから読み取りのスレッドを作る
+//! 2. `run_probe_thread`（読み取りのスレッド）: 本ログを開いて環境を記録し、残りのフックの設置を`session::run`に任せる
+//!
+//! Win32の呼び出し: モジュールのパス・OSとCPUの情報・自分のプロセスのメモリの読み取り・ANSIの文字の変換・時刻・ミューテックス・デバッガへの出力。
+//! ゲームのメモリに書くAPIはここにはない（書くのは`hook_win.rs`）。ウィンドウも作らずネットワークにも出ない。
 
-// stdのProcessPrngの遅延読み込みが失敗したときのフック（build.rsの /DELAYLOADと対）。
+// 標準ライブラリが乱数に使う`ProcessPrng`がない環境（一部のWine）でも起動できるようにするフック。build.rsの`/DELAYLOAD`とセットで働く。
 higanr_prng_shim::install_delay_load_hook!();
 
 use std::ffi::OsString;
@@ -63,7 +66,7 @@ use crate::ticks::COPY_TABLE;
 /// `GetModuleFileNameW`が受け付ける最長（拡張パスの上限）。
 const MAX_WIDE_PATH: usize = 32_768;
 
-/// モジュールのパス。`module`がNULLなら自分のプロセスのexe。日本語を含みうるのでWのAPIで取る。
+/// モジュール`module`のファイルのパス。NULLなら自分のプロセスのexe。パスに日本語が入りうるのでW付きのAPIで取る。
 pub fn module_path(module: HMODULE) -> Option<PathBuf> {
     let mut buf: Vec<u16> = vec![0; 260];
     loop {
@@ -77,7 +80,7 @@ pub fn module_path(module: HMODULE) -> Option<PathBuf> {
             buf.truncate(n);
             return Some(PathBuf::from(OsString::from_wide(&buf)));
         }
-        // n == buf.len()は切り詰められたことを示す。広げて取り直す。
+        // 戻り値がバッファの長さと同じなら途中で切れている。広げて取り直す。
         if buf.len() >= MAX_WIDE_PATH {
             return None;
         }
@@ -85,9 +88,17 @@ pub fn module_path(module: HMODULE) -> Option<PathBuf> {
     }
 }
 
-/// アドレス`addr`が含まれるモジュールのパス（参照カウントは増やさない）。
-/// どのモジュールにも含まれなければ`None`。
-#[cfg_attr(test, allow(dead_code))] // 使うのは`window_win::original`（検査の構成には無い）だけ
+/// アドレス`addr`の今の4バイト。volatileで読むので最適化で読みが省かれない。
+///
+/// # Safety
+/// `addr`は4の倍数で、読み取り可能な4バイトを指すこと。
+pub unsafe fn read_u32(addr: u32) -> u32 {
+    // SAFETY: 呼び出し側の約束。
+    unsafe { core::ptr::read_volatile(addr as usize as *const u32) }
+}
+
+/// アドレス`addr`を含むモジュールのパス。どのモジュールにも入っていなければ`None`。
+#[cfg_attr(test, allow(dead_code))] // 使うのは`window_win::original`（検査の構成にはない）だけ
 pub fn module_of_addr(addr: u32) -> Option<PathBuf> {
     let mut module: HMODULE = core::ptr::null_mut();
     // SAFETY: フラグは「アドレスから取得する」＋「参照カウントを増やさない」（閉じなくてよい）。第2引数はアドレスを指す疑似ポインタで中身は読まれない。
@@ -104,7 +115,7 @@ pub fn module_of_addr(addr: u32) -> Option<PathBuf> {
     module_path(module)
 }
 
-/// Wineのバージョン（`ntdll.dll`が`wine_get_version`を持つときだけ）。Windowsでは`None`。ログの1行に使う。ゲームのスレッドでは呼ばない。
+/// Wineのバージョン。`ntdll.dll`に`wine_get_version`がなければ（Windows）`None`。ログの1行に使う。ゲームのスレッドでは呼ばない。
 pub fn wine_version() -> Option<String> {
     let ntdll: Vec<u16> = "ntdll.dll".encode_utf16().chain(Some(0)).collect();
     // SAFETY: 0終わりのUTF-16の名前。ntdllは全プロセスに読み込み済み。参照カウントは増やさない。
@@ -112,7 +123,7 @@ pub fn wine_version() -> Option<String> {
     if module.is_null() {
         return None;
     }
-    // SAFETY: 読み込み済みのモジュールのハンドルと0終わりのASCIIの名前。無ければNoneが返るだけ。
+    // SAFETY: 読み込み済みのモジュールのハンドルと0終わりのASCIIの名前。なければNoneが返るだけ。
     let proc = unsafe { GetProcAddress(module, c"wine_get_version".as_ptr().cast()) }?;
     // SAFETY: Wineのntdllがこの名前でエクスポートする関数は引数なしで静的なC文字列へのポインタを返す（cdecl。i686のextern "C" と同じ）。
     let get: extern "C" fn() -> *const core::ffi::c_char = unsafe { core::mem::transmute(proc) };
@@ -130,7 +141,7 @@ pub fn wine_version() -> Option<String> {
     (!s.is_empty()).then_some(s)
 }
 
-/// OSのバージョン（`ntdll!RtlGetVersion`。`GetVersionEx`と違いexeの互換モードの宣言で値が変わらない）。ゲームのスレッドでは呼ばない。
+/// OSのバージョン。`GetVersionEx`の値はexeの互換モードの宣言で変わるので`ntdll!RtlGetVersion`で読む。ゲームのスレッドでは呼ばない。
 pub fn os_version() -> Option<probe::OsVersion> {
     let ntdll: Vec<u16> = "ntdll.dll".encode_utf16().chain(Some(0)).collect();
     // SAFETY: 0終わりのUTF-16の名前。ntdllは全プロセスに読み込み済み。参照カウントは増やさない。
@@ -138,7 +149,7 @@ pub fn os_version() -> Option<probe::OsVersion> {
     if module.is_null() {
         return None;
     }
-    // SAFETY: 読み込み済みのモジュールのハンドルと0終わりのASCIIの名前。無ければNoneが返るだけ。
+    // SAFETY: 読み込み済みのモジュールのハンドルと0終わりのASCIIの名前。なければNoneが返るだけ。
     let proc = unsafe { GetProcAddress(module, c"RtlGetVersion".as_ptr().cast()) }?;
     // SAFETY: RtlGetVersionは`NTSTATUS NTAPI (PRTL_OSVERSIONINFOW)`（stdcall。i686のextern "system"）。
     let get: unsafe extern "system" fn(*mut OSVERSIONINFOW) -> i32 =
@@ -156,16 +167,16 @@ pub fn os_version() -> Option<probe::OsVersion> {
     })
 }
 
-/// CPUの対応機能（SSE2, AVX2）を返す。
-/// SSE2はOSが報告する値を使う（i686のビルドはSSE2を前提にしているので、無ければここまで来ない）。
-/// AVX2はCPUIDとOSの保存の対応（XGETBV）の両方で判定する。
+/// CPUの機能を使えるかどうか。戻り値は（SSE2, AVX2）。
+/// SSE2: OSに聞く。i686のビルドはSSE2を前提にしているので使えなければここまで動かない
+/// AVX2: CPUが対応し（CPUID）、OSもレジスタを保存する（XGETBV）ときだけtrue
 pub fn cpu_features() -> (bool, bool) {
     // SAFETY: 引数は機能の番号だけ。失敗しない。
     let sse2 = unsafe { IsProcessorFeaturePresent(PF_XMMI64_INSTRUCTIONS_AVAILABLE) } != 0;
     (sse2, std::arch::is_x86_feature_detected!("avx2"))
 }
 
-/// 自分のプロセスのトークンから`u32`1つの情報を読む。`TokenElevation`と`TokenVirtualizationEnabled`はどちらも4バイト。
+/// 自分のプロセスのトークン（権限の情報）から4バイトの値を1つ読む。使うのは`TokenElevation`と`TokenVirtualizationEnabled`。
 fn process_token_u32(class: TOKEN_INFORMATION_CLASS) -> Option<u32> {
     let mut token: HANDLE = core::ptr::null_mut();
     // SAFETY: `GetCurrentProcess`は閉じなくてよい疑似ハンドルを返す。読み取りの権限だけを求め、トークンは書き込み可能な変数に受ける。
@@ -188,9 +199,10 @@ fn process_token_u32(class: TOKEN_INFORMATION_CLASS) -> Option<u32> {
     (ok != 0 && got as usize == core::mem::size_of::<u32>()).then_some(value)
 }
 
-/// 保存先の切り分けに要る環境（ANSIコードページ・管理者・VirtualStoreの差し替え・ゲームのフォルダ名）。読み取りのスレッドで1回呼ぶ。ゲームのスレッドでは呼ばない。
+/// ファイルが思った場所に保存されないときに原因を調べるための環境（ANSIコードページ・管理者かどうか・VirtualStoreへの差し替え・ゲームのフォルダ名の文字）。
+/// 読み取りのスレッドで1回呼ぶ。ゲームのスレッドでは呼ばない。
 pub fn access_info(exe: Option<&Path>) -> probe::AccessInfo {
-    // SAFETY: 引数の無い呼び出し。
+    // SAFETY: 引数のない呼び出し。
     let acp = unsafe { GetACP() };
     probe::AccessInfo {
         code_page: (acp != 0).then_some(acp),
@@ -206,8 +218,9 @@ pub fn exe_image_base() -> usize {
     unsafe { GetModuleHandleW(core::ptr::null()) as usize }
 }
 
-/// ページの保護が読み取り可能かどうか。`PAGE_GUARD`は読むと例外が一度起きて保護が外れる（ゲームの状態を変えうる）ので読み取り不可として扱う。
-/// 修飾は下位8ビットで見る。
+/// ページの保護が読み取り可能かどうか。
+/// `PAGE_GUARD`のページは読み取り不可とする。読むと例外が1回起きて保護が外れ、ゲームの状態を変えうるため。
+/// 保護の種類は下位8ビットに入っている。それより上のビットは修飾（`PAGE_NOCACHE`など）なので比べない。
 pub fn is_readable_protect(protect: u32) -> bool {
     if protect & (PAGE_GUARD | PAGE_NOACCESS) != 0 {
         return false;
@@ -223,22 +236,22 @@ pub fn is_readable_protect(protect: u32) -> bool {
     )
 }
 
-/// 自分のプロセスのメモリ`[addr, addr + len)`を読む。ページがすべてコミット済みで読み取り可能な保護でなければ`None`。読むだけで保護は変えない。
+/// 自分のプロセスのメモリ`[addr, addr + len)`を読む。コミット済みで読み取り可能なページだけでなければ`None`。保護は変えない。
 pub fn read_own_memory(addr: u32, len: usize) -> Option<Vec<u8>> {
     let mut out = vec![0u8; len];
     read_own_into(addr, &mut out).then_some(out)
 }
 
-/// `[addr, addr + buf.len())`を`buf`に読み込む。**ヒープを使わない**（フックの手順がスレッドを止めている間に読み直すため）。
-/// ページがすべてコミット済みで読み取り可能な保護でなければfalse（検証し終わるまで1バイトも書かない）。
+/// 自分のプロセスのメモリ`[addr, addr + buf.len())`を`buf`に読み込む。戻り値: 読めたかどうか。falseなら`buf`には何も書かない。
+/// フックを書く手順がほかのスレッドを止めている間にも呼ぶのでヒープを使わない。止めたスレッドがヒープのロックを持っていると自分も止まるため。
 pub fn read_own_into(addr: u32, buf: &mut [u8]) -> bool {
     readable_range(addr as usize, buf.len()) && {
         for (i, b) in buf.iter_mut().enumerate() {
-            // SAFETY: 範囲のページを直前にVirtualQueryでコミット済み・読み取り可能な保護と検証した。
+            // SAFETY: 範囲のページがコミット済みで読み取り可能なことを直前にVirtualQueryで調べた。
             // th09.exeのイメージのページは解放されない。
-            // このDLLが保護を変えるのは`hook_win`だけ。それも読み取り可能な保護の間を行き来するだけ。
-            // 検証してから読むまでに別のDLLが保護を外すことは起きない前提（ローダーがサスペンドで起動して読ませるので、他の注入物は並んでいない）。
-            // volatileで読むのは、ゲームのスレッドが書き換えうるアドレスの読み取りが最適化で省かれないようにするため。
+            // このDLLが保護を変えるのは`hook_win`だけ（ゲームのコードと自分のトランポリン）。それも読み取り可能な保護の間で変えるだけ。
+            // 調べてから読むまでの間にほかのDLLが読み取り不可にすることはない前提。ローダーは止めた状態で起動したゲームにこのDLLを読み込ませるのでほかの注入物は並んでいない。
+            // ゲームのスレッドが書き換えうる値なので最適化で読み取りが省かれないようにvolatileで読む。
             *b = unsafe { core::ptr::read_volatile((addr as usize + i) as *const u8) };
         }
         true
@@ -268,7 +281,7 @@ fn readable_range(start: usize, len: usize) -> bool {
             return false;
         };
         if region_end <= cur {
-            return false; // 進まない答えは信じない（無限に回らない）
+            return false; // 先へ進まない結果は信じない。続けると無限に回るため
         }
         cur = region_end;
     }
@@ -298,12 +311,12 @@ pub struct AcpAnsi;
 
 impl Ansi for AcpAnsi {
     fn encode(&self, s: &str) -> Option<Vec<u8>> {
-        // SAFETY: 引数の無い呼び出し。
+        // SAFETY: 引数のない呼び出し。
         CodePage(unsafe { GetACP() }).encode(s)
     }
 
     fn decode(&self, b: &[u8]) -> Option<String> {
-        // SAFETY: 引数の無い呼び出し。
+        // SAFETY: 引数のない呼び出し。
         CodePage(unsafe { GetACP() }).decode(b)
     }
 }
@@ -354,7 +367,7 @@ impl Ansi for CodePage {
                 used_ptr,
             )
         };
-        // 代替の文字や別の文字に置き換わったもの（CP932の`¥` → `\`など）は逆変換して元と比べて断る。
+        // 変換できない文字は別の文字に置き換わることがある（CP932の`¥` → `\`など）。元に戻して比べ、違っていれば断る。
         if wrote != n || used_default != 0 || self.decode(&out).as_deref() != Some(s) {
             return None;
         }
@@ -399,7 +412,7 @@ impl Ansi for CodePage {
     }
 }
 
-/// デバッガ（DebugViewなど）へのメッセージ出力。ログを開けないときの最後の通知手段。ウィンドウは出さない。
+/// デバッガ（DebugViewなど）へ文を出す。ログを開けないときの最後の通知手段。
 pub fn debug_out(s: &str) {
     let wide: Vec<u16> = s.encode_utf16().chain(std::iter::once(0)).collect();
     // SAFETY: `wide`は0で終わるUTF-16の列で呼び出しの間生きている。
@@ -412,19 +425,19 @@ fn to_wide_nul(s: &str) -> Vec<u16> {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MutexRefusal {
-    /// 同じ名前が既にある（同じPIDに2本目が読まれた）。
+    /// 同じ名前がもうある。同じプロセスに2つ目のDLLが読み込まれた。
     AlreadyExists,
     /// 作れなかった（`GetLastError`の値）。
     Failed(u32),
 }
 
-/// 名前つきのミューテックスを作る。既にあれば開いてしまったハンドルを閉じて断る。
-/// 返したハンドルは閉じない（プロセスが終わるまで名前を残して2本目を断り続けるため）。
+/// 名前つきのミューテックスを作る。同じ名前がもうあれば断る。
+/// 二重注入を断るために使うときは返したハンドルを閉じない。プロセスが終わるまで名前を残して2つ目を断り続けるため。
 pub fn acquire_named_mutex(name: &str) -> Result<HANDLE, MutexRefusal> {
     let wide = to_wide_nul(name);
     // SAFETY: 属性はNULL。初めから持たない（FALSE）。名前は呼び出しの間生きている0終わりのUTF-16。
     let h = unsafe { CreateMutexW(core::ptr::null(), 0, wide.as_ptr()) };
-    // SAFETY: 引数の無い呼び出し。CreateMutexWの直後に読む。
+    // SAFETY: 引数のない呼び出し。CreateMutexWの直後に読む。
     let last = unsafe { GetLastError() };
     if h.is_null() {
         return Err(MutexRefusal::Failed(last));
@@ -441,8 +454,8 @@ pub fn close_handle(h: HANDLE) {
     unsafe { CloseHandle(h) };
 }
 
-/// DLL_PROCESS_ATTACHでの処理（ローダーロックの下）: ミューテックスを取って読み取りのスレッドを作るだけ。待たない。
-/// falseを返すとDllMainがFALSEを返し、DLLは読み込まれない。
+/// DLLが読み込まれたときの処理（`DLL_PROCESS_ATTACH`）。戻り値: 読み込みを続けるかどうか。falseならDllMainがFALSEを返してDLLは読み込まれない。
+/// ローダーロックの下で走るので何も待たない。時間のかかる処理は読み取りのスレッドに任せる。
 pub fn on_process_attach(module: HMODULE) -> bool {
     let name = mutex_name(std::process::id());
     let mutex = match acquire_named_mutex(&name) {
@@ -452,22 +465,23 @@ pub fn on_process_attach(module: HMODULE) -> bool {
             return false;
         }
         Err(MutexRefusal::Failed(code)) => {
-            // 1本目と判定できないので読み込まない（2本が同じ地点を監視するより、始めない方が安全）。
+            // 二重注入かどうか分からないので読み込まない。2つのDLLが同じ地点を監視するより安全なため。
             debug_out(&format!(
                 "HiganRTool: 二重注入のミューテックスを作れない（GetLastError = {code}）"
             ));
             return false;
         }
     };
-    // ウィンドウモードのウィンドウを作る呼び出しの差し替え（iniの`[window]`）。ゲームのメインスレッドが走り出す前のここでしか間に合わない。
-    // iniはここで読まない（ローダーロック）。失敗してもDLLの読み込みは止めない。
+    // ここから5つはゲームのメインスレッドが走り出す前に書くフック。どれも失敗してもDLLの読み込みは止めない。
+    // ローダーロックの下なのでiniは読まない。iniが要る`window_win`と`vsync_answer_win`は最初に使うときに読む。
+    // ウィンドウの大きさと位置など（iniの`[window]`）。ここで書かないとウィンドウの作成に間に合わない。
     crate::window_win::install(module);
-    // 起動時の計測のBeginSceneのガード。同じくDllMainの中でしか間に合わない。失敗しても読み込みは止めない。
+    // 起動時の計測の間にデバイスが失われても落ちないようにする。これもここで書かないと計測に間に合わない。
     crate::calib_guard_win::install();
-    // フルスクリーンの垂直同期の答え（iniの`[pacing] vsync`。iniは最初に答えるときに読む）と、デバイスが失われている間のメインループのスリープ。
+    // フルスクリーンの垂直同期（iniの`[pacing] vsync`）と、デバイスが失われている間のメインループのスリープ。
     crate::vsync_answer_win::install(module);
     crate::lost_sleep_win::install();
-    // fpsの表示の測り（フレームを始めた時刻のQPC）。ペースが格子を刻んでいない間と読み込みのスレッドの呼びはゲーム自身の測りのまま。
+    // fpsの表示をフレームを始めた時刻（QPC）で測る。このツールがフレームの間隔を決めていない間と読み込みのスレッドからの呼び出しではゲーム自身の測り方のまま。
     crate::fps_win::install();
     // SAFETY: `probe_thread`はLPTHREAD_START_ROUTINEの形。引数は自分のDLLのハンドル。このDLLは自分を解放しない。
     // 属性はNULL・スタックの大きさは既定・すぐ走らせる・スレッドIDは不要。
@@ -486,12 +500,12 @@ pub fn on_process_attach(module: HMODULE) -> bool {
         close_handle(mutex);
         return false;
     }
-    // スレッドのハンドルは要らない（閉じてもスレッドは止まらない）。
+    // スレッドのハンドルは使わないので閉じる。閉じてもスレッドは止まらない。
     close_handle(thread);
     true
 }
 
-/// 読み取りのスレッドの入口。パニックはここで受けてOSへは出さない。
+/// 読み取りのスレッドの入口。パニックがOSへ出ないようにここで受ける。
 extern "system" fn probe_thread(param: *mut c_void) -> u32 {
     let r = catch_unwind(AssertUnwindSafe(|| run_probe_thread(param as HMODULE)));
     if r.is_err() {
@@ -516,9 +530,9 @@ fn run_probe_thread(module: HMODULE) {
             return;
         }
     };
-    // 例外の記録はこの後のどこで落ちても残るように、ログを開いた直後に有効にする。
+    // この後のどこで例外が起きても記録が残るようにログを開いた直後に登録する。
     let veh = crate::crash_win::install(&file);
-    // 区切りの行はウィンドウとパッドの書き込み依頼の行（`DllMain`から積まれる）より先にラッパーの外から1回で書く。
+    // 起動の区切りの行。`DllMain`から頼まれてたまっているウィンドウとパッドの行より先に出すように、下で包む前に書く。1行を1回の書き込みで書く。
     let stem = run_path.file_stem().map(|s| s.to_string_lossy());
     let header = format!(
         "{}\n",
@@ -532,25 +546,25 @@ fn run_probe_thread(module: HMODULE) {
     if let Some(note) = fallback_note {
         let _ = writeln!(file, "{note}");
     }
-    // ウィンドウとパッドの行（別のスレッドが書き込みを依頼する）は、このラッパーが本ログの行の先頭ごとに先に書く。
-    // 書く行は1行ずつユーザー名・フォルダ・IPのアドレスを伏せてからファイルへ渡す。
+    // `main_log::wrap`: ほかのスレッドが頼んだ行（ウィンドウとパッドなど）を本ログの行の先頭ごとに先に書く。
+    // `ScrubWrite`: 1行ずつユーザー名・フォルダ・IPアドレスを伏せてからファイルへ渡す。
     let mut file = crate::main_log::wrap(ScrubWrite::new(
         file,
         log_scrub(exe.as_deref(), dll.as_deref()),
     ));
-    // tickごとの行などは本ログの隣のファイルに書く。ファイル名は回ごとの名前で始める。
+    // ゲームのフォルダ。この中にログや台本を書かないための判定に使う。
     let exe_dir = exe.as_deref().and_then(Path::parent).map(Path::to_path_buf);
-    // 台本の読み込み（DLLのフォルダのscript.txtを読み、そのファイルを本ログの隣へ移す。ゲームのフォルダの中には触らない）。
+    // 台本はDLLのフォルダのscript.txtから読み、読んだファイルは本ログの隣へ移す。ゲームのフォルダの中には触らない。
     let mut script = RealScriptHost {
         dll_dir: dll.as_deref().and_then(Path::parent).map(Path::to_path_buf),
         run_path: Some(run_path.clone()),
         exe_dir: exe_dir.clone(),
     };
-    // 配布バージョンでiniが無ければ最初に読む前に既定を書き出す（開発用のビルドは書かない）。
+    // 配布バージョンでiniがなければ既定のiniを作る。最初にiniを読むより前に済ませる。開発用のビルドは作らない。
     let seed_line = script
         .seed_default_ini(crate::ini_seed::default_for_build(cfg!(feature = "dist")).as_deref())
         .log_line();
-    // 簡潔か詳細かをログに書き始める前に決める（iniが読めない理由は後の`ini:`の行に書く）。
+    // 簡潔なログか詳細なログかを書き始める前に決める。iniを読めない理由は後の`ini:`の行に書く。
     let choice = higanr_core::log_cfg::choose(
         script.read_net_ini().ok().flatten().as_deref(),
         crate::log_mode::default_detail(cfg!(feature = "dist")),
@@ -568,11 +582,11 @@ fn run_probe_thread(module: HMODULE) {
         let _ = writeln!(file, "環境: Wine {v}");
     }
     log_prng_fallback_once(&mut file);
-    // ビルドの識別。ネットワークを開くより前（`session::run`の前）に読む。ここはゲームのスレッドでもDllMainでもない。
+    // ビルドの識別は相手へ伝える値なのでネットワークを開く（`session::run`）より前に計算する。DLLのファイルを読むのでゲームのスレッドとDllMainではしない。
     if let Some(line) = crate::wire_build_init::init(dll.as_deref()) {
         let _ = writeln!(file, "{line}");
     }
-    // クラッシュしたときの`d3d8.dll+RVA`がOSのものか差し替えかを判別できるように。
+    // クラッシュの場所が`d3d8.dll+RVA`のときにOSのものか差し替えられたものかを見分けるための行。
     let _ = writeln!(file, "{}", crate::d3d8_info_win::d3d8_line());
     if let Some(line) = &seed_line {
         let _ = writeln!(file, "{line}");
@@ -580,7 +594,7 @@ fn run_probe_thread(module: HMODULE) {
     if let Some(note) = &choice.note {
         let _ = writeln!(file, "{note}");
     }
-    // 配布バージョンだけ`logs\`の古いログを消す（このスレッドはゲームのスレッドではない。フックを設置する前の数ms）。
+    // 配布バージョンだけ`logs\`の古いログを消す。フックを設置する前に数msかかるが、ゲームのスレッドではないのでゲームは待たない。
     if cfg!(feature = "dist")
         && let Some(dir) = run_path.parent()
     {
@@ -616,12 +630,11 @@ fn run_probe_thread(module: HMODULE) {
             },
             WINDOW_ADDR,
             &COPY_TABLE,
-            // 描画だけのフレームの実験は180秒。
-            crate::render_only::TOTAL_SECONDS,
+            crate::observe::FIXED_SECONDS,
             &mut file,
         )
     }));
-    // パッドの終了時のカウントの1行の書き込みを依頼する。次の本ログへの書き込みの開始時に本ログへ入る。
+    // パッドの終了時のカウンタの行を頼む。次に本ログへ書くときに一緒に書かれる。
     crate::pad_extra_win::push_final_counts();
     log_prng_fallback_once(&mut file);
     let _ = match r {
@@ -632,7 +645,7 @@ fn run_probe_thread(module: HMODULE) {
             detail_out(&mut file),
             "終了: スレッドを終了します（フックは残ります。外す手順はありません）"
         ),
-        // パニックがどこで起きたかによって書いたかどうかは変わる。止めたスレッドは`hook::Stopped`のDropが戻している。
+        // パニックの場所によってはフックを書いた後のこともある。止めていたスレッドは`hook::Stopped`のDropが再開している。
         Err(p) => writeln!(
             file,
             "終了: パニックを受けて止めました（{}）。スレッドを終えます（書いたかどうかは上の行を見てください）。",
@@ -642,13 +655,12 @@ fn run_probe_thread(module: HMODULE) {
     if let Some(line) = crate::crash_win::summary_line() {
         let _ = writeln!(file, "{line}");
     }
-    // 「終了」の行の後に書き込みを依頼された分も本ログの最後へ書き出す。
+    // 「終了」の行の後に頼まれた行も書き出す。
     file.drain_now();
 }
 
-/// `ProcessPrng`の代わりが使われていれば1回だけ書く。
-/// 乱数は生成せず数を読むだけなので、ログの先頭の時点で標準ライブラリのシードがまだ生成されていなければ書かれない。
-/// 終わりの前にもう一度呼ぶ。
+/// 標準ライブラリの乱数に`ProcessPrng`の代わりが使われていれば1回だけ本ログに書く。
+/// 使われた数を読むだけで乱数は生成しない。ログの先頭ではまだ標準ライブラリが乱数を使っていないことがあるので終わりの前にもう一度呼ぶ。
 fn log_prng_fallback_once(file: &mut impl Write) {
     static LOGGED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
     if higanr_prng_shim::fallback_in_use()
@@ -658,7 +670,7 @@ fn log_prng_fallback_once(file: &mut impl Write) {
     }
 }
 
-/// ログに書く行から伏せるフォルダ（ゲームとDLL）。名前が出ない形に替えて書く。
+/// 本ログから伏せるフォルダ。DLLのフォルダを`<ツール>`、ゲームのフォルダを`<ゲーム>`に置き換える。
 fn log_scrub(exe: Option<&Path>, dll: Option<&Path>) -> Scrub {
     let mut s = Scrub::new();
     if let Some(d) = dll.and_then(Path::parent) {
@@ -689,7 +701,7 @@ fn panic_text(p: &(dyn std::any::Any + Send)) -> String {
     }
 }
 
-/// 台本・検査の実行かどうか（`names::is_scripted_run`）。本ログを回ごとの名前にする。
+/// 台本・検査の実行かどうか（`names::is_scripted_run`）。trueなら本ログを起動ごとの名前にする。
 fn scripted_run(dll: &Path) -> bool {
     is_scripted_run(
         std::env::var_os(higanr_core::ini::PATH_ENV).as_deref(),
@@ -699,8 +711,7 @@ fn scripted_run(dll: &Path) -> bool {
     )
 }
 
-/// DLLと同じフォルダの`logs\`に本ログを開く。`logs\`がexeのフォルダと同じかその下なら書かずに断る。
-/// 開いたファイルと隣のファイルの名前の元になるパス（回ごとの名前。台本の実行では本ログそのもの）を返す。
+/// DLLのフォルダの`logs\`に本ログを開く。`logs\`がexeのフォルダと同じかその下なら書かずに断る。ゲームのフォルダに書かないため。
 fn open_log(dll: Option<&Path>, exe: Option<&Path>) -> Result<MainLog, String> {
     let dll = dll.ok_or("DLL のパスが取れない")?;
     let dir = dll
@@ -720,26 +731,27 @@ fn open_log(dll: Option<&Path>, exe: Option<&Path>) -> Result<MainLog, String> {
     open_main_log(&dir, &local_time(), std::process::id(), scripted_run(dll))
 }
 
-/// 開いた本ログ。`run_path`は隣のファイルの名前の元（回ごとの名前。台本の実行では本ログそのもの）。
+/// 開いた本ログ。
 struct MainLog {
     file: File,
+    /// 起動ごとの名前のパス。本ログの隣に置くファイルの名前の元にする。台本の実行では本ログそのもの。
     run_path: PathBuf,
-    /// 日ごとの本ログを使えず起動ごとのファイルにしたときの、本ログの先頭に足す1行。
+    /// 日ごとのファイルを使えず起動ごとのファイルにしたときに本ログの先頭に書く説明。
     fallback_note: Option<&'static str>,
 }
 
 const FALLBACK_NOTE: &str = "同日のログが他のプログラムに使われていて開けませんでした。\n起動ごとに別のファイルへ書きます。";
 
-/// 日ごとの本ログを開くときの共有の指定（`FILE_SHARE_READ | FILE_SHARE_DELETE`）。
-/// 読み取りと削除だけ許す。書き込みは1つの起動に限る。
-/// 同じ日の2つの起動が同じファイルへ書くと、区切りの行の範囲が崩れるため。
+/// 日ごとの本ログを開くときの共有の指定（`FILE_SHARE_READ | FILE_SHARE_DELETE`）。ほかのプログラムには読み取りと削除だけを許す。
+/// 書き込めるのは1つの起動だけにする。2つの起動が同じファイルへ書くと区切りの行から次の区切りの行までが1つの起動の範囲でなくなるため。
 const DAILY_SHARE: u32 = 1 | 4;
 
 /// `ERROR_SHARING_VIOLATION`。
 const SHARING_VIOLATION: i32 = 32;
 
-/// 回ごと（`per_run`）なら回ごとの名前を`create_new`で開く。そうでなければ日ごとの名前を追記で開く。
-/// 日ごとのファイルを別の起動が書き込みで開いていれば（共有違反）回ごとの名前へ切り替える。
+/// 本ログを開く。
+/// - `per_run`がtrue（台本・検査）: 起動ごとの名前で新しいファイルを作る
+/// - `per_run`がfalse: 日ごとのファイルに追記する。別の起動が書き込みで開いていれば（共有違反）起動ごとの名前にする
 fn open_main_log(dir: &Path, t: &LocalTime, pid: u32, per_run: bool) -> Result<MainLog, String> {
     use std::os::windows::fs::OpenOptionsExt;
     if !per_run {
@@ -788,7 +800,8 @@ fn open_per_run(dir: &Path, t: &LocalTime, pid: u32) -> Result<(File, PathBuf), 
     Err("ログの名前がすべて使われていた".to_string())
 }
 
-/// `dir`の直下にあるログのうち名前の日付が古いものを消す（判定は`names::is_expired_log`。フォルダとリンクには触らない）。返り値は（消した数, 消せなかった数）。
+/// `dir`の直下にある古いログを消す。戻り値は（消した数, 消せなかった数）。
+/// 古いかどうかは名前の日付で決める（`names::is_expired_log`）。フォルダとリンクには触らない。
 fn prune_old_logs(dir: &Path, today: &LocalTime, keep_days: i64) -> (usize, usize) {
     let Ok(entries) = std::fs::read_dir(dir) else {
         return (0, 0);
@@ -878,7 +891,7 @@ mod tests {
 
     #[test]
     fn the_process_code_page_matches_its_number() {
-        // SAFETY: 引数の無い呼び出し。
+        // SAFETY: 引数のない呼び出し。
         let acp = unsafe { GetACP() };
         let s = "abc\\def";
         assert_eq!(AcpAnsi.encode(s), CodePage(acp).encode(s));
@@ -886,13 +899,13 @@ mod tests {
         assert_eq!(AcpAnsi.decode(&all), CodePage(acp).decode(&all));
     }
 
-    // 変数の綴りが違っても、変数を設定する呼び出しが消えてもリンクは通る。その場合`delayimp.lib`の既定の何もしないhookが選ばれてしまう。
+    // フックの変数は綴りを間違えても定義を忘れてもリンクは通る。そのときは`delayimp.lib`にある何もしない既定のフックが使われる。
     #[test]
     fn delay_load_hook_variables_are_ours() {
         higanr_prng_shim::assert_delay_load_hooks_installed!();
     }
 
-    // 文面を読む検査なのでリンクされたDLLは見ていない（配布のビルドの`check_pe`が通常のimportを見る）。
+    // build.rsの文を調べるだけでリンクされたDLLは見ていない。DLLのimportは配布のビルドの`check_pe`が見る。
     #[test]
     fn build_rs_passes_the_delay_load_flags() {
         let build_rs = include_str!("../build.rs");
@@ -905,7 +918,7 @@ mod tests {
         }
     }
 
-    /// Windowsでは`wine_get_version`が無く`None`。Wineで走らせたときはバージョンの文字列（空でないASCII）になる。
+    /// Windowsでは`wine_get_version`がなく`None`。Wineで走らせたときはバージョンの文字列（空でないASCII）になる。
     #[test]
     fn wine_version_is_none_or_a_plain_string() {
         if let Some(v) = wine_version() {
@@ -943,7 +956,7 @@ mod tests {
         if a.game_dir_non_ascii == Some(false) {
             assert_eq!(a.game_dir_in_ansi, Some(true), "{a:?}");
         }
-        // SAFETY: 引数の無い呼び出し。
+        // SAFETY: 引数のない呼び出し。
         assert_eq!(a.code_page, Some(unsafe { GetACP() }));
     }
 
@@ -1008,13 +1021,6 @@ mod tests {
         assert_eq!(read_own_memory(base as u32, 2), Some(b"MZ".to_vec()));
     }
 
-    fn temp_logs(tag: &str) -> PathBuf {
-        let d = std::env::temp_dir().join(format!("higanr_win_{tag}_{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&d);
-        std::fs::create_dir_all(&d).unwrap();
-        d
-    }
-
     fn time(day: u16, second: u16) -> LocalTime {
         LocalTime {
             year: 2026,
@@ -1038,7 +1044,7 @@ mod tests {
 
     #[test]
     fn the_daily_main_log_is_appended_across_launches_and_side_names_stay_per_run() {
-        let d = temp_logs("daily");
+        let d = crate::test_dir::temp_dir("daily");
         let mut a = open_main_log(&d, &time(13, 1), 100, false).unwrap();
         a.file.write_all(b"first launch\n").unwrap();
         let a_run = a.run_path.clone();
@@ -1068,7 +1074,7 @@ mod tests {
 
     #[test]
     fn a_script_file_next_to_the_dll_makes_the_run_scripted() {
-        let d = temp_logs("scripted");
+        let d = crate::test_dir::temp_dir("scripted");
         let dll = d.join("higanrtool.dll");
         let env_set = std::env::var_os(higanr_core::ini::PATH_ENV).is_some()
             || std::env::var_os(higanr_core::script::PATH_ENV).is_some();
@@ -1082,7 +1088,7 @@ mod tests {
 
     #[test]
     fn the_per_run_main_log_is_a_new_file_each_launch() {
-        let d = temp_logs("per_run");
+        let d = crate::test_dir::temp_dir("per_run");
         let mut a = open_main_log(&d, &time(13, 1), 100, true).unwrap();
         a.file.write_all(b"one\n").unwrap();
         let b = open_main_log(&d, &time(13, 1), 100, true).unwrap();
@@ -1099,10 +1105,10 @@ mod tests {
         let _ = std::fs::remove_dir_all(&d);
     }
 
-    /// 共有違反のときの理由の1行を検証する。書き込み中の日ごとの本ログを既定の共有で読み取れないことも検証する。
+    /// 共有違反のときの理由の1行を検証する。書き込み中の日ごとの本ログを既定の共有で読み取れることも見る。
     #[test]
     fn a_second_launch_on_the_same_day_falls_back_to_its_own_file() {
-        let d = temp_logs("share");
+        let d = crate::test_dir::temp_dir("share");
         let mut first = open_main_log(&d, &time(13, 1), 100, false).unwrap();
         first.file.write_all(b"first\n").unwrap();
         let mut second = open_main_log(&d, &time(13, 2), 200, false).unwrap();
@@ -1127,9 +1133,7 @@ mod tests {
 
     #[test]
     fn prune_old_logs_removes_only_old_log_files() {
-        let d = std::env::temp_dir().join(format!("higanr_prune_{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&d);
-        std::fs::create_dir_all(&d).unwrap();
+        let d = crate::test_dir::temp_dir("prune");
         let old = "dll_20260901-120000-000_pid1";
         let edge_gone = "dll_20261004-120000-000_pid4";
         let edge_kept = "dll_20261005-120000-000_pid5";

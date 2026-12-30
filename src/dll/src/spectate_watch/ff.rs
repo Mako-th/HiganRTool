@@ -1,17 +1,21 @@
-//! 観戦者の早送り。遅れて入った観戦者を小さな遅れまで追いつかせる。
-//! 判断はpure（unsafe無し）。ゲームの走査を呼ぶ本物は`script_win.rs`（`RealFfHost`）で、検査では偽のゲームを使う。
+//! 観戦者の早送り。遅れて入った観戦者を小さな遅れまで追いつかせる。リプレイの高速再生も同じやり方で進める。
 //!
-//! 観戦者はマッチの途中で入ると、そのマッチの始まりから同じ速さで再生する。そのため入るまでの時間の分だけずっと遅れる。
-//! 使っていないマッチのフレームが閾値より溜まっている間は、1回の表示（do_frame）の中でゲームの更新（走査`0x42C700`）を余分に回して進める。
-//! 溜まりが戻る閾値まで減ったら普段の速さに戻す。1表示に余分に回す数はcoreの`spectate_pace::Pace`が決める。
+//! 観戦者はマッチの途中で入るとそのマッチの始まりから再生する。普段の速さのままでは入るまでの時間の分だけずっと遅れる。
+//! そこで記録が溜まっている間は1回の表示（do_frame）の中でゲームの更新（走査`0x0042C700`）を余分に回す。溜まった分が減ったら普段の速さに戻す。
 //!
-//! 経路はdo_frameの走査のcall（`0x0042DCA9`）のラッパー（`rollback_win::rb_scan_entry`）。
-//! rollbackの進め直しと同じ「1回の描画の中で更新だけをk回回す」形（`rollback_resim::run_scan`）を、前へ進めるためだけに使う。
-//! 余分な更新の入力の地点（`0x0043112D`）は普段のtickと同じ経路（`WatchPlay::on_input`）で次の記録を使う。
-//! ただし`RESIM_TICK`だけを立てる。`_ticks.csv`とペースの時刻のフックには余分な更新を積まない（積むと「入力 → Present」の計測が崩れる）。
-//! 余分な更新の前に、文字の数を最初の走査の前の値へ戻す。SEとBGMの待ち行列は触らない。
-//! 余分な更新を回すのはマッチのフレーム（`Frame`）の間だけ。条件が外れたらそこで止める。1表示あたりの回数と時間には上限がある。
-//! この経路を通るのは観戦者のセッションがある実行（`Slot::Watch`）だけ。対戦の経路（`Slot::Play`）とdelay方式の実行は通らないので、対戦相手への遅延の増分は0。
+//! 1回の表示の流れ（`run_display`）。do_frameの走査のcall（`0x0042DCA9`）のラッパー（`rollback_win::rb_scan_entry`）から呼ばれる:
+//! 1. 普段の走査を1回呼ぶ
+//! 2. もう1回回してよいかを調べる（`WatchPlay::ff_more`）。回す数は`spectate_pace::Pace`が決め、1表示の回数と時間には上限がある
+//! 3. 文字の数を最初の走査の前の値に戻してから走査を呼び、2へ戻る
+//!
+//! 余分な更新の扱い:
+//! - 入力の地点（`0x0043112D`）では普段のtickと同じく`WatchPlay::on_input`が次の記録を使う
+//! - `RESIM_TICK`を1にして`_ticks.csv`とペースの時刻の記録には入れない。入れると入力から画面の差し替えまでの計測が崩れる
+//! - SEとBGMの待ち行列には触らない
+//! - 回すのは次の記録がマッチのフレーム（`Frame`）の間だけ
+//!
+//! 観戦の早送りが動くのは観戦者のセッションがある実行（`Slot::Watch`）だけ。対戦（`Slot::Play`）は通らないので対戦の遅延は増えない。
+//! 本物のゲームを呼ぶ側は`script_win/extra_scan.rs`にある。検査では偽のゲームを使う。
 #![forbid(unsafe_code)]
 
 use higanr_core::spectate_pace::REPLAY_MAX_EXTRA;
@@ -21,36 +25,36 @@ use super::WatchPlay;
 use crate::netplay::Phase;
 use crate::rollback_resim::abort_of;
 
-/// 入る閾値・戻る閾値・1表示の余分の上限（観戦者の模型と同じ値を使うためcoreにある）。
+/// 早送りを始める数・やめる数・1表示の余分の上限。観戦者の模型（coreの検査）と同じ値を使うのでcoreに置く。
 pub use higanr_core::spectate_pace::{FF_ENTER_FRAMES, FF_EXIT_FRAMES, FF_MAX_EXTRA};
-/// 1回の表示の中で余分な更新に使う時間の上限（µs。8 ms）。越えたらその表示では打ち切る。
-/// 60 Hzの1フレーム16.7 msの半分を越えて描画とメッセージ処理を遅らせないため。
-/// 遅いPCでは上の回数に届く前にここで止まるので、PCが回せる速さまで自然に落ちる。
+/// 1回の表示で余分な更新に使う時間の上限（µs）。60 Hzの1フレーム（16.7 ms）の約半分。越えたらその表示では打ち切る。
+/// 描画とメッセージ処理を遅らせないため。遅いPCでは回数の上限より先にここで止まり、そのPCで進められる速さに落ちる。
 pub const FF_BUDGET_US: u64 = 8_000;
-/// リプレイの高速再生で1回の表示の中の余分な更新に使う時間の上限（µs。12 ms）。
-/// 60 Hzの1フレーム16.7 msから描画とPresentの分に4 ms強を残す。
+/// リプレイの高速再生で余分な更新に使う時間の上限（µs）。1フレームの残りの4 ms強は描画と画面の差し替えに使う。
 pub const REPLAY_BUDGET_US: u64 = 12_000;
 
-/// 早送りの数（本ログ用）。
+/// 早送りの集計（本ログ用）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct FfStats {
-    /// 走査のラッパーを通った表示の数（0のまま観戦者のtickが進むなら早送りの経路が無い）。
+    /// 走査のラッパーを通った表示の数。観戦者のtickが進むのに0のままなら早送りの経路が入っていない。
     pub begun: u64,
+    /// 余分に回した表示の数と余分な更新の合計。
     pub displays: u64,
     pub extra_ticks: u64,
-    /// 余分な更新に使った時間の1表示ぶんの最大（µs。最初の走査の後から表示の終わりまで）。
+    /// 余分な更新に1表示で使った時間の最大（µs）。最初の走査の後から表示の終わりまでを測る。
     pub batch_max_us: u32,
-    /// 早送りに入った回数と戻った回数。
+    /// 早送りを始めた回数とやめた回数。
     pub episodes: u32,
     pub finished: u32,
+    /// 最初に早送りを始めたときに溜まっていた記録の数。
     pub first_enter_backlog: Option<u32>,
-    /// 追いつくまでの時間（ms）: 最初の1回・最長・合計。入ってから戻るまでの実時間。
+    /// 早送りを始めてからやめるまでの実際の時間（ms）。順に最初の1回・最長・合計。
     pub first_ms: Option<u32>,
     pub max_ms: u32,
     pub total_ms: u64,
     /// 時間の上限で余分な更新を打ち切った回数。
     pub cutoffs: u32,
-    /// 余分な更新の前にSE・文字の数を整えられなかった回数（その表示では早送りをやめる）。
+    /// 余分な更新の前の準備（`FfHost::drop_outputs`）に失敗した回数。その表示では余分に回すのをやめる。
     pub drop_fail: u32,
     pub active: bool,
 }
@@ -59,28 +63,36 @@ pub struct FfStats {
 pub(super) struct FfState {
     active: bool,
     since_us: u64,
-    /// 前に見たときの`stats.played`（直前の走査がマッチのフレームを使ったかを見る）。
+    /// 前に見た`stats.played`。直前の走査がマッチのフレームを使ったかどうかを調べる。
     seen_played: u64,
+    /// この表示で余分に回した数。
     extra: u32,
-    /// この表示で余分に回してよい数（表示の最初の問いで`Pace::extras`が決める）。
+    /// この表示で余分に回してよい数。表示の中で最初に聞かれたときに`Pace::extras`が決める。
     allow: u32,
-    /// この表示の余分な更新の時間の起点（µs）。
+    /// この表示で余分な更新を始めた時刻（µs）。
     t0_us: u64,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum Verdict {
+    /// 早送りをしていないし、始めない。
     Idle,
-    /// 早送り中に溜まりが戻る閾値以下になった（追いついた）。
+    /// 追いついた。早送り中に溜まった記録が`FF_EXIT_FRAMES`以下になった。
     Leave,
+    /// この表示で回してよい数まで回した。
     Max,
-    /// この表示の余分な更新の時間の上限に達した。
+    /// この表示で使ってよい時間を使い切った。
     Cutoff,
+    /// もう1回回す。
     Go,
 }
 
-/// `active`: いま早送り中か / `backlog`: 使っていない記録の数 / `extra`: この表示で認めた余分な更新の数 / `allow`: この表示で余分に
-/// 回してよい数（`Pace::extras`。入る閾値・戻る閾値もそこで見る）/ `elapsed_us`: この表示の余分な更新に使った時間。
+/// もう1回余分に回すかどうかを決める。
+/// - `active`: 早送り中かどうか
+/// - `backlog`: 使っていない記録の数
+/// - `extra`: この表示でもう回した数
+/// - `allow`: この表示で回してよい数（`Pace::extras`。早送りを始めるかどうかもそこで決まる）
+/// - `elapsed_us`: この表示の余分な更新に使った時間
 pub(super) fn decide(
     active: bool,
     backlog: u32,
@@ -105,13 +117,13 @@ pub(super) fn decide(
 }
 
 impl WatchPlay {
-    /// 早送りの最大の速さ（毎秒の更新の数。iniの`ff_fps`を`Pace`が範囲に収めたもの）。
+    /// 早送りの最大の速さ（1秒あたりの更新の数）。iniの`ff_fps`を`Pace`が範囲に収めた値。
     pub fn ff_fps(&self) -> u32 {
         self.pace.fps()
     }
 
-    /// 表示の始まり。前の表示の間に使えるようになった記録の数（受信スレッドがリングへ移した数）を`Pace`へ渡す。
-    pub fn ff_begin(&mut self, _now_us: u64) {
+    /// 表示の始まりに呼ぶ。前の表示の間に使えるようになった記録の数を`Pace`へ渡す。
+    pub fn ff_begin(&mut self) {
         self.ff.seen_played = self.stats.played;
         self.ff.extra = 0;
         self.ff.allow = 0;
@@ -121,7 +133,7 @@ impl WatchPlay {
         self.pace.on_display(arrived);
     }
 
-    /// 走査を1回呼んだ後に聞く: もう1回余分に更新を回してよいか。真を返したら呼び手は必ず回す（その回数を数えている）。
+    /// 走査を1回呼んだ後に呼ぶ。戻り値: もう1回余分に回してよいかどうか。trueなら回す数に数えたので呼び手は必ず回す。回せなかったら`ff_drop_failed`を呼ぶ。
     pub fn ff_more(&mut self, now_us: u64) -> bool {
         let advanced = self.stats.played != self.ff.seen_played;
         self.ff.seen_played = self.stats.played;
@@ -130,12 +142,12 @@ impl WatchPlay {
             return false;
         }
         if !advanced {
-            // 直前の走査がマッチのフレームを使わなかった（ワードを待った・場面の切替）。
+            // 直前の走査がマッチのフレームを使わなかった。記録を待ったか、場面が切り替わった。
             return false;
         }
         self.refill();
         if !matches!(self.head(), Some(Record::Frame { .. })) {
-            // 次がマッチのフレームでない（溜まりが無い・`Seg` / `End`の境目）。
+            // 次の記録がマッチのフレームでない。溜まった記録がないか、`Seg` / `End`の境目。
             self.ff_leave(now_us);
             return false;
         }
@@ -144,7 +156,7 @@ impl WatchPlay {
             self.ff.t0_us = now_us;
             self.ff.allow = self.pace.extras(backlog, self.cfg.margin_frames);
             if self.ff.active && !self.pace.is_active() {
-                // 溜まりが戻る閾値まで減った（`Pace`が早送りをやめた）。
+                // 追いついたので`Pace`が早送りをやめた。
                 self.ff_leave(now_us);
                 return false;
             }
@@ -179,12 +191,12 @@ impl WatchPlay {
         }
     }
 
-    /// いま早送りの余分な更新の中か（`ff_more`が真を返してから表示の終わりまで）。
+    /// 早送りの余分な更新の中かどうか。`ff_more`がtrueを返してから表示の終わりまで。
     pub(super) fn ff_in_extra(&self) -> bool {
         self.ff.extra > 0
     }
 
-    /// `ff_more`が真を返したのに、余分な更新を回せなかった（SE・文字の数を整えられなかった）。
+    /// `ff_more`がtrueを返した後に準備（`FfHost::drop_outputs`）に失敗して回せなかったときに呼ぶ。数えた1回を取り消す。
     pub fn ff_drop_failed(&mut self) {
         self.ff.extra = self.ff.extra.saturating_sub(1);
         self.stats.ff.drop_fail = self.stats.ff.drop_fail.saturating_add(1);
@@ -219,26 +231,25 @@ impl WatchPlay {
     }
 }
 
-/// 走査を呼ぶ側（本物は`script_win::RealFfHost`。検査では偽のゲーム）。
-/// 観戦者のセッション`WatchPlay`は走査の中（入力の地点）で別の借用になる。
-/// そのためセッションへ触るときは`with_wp`で毎回借りて返す。
+/// 早送りが呼ぶゲームの操作。本物は`script_win::extra_scan::RealFfHost`、検査では偽のゲーム。
+/// 走査の中の入力の地点も観戦者のセッション（`WatchPlay`）を借りる。走査をまたいで持ち続けないように使うたびに`with_wp`で借りて返す。
 pub trait FfHost {
-    /// 走査（更新1 tick）を1回呼んでdo_frameへ返す値を返す。`extra`は余分な更新かどうか（`_ticks.csv`・時刻のフックに積まない）。
+    /// 走査（更新1 tick）を1回呼ぶ。戻り値はdo_frameへ返す値。`extra`: 余分な更新かどうか（trueなら`_ticks.csv`と時刻の記録に入れない）
     fn scan(&mut self, extra: bool) -> i32;
-    /// 観戦者のセッションを借りて`f(セッション, いまの時刻 µs)`を呼ぶ。セッションが無ければ`None`（早送りをやめる）。
+    /// 観戦者のセッションを借りて`f(セッション, 今の時刻µs)`を呼ぶ。セッションがなければ`None`。そのときは早送りをやめる。
     fn with_wp<R>(&mut self, f: impl FnOnce(&mut WatchPlay, u64) -> R) -> Option<R>;
+    /// 最初の走査の前に呼ぶ。文字の数をバックアップする。
     fn begin(&mut self);
-    /// 余分な更新の前: 文字の数をバックアップの値へ戻す（SEは触らない —— 本物は`rollback_win::ff_drop_outputs`）。できたら真。
+    /// 余分な更新の前に呼ぶ。文字の数をバックアップの値へ戻す。戻さないと文字が重なって描かれる。SEには触らない（本物は`rollback_win::ff_drop_outputs`）。戻り値: 戻せたかどうか。
     fn drop_outputs(&mut self) -> bool;
-    /// 次の場面の要求が立っているかどうか（立っていればそこで余分な更新をやめる）。
+    /// 次の場面の要求が立っているかどうか。立っていたら余分な更新をやめる。
     fn boundary(&mut self) -> bool;
 }
 
-/// 1回の表示の走査（do_frameの走査のcallの代わり）。普段は走査1回で戻り値をそのまま返す。
-/// 使っていないマッチのフレームが溜まっている間は余分に走査を回す。
-/// 戻り値は最後の走査の値。
+/// 1回の表示の走査。do_frameの走査のcallの代わりに呼ばれる。
+/// 普段は走査を1回呼ぶだけ。マッチのフレームが溜まっている間は余分に呼ぶ。戻り値は最後の走査の値。
 pub fn run_display<H: FfHost>(h: &mut H) -> i32 {
-    if h.with_wp(|wp, now| wp.ff_begin(now)).is_none() {
+    if h.with_wp(|wp, _| wp.ff_begin()).is_none() {
         return h.scan(false);
     }
     h.begin();
@@ -260,26 +271,26 @@ pub fn run_display<H: FfHost>(h: &mut H) -> i32 {
     ret
 }
 
-/// リプレイの高速再生が走査を呼ぶ側（本物は`script_win::RealReplayFf`。検査では偽のゲーム）。観戦者のセッションは使わない。
+/// リプレイの高速再生が呼ぶゲームの操作。本物は`script_win::extra_scan::RealReplayFf`、検査では偽のゲーム。観戦者のセッションは使わない。
 pub trait ReplayFfHost {
-    /// 走査（更新1 tick）を1回呼んでdo_frameへ返す値を返す。`extra`は余分な更新かどうか。
+    /// 走査（更新1 tick）を1回呼ぶ。戻り値はdo_frameへ返す値。`extra`: 余分な更新かどうか
     fn scan(&mut self, extra: bool) -> i32;
-    /// 最初の走査の前: 文字の数をバックアップする。できなければ偽（その表示では余分に回さない）。
+    /// 最初の走査の前に呼ぶ。文字の数をバックアップする。戻り値: できたかどうか。できなければその表示では余分に回さない。
     fn begin(&mut self) -> bool;
-    /// 余分な更新の前に呼ぶ。文字の数をバックアップの値へ戻す。できたら真。
+    /// 余分な更新の前に呼ぶ。文字の数をバックアップの値へ戻す。戻り値: 戻せたかどうか。
     fn drop_outputs(&mut self) -> bool;
     /// 次の場面の要求が立っているかどうか。
     fn boundary(&mut self) -> bool;
-    /// 余分な更新を回してよい状態かどうか。リプレイの再生中で、対戦・観戦のセッションが無く、読み込み中でないこと。余分な更新ごとに聞く。
+    /// 余分に回してよいかどうか。リプレイの再生中で対戦・観戦のセッションがなく、読み込み中でないこと。余分な更新のたびに聞く。
     fn playing(&mut self) -> bool;
-    /// いまの時刻（µs）。
+    /// 今の時刻（µs）。
     fn now_us(&mut self) -> u64;
-    /// 余分な更新を回した数・時間の上限で打ち切ったかどうか・その表示の余分な更新に使った時間（µs）をカウントに積む。
+    /// 表示ごとの集計を足す。`ran`: 余分に回した数 / `cutoff`: 時間の上限で打ち切ったかどうか / `used_us`: 余分な更新に使った時間（µs）
     fn note(&mut self, ran: u32, cutoff: bool, used_us: u32);
 }
 
-/// リプレイの高速再生の1回の表示。普段は走査1回で戻り値をそのまま返し、`planned`回までゲームの更新だけを余分に回す。
-/// 回す前に毎回、打ち切りの値・場面の要求・再生中かどうかを見る。戻り値は最後の走査の値。
+/// リプレイの高速再生の1回の表示。普段の走査の後に最大`planned`回まで余分に回す。戻り値は最後の走査の値。
+/// 走査が打ち切りの値を返したとき・場面の要求が立ったとき・再生中でなくなったときはそこでやめる。
 pub fn run_replay_display<H: ReplayFfHost>(h: &mut H, planned: u32) -> i32 {
     let allow = planned.min(REPLAY_MAX_EXTRA);
     if allow == 0 || !h.playing() || !h.begin() {
@@ -309,8 +320,8 @@ pub fn run_replay_display<H: ReplayFfHost>(h: &mut H, planned: u32) -> i32 {
 
 #[cfg(test)]
 mod tests {
-    //! 早送りの判断（数の表）と`run_display`の外側（セッションが無い・打ち切りの値・マッチの外・溜まりが無い）の検査。
-    //! 溜まりが多いときの検査は組み上げた全体で行い、 `netplay/watch_tests.rs`。
+    //! 早送りの判断（`decide`）と`run_display`が余分に回さない場合の検査。
+    //! 記録が多く溜まったときの全体の動きは`netplay/watch_tests.rs`で見る。
     use std::sync::Arc;
 
     use super::*;
@@ -487,7 +498,7 @@ mod tests {
 
     #[test]
     fn a_large_backlog_runs_extra_scans_up_to_the_caps_and_stops_at_every_guard() {
-        // 溜まりが多い: 1表示 = 最初の走査 ＋ 余分（`ff_fps` ÷ 60 − 1）回。余分の前に必ずSE・文字の数を整える。
+        // 溜まりが多い: 1表示 = 最初の走査 ＋ 余分（`ff_fps` ÷ 60 − 1）回。余分の前に必ず`drop_outputs`を呼ぶ。
         for ff_fps in [FF_FPS_DEFAULT, 960, FF_FPS_MAX] {
             let extra = ff_fps / FF_GRID_FPS - 1;
             let mut s = Stub::in_match_with(200, ff_fps);
@@ -536,7 +547,7 @@ mod tests {
             assert_eq!(s.scans, vec![false], "{name}");
             assert_eq!(s.wp.stats().ff.extra_ticks, 0, "{name}");
         }
-        // SE・文字の数を整えられなかったらその余分は回さず数える（その表示の早送りはやめる）。
+        // `drop_outputs`に失敗したらその余分は回さず数える（その表示の早送りはやめる）。
         let mut s = Stub::in_match(50);
         s.drop_ok = false;
         run_display(&mut s);

@@ -1,12 +1,12 @@
-//! 入力の地点の判断の検査（pure。仮の時計と仮のネットワークで偽のゲーム2つを接続する）。
+//! 1フレームごとの入力の処理（`NetPlay::on_input`）の検査。仮の時計と仮のネットワークで偽のゲーム2つを対戦させる。
 //!
-//! 次を見る。
-//! - 両者の (seg, frame, 1P, 2P)の列が揃うこと（サイド・seg・読み込みの長さ・再戦の切替のtickに依らない）。
-//! - その列が、偽のゲームが読んだワードの順から手で組んだ参照と合うこと。
-//! - 描画だけのフレームの後にローカル入力を読み直さないこと。
-//! - 止める地点で相手のSELECTを待つこと。
-//! - CHECKのズレを見逃さないこと。
-//! - `on_input`が確保しないこと。
+//! おもに次のことを見る:
+//! - 両者が使った(seg, frame, 1P, 2P)の列が同じ。サイド・マッチの番号・読み込みの長さ・再戦に切り替わるtickが違っても変わらない
+//! - その列が、手で組み立てた列（`expected`）とも同じ
+//! - 描画だけのフレームの後にローカルの入力を読み直さない
+//! - 止める地点で相手のSELECTを待つ
+//! - CHECKのズレを見逃さない
+//! - `on_input`が確保しない
 use std::net::SocketAddr;
 
 use higanr_core::handshake::{self, Name};
@@ -31,8 +31,8 @@ struct Side {
     closed: bool,
 }
 
-/// A（ホスト。サイドは2P。役割とサイドをわざと入れ違いにする。希望latency 2）とB（ゲスト。1Pで希望3）。
-/// 始めのdelayは3。
+/// 対戦する2台。A = ホスト・2P・希望のディレイ2、B = ゲスト・1P・希望のディレイ3。始まりのディレイは3。
+/// ホストが1Pとは限らないので、役割とサイドをわざと入れ違いにしてある。
 fn pair(
     check: CheckSource,
     games: (FakeGame, FakeGame),
@@ -40,7 +40,7 @@ fn pair(
     pair_lat(check, games, 2, 3)
 }
 
-/// `pair`の希望latencyを選べる形（Aは`lat_a`、Bは`lat_b`。始めのdelayは大きい方）。
+/// `pair`の希望のディレイを選べる形。始まりのディレイは大きい方になる。
 fn pair_lat(
     check: CheckSource,
     games: (FakeGame, FakeGame),
@@ -50,7 +50,7 @@ fn pair_lat(
     pair_picking(check, games, lat_a, lat_b, None)
 }
 
-/// ホストの決め方の設定も渡せる`pair_lat`（A・Bの順。`Setup::fake_up`は相手の上りの見積もりの代わり）。
+/// `pair_lat`にホストの決め方の設定（A・Bの順）も渡せる形。`Setup::fake_up`は相手の上りの速度の見積もりの代わり。
 fn pair_picking(
     check: CheckSource,
     games: (FakeGame, FakeGame),
@@ -128,10 +128,11 @@ fn run(a: &mut Side, b: &mut Side, clock: &std::cell::Cell<u64>, max_ticks: u32)
     );
 }
 
-/// 手で組み立てた参照。サイド`seat`の人（seed、希望の順に数えたワード）の列。
-/// segごとに`frames`フレームを使う。各segの始まり`delay`フレームは穴埋めの0。
-/// それ以後のフレームfは、そのsegの取得 f − delay のワード。
-/// 取得は1フレームに1回。segの終わりの`delay`回分（使われない先のワード）も読んでいる。
+/// 使われるはずの入力の列を手で組み立てる。`seed`の偽のゲームが何回目に読んだワードかで値が決まる。
+/// - 各マッチの始まりの`delay`フレーム: 穴埋めの0
+/// - それより後のフレームf: そのマッチのフレーム f − delay で取ったワード
+///
+/// 取るのは1フレームに1回。マッチの終わりの`delay`回分は使われないが、読んだ回数には入る。
 fn expected(seed: u64, segs: u32, frames: u32, delay: u32) -> Vec<u16> {
     let mut v = Vec::new();
     for s in 0..segs {
@@ -261,7 +262,7 @@ fn a_pair_plays_the_same_frames_through_rematch_and_back_to_menu() {
     assert_eq!(segs, want, "seg とフレームの並びが違う");
     let d = a.np.connected().map(|c| c.lockstep().delay()).unwrap();
     assert_eq!(d, 3);
-    // 決定済みのモードはdelay方式。このペアは`Config::default()`の望むモード（delay方式）で作る。rollbackのペアは`netplay/rollback.rs`の検査。
+    // `pair`は`Config::default()`なのでdelay方式になる。rollback方式は`rollback_tests.rs`の検査が見る。
     for s in [&a, &b] {
         assert_eq!(s.np.agreed_mode(), Some((Mode::Delay, 3)));
     }
@@ -309,7 +310,7 @@ fn a_pair_plays_the_same_frames_through_rematch_and_back_to_menu() {
             "{st:?}"
         );
     }
-    // リプレイの印の通信の要約: delay方式は止まった数（描画だけにしたフレーム）をそのまま渡し、進め直しは0を渡す。
+    // リプレイの印に載せる通信の要約。止まった数は描画だけにしたフレームの数。delay方式に進め直しはないので0。
     let v = crate::replay_save::NetView::of(&b.np).expect("つながっていた接続");
     assert_eq!(v.totals.stalls, b.np.stats().stalls);
     assert_eq!((v.totals.rewinds, v.totals.resim_ticks), (0, 0));
@@ -347,9 +348,8 @@ fn losses_do_not_change_the_frames() {
     }
 }
 
-/// 使ったフレームごとに、segの始まりの穴埋め（そのsegに入ったときのdelayの数）かどうか。
-/// `timings`のdelayは使った後の値。
-/// そのためsegに入ったときのdelayは、前のsegの最後のフレームの値になる（最初のsegは`first`）。
+/// 使ったフレームごとに、マッチの始まりの穴埋めかどうか。穴埋めの数は、そのマッチに入ったときのディレイ。
+/// `timings`のディレイは使った後の値なので、入ったときのディレイには前のマッチの最後のフレームの値を使う。最初のマッチは`first`。
 fn fill_frames(recs: &[FrameRec], timings: &[FrameTiming], first: u8) -> Vec<bool> {
     let mut d0 = first;
     let mut prev: Option<(u16, u8)> = None;
@@ -365,6 +365,27 @@ fn fill_frames(recs: &[FrameRec], timings: &[FrameTiming], first: u8) -> Vec<boo
             r.frame < u32::from(d0)
         })
         .collect()
+}
+
+/// 到着時刻の枠は64フレームで一周し、フレームの番号はマッチごとに0から数え直す。
+#[test]
+fn a_margin_is_taken_only_from_the_arrival_of_the_same_match_and_frame() {
+    let mut arrivals = [NO_ARRIVAL; ARRIVAL_SLOTS];
+    arrivals[5] = Arrival {
+        seg: 2,
+        frame: 5,
+        t_us: 1_000,
+    };
+    let mut unknown = 0;
+    let mut at = |seg, frame| NetPlay::margin_us(&arrivals, seg, frame, 4_000, &mut unknown);
+    assert_eq!(at(2, 5), Some(3_000));
+    assert_eq!(at(3, 5), None, "次のマッチの同じ番号のフレーム");
+    assert_eq!(
+        at(2, 5 + ARRIVAL_SLOTS as u32),
+        None,
+        "一周した後のフレーム"
+    );
+    assert_eq!(unknown, 2);
 }
 
 fn delay_changes(timings: &[FrameTiming], first: u8) -> Vec<(usize, u8)> {
@@ -556,7 +577,7 @@ fn a_desync_leaves_both_checks_in_the_status_and_the_summary() {
         let sync = ts::item_named(&items, ts::N_SYNC);
         assert_eq!(sync.mark, Mark::Bad, "{who}: {}", sync.text);
         assert!(
-            sync.text.starts_with("ズレ（試合を止めた）"),
+            sync.text.starts_with("ズレ（マッチを止めた）"),
             "{who}: まとめの同期が「止めた」と言わない: {}",
             sync.text
         );
@@ -657,8 +678,8 @@ fn a_remote_word_outside_the_send_mask_is_not_fed_but_ctrl_is() {
     a.g.after(act, &mut a.np);
 }
 
-/// 試合のワードのCtrl（`0x0100`）は、取るときも相手から受けたときも両サイド・両側で残る。Enter（`0x1000`）は取り除かれる。
-/// 片側だけ取り除くとINPUTの比較（CHECK）がずれて止まる。止まらないことも見る。
+/// Ctrl（`0x0100`）は両サイドのワードに残り、Enter（`0x1000`）は取り除かれる。自分で取ったワードでも相手から受けたワードでも同じ。
+/// 片側だけで取り除くと両者のワードが食い違い、CHECKがずれて止まる。止まらないことも見る。
 #[test]
 fn ctrl_in_the_match_word_reaches_both_seats_on_both_sides_and_enter_does_not() {
     let (mut ga, mut gb) = games(60, 1, 1);
@@ -682,6 +703,31 @@ fn ctrl_in_the_match_word_reaches_both_seats_on_both_sides_and_enter_does_not() 
         let st = crate::net_watch::NetStatus::new();
         st.publish(&s.np, false);
         assert_eq!(st.snapshot().desync, None, "{who}");
+    }
+}
+
+/// rollbackの経路は`rollback_tests.rs`の`enter_reaches_both_sides_as_decide_only_from_the_side_whose_end_menu_or_pause_is_up`が見る。
+#[test]
+fn enter_reaches_both_sides_as_decide_only_from_the_side_that_is_paused() {
+    use higanr_core::input_model::keys::{ENTER, Z};
+    const F: u32 = 60;
+    let (mut ga, mut gb) = games(F, 1, 1);
+    ga.local_or = ENTER;
+    gb.local_or = ENTER;
+    ga.view = Some(higanr_core::end_pick::View {
+        paused: true,
+        ..Default::default()
+    });
+    let (mut a, mut b, clock) = pair(CheckSource::InputDigest, (ga, gb));
+    run(&mut a, &mut b, &clock, 20_000);
+    // Aは2P。始めの3フレームは取得したワードがない。
+    let mut p2 = expected(SEED_A, 1, F, 3);
+    p2.iter_mut().skip(3).for_each(|w| *w |= Z);
+    let p1 = expected(SEED_B, 1, F, 3);
+    for (who, s) in [("A", &a), ("B", &b)] {
+        let got: (Vec<u16>, Vec<u16>) = s.g.recs.iter().map(|r| (r.p1, r.p2)).unzip();
+        assert_eq!(got.0, p1, "{who}: 1P");
+        assert_eq!(got.1, p2, "{who}: 2P");
     }
 }
 
@@ -718,9 +764,8 @@ fn closing_every_tick_closes_once_and_the_peer_ends() {
         "2 回目で書き換えた"
     );
     assert_eq!(b.np.end(), Some(End::PeerBye(ByeReason::Finished)));
-    // 相手（B）は、届いたAのワードを使い切ってからやめる。
-    // Aは閉じる前にdelay（3）フレーム先までワードを送っている。
-    // そのためBはAの使ったフレームを全部使い、その先を最大3フレーム使う。
+    // Bは届いたAのワードを使い切ってからやめる。
+    // Aは閉じる前にdelay（3）フレーム先まで送っているので、Bが使うフレームはAより最大3つ多い。
     let n = a.g.recs.len();
     assert!(n > 40);
     assert_eq!(
@@ -739,8 +784,8 @@ fn closing_every_tick_closes_once_and_the_peer_ends() {
     assert_eq!(c.np.phase(), Phase::Ended);
 }
 
-/// 1フレームずつ交互に回し、各tickの`take_save_quit`を数える（`run`と違い全部を終えても閉じない）。
-/// 返すのは、両者の「保存して終了」を取ったtickでの、その時点で使ったフレームの数（取った順）。
+/// 両者を1フレームずつ交互に回す。`run`と違い、ゲームが終わっても接続を閉じない。
+/// 戻り値: 「保存して終了」の要求（`take_save_quit`）を取ったtickごとに、その時点までに使ったフレームの数。A・Bの順。
 fn run_until_menu(
     a: &mut Side,
     b: &mut Side,
@@ -848,7 +893,7 @@ fn save_and_quit_after_the_net_ended_does_not_ask() {
     }
     for s in [&mut a, &mut b] {
         assert_eq!(s.np.phase(), Phase::Ended, "検査の前提");
-        // ローカルのマッチ終了時のメニューで「保存して終了」（偽のゲームはローカルの入力ではフレームを数えないので、要求を直に書く）。
+        // 接続が終わった後のマッチ終了時のメニューで「保存して終了」を選んだことにする。偽のゲームはローカルの入力ではフレームを数えないので要求を直に書く。
         s.g.cur = SCENE_MATCH;
         s.g.next = REQ_SAVE_AND_QUIT;
         s.g.do_frame(&mut s.np, &mut s.net);
@@ -927,15 +972,14 @@ fn on_input_never_allocates() {
     assert_eq!(used, 0, "on_input が確保した");
 }
 
-// ---- 遅れの量をホストが決める ----
+// ---- Ctrl+数字でディレイを変える（決めるのはホスト） ----
 
-/// Ctrl+数字を押し続ける期間（ホストの使ったフレームの数で決める）。
-/// 要素は範囲・その間に押す数字・押す台の順で、台は 0 = A（ホスト）/ 1 = B（ゲスト）。
-/// 期間1はホスト、期間2はゲストが押す。
+/// Ctrl+数字を押し続ける期間。(始まり, 終わり, 数字, 押す台)の順。
+/// 始まりと終わりはホストが使ったフレームの数。終わりのフレームは含まない。押す台は 0 = A（ホスト）、1 = B（ゲスト）。
 const PICK_WINDOWS: [(usize, usize, u8, usize); 2] = [(100, 112, 4, 0), (460, 468, 2, 1)];
 
 /// `run`と同じ回し方で、各tickの前に期間を設定する（両者とも、ホストの使ったフレームの数で決める）。
-/// 期間の中でマッチのphaseにいれば、マッチ中の行の材料（`hud_facts`）の印を見る。
+/// マッチの間は毎tick、画面に出す行の材料（`hud_facts`）も見る。期間の中で見たtickの数を数え、押している間を見ていることを最後に調べる。
 /// `on_input`の確保も数える。戻り値は確保の数。
 fn run_pick(a: &mut Side, b: &mut Side, clock: &std::cell::Cell<u64>, max_ticks: u32) -> u64 {
     let mut slot = clock.get();
@@ -968,9 +1012,8 @@ fn run_pick(a: &mut Side, b: &mut Side, clock: &std::cell::Cell<u64>, max_ticks:
         if a.np.cfg.delay_pick && a.np.phase() == Phase::Lockstep && b.np.phase() == Phase::Lockstep
         {
             let (ha, hb) = (a.np.hud_facts().unwrap(), b.np.hud_facts().unwrap());
-            // 試合中の名前（HELLOで交換した値。Aは "a"、Bは "b"）。
-            // それぞれの画面は、自分のサイドに自分の名前、相手のサイドに相手の名前を出す。
-            // 両者の画面で同じサイドに同じ名前が出る（サイドを取り違えると左右が入れ替わる）。
+            // 名前はHELLOで交換した値（Aは "a"、Bは "b"）。
+            // 両者の画面で同じサイドに同じ名前が出る。サイドを取り違えると左右が入れ替わる。
             {
                 use crate::net_ui::HudNames;
                 let (sa, sb) = (
@@ -989,7 +1032,6 @@ fn run_pick(a: &mut Side, b: &mut Side, clock: &std::cell::Cell<u64>, max_ticks:
             }
             // 推奨はそれぞれが測ったRTTから決まる（マッチの間は測れている）。
             // 画面に出す遅れはネットワーク側の目標。ただしまだネットワーク側へ渡していない値があればそれを出す（マッチの始まりの推奨値は最初の取得で渡す）。
-            // 印は付けない。
             for (h, s) in [(ha, &*a), (hb, &*b)] {
                 let c = s.np.connected().unwrap();
                 let live = c.liveness();
@@ -1089,7 +1131,7 @@ fn the_digit_keys_of_both_sides_switch_both_sides_at_the_same_frame() {
     }
 }
 
-/// ← → はゲームの入力のまま両者に届く。遅れの量は変えない（偽のゲームのワードは ← → を含む疑似乱数）。
+/// ← → はゲームの入力のまま両者に届き、ディレイは変えない。偽のゲームのワードは ← → を含む疑似乱数。
 #[test]
 fn arrow_keys_reach_the_game_as_they_are_and_never_change_the_delay() {
     use higanr_core::input_model::keys;
@@ -1167,7 +1209,7 @@ fn digit_keys_set_the_delay_in_the_match_and_in_the_selection_for_both_sides() {
         if in_sel && seg_idx == 2 && (5..8).contains(&sel_ticks[2]) && played == 2 * F {
             ha = Some(K(4)); // 3回目の選択の間: ホストが4
         }
-        // 3つ目のseg: 読み取れない間をまたいで押し続けても効かない。
+        // 3マッチ目: 読み取れない間に押したキーは、そのまま押し続けても効かない。
         if in_seg && seg_idx == 2 {
             let p = played - 2 * F;
             if (50..55).contains(&p) {
@@ -1177,7 +1219,7 @@ fn digit_keys_set_the_delay_in_the_match_and_in_the_selection_for_both_sides() {
             } else if (60..75).contains(&p) {
                 hb = Some(K(1)); // 戻っても押しっぱなし → 押下ではない
             } else if (80..85).contains(&p) {
-                hb = Some(1 << 6); // Ctrl無しの6 → 効かない
+                hb = Some(1 << 6); // Ctrlなしの6 → 効かない
             }
             if (150..153).contains(&p) {
                 hb = Some(K(1)); // 離して押し直した → 効く
@@ -1257,11 +1299,11 @@ fn digit_keys_set_the_delay_in_the_match_and_in_the_selection_for_both_sides() {
     );
 }
 
-/// 台本の実行の1回分。ホスト（A）だけに、台本の印と本物の数字3の押下（`real_keys`）を設定する。
-/// 押すのはマッチの5〜14 tick目だけ。
-/// 読み取れない間から持ち越したキーは押下にならない（`DigitEdge::feed`の規則）。
-/// 台本の段階（数字5）は、台本の実行（`scripted`）でAがマッチに入った最初のtickに1回だけ設定する。
-/// 返すのは、AのtickごとのD・Aの押下の数（`digit_presses`）・Aが`digit_keys`を読んだ回数。
+/// ホスト（A）で、本物の数字キーと台本の数字キーのどちらがディレイを変えるかを調べるための1回分。
+/// - `real_keys`: Aが本物の数字3をマッチの5〜14 tick目に押す。最初のtickから押すと、読み取れない間からの押し続けとみなされて効かないため
+/// - `scripted`: 台本の実行にする。Aがマッチに入った最初のtickに台本が数字5を1回押す
+///
+/// 戻り値: Aが使ったフレームごとのディレイ、Aの押下の数（`digit_presses`）、Aが`digit_keys`を読んだ回数。
 fn run_with_real_digit_keys(scripted: bool, real_keys: bool) -> (Vec<u8>, u32, u64) {
     const F: u32 = 300;
     const K3: u16 = (1 << 3) | crate::digit_keys::CTRL_BIT;
@@ -1364,9 +1406,9 @@ fn the_plan_wins_over_the_pick_and_the_connected_line_shows_the_role_and_the_liv
             let (cb, _) = b.np.ui_conn(0);
             let ls = a.np.connected().unwrap().lockstep();
             let live = ls.delay();
-            // 出す値は今の遅れか、結び付けた後でまだ使っていない切替の値。
-            // 画面が出すのはネットワーク側の目標（`Connected::shown_delay`）で、切替を使う前の数フレームは新しい値を先に出す。
-            // AGREEの値のまま止まらないことは下の`seen_live`で見る。
+            // 画面に出すのはネットワーク側の目標（`Connected::shown_delay`）。切替が決まってから使うまでの数フレームは新しい値を先に出す。
+            // そのため今のディレイか、まだ使っていない切替の値のどちらかと同じならよい。
+            // 接続時の取り決め（AGREE）の値のまま変わらない不具合は下の`seen_live`で見つける。
             let shown = [Some(live), ls.pending_switch().map(|sw| sw.delay)];
             assert!(
                 shown.iter().flatten().any(|&d| ca
@@ -1405,24 +1447,19 @@ fn the_plan_wins_over_the_pick_and_the_connected_line_shows_the_role_and_the_liv
 
 #[test]
 fn the_match_hands_the_input_round_trip_to_the_net_without_the_peers_hold() {
-    // 片道2 msの偽のネットワーク: 相手が次のフレームまで持った時間を引いた往復は4 ms前後（msの切り捨てで ±1）。
+    // 仮のネットワークは片道2 ms。相手が次のフレームまで持っていた時間を引いた往復は4 ms前後になる（ミリ秒の切り捨てで ±1）。
     let (mut a, mut b, clock) = pair(CheckSource::InputDigest, games(120, 1, 1));
     run(&mut a, &mut b, &clock, 4_000);
     for s in [&a, &b] {
         let d = s.net.delay_last.expect("往復の要約を渡していない");
         assert!(s.net.delay_notes > 100, "渡した回数 {}", s.net.delay_notes);
         assert!(d.queue_ms <= 2, "詰まっていないのに延びた: {d:?}");
+        // 仮のネットワークのPONGは相手の定期処理まで返らない。INPUTの時刻から求めた往復でないとこの範囲に入らない。
         assert!((3..=5).contains(&d.base_ms), "ふだんの往復 {d:?}");
-        // 往復の基準は相手が返したINPUTの時刻から取れている（この偽のネットワークのPONGは相手の定期処理まで待つので4 msにならない）。
-        let (inputs, pongs) = s.np.connected().expect("接続").delay_samples();
-        assert!(
-            inputs > 100 && inputs > pongs * 10,
-            "INPUT {inputs}・PONG {pongs}"
-        );
     }
 }
 
-/// 観戦者への送信へ渡す自分の上りは、接続時に相手が測った値（ホストの決め方を使わない接続は 0 = 分からない）。
+/// 観戦者への送信の処理に渡す自分の上りの速度は、接続時に相手が測った値。ホストの決め方を使わない接続では0（分からない）。
 #[test]
 fn the_match_hands_the_own_uplink_measured_by_the_peer_to_the_net() {
     use higanr_core::host_pick::Setup;
@@ -1489,7 +1526,7 @@ fn the_ping_is_the_round_trip_even_when_the_pump_is_late() {
 
 // ---- フレームの始まりの待ち（相手の入力ワードを待つ。`NetPlay::head_wait`）----
 
-/// 始まりの待ちの呼び出し回数（1側ぶん）。
+/// 始まりの待ちの結果ごとの回数（1台分）。
 #[derive(Debug, Default)]
 struct HeadTally {
     off: u32,
@@ -1497,13 +1534,13 @@ struct HeadTally {
     arrived: u32,
     capped: u32,
     ended: u32,
-    /// 始まりの待ちの中で起きた割り当て・解放の回数（確保しない約束）。
+    /// 始まりの待ちの中で起きた確保と解放の回数。0のはず。
     allocs: u64,
 }
 
-/// `run`と同じ回し方で、各tickの最初（do_frameの先頭と同じ順）に始まりの待ちを呼ぶ。
-/// 呼び出しごとに、時計の進みが結果と合うことを見る（`Off` / `Ready`は0、`Arrived(w)`はw、`Capped(w)`は上限ちょうど）。
-/// 両側の呼び出し回数を返す。
+/// `run`と同じ回し方で、各tickの最初に始まりの待ちを呼ぶ（本物のdo_frameの先頭と同じ順）。
+/// 呼ぶたびに時計の進みが結果と合うかを見る。`Off`・`Ready`は0、`Arrived(w)`は`w`、`Capped(w)`は上限ちょうど。
+/// 戻り値: 渡した2台それぞれの結果の回数。
 fn head_run(
     a: &mut Side,
     b: &mut Side,
@@ -1560,14 +1597,15 @@ fn head_run(
     panic!("{max_ticks} tick で終わらない");
 }
 
-/// B → Aの片道の遅れ。
-/// Bを先に回し（同じslotの中でBのtick → Aのtick）、A → Bは速いままにすると、Aだけが毎フレーム3 ms待ち、Bは待たない形になる。
-/// 2台は1本のスレッドで順に回す。そのため先に回す側の送る時刻は、後に回す側の待ちに引きずられない。
-/// 双方向に遅らせたりAを先に回したりすると、待ちが毎フレーム積み上がって上限に当たる（仮のネットワークの作りの癖）。
-/// 5フレーム + 3 msの根拠は次のとおり。
-/// delay 3でA → Bが速いとBはAの2フレーム先で釣り合う。
-/// Aが使うフレームfのワードは、Bのtick f − 3（= B のslotでは5 slot前）にBが送ったワード。
-/// そのため片道が5フレームより3 ms長ければAのslotの3 ms後に着く。
+/// B → Aの片道の遅れ。Aだけが毎フレーム3 ms待ち、Bは待たない形を作る。使うときはBを先に回し、A → Bは速いままにする。
+///
+/// 5フレーム + 3 msにした理由:
+/// - ディレイ3でA → Bが速いと、BはAの2フレーム先で釣り合う
+/// - Aがフレームfで使うワードは、Bがフレーム f − 3 で送ったもの。時刻にするとAより5フレーム前になる
+/// - 片道がその5フレームより3 ms長いので、Aのフレームが始まって3 ms後に届く
+///
+/// 2台は1本のスレッドで順に回すので、先に回す側の送る時刻は後に回す側の待ちに影響されない。
+/// Aを先に回したり両方向を遅らせたりすると、待ちが毎フレーム積み上がって上限に当たる（仮のネットワークの作りのせい）。
 const LATE_ONE_WAY_US: u64 = 5 * FRAME_US + 3_000;
 
 #[test]
@@ -1665,9 +1703,9 @@ fn head_wait_moves_the_wait_before_the_input_and_never_changes_the_frames() {
         "{}",
         off_log.timing_text()
     );
-    // 待たなくてよい側（B）は、始まりの待ちを有効にしても待たない（遅延の増分0）。使ったフレームのフィールドは0。
-    // Bが待った1回は、マッチの最初にAが読み込みで遅れている間のもの。
-    // Bは先に始まり、Aの最初のワードを待つ。上限で戻り、以後は描画だけのフレームなので重ねて待たない。
+    // 待たなくてよいBは、始まりの待ちを有効にしても遅くならない。
+    // 待つことがあるのはマッチの最初の1回だけ。先に始まったBが、読み込みで遅れているAの最初のワードを待つ。
+    // 上限で戻った後は描画だけのフレームになるので、重ねて待たない。
     let tb = &t1[1];
     assert_eq!((tb.arrived, tb.ended), (0, 0), "{tb:?}");
     assert!(
@@ -1685,7 +1723,8 @@ fn head_wait_moves_the_wait_before_the_input_and_never_changes_the_frames() {
     );
 }
 
-/// 始まりの待ちの単体の検査用の、マッチのphaseの途中の2台（遅れ`lat`・Aの次のtickの始まりの手前）。戻り値は (A, B, 時計, 次のslot)。
+/// マッチの途中まで進めた2台。ディレイは両方とも`lat`。Aの次のtickが始まる手前で返す。
+/// 戻り値: (A, B, 時計, 次のtickの始まりの時刻)。
 fn mid_match(lat: u8) -> (Side, Side, std::rc::Rc<std::cell::Cell<u64>>, u64) {
     let (mut a, mut b, clock) = pair_lat(CheckSource::InputDigest, games(1_000, 1, 1), lat, lat);
     let mut slot = clock.get();
@@ -1780,15 +1819,13 @@ fn head_wait_waits_only_for_a_missing_word_up_to_the_cap_once_per_tick() {
     );
 }
 
-/// Aだけを回し（Bは止める）、Aが次に要るBのワードが無い状態（`remote_ready`が偽）まで進める。
-/// 始まりの待ちは無効にして回す（上限0）。
-/// 最後のtickは、入力の地点が予算まで待って描画だけのフレームにした後のことがある。そのため`stall_run`は0に戻して返す。
-/// 戻り値は次のslot。
+/// Bを止めてAだけを回し、Aが次に要るBのワードがない状態（`remote_ready`がfalse）まで進める。その間は始まりの待ちを無効にする。
+/// 最後のtickは待ち切れずに描画だけのフレームになっていることがあるので、`stall_run`を0に戻して返す。
 ///
-/// `switch`は`(何 tick 回した後に, 要求する遅れ)`。
-/// A（ホスト）が遅れの切替を要求するのは、Bの入力ワードの残りが少なくなってからにする。
-/// 切替の先のフレームは、要求したtickの frame + 旧 delay。
-/// そこでAが使う前に止まるには、Bの入力ワードの残りがそれより少ないときに要求する。
+/// `switch`: (何tick回した後に要求するか, 要求するディレイ)。
+/// 切替を使い始めるのは、要求したtickのフレーム + 前のディレイ。Aがそこまで進まずに止まるように、Bのワードの残りがそれより少なくなってから要求する。
+///
+/// 戻り値: 次のtickの始まりの時刻。
 fn stall_a_alone(
     a: &mut Side,
     clock: &std::cell::Cell<u64>,
@@ -2250,7 +2287,7 @@ fn the_offered_seat_reaches_the_link() {
 
 // ---- 相手を待ち続けたとき（知らせ・Esc・時間切れ・止める地点の時間切れ） ----
 
-/// Aは1フレームずつ回し、Bは定期処理（受信・PING・PONG）だけを回す（Bのゲームスレッドは動いているがマッチを進めない）。
+/// Aは1フレーム進め、Bは定期処理（受信・PING・PONG）だけをする。Bは、生きているのにマッチを進めない相手になる。
 fn tick_a_while_b_only_tends(a: &mut Side, b: &mut Side, clock: &std::cell::Cell<u64>) -> Action {
     clock.set(clock.get() + FRAME_US);
     let act = a.g.do_frame(&mut a.np, &mut a.net);
@@ -2370,7 +2407,7 @@ fn esc_cuts_only_while_the_notice_is_shown_and_after_it_was_seen_up() {
 #[test]
 fn the_notice_goes_away_and_nothing_is_cut_when_the_peer_comes_back() {
     let (mut a, mut b, clock, _) = mid_match(2);
-    // Bは丸ごと止める（何も送らない。届いたものはBの受信のリングがあふれた形にして捨てる）。知らせが出るまでは沈黙の60秒より短い。
+    // Bを丸ごと止める。何も送らず、届いたものは捨てる（受信のリングバッファがあふれた形）。知らせが出るまでの時間は、沈黙で切れる60秒より短い。
     let mut buf = [0u8; MAX_DATAGRAM];
     for _ in 0..1_000 {
         clock.set(clock.get() + FRAME_US);
@@ -2431,6 +2468,40 @@ fn the_stop_point_closes_at_the_peer_wait_limit_even_when_the_peer_is_alive() {
         b.g.do_frame(&mut b.np, &mut b.net);
     }
     assert_eq!(b.np.end(), Some(End::PeerBye(ByeReason::Disconnected)));
+}
+
+// ---- 1回に取り出すパケットの上限 ----
+
+/// 取り出すたびに次が届くネットワーク。
+struct EndlessNet {
+    given: usize,
+}
+
+impl Outlet for EndlessNet {
+    fn send(&mut self, _to: SocketAddr, _bytes: &[u8]) {}
+}
+
+impl Net for EndlessNet {
+    fn now_us(&mut self) -> u64 {
+        0
+    }
+    fn recv(&mut self, _buf: &mut [u8; MAX_DATAGRAM]) -> Option<(SocketAddr, usize, u64)> {
+        self.given += 1;
+        assert!(self.given <= 100_000, "取り出しが終わらない");
+        Some((SocketAddr::from(([127, 0, 0, 1], 9)), 4, 0))
+    }
+    fn wait(&mut self, _us: u32) -> bool {
+        true
+    }
+}
+
+/// パケットが途切れずに届いてもゲームのスレッドは決まった数で戻る。
+#[test]
+fn a_pump_stops_after_a_fixed_number_of_packets() {
+    let mut np = fresh_np();
+    let mut net = EndlessNet { given: 0 };
+    np.pump(&mut net);
+    assert_eq!(net.given, PUMP_MAX);
 }
 
 // ---- 対戦の後に接続が終わったときの戻り道の理由（`NetPlay::take_lost`）----
@@ -2582,8 +2653,11 @@ fn save_and_quit_and_a_desync_stop_give_no_reason_to_return() {
 
 // ---- マッチの終わりの選択（`higanr_core::end_pick`）----
 
+const HELD_X: u16 = higanr_core::input_model::keys::X;
+
 /// 終わりのメニューを出す偽のゲームのペア（どちらもsegごとに`frames`を使ってからメニューを出し、`menus`回閉じたら終える）。
-fn end_menu_games(seeds: (u64, u64), frames: u32, menus: u32) -> (FakeGame, FakeGame) {
+/// `held`は2人が押し続けるキー。Xを押し続けると取り消しが起きず、2人の確定で決まる項目も出る。0なら乱数のXで取り消しが起きる。
+fn end_menu_games(seeds: (u64, u64), held: u16, frames: u32, menus: u32) -> (FakeGame, FakeGame) {
     let mut ga = FakeGame::new(seeds.0, frames, 1, 1);
     let mut gb = FakeGame::new(seeds.1, frames, 1, 1);
     ga.menu_before_decide = 20;
@@ -2591,6 +2665,7 @@ fn end_menu_games(seeds: (u64, u64), frames: u32, menus: u32) -> (FakeGame, Fake
     for g in [&mut ga, &mut gb] {
         g.end_menu = true;
         g.end_menus = menus;
+        g.local_or = held;
     }
     (ga, gb)
 }
@@ -2610,11 +2685,18 @@ fn decided(notes: &[(u16, end_pick::Note, u32)]) -> Vec<(u16, u8, u32)> {
 fn both_sides_close_the_end_menu_with_the_same_item_at_the_same_frame() {
     const F: u32 = 40;
     let mut items_seen = [false; 3];
-    for (i, seeds) in [(SEED_A, SEED_B), (0x51, 0x52), (0x77, 0x78)]
-        .into_iter()
-        .enumerate()
+    for (i, (seeds, held)) in [
+        ((SEED_A, SEED_B), HELD_X),
+        ((0x51, 0x52), HELD_X),
+        ((0x77, 0x78), HELD_X),
+        ((SEED_A, SEED_B), 0),
+        ((0x51, 0x52), 0),
+    ]
+    .into_iter()
+    .enumerate()
     {
-        let (mut a, mut b, clock) = pair(CheckSource::InputDigest, end_menu_games(seeds, F, 8));
+        let (mut a, mut b, clock) =
+            pair(CheckSource::InputDigest, end_menu_games(seeds, held, F, 8));
         b.net.delay_us = 30_000;
         run(&mut a, &mut b, &clock, 60_000);
         let ctx = format!("組 {i}");
@@ -2641,7 +2723,7 @@ fn both_sides_close_the_end_menu_with_the_same_item_at_the_same_frame() {
         assert_eq!(a.g.end_se, b.g.end_se, "{ctx}");
         assert!(a.g.end_se > 0, "{ctx}: カーソルの音が鳴っていない");
         for s in [&a, &b] {
-            // マッチを出たら縁取りを消す（最後に渡したのは何も無い表示）。
+            // マッチを出たら縁取りを消す（最後に渡したのは何もない表示）。
             assert_eq!(s.g.end_shows.last(), Some(&end_pick::Show::NONE), "{ctx}");
             assert!(
                 s.g.end_shows
@@ -2660,7 +2742,7 @@ fn both_sides_close_the_end_menu_with_the_same_item_at_the_same_frame() {
 #[test]
 fn in_shadow_the_merged_word_goes_in_and_only_the_notes_come_out() {
     const F: u32 = 40;
-    let (mut ga, mut gb) = end_menu_games((SEED_A, SEED_B), F, 3);
+    let (mut ga, mut gb) = end_menu_games((SEED_A, SEED_B), HELD_X, F, 3);
     ga.end_shadow = true;
     gb.end_shadow = true;
     let (mut a, mut b, clock) = pair(CheckSource::InputDigest, (ga, gb));
@@ -2737,8 +2819,14 @@ fn a_watcher_closes_the_end_menu_with_the_players_item_at_the_same_frame() {
     use crate::spectate_watch::{WATCH_MARGIN_FRAMES, WatchConfig, WatchPlay, WatchSlot};
     const F: u32 = 40;
     let mut checked = 0;
-    for seeds in [(SEED_A, SEED_B), (0x51, 0x52), (0x77, 0x78)] {
-        let (mut a, mut b, clock) = pair(CheckSource::InputDigest, end_menu_games(seeds, F, 8));
+    for (seeds, held) in [
+        ((SEED_A, SEED_B), HELD_X),
+        ((0x51, 0x52), HELD_X),
+        ((0x77, 0x78), HELD_X),
+        ((SEED_A, SEED_B), 0),
+    ] {
+        let (mut a, mut b, clock) =
+            pair(CheckSource::InputDigest, end_menu_games(seeds, held, F, 8));
         run(&mut a, &mut b, &clock, 60_000);
         for &(seg, last, req) in &a.g.end_reqs {
             let (mut nw, _peer, _clock) = FakeNet::pair(addr(41), addr(42), 0);

@@ -6,6 +6,53 @@ Different versions cannot connect to each other.
 Use the same version as your opponent.
 
 
+## v1.3.2
+
+### Added
+
+- You can now paste with Ctrl+V and copy with Ctrl+C while entering a room name, player name or LAN address.
+  Pasting replaces the contents of the field. Characters that cannot be used and anything past the length limit are removed, and a message tells you so.
+
+### Changed
+
+- After deciding in the end-of-match menu, you can now take back your decision with the Cancel key until both players have decided. The up and down keys no longer take it back.
+- When the two players have different netcodes set, the match now uses rollback (until now it used delay).
+  To play with delay, both players should set `delay`.
+- Choosing `rollback` in the menu now works without restarting even when `mode` in `HiganRTool.ini` is `delay`.
+- With `wait = passive` (default) under `[pacing]` in `HiganRTool.ini`, the tool no longer switches to `active` by itself.
+  Until now, when frames kept starting late, it switched to the same waiting method as `active` and stayed that way until you closed the game.
+  If frames keep starting late with `passive` on your PC, set `active`.
+- If you stop waiting with a connection code and then wait in a room match or random match, the wait now continues instead of ending after 30 minutes.
+- Changed how packets are received.
+  Once connected, packets from anyone other than your opponent are now discarded first.
+  This also fixes packets occasionally being lost when they arrived right after a brief interruption in the connection.
+- Reduced the amount of memory that builds up while the game is running.
+- The "ping" and "rollback" labels shown during a match are now "Ping" and "Rollback", to match "Delay".
+
+### Fixed
+
+- The tool now fixes a bug in the game where choosing Story or Extra after moving the cursor to "妖怪 対 妖怪" returned you to the title right away.
+- The tool now fixes a bug in the game where it closed when you reached stage 9 of Story or Extra with Lyrica in her 2P color.
+  The game tried to load a file that it does not contain. Merlin and Lunasa also appear in their 2P colors in the dialogue.
+  To turn this fix off, set `lyrica_2p_color` under `[bugs]` in `HiganRTool.ini` to `0`.
+- Fixed input being delayed about once a second during a match on some PCs when using a gamepad.
+  Reading the input had to wait while the tool asked Windows about the gamepad. The tool no longer asks during a match.
+  If you connect a gamepad for the first time during a match, its D-pad works once you return to the character selection screen or the menu.
+- Fixed Enter not working as the confirm key in the end-of-match menu and the pause menu when playing with rollback.
+- Fixed spectators being unable to start watching another match for 20 seconds when the two players they were watching ended with "Save replay and quit".
+- Fixed waiting forever without the "Waiting for the opponent..." message when the opponent's game crashed on the character selection screen and they tried to reconnect with the same connection code.
+- Fixed matches starting with delay even though rollback was selected when the game took longer than 15 seconds to start.
+- Fixed `HiganRTool.exe` or `HiganRTool.dll` sometimes going missing, so that the tool could not start, if the automatic update was cut off by a forced shutdown or a power failure.
+  The previous version is now restored the next time you start the tool. This takes effect from the update after v1.3.2.
+  If `HiganRTool.exe` is missing, remove `.old` from the name of `HiganRTool.exe.old` and start it.
+- Fixed the `[pad]` settings being ignored when `HiganRTool.ini` was saved as Shift_JIS or had an invalid line in another section.
+- Fixed "z" sometimes being entered in the next text field when you confirmed a menu item with Z and kept holding it.
+- Fixed an old list sometimes being shown, in rare cases, when you reopened the spectator list.
+- Fixed some guidance messages that did not match the situation, such as when a connection failed or you stopped waiting.
+- Fixed the Replay Repair Tool leaving a broken file behind when it failed to write a copy, which kept you from trying again.
+- Fixed some wrong numbers and text in the log.
+
+
 ## v1.3.1
 
 ### Added
@@ -167,7 +214,7 @@ Use the same version as your opponent.
 - Fixed a crash that could happen when starting with the fullscreen setting.
 - Fixed the heavy processing load while another window was in front of the game in fullscreen.
 - Fixed thprac not recognizing the game started from HiganRTool.
-- Fixed Discord's game capture treating the game started from HiganRTool and the one registered with vpatch as different games.
+- Fixed Discord's game capture treating the game started from HiganRTool and the one registered from another launcher as different games.
 - Fixed HiganRTool.exe not starting on older Wine, such as CrossOver on Mac.
 - Fixed another copy of the game being able to start while the one started from HiganRTool was running.
 - Fixed matches being watchable in room matches, connection-code matches and LAN even when the opponent did not allow watching.
@@ -255,7 +302,7 @@ First public release.
 
 - Online play with Random Match, Room Match and connection codes.
 - Spectating Random Match and Room Match (up to 10 spectators).
-- Rollback netcode, and the delay netcode used by adonis.
+- Rollback netcode, and the delay netcode, which waits for the opponent's input.
 - Changing the delay during a match.
 - Automatic replay saving.
 - Encrypted match and spectator traffic.

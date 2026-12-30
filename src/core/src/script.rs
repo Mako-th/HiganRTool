@@ -1,22 +1,30 @@
-//! 台本（text）の読み取りと1 tickずつ進めるステートマシン。
+//! 実機テストの台本を読み取り1 tickずつ進める。
+//! 台本は「この画面になったら何tick待って何を押すか」を1行に1段階ずつ書いたテキスト。
 //!
-//! DLLのゲームのスレッドから毎tick呼ばれる（`Engine::step`）ので確保もパニックもしない（添字は`get`、足し算は`saturating_*`）。
-//! `parse`は台本の読み込み時にしか呼ばれないのでヒープを使ってよい。
-//! 段階の`inv=` / `life1=` / `life2=` / `gauge1=` / `gauge2=`は「いつ効くか」だけをここで決める。ゲームのメモリへ書くのはDLL。
-//! `inv`は後の段階で変えるまで続く値。ライフとゲージは1回だけの値で、書き込めないtickの間は`Engine`が持ち越す（`take_pending`）。
+//! 1段階の進み方（`Engine::step`）:
+//! 1. 条件（`Cond`）が全部そろうまで待つ。`limit` tick待ってもそろわなければ台本を止める。`optional=1`の段階は止めずに飛ばす
+//! 2. `wait` tick待つ
+//! 3. キーがあれば`hold` tickの間押す
+//! 4. 次の段階へ進む
+//!
+//! 無敵・ライフ・ゲージ・文字の入力などの操作は、3の最初のtick（キーのない段階は2の最後のtick）に効き始める。
+//! ここで決めるのは「いつ効くか」だけ。ゲームのメモリへ書くのはDLL。
+//! 無敵は後の段階で変えるまで続く。ライフとゲージは1回だけ書く値で、書けないtickの間は`Engine`が残しておく（`take_pending`）。
+//!
+//! `Engine::step`はゲームのスレッドで毎tick呼ばれるので確保もパニックもしない。`parse`は台本を読み込むときだけなのでヒープを使ってよい。
 
 use crate::input_model::{MATCH_SEND_MASK, keys};
 use std::collections::HashMap;
 use std::fmt;
 
-/// 台本の置き場をローダー（`--script`）からゲームの中のDLLへ渡す環境変数の名前。
-/// こちらで渡した台本はDLLが読んだ後に`logs\`へ移さない（2つのゲームがそれぞれのコピーを持てるように）。
+/// 台本のパスをローダー（`--script`）からゲームの中のDLLへ渡す環境変数の名前。
+/// これで渡した台本はDLLが読んだ後も`logs\`へ移さない。2つのゲームがそれぞれのコピーを持てるようにするため。
 pub const PATH_ENV: &str = "HIGANRTOOL_SCRIPT";
 
-/// 台本1本ぶん。`settle`は画面が移ってから2枚目を撮るまでのtick（既定30。0なら撮らない）。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Script {
     pub steps: Vec<Step>,
+    /// 画面が変わってから2枚目を撮るまでのtick（既定30。0なら撮らない）。
     pub settle: u32,
 }
 
@@ -35,24 +43,25 @@ pub struct Step {
     pub limit: u32,
     pub shot_pre: bool,
     pub shot_post: bool,
-    /// ログに出す短いタグ（空白の無い1〜64バイト）。
+    /// ログに出す短いタグ（空白のない1〜64バイト）。
     pub note: String,
     /// `optional=1`: 条件が`limit` tickの間満たされなくても中止せず、押さずに次の段階へ進む。
     /// 押す段階は押し始めるtickにもう一度条件を見て、崩れていれば飛ばす。
     /// 会話を送るZが、会話の終わった後のメニューの別の項目を決定してしまわないため。
     pub optional: bool,
-    /// `inv=`（無敵にする側のビット`INV_P1` / `INV_P2`。`Some(0)`は切る）。無ければ前の値のまま。
+    /// 無敵にするサイドのビット（`inv=`。`INV_P1` / `INV_P2`）。`Some(0)` = 無敵を切る、`None` = 前の値のまま。
     pub inv: Option<u8>,
+    // ここから下の4つは段階が効き始めたときに1回だけ使う。
     pub set: SetOnce,
-    /// `type=` / `bs=` / `enter=`（ルーム名の入力欄へ入力する文字。段階が効き始めたとき1回だけ）。
+    /// ルーム名の入力欄へ入力する文字（`type=` / `bs=` / `enter=`）。
     pub typed: Option<Typed>,
-    /// `digit=` / `tab=` / `copy=`（数字キー・Tab・Ctrl+Cをそのtickに押したことにする。段階が効き始めたとき1回だけ）。
+    /// 押したことにする数字キー・Tab・Ctrl+C（`digit=` / `tab=` / `copy=`）。
     pub keys: Option<KeyPress>,
-    /// `kbd=`（偽のRaw Inputのイベント。台ごとの押下の表を差し替える。段階が効き始めたとき1回だけ）。
+    /// キーボードごとの押しているキー（`kbd=`）。
     pub raw: Option<RawKeys>,
 }
 
-/// `kbd=`の1台ぶん: 台の番号と押しているVK（空 = 全部離す）。
+/// `kbd=`の1台分。`dev`はキーボードの番号、`vks`は押しているキーの仮想キーコード（空 = 全部離す）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct RawKeyboard {
     pub dev: u8,
@@ -66,7 +75,8 @@ impl RawKeyboard {
     }
 }
 
-/// 台本が入れる偽のRaw Inputのイベント（`kbd=0:Z,1:LEFT+X`）。OSへは何も送らずdllの台ごとの押下の表（`split_kb::DeviceTable`）を差し替える。
+/// キーボードを複数台つないだときの検証に使う偽のRaw Inputのイベント（`kbd=0:Z,1:LEFT+X`）。
+/// OSへは何も送らず、DLLが持つキーボードごとの押下の表（`split_kb::DeviceTable`）を差し替える。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct RawKeys {
     boards: [RawKeyboard; RAW_BOARDS_MAX],
@@ -83,23 +93,23 @@ impl RawKeys {
 pub const RAW_BOARDS_MAX: usize = 4;
 pub const RAW_KEYS_MAX: usize = 6;
 
-/// 台本が「押した」ことにする数字キー・Tab・Ctrl+C。
-/// OSへは何も送らず、dllの`NetPlay::digit_tick`と`NetUi::copy_tick`が読む「押した瞬間」の集合をその1 tickだけ差し替える。
-/// ビットの並び（数字 d = bit d、Tab = bit10、C = bit13）はdllの`digit_keys`が持つ。
+/// 押したことにする数字キー・Tab・Ctrl+C。OSへは何も送らない。
+/// DLLの`NetPlay::digit_tick`と`NetUi::copy_tick`が読む「押した瞬間」の集合を1 tickだけ差し替える。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct KeyPress {
-    /// 押した数字（0〜9。0〜8が遅れの値で9がauto）。
+    /// 押した数字。0〜8 = ディレイをその値にする、9 = ディレイをautoにする。
     pub digit: Option<u8>,
-    /// Tab（対戦の形式の切替）。
+    /// Tab（同期方式の切り替え）。
     pub tab: bool,
-    /// Ctrl+C（観戦コードのコピー）。台本の実行は本物のキーを読まないので人のクリップボードを使わずに`clipboard = file`の置き場へ書かせる。
+    /// Ctrl+C（観戦コードのコピー）。人のクリップボードを使わないよう`clipboard = file`の置き場へ書かせる。
     pub copy: bool,
 }
 
 /// `type=`の文字の長さの上限（ルーム名の上限`room::ROOM_NAME_MAX`と同じ）。
 pub const TYPED_TEXT_MAX: usize = crate::room::ROOM_NAME_MAX;
 
-/// 台本がルーム名の入力欄へ入力する文字（OSへは入力を送らない）。Backspaceを`bs`回 → `type`の文字 → `enter`ならEnterの順。
+/// ルーム名の入力欄へ入力する文字。OSへは入力を送らない。
+/// 入力の順はBackspaceを`backspaces`回 → 文字 → `enter`がtrueならEnter。
 /// 文字は`room::RoomName::accepts_char`を通るものだけ。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct Typed {
@@ -111,7 +121,7 @@ pub struct Typed {
 
 impl Typed {
     pub fn text(&self) -> &str {
-        // 作るのは`parse_typed`だけ。ASCIIの文字しか入らない。
+        // 値を作るのは`get_typed`だけ。ASCIIの文字しか入らない。
         core::str::from_utf8(self.text.get(..usize::from(self.text_len)).unwrap_or(&[]))
             .unwrap_or("")
     }
@@ -136,18 +146,18 @@ impl Typed {
     }
 }
 
-/// 無敵にする側のビット。bit0 = 1P、bit1 = 2P（DLLのPlayerのアドレスの並びと同じ）。
+/// 無敵にするサイドのビット。bit0 = 1P、bit1 = 2P（DLLのPlayerのアドレスの並びと同じ）。
 pub const INV_P1: u8 = 1;
 pub const INV_P2: u8 = 2;
 
-/// `life1=` / `life2=`の範囲。ゲームが初期ライフに選べる1〜10（DLLの`th09_addr::LIFE_MIN` / `LIFE_MAX`）。
-/// 0は断る: ゲームがライフを0にするのは負けの処理（`0x0041E5CE`）の中だけ。その処理を通さずに0にするとラウンドの終わりが呼ばれない恐れがある。
+/// `life1=` / `life2=`の範囲。ゲームが初期ライフに選べる1〜10と同じ（DLLの`th09_addr::LIFE_MIN` / `LIFE_MAX`）。
+/// 0は断る。ゲームがライフを0にするのは負けの処理（`0x0041E5CE`）の中だけなのでここで0にするとラウンドの終わりの処理が呼ばれない恐れがある。
 pub const LIFE_SET_MIN: u32 = 1;
 pub const LIFE_SET_MAX: u32 = 10;
-/// `gauge1=` / `gauge2=`の上限。ゲーム自身が溜めるときの頭打ち400.0（`0x0041BCF6 movl $0x43c80000`。DLLの`th09_addr::GAUGE_MAX`）。
+/// `gauge1=` / `gauge2=`の上限。ゲーム自身がゲージを溜めるときの上限400.0と同じ（`0x0041BCF6 movl $0x43c80000`。DLLの`th09_addr::GAUGE_MAX`）。
 pub const GAUGE_SET_MAX: u32 = 400;
 
-/// 1回だけ書く値（添字 0 = 1P、1 = 2P）。
+/// 1回だけ書くライフとゲージ（添字 0 = 1P、1 = 2P）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct SetOnce {
     pub life: [Option<u8>; 2],
@@ -172,6 +182,7 @@ impl SetOnce {
     }
 }
 
+/// 段階の条件。`Some`のものが全部`Obs`と合ったら満たす。`None`は台本に書いていない条件。値の意味は`Obs`にある。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct Cond {
     pub scene: Option<u32>,
@@ -182,39 +193,41 @@ pub struct Cond {
     pub pause: Option<bool>,
     pub loading: Option<bool>,
     pub demo: Option<bool>,
-    /// マッチ終了時のメニューが押せる（`endmenu=1`）/ 押せない（`endmenu=0`）。
     pub end_menu: Option<bool>,
-    /// マッチ終了時のメニューの印`[0x4A7ECE]`が立っている（`menuflag=1`。会話が出ていても真）。
     pub menu_flag: Option<bool>,
-    /// 会話が表示中（`talk=1`）/ 走っていない（`talk=0`）。
-    /// 読めない間はどちらを書いても条件を満たさない。
-    /// 台本が止まって理由が出る方が、読めないまま押して会話とメニューを取り違えるより安全だから。
+    /// 会話が読めない間は0と1のどちらを書いても満たさない。
+    /// 読めないまま押して会話とメニューを取り違えるより、台本が止まって理由が出る方が安全なため。
     pub talk: Option<bool>,
 }
 
-/// DLLがそのtickで読めた画面の状態。`screen`/`cursor`/`sub`/`trans`は場面が1で読めたときだけ`Some`。
+/// DLLがそのtickに読んだ画面の状態。`screen`・`cursor`・`sub`・`trans`はメニュー（場面1）で読めたときだけ`Some`。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Obs {
+    /// 場面。1 = メニュー、2 = マッチ。
     pub scene: u32,
+    /// メニューの画面の番号。1 = タイトル、6 = Match、7 = 難易度、8 = キャラ、16 = マップ。
     pub screen: Option<u32>,
+    /// カーソルの位置。何を選んでいるかは画面ごとに違う（縦に並ぶメニューでは一番上が0）。
     pub cursor: Option<u32>,
+    /// 画面の中の段階。0 = 画面に入る演出中（入力を読まない）、1 = 操作できる。
     pub sub: Option<u32>,
+    /// 画面の切り替え中かどうか。0以外の間は操作を受け付けない。
     pub trans: Option<u32>,
     pub pause: bool,
     pub loading: bool,
+    /// タイトルで放っておくと始まるデモの再生中かどうか。
     pub demo: bool,
-    /// マッチ終了時のメニューが出ていて会話が走っていない（= Z・下がメニューへ届く）。
-    /// `[0x4A7ECE] != 0`かつ`[[0x4A7E38]+0xE94C]`が会話中でないときに真にする。
-    /// 場面2の中でしか1にならない。
+    /// マッチ終了時のメニューが出ていて会話が走っていないかどうか。trueならZや下がメニューへ届く。
+    /// `[0x4A7ECE] != 0`かつ`[[0x4A7E38]+0xE94C]`が会話中でないときにtrue。印が1になるのは場面2の中だけ。
     pub end_menu: bool,
-    /// マッチ終了時のメニューの印`[0x4A7ECE]`の下位1バイトが0でない（会話は問わない）。
+    /// マッチ終了時のメニューの印`[0x4A7ECE]`の下位1バイトが0でないかどうか。会話中でもtrueになる。
     pub menu_flag: bool,
-    /// Guiの会話が走っているかどうか（ゲーム自身の`0x00404980`と同じ判定）。
-    /// 場面2のときだけ読む。Guiが無い・読めない・場面2でないときは`None`（`talk=`の条件は`None`に対し0でも1でも満たさない）。
+    /// 勝敗の会話が走っているかどうか（ゲーム自身の`0x00404980`と同じ判定）。
+    /// 読むのは場面2のときだけ。ほかの場面と、Guiがない・読めないときは`None`。
     pub talk: Option<bool>,
 }
 
-/// 台本が読めなかった理由。行番号は1始まり。台本全体に関わる理由（段階が1つも無い）の行番号は0。
+/// 台本を読み取れなかった理由。`line`は1始まりの行番号。台本全体に関わる理由（段階が1つもない）なら0。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ParseError {
     pub line: u32,
@@ -234,6 +247,7 @@ fn err(line: u32, msg: impl Into<String>) -> ParseError {
     }
 }
 
+// 台本に書ける数の上限と、書かないときの既定。`MAX_TICK`は`wait`と`hold`の上限（10分）、`MAX_LIMIT`は`limit`の上限（1時間）。
 const MAX_TICK: u32 = 36000;
 const MAX_LIMIT: u32 = 216000;
 const MAX_STEPS: usize = 1000;
@@ -319,7 +333,7 @@ fn get_u32_ranged(
     Ok(v)
 }
 
-/// キー名1つを`MATCH_SEND_MASK`の中のビットへ。peer_simの選択の台本も使う。
+/// キーの名前1つを`MATCH_SEND_MASK`の中のビットにする。peer_sim（検査用の偽の対戦相手）の選択の台本も使う。
 pub fn key_by_name(name: &str) -> Option<u16> {
     match name {
         "Z" => Some(keys::Z),
@@ -335,7 +349,7 @@ pub fn key_by_name(name: &str) -> Option<u16> {
     }
 }
 
-/// `p1=`/`p2=`: `0x`の16進、またはキー名を`+`で連結したもの。`MATCH_SEND_MASK`の外のビットが立てば誤り。
+/// `p1=` / `p2=`を読む。`0x`の16進かキー名を`+`で連結したもの。`MATCH_SEND_MASK`の外のビットが立っていれば断る。
 fn get_keys(fields: &Fields, line: u32, name: &str) -> Result<u16, ParseError> {
     let Some(v) = fields.get(name) else {
         return Ok(0);
@@ -361,7 +375,7 @@ fn get_keys(fields: &Fields, line: u32, name: &str) -> Result<u16, ParseError> {
     Ok(value)
 }
 
-/// `kbd=`のキー名 → VK。`0x41`の形の16進も使える。
+/// `kbd=`のキー名を仮想キーコードにする。`0x41`の形の16進も使える。
 fn raw_vk_by_name(name: &str) -> Option<u8> {
     use crate::split_kb::vk;
     match name {
@@ -389,8 +403,8 @@ fn raw_vk_by_name(name: &str) -> Option<u8> {
     }
 }
 
-/// `kbd=`: `台の番号:キー+キー`を`,`で並べる（台は0〜7、最大`RAW_BOARDS_MAX`台、同じ台は1回、1台のキーは最大`RAW_KEYS_MAX`）。
-/// その台の押下を書いたキーだけにする（`none`は全部離す）。不明なキー名は断る。綴りの誤りで黙って何も起きないことを防ぐため。
+/// `kbd=`を読む。`キーボードの番号:キー+キー`を`,`で並べる。`none`はそのキーボードのキーを全部離す。
+/// 同じ番号は1回だけ。不明なキー名は断る。書き間違えると何も起きないだけで誤りに気付けないため。
 fn get_raw_keys(fields: &Fields, line: u32) -> Result<Option<RawKeys>, ParseError> {
     let Some(v) = fields.get("kbd") else {
         return Ok(None);
@@ -445,7 +459,7 @@ const KNOWN_STEP_FIELDS: &[&str] = &[
     "life2", "gauge1", "gauge2", "type", "bs", "enter", "digit", "tab", "copy", "kbd",
 ];
 
-/// `digit=` / `tab=` / `copy=`。`digit`は0〜9の1桁（2桁以上・符号・空は断る）。`tab`と`copy`は1だけ。
+/// `digit=` / `tab=` / `copy=`を読む。`digit`は0〜9の1桁だけ、`tab`と`copy`は1だけ。
 fn get_keys_press(fields: &Fields, line: u32) -> Result<Option<KeyPress>, ParseError> {
     if !(fields.contains("digit") || fields.contains("tab") || fields.contains("copy")) {
         return Ok(None);
@@ -476,8 +490,8 @@ fn get_keys_press(fields: &Fields, line: u32) -> Result<Option<KeyPress>, ParseE
     Ok(Some(k))
 }
 
-/// `type=` / `bs=` / `enter=`。`type`は`room::RoomName::accepts_char`を通る1〜`TYPED_TEXT_MAX`文字（使えない文字は断る。綴りの誤りで黙って捨てられないため）。
-/// `bs`は1〜`TYPED_TEXT_MAX`。`enter`は1だけ。
+/// `type=` / `bs=` / `enter=`を読む。
+/// `type`に入力欄で使えない文字があれば断る。入力欄はその文字を黙って捨てるので書き間違いに気付けないため。
 fn get_typed(fields: &Fields, line: u32) -> Result<Option<Typed>, ParseError> {
     if !(fields.contains("type") || fields.contains("bs") || fields.contains("enter")) {
         return Ok(None);
@@ -515,7 +529,7 @@ fn get_typed(fields: &Fields, line: u32) -> Result<Option<Typed>, ParseError> {
     Ok(Some(t))
 }
 
-/// `inv=`: `p1` / `p2` / `p1+p2` / `0`の4つだけ。綴りの誤りで黙って無敵にならない・切れないよう、書き方を1つに絞る。
+/// `inv=`を読む。書き間違いで黙って無敵になったり切れなかったりしないよう`p1` / `p2` / `p1+p2` / `0`の4つだけを受ける。
 fn get_inv(fields: &Fields, line: u32) -> Result<Option<u8>, ParseError> {
     match fields.get("inv") {
         None => Ok(None),
@@ -705,26 +719,33 @@ pub fn parse(text: &str) -> Result<Script, ParseError> {
 
 // ---- ステートマシン（Engine） ----
 
-/// 撮影の理由のビット。1つのtickに複数立ちうる（`Out::shot`はORで合成する）。
+// 撮影する理由のビット。1つのtickに複数立つことがある（`Out::shot`）。
+/// 台本の最初のtick。
 pub const START: u8 = 1;
+/// 押し始める直前のtick。
 pub const PRE: u8 = 2;
+/// 押す最後のtick。
 pub const POST: u8 = 4;
+/// 場面・メニューの画面・一時停止のどれかが変わったtick。
 pub const TRANSITION: u8 = 8;
+/// `TRANSITION`から`settle` tick後（画面が落ち着いた2枚目）。
 pub const SETTLE: u8 = 16;
+/// 条件が満たされずに台本が止まったtick。
 pub const ABORT: u8 = 32;
+/// 台本が終わったtick。
 pub const END: u8 = 64;
+/// キーのない段階の待ちの最後のtick。
 pub const WAIT: u8 = 128;
 
-/// 1 tickぶんの出力。`feed`が`None`のときは「台本は何もしないので元のpoll_allへ戻せ」という指示。
+/// 1 tick分の出力。`feed`はゲームへ渡す1Pと2Pの入力ワード。
+/// 台本が終わるか止まると`feed`は`None`になる。その後は元のpoll_allに戻してゲーム自身に入力を読ませる。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Out {
     pub feed: Option<(u16, u16)>,
     pub shot: u8,
     pub step: u16,
-    /// このtickの無敵の側。台本が終わった・止まったtickからは0。
+    /// このtickに無敵にするサイド。台本が終わるか止まったtickからは0。
     pub inv: u8,
-    /// このtickに効き始めた1回だけの値（書くのは`Engine::take_pending`の側）。
-    pub set: SetOnce,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -734,8 +755,8 @@ pub enum Status {
     Aborted { step: u16, line: u32 },
 }
 
-/// 段階の中の細かい位置。t0（条件を初めて満たしたtick）からの相対位置を「残りtick数」で持つ（桁あふれの心配が無い）。
-/// `fails`は条件を満たさなかったtickの数。`remaining`は「このtickを含めあと何tickがその区間か」（0にはならない）。
+/// 段階の中の今の位置。`fails`は条件を満たさなかったtickの数。`remaining`は今のtickを含む残りのtick数（1以上）。
+/// 始まったtickの番号ではなく残りの数で持つので桁あふれしない。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Phase {
     WaitCond { fails: u32 },
@@ -748,26 +769,22 @@ enum Terminal {
     Aborted { step: u16, line: u32 },
 }
 
-/// 台本を1 tickずつ進めるステートマシン。
 pub struct Engine {
     script: Script,
     index: usize,
     phase: Phase,
     first_tick: bool,
-    /// 前tickの (scene, screen, pause)。
+    /// 前のtickの (scene, screen, pause)。画面が変わったかどうかを見る。
     prev_key: (u32, Option<u32>, bool),
-    /// SETTLEが予約されている残りtick数（1なら次に処理するtickで発火）。
+    /// 2枚目（`SETTLE`）を撮るまでの残りのtick数。1なら次のtickで撮る。
     settle_pending: Option<u32>,
     terminal: Option<Terminal>,
     inv: u8,
-    /// 効き始めたがDLLがまだ書いていない1回だけの値。
+    /// 効き始めたがDLLがまだ書いていないライフとゲージ。
     pending: SetOnce,
-    fired: SetOnce,
-    /// 効き始めたがDLLがまだ入力欄へ入力していない文字。
+    // 下の3つは効き始めたがDLLがまだ取り出していない操作。取り出す前に次の段階の操作が効き始めたら置き換わる。
     typed: Option<Typed>,
-    /// 効き始めたがDLLがまだ読んでいない数字キー・Tabの押下。
     keys: Option<KeyPress>,
-    /// 効き始めたがDLLがまだ台の表へ反映していない偽のRaw Inputのイベント。
     raw: Option<RawKeys>,
 }
 
@@ -782,7 +799,6 @@ impl Engine {
             terminal: None,
             inv: 0,
             pending: SetOnce::default(),
-            fired: SetOnce::default(),
             typed: None,
             keys: None,
             raw: None,
@@ -790,7 +806,7 @@ impl Engine {
         }
     }
 
-    /// 効き始めた数字キー・Tabの押下を1回だけ取り出す。次の段階が効き始める前に取られなかった押下は後の段階のもので置き換わる。
+    /// 効き始めた数字キー・Tab・Ctrl+Cの押下を1回だけ取り出す。
     pub fn take_keys(&mut self) -> Option<KeyPress> {
         if self.terminal.is_some() {
             return None;
@@ -798,7 +814,7 @@ impl Engine {
         self.keys.take()
     }
 
-    /// 効き始めた偽のRaw Inputのイベントを1回だけ取り出す。
+    /// 効き始めたキーボードごとの押下を1回だけ取り出す。
     pub fn take_raw(&mut self) -> Option<RawKeys> {
         if self.terminal.is_some() {
             return None;
@@ -806,7 +822,7 @@ impl Engine {
         self.raw.take()
     }
 
-    /// 効き始めた文字を1回だけ取り出す。次の段階が効き始める前に取られなかった文字は後の段階のもので置き換わる。
+    /// 効き始めた文字を1回だけ取り出す。
     pub fn take_typed(&mut self) -> Option<Typed> {
         if self.terminal.is_some() {
             return None;
@@ -814,7 +830,7 @@ impl Engine {
         self.typed.take()
     }
 
-    /// 今の無敵の側。台本が終わった・止まったら0。
+    /// 今無敵にするサイド。台本が終わるか止まったら0。
     pub fn inv(&self) -> u8 {
         if self.terminal.is_some() { 0 } else { self.inv }
     }
@@ -823,7 +839,7 @@ impl Engine {
         self.pending
     }
 
-    /// 書き込み可能な側（`writable[0]` = 1P、`[1]` = 2P）の1回だけの値を取り出す。書き込み不可の側の値は次のtickへ持ち越す。
+    /// ライフとゲージを書けるサイド（`writable[0]` = 1P、`[1]` = 2P）の分だけ取り出す。書けないサイドの分は次のtickへ残す。
     pub fn take_pending(&mut self, writable: [bool; 2]) -> SetOnce {
         let mut out = SetOnce::default();
         if self.terminal.is_some() {
@@ -838,12 +854,13 @@ impl Engine {
         out
     }
 
-    /// 持ち越している値を全部捨てて返す（台本が終わった・止まったのに書き込めていなかった分。ログに残すため）。
+    /// 残っているライフとゲージを全部捨てて返す。書けないまま台本が終わった分をログに残すため。
     pub fn discard_pending(&mut self) -> SetOnce {
         core::mem::take(&mut self.pending)
     }
 
-    /// 段階`self.index`の状態の操作を効かせる（その段階がキーを押し始めるtickか、キーの無い段階のwaitの終わりのtick）。
+    /// 今の段階の操作（無敵・ライフ・文字など）を効かせる。
+    /// 呼ぶのはキーを押し始めるtick。キーのない段階では`wait`の最後のtick。
     fn activate(&mut self) {
         let Some(st) = self.script.steps.get(self.index) else {
             return;
@@ -856,7 +873,6 @@ impl Engine {
         let keys = st.keys;
         let raw = st.raw;
         self.pending.merge(set);
-        self.fired.merge(set);
         if typed.is_some() {
             self.typed = typed;
         }
@@ -881,9 +897,8 @@ impl Engine {
         }
     }
 
-    /// 画面の組み合わせの遷移からTRANSITION / SETTLE / STARTのビットを作る。
-    /// 既存の予約を先に消化してから、このtickの遷移で新しい予約を作る。
-    /// 「新しい遷移で置き換える」ことを、同じtick内で古い予約の消化と取り違えないため。
+    /// 画面が変わったかどうかを見て`START`・`TRANSITION`・`SETTLE`のビットを作る。
+    /// 2枚目の予約は先に1 tick進める。後にするとこのtickに画面が変わって作った予約まで進めてしまう。
     fn screen_bits(&mut self, obs: &Obs) -> u8 {
         let mut shot = 0u8;
         let cur_key = (obs.scene, obs.screen, obs.pause);
@@ -913,21 +928,19 @@ impl Engine {
     }
 
     pub fn step(&mut self, obs: &Obs) -> Out {
-        self.fired = SetOnce::default();
         if self.terminal.is_some() {
             return Out {
                 feed: None,
                 shot: 0,
                 step: self.status_step(),
                 inv: 0,
-                set: SetOnce::default(),
             };
         }
 
         let mut shot = self.screen_bits(obs);
 
         if self.index >= self.script.steps.len() {
-            // 最後の段階が終わった次のtickでDoneになる（feed: None・shot |= END）。
+            // 最後の段階が終わった次のtickで台本を終える。
             shot |= END;
             self.terminal = Some(Terminal::Done);
             return Out {
@@ -935,7 +948,6 @@ impl Engine {
                 shot,
                 step: self.script.steps.len() as u16,
                 inv: 0,
-                set: SetOnce::default(),
             };
         }
 
@@ -967,7 +979,7 @@ impl Engine {
                 } else {
                     let fails = fails.saturating_add(1);
                     if fails >= limit && optional {
-                        // 出なかった段階は飛ばす（会話が出ないマッチでも台本が止まらない）。このtickは何も押さない。
+                        // `optional`の段階は飛ばす（会話が出ないマッチでも台本が止まらないように）。このtickは何も押さない。
                         self.advance_step();
                     } else if fails >= limit {
                         shot |= ABORT;
@@ -980,7 +992,6 @@ impl Engine {
                             shot,
                             step: i as u16,
                             inv: 0,
-                            set: SetOnce::default(),
                         };
                     } else {
                         self.phase = Phase::WaitCond { fails };
@@ -1001,7 +1012,7 @@ impl Engine {
             Phase::Holding { remaining } => {
                 let first = remaining == hold;
                 if first && optional && !matches_cond(&cond, obs) {
-                    // 待っている間に条件が崩れた（会話が終わってメニューだけになった、など）: 押さずに飛ばす。
+                    // 待っている間に条件が崩れたので押さずに飛ばす（会話が終わってメニューだけになったときなど）。
                     feed = Some((0u16, 0u16));
                     self.advance_step();
                 } else {
@@ -1028,11 +1039,10 @@ impl Engine {
             shot,
             step: i as u16,
             inv: self.inv,
-            set: self.fired,
         }
     }
 
-    /// Wait区間の最後のtickに来た処理。キーがある段階はPREを立ててHold区間へ、無い段階はWAITを立てて次の段階へ。
+    /// `wait`の最後のtickの処理。キーがある段階は次のtickから押す。ない段階は次の段階へ進む。
     fn finish_wait(&mut self, has_keys: bool, hold: u32, shot_pre: bool, shot_post: bool) -> u8 {
         let mut shot = 0u8;
         if has_keys {
@@ -1044,7 +1054,7 @@ impl Engine {
             if shot_post {
                 shot |= WAIT;
             }
-            // キーの無い段階はwaitの終わりのtickから状態の操作が効く（段階を進める前に。`activate`は今の段階を見る）。
+            // `activate`は今の段階を見るので段階を進める前に呼ぶ。
             self.activate();
             self.advance_step();
         }
@@ -1116,7 +1126,7 @@ fn matches_cond(cond: &Cond, obs: &Obs) -> bool {
     {
         return false;
     }
-    // 読めない（`None`）ときは0でも1でも満たさない。
+    // 読めないとき（`None`）は0と1のどちらの条件も満たさない。
     if let Some(b) = cond.talk
         && obs.talk != Some(b)
     {
@@ -1194,17 +1204,29 @@ mod tests {
     // ---- parse: 否定系 ----
 
     #[test]
-    fn parse_rejects_bad_endmenu_value() {
-        for bad in ["endmenu=2", "endmenu=true", "endmenu=", "endmenu=-1"] {
-            let e = parse(&format!("scene=2\n{bad}\n")).expect_err(bad);
-            assert_eq!(e.line, 2, "{bad}: {e}");
+    fn parse_rejects_bad_lines_at_their_line_number() {
+        // (名前, 台本, エラーの行番号)
+        let rows = [
+            ("endmenu=2", "scene=2\nendmenu=2\n", 2),
+            ("endmenu=true", "scene=2\nendmenu=true\n", 2),
+            ("endmenuの値が空", "scene=2\nendmenu=\n", 2),
+            ("endmenu=-1", "scene=2\nendmenu=-1\n", 2),
+            ("送れないビット（ENTER）", "scene=1 p1=0x1000\n", 1),
+            ("送れないビット（P・Home）", "scene=1 p2=0x0800\n", 1),
+            ("wait=0", "scene=1 wait=0\n", 1),
+            ("キーの無いhold", "scene=1 hold=2\n", 1),
+            ("知らないフィールド名", "scene=1 scean=1\n", 1),
+            ("settleとほかのフィールド", "settle=5 scene=1\n", 1),
+            ("settleが2回", "settle=5\nsettle=6\nscene=1\n", 2),
+            ("ステップが0個", "settle=5\n# comment only\n", 0),
+            ("=が無い", "scene\n", 1),
+            ("フィールドの重複", "scene=1 scene=2\n", 1),
+            ("limit=0", "scene=1 limit=0\n", 1),
+        ];
+        for (name, text, line) in rows {
+            let e = parse(text).expect_err(name);
+            assert_eq!(e.line, line, "{name}: {e}");
         }
-    }
-
-    #[test]
-    fn parse_rejects_bits_outside_send_mask_hex_enter() {
-        let e = parse("scene=1 p1=0x1000\n").unwrap_err();
-        assert_eq!(e.line, 1);
     }
 
     #[test]
@@ -1212,66 +1234,6 @@ mod tests {
         let s = parse("scene=1 p1=CTRL+Z\nscene=1 p2=0x0100\n").expect("parse");
         assert_eq!(s.steps[0].p1, keys::CTRL | keys::Z);
         assert_eq!(s.steps[1].p2, keys::CTRL);
-    }
-
-    #[test]
-    fn parse_rejects_bits_outside_send_mask_hex_p_home() {
-        let e = parse("scene=1 p2=0x0800\n").unwrap_err();
-        assert_eq!(e.line, 1);
-    }
-
-    #[test]
-    fn parse_rejects_wait_zero() {
-        let e = parse("scene=1 wait=0\n").unwrap_err();
-        assert_eq!(e.line, 1);
-    }
-
-    #[test]
-    fn parse_rejects_hold_without_keys() {
-        let e = parse("scene=1 hold=2\n").unwrap_err();
-        assert_eq!(e.line, 1);
-    }
-
-    #[test]
-    fn parse_rejects_unknown_field_name() {
-        let e = parse("scene=1 scean=1\n").unwrap_err();
-        assert_eq!(e.line, 1);
-    }
-
-    #[test]
-    fn parse_rejects_settle_mixed_with_other_fields() {
-        let e = parse("settle=5 scene=1\n").unwrap_err();
-        assert_eq!(e.line, 1);
-    }
-
-    #[test]
-    fn parse_rejects_settle_twice() {
-        let e = parse("settle=5\nsettle=6\nscene=1\n").unwrap_err();
-        assert_eq!(e.line, 2);
-    }
-
-    #[test]
-    fn parse_rejects_zero_steps() {
-        let e = parse("settle=5\n# comment only\n").unwrap_err();
-        assert_eq!(e.line, 0);
-    }
-
-    #[test]
-    fn parse_rejects_missing_equals() {
-        let e = parse("scene\n").unwrap_err();
-        assert_eq!(e.line, 1);
-    }
-
-    #[test]
-    fn parse_rejects_duplicate_field() {
-        let e = parse("scene=1 scene=2\n").unwrap_err();
-        assert_eq!(e.line, 1);
-    }
-
-    #[test]
-    fn parse_rejects_limit_out_of_range() {
-        let e = parse("scene=1 limit=0\n").unwrap_err();
-        assert_eq!(e.line, 1);
     }
 
     // ---- Engine: 進み方 ----
@@ -1399,7 +1361,7 @@ mod tests {
         let mut eng = Engine::new(script);
         let o = obs_scene(1);
 
-        eng.step(&o); // 段階0完了（wait=1なのでこのtickで完了、キー無しなので即次へ）
+        eng.step(&o); // 段階0完了（wait=1なのでこのtickで完了、キーなしなので即次へ）
         let end_out = eng.step(&o); // Doneへのtick
         assert_eq!(end_out.shot, END);
         assert_eq!(end_out.feed, None);
@@ -1641,16 +1603,16 @@ mod tests {
         .unwrap();
         let mut eng = Engine::new(script);
         let o = obs_scene(1);
-        let out = eng.step(&o); // 段階0のwait=1のtickに効く
-        assert_eq!(out.set.life, [Some(1), None]);
-        assert_eq!(out.set.gauge, [None, Some(300)]);
+        eng.step(&o); // 段階0のwait=1のtickに効く
+        assert_eq!(eng.pending().life, [Some(1), None]);
+        assert_eq!(eng.pending().gauge, [None, Some(300)]);
         let t = eng.take_pending([true, false]);
         assert_eq!((t.life, t.gauge), ([Some(1), None], [None, None]));
         assert_eq!(eng.pending().gauge, [None, Some(300)]);
         assert!(eng.take_pending([true, false]).is_empty());
-        let out = eng.step(&o);
-        assert_eq!(out.set.gauge, [None, Some(400)]);
-        assert!(eng.step(&o).set.is_empty());
+        eng.step(&o);
+        assert_eq!(eng.pending().gauge, [None, Some(400)]);
+        eng.step(&o);
         let t = eng.take_pending([true, true]);
         assert_eq!((t.life, t.gauge), ([None, None], [None, Some(400)]));
         assert!(eng.take_pending([true, true]).is_empty(), "2 回取り出せた");

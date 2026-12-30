@@ -1,9 +1,9 @@
-//! `Engine::step`・接続のセッション`link::Link`などがヒープを確保しないこと（ゲームのスレッドで走る）を検査する。
-//! 割り当て・解放の回数を数えるアロケータで見る。
+//! ゲームのスレッドや受信スレッドで走る処理がヒープを確保しないことを検査する。
+//! 対象は台本の`Engine::step`・接続の`Link`・観戦・`ArenaState`・rollback・ルーム名ごとの一覧。
+//! 割り当てと解放の回数をスレッドごとに数えるアロケータに差し替え、処理の前後で回数が変わらないことを見る。
 //!
-//! この検査が`src/core/src/`でなく`tests/`にあるのは次の理由による。
-//! 割り当てを数えるには`unsafe impl GlobalAlloc`が要る。
-//! `higanr_core`は`#![forbid(unsafe_code)]`だが、integration testはlibとは別クレートなのでここでだけ`unsafe`を書ける。
+//! アロケータを作るには`unsafe impl GlobalAlloc`が要る。
+//! `higanr_core`は`#![forbid(unsafe_code)]`なので別のクレートとしてビルドされる`tests/`に置く。
 
 use higanr_core::auth::Secret;
 use higanr_core::candidate::Candidates;
@@ -21,13 +21,12 @@ use std::cell::Cell;
 use std::net::SocketAddr;
 
 thread_local! {
-    // `const`で初期化するので値はスレッドローカルストレージに直接置かれる。
-    // 初めて触るときにも割り当てが起きない。
+    // `const`で初期化した値はスレッドローカルストレージに直接置かれるので初めて触るときにも割り当てが起きない。
     static COUNT: Cell<u64> = const { Cell::new(0) };
 }
 
 fn bump() {
-    // スレッドの終了間際（スレッドローカルストレージの後始末が済んだ後）には数えない。
+    // スレッドの終了間際（スレッドローカルストレージの後始末が済んだ後）は回数に触れないので数えない。
     let _ = COUNT.try_with(|c| c.set(c.get() + 1));
 }
 
@@ -85,8 +84,7 @@ fn obs_scene(scene: u32) -> Obs {
 fn engine_step_never_allocates() {
     let script = parse("scene=1 p1=Z wait=2 hold=3\nscene=2 wait=1\n").expect("parse");
     let mut eng = Engine::new(script);
-    // 1,1,1,1,1は段階0のWaitCond→Wait→Holdの全部を通す。
-    // 2,2,2は段階1(Waitのみ)→Doneを通す。
+    // 前半の1は段階0のWaitCond → Wait → Holdの全部を通す。後半の2は段階1のWait → Doneを通す。
     let scenes = [1u32, 1, 1, 1, 1, 1, 2, 2, 2];
 
     let before = count();
@@ -96,46 +94,15 @@ fn engine_step_never_allocates() {
     assert_eq!(count(), before, "Engine::step がヒープを確保した");
 }
 
-/// 予測の方法（`pred_eval`）は作った後の`observe` / `predict` / `reset_stream`で確保しない。
+/// この検査がないと回数の数え方が動いていなくても「確保しない」の検査が全部通る。
 #[test]
-fn predictors_never_allocate() {
-    use higanr_core::pred_eval::{
-        Context, FarRelease, HazardRelease, MAX_M, Majority3, Predictor, Repeat, RunHazard,
-    };
-    let mut p0 = Repeat::default();
-    let mut p1 = Majority3::default();
-    let mut p2 = Box::<RunHazard>::default();
-    let mut p3 = Box::<Context>::default();
-    let mut p4 = FarRelease::new(3);
-    let mut p5 = Box::new(HazardRelease::new(4));
-    let mut out = [0u16; MAX_M];
-    // 数え方が働いている証拠: 確保すれば増える。
+fn the_counter_sees_an_allocation() {
     let probe = count();
     drop(std::hint::black_box(vec![0u8; 64]));
     assert!(count() > probe, "割り当ての数え方が動いていない");
-    let before = count();
-    for i in 0..3000u32 {
-        // 押す・離すを不規則に混ぜた入力ワード。
-        let w = ((i.wrapping_mul(2654435761) >> 13) & 0xFF) as u16;
-        for p in [
-            &mut p0 as &mut dyn Predictor,
-            &mut p1,
-            &mut *p2,
-            &mut *p3,
-            &mut p4,
-            &mut *p5,
-        ] {
-            p.observe(w);
-            p.predict(1 + (i as usize % MAX_M), &mut out);
-            if i % 500 == 499 {
-                p.reset_stream();
-            }
-        }
-    }
-    assert_eq!(count(), before, "予測の方法がヒープを確保した");
 }
 
-/// 送られたデータグラムを固定サイズのバッファに溜める`Outlet`（検査の側も確保しない）。溢れた分は捨てる。
+/// 送られたデータグラムを固定サイズのバッファに溜める`Outlet`。検査の側が確保しないようにするため。溢れた分は捨てる。
 #[derive(Clone, Copy)]
 struct Mailbox {
     bufs: [[u8; MAX_DATAGRAM]; 16],
@@ -275,7 +242,7 @@ fn link_never_allocates() {
     assert!(ca.selection().selects_ready() && cb.selection().selects_ready());
     assert_eq!(after, made, "繋がりのセッションがヒープを確保した");
 
-    // PONGの応答側（受信スレッドへ渡すコピー）を作って相手の封じたPINGに返す。
+    // PONGの応答役（受信スレッドへ渡すコピー）を作り、相手が暗号化したPINGに返す。
     let pong_seq = higanr_core::seal::Seq::new();
     let mut ping = Mailbox::new();
     let before = count();
@@ -303,7 +270,7 @@ fn link_never_allocates() {
     );
 }
 
-/// 観戦の送信側（`Outlet`）。送られたデータグラムを固定サイズのバッファに溜める（検査の側も確保しない）。
+/// 観戦用の`Mailbox`。1通のバッファが512 Bと小さい。
 #[derive(Clone, Copy)]
 struct SpectateMail {
     bufs: [[u8; 512]; 16],
@@ -356,7 +323,7 @@ fn spectate_never_allocates() {
     );
     let (mut to_host, mut to_w) = (SpectateMail::new(), SpectateMail::new());
     let (mut got, mut seen, mut ranged) = (0u32, 0u32, 0u32);
-    // 観戦者の早送りの決め方（ゲームのスレッドで1表示ごとに呼ぶ）。
+    // 観戦者の早送りの量を決める処理。ゲームのスレッドで1表示ごとに呼ぶ。
     let mut pace = Pace::new();
     let (mut last_ack, mut extras) = (0u32, 0u32);
 
@@ -397,7 +364,7 @@ fn spectate_never_allocates() {
         if t % 16 == 8 {
             pace.on_display(w.ack().saturating_sub(last_ack));
             last_ack = w.ack();
-            // 溜まりは決め打ち（この検査はすぐ全部使うので溜まらない）。止まり・待ち・早送りの経路を順に通す。
+            // この検査は届いた分をすぐ使い切るので溜まらない。溜まった量を0〜19の決め打ちで渡して停止・待ち・早送りの経路を順に通す。
             let backlog = (t / 16) % 20;
             if pace.may_play(backlog, 3) {
                 if backlog == 0 {
@@ -425,7 +392,8 @@ fn spectate_never_allocates() {
     assert_eq!(after, before, "観戦の送りか組み立てがヒープを確保した");
 }
 
-/// 中継の木の便（JOINの木のフィールド・ACKの中継の状態・INTRO・ADMIT・REHOME・MEASURE・PAIR）のencode / decodeと`peek_type`は受信スレッドで走る。
+/// 観戦の中継の木で使うメッセージのencode・decodeと`peek_type`。受信スレッドで走る。
+/// 対象はJOINの中継の木のフィールド・ACKの中継の状態・INTRO・ADMIT・REHOME・MEASURE・PAIR。
 #[test]
 fn spectate_tree_wire_never_allocates() {
     use higanr_core::auth::AuthKey;
@@ -523,7 +491,7 @@ fn spectate_tree_wire_never_allocates() {
     );
 }
 
-/// 中継の木の便の行き来（送り元・宛先つき）。受信スレッドの周回の分だけ固定サイズのバッファに溜める。
+/// 中継の木で行き来するデータグラムを送信元と宛先つきで溜める固定サイズのバッファ。受信スレッドの1周分を溜める。
 struct TreeMail {
     bufs: [[u8; 512]; 64],
     lens: [usize; 64],
@@ -564,7 +532,11 @@ impl Outlet for Post<'_> {
     }
 }
 
-/// 中継の木（紹介・受け入れの依頼・中継役が子へ配信する側・中継役が抜けて子へREHOME・ホストが取り置きを作って使う・`resume_from`つきのJOIN）は受信スレッドで走る。
+/// 観戦の中継の木の処理。受信スレッドで走る。通す経路:
+/// - ホストが観戦者を中継役へ紹介し、中継役に受け入れを依頼する
+/// - 中継役が子へ配信する
+/// - 中継役が抜けて子へREHOMEを送る
+/// - ホストが戻る子の受け入れ枠を取り置き、子が`resume_from`つきのJOINで戻ってその枠を使う
 #[test]
 fn spectate_tree_never_allocates() {
     use higanr_core::nat::{NatMark, Symmetry};
@@ -602,7 +574,8 @@ fn spectate_tree_never_allocates() {
     let mut c = Watcher::with_assembler(cfg(2, 0x33), Assembler::with_capacity(16));
     let (mut now_mail, mut next_mail) = (TreeMail::new(), TreeMail::new());
     let (mut noted, mut via_relay) = (false, 0u32);
-    // 子が中継役から受けている間に中継役が観戦を終える（ホストへBYEを送り、子へREHOMEを送る。以後は中継役への便を捨てる）。
+    // 子が中継役から受けている間に中継役が観戦を終える。ホストへBYEを、子へREHOMEを送る。
+    // この時刻より後の中継役宛てのデータグラムは捨てる。
     let leave_at = 3_500;
     let r_down = |t: u32| t > leave_at;
 
@@ -720,7 +693,7 @@ fn spectate_tree_never_allocates() {
     assert_eq!(after, before, "中継の木の処理がヒープを確保した");
 }
 
-/// 1,200 Bの便（測りのペア）も載る行き来のバッファ。
+/// `TreeMail`と同じ働きのバッファ。1通が1,200 Bの測定用のペア（PAIR）も入る。
 struct BigMail {
     bufs: [[u8; MAX_DATAGRAM]; 64],
     lens: [usize; 64],
@@ -761,7 +734,11 @@ impl Outlet for BigPost<'_> {
     }
 }
 
-/// 上りの測り（ホストが観戦者へ番を渡す・ホストから観戦者へのMEASUREの再送・観戦者がペアを送る・ホストがペアを受けて締める・PAIRを`on_datagram`が開かずに捨てる）は受信スレッドで走る。
+/// 観戦者からホストへの上りの太さの測定。受信スレッドで走る。通す経路:
+/// - ホストが観戦者へ測定の番（MEASURE）を渡し、届かなければ再送する
+/// - 観戦者がペア（PAIR）を送る
+/// - ホストがペアを受けて番を締め、見積もりを決める
+/// - `on_datagram`に渡されたPAIRを開かずに捨てる
 #[test]
 fn spectate_uplink_measure_never_allocates() {
     use higanr_core::nat::{NatMark, Symmetry};
@@ -795,7 +772,7 @@ fn spectate_uplink_measure_never_allocates() {
         symmetry: Symmetry::No,
         upnp: false,
     });
-    // dllが中継の配信する側の状態を毎周渡したときと同じ（既定の「紹介しないで」のままだと番が来ない）。
+    // 本物ではDLLが中継の配信する側の状態を毎周渡す。既定の「紹介しないで」のままだと測定の番が来ない。
     w.set_relay_state(RelayState {
         descendants: 0,
         no_intro: false,
@@ -837,7 +814,7 @@ fn spectate_uplink_measure_never_allocates() {
                     let _ = host.on_datagram(from, bytes, t, &mut post);
                 }
             } else if to == w_addr {
-                // 最初のMEASUREを落として再送の経路を通す。
+                // 最初のMEASUREを捨てて再送の経路を通す。
                 if kind == PeekedType::SpectateMeasure && !lost_measure {
                     lost_measure = true;
                     continue;
@@ -881,7 +858,10 @@ fn spectate_uplink_measure_never_allocates() {
     assert_eq!(after, before, "上りの測りがヒープを確保した");
 }
 
-/// 中継の木の端の経路（中継役が飛んで子をREHOMEする・中継役が持たない始まりの子へREHOMEを返す・ホストから観戦者への満杯の断り）。
+/// 観戦の中継の木の端の経路:
+/// - 中継役の受けた番号が飛び、子をREHOMEする
+/// - 自分の持たない番号から始まる子へ中継役がREHOMEを返す
+/// - ホストが満員なので観戦者を断る
 #[test]
 fn spectate_tree_edges_never_allocate() {
     use higanr_core::seal::Ephemeral;
@@ -895,7 +875,7 @@ fn spectate_tree_edges_never_allocate() {
         key_seed: KeySeed([0x11; 32]),
     };
     let at = |n: u16| SocketAddr::from(([127, 0, 0, 1], 47_200 + n));
-    // 観戦者nのJOIN（先に作っておく。作るのは検査の外）。
+    // 観戦者nのJOIN。作る処理は検査の対象でないので回数を数え始める前に作っておく。
     const N: usize = MAX_SPECTATORS + 1;
     let mut joins = [[0u8; MAX_DATAGRAM]; N + 2];
     let mut lens = [0usize; N + 2];
@@ -975,10 +955,10 @@ fn spectate_tree_edges_never_allocate() {
     assert_eq!(after, before, "中継の木の端の道がヒープを確保した");
 }
 
-/// 次は受信スレッドで走る。
-/// 入れ替え（マッチの切れ目に直接の葉を中継役へ紹介し、中継役が受け取ったら元の枠を空ける）。
-/// 照合のずれで中継役の下から直接へ戻る経路。
-/// 中継役がホストへ知らせるJOIN。
+/// 観戦の中継の木のうち観戦者が参加した後の処理。受信スレッドで走る。通す経路:
+/// - 入れ替え: マッチの切れ目に直接の葉を中継役へ紹介し、中継役が受け取ったら元の枠を空ける
+/// - 照合がずれた観戦者が中継役の下から直接へ戻る
+/// - 中継役が変わった内容をJOINでホストへ知らせる
 #[test]
 fn spectate_swap_and_mismatch_return_never_allocate() {
     use higanr_core::nat::{NatMark, Symmetry};
@@ -1011,14 +991,14 @@ fn spectate_swap_and_mismatch_return_never_allocate() {
         upnp: false,
     });
     let mut relay = SpectateHost::relay_with_capacity(sid, secret, rkey, 1_024);
-    // 中継しない葉2人（中継役より先に直接入る）。
+    // 中継しない葉2人。中継役より先に直接入る。
     let mut leaves = [
         Watcher::with_assembler(cfg(2, 0x33), Assembler::with_capacity(16)),
         Watcher::with_assembler(cfg(3, 0x34), Assembler::with_capacity(16)),
     ];
     let (mut now_mail, mut next_mail) = (TreeMail::new(), TreeMail::new());
     let (mut noted, mut returned, mut announced) = (false, false, false);
-    // マッチ0のワードは2秒まで。その後は`Seg(1)`を積んで何も積まない（マッチの切れ目）。
+    // マッチ0の入力ワードは2秒まで積む。その後は`Seg(1)`だけを積み、マッチの切れ目のままにする。
     let seg1_at = 2_000;
     let mismatch_at = 4_500;
     let announce_at = 5_000;
@@ -1125,7 +1105,7 @@ fn spectate_swap_and_mismatch_return_never_allocate() {
     assert_eq!(after, before, "入れ替えか照合の口がヒープを確保した");
 }
 
-/// 観戦者の照合（ゲームのスレッドで1秒に1回）: 記録を作る・ペアにして比べる。
+/// 観戦者の照合。ゲームのスレッドで1秒に1回記録を作り、ペアにして比べる。
 #[test]
 fn watch_checks_never_allocate() {
     use higanr_core::check::{OwnCheck, WatchChecks, WatchVerdict, is_watch_check_frame};
@@ -1168,7 +1148,7 @@ fn watch_checks_never_allocate() {
     assert_eq!(after, before, "照合がヒープを確保した");
 }
 
-/// ワードの配列を領域にした`ArenaMem`。配列は検査の側が先に作る。
+/// ワードの配列をメモリの領域として使う`ArenaMem`。配列は回数を数え始める前に作る。
 struct FixedMem(Box<[u32]>);
 
 impl higanr_core::arena::ArenaMem for FixedMem {
@@ -1207,7 +1187,7 @@ fn arena_alloc_and_free_never_allocate() {
     assert_eq!(after, before, "割り当て器の確保・解放がヒープを確保した");
 }
 
-/// 確保しない偽のゲーム（ステートマシンの側の確保だけを見るために`Window`の呼び出しの側は確保しない）。
+/// 確保しない偽のゲーム。ステートマシンの側の確保だけを数えるため。
 struct NoAllocGame {
     chain: u64,
     snap: u64,
@@ -1276,7 +1256,7 @@ fn rollback_never_allocates() {
                     }
                 }
             }
-            // マッチの途中のCtrl＋数字（確保の検査がマッチの途中のDの切替の経路も通る）。
+            // マッチの途中でディレイを切り替える経路も通す（Ctrl+数字と同じ操作）。
             if it % 37 == 11 {
                 nodes[i].press_delay(PRESSES[((it / 37 + i as u32) % 6) as usize]);
             }
@@ -1303,8 +1283,8 @@ fn rollback_never_allocates() {
                     nodes[i].press_delay([2, 0, 1][(next % 3) as usize]);
                 }
                 nodes[i].begin_seg(next);
-                // 選択の間（最初の取得の前）: 推奨値が替わりホストが押す。
-                // これでマッチの始まりのDを直接替える経路と、autoのフラグ・マッチの始まりの推奨値の経路を通す。
+                // 選択の間（最初の取得の前）に推奨値を変え、ディレイのキーも押す。
+                // マッチの始まりのDを直接変える経路と、autoのフラグ・マッチの始まりの推奨値の経路を通すため。
                 nodes[i].set_recommend(Some(Recommend::flat(1 + (next % 5) as u8)));
                 if next.is_multiple_of(2) {
                     nodes[i].press_delay(PRESSES[(next % 6) as usize]);
@@ -1316,7 +1296,7 @@ fn rollback_never_allocates() {
     }
     let after = count();
     assert!(games[0].ticks > 0 && games[1].ticks > 0);
-    // 通った経路の確認（何も起きていなければ確保が無いのは当たり前）。
+    // 何も起きていなければ確保がないのは当たり前なので狙った経路を通ったことを確認する。
     let s = nodes[0].stats();
     assert!(
         s.resims > 10 && s.scenes_ended > 0 && s.live_predicted > 0,
@@ -1403,7 +1383,7 @@ fn lobby_menu_never_allocates() {
     let before = count();
     // 「ルームマッチ」を決定して一覧の画面へ入り、一覧を回って決定し、入室の失敗で戻る。
     for _ in 0..3 {
-        // 自分の待機中の行がある一覧も回す。
+        // 自分の待機中の行がある一覧でも動かす。
         menu.set_own_lobby(Some(own));
         menu.tick_with(&input(Z), &watch, &lobby);
         assert!(menu.wants_lobby().is_some(), "一覧の画面へ入っていない");
@@ -1427,7 +1407,7 @@ fn lobby_menu_never_allocates() {
     assert_eq!(count(), before, "一覧の画面がヒープを確保した");
 }
 
-/// 一覧のワードから行と割り当てのルーム名を戻す処理（ゲームのスレッドが一覧を読むたびに通る）。
+/// 一覧のワードから行と割り当てられたルーム名を戻す処理。ゲームのスレッドが一覧を読むたびに通る。
 #[test]
 fn lobby_rows_from_words_never_allocate() {
     use higanr_core::lobby::{LobbyRoom, LobbyRow, PlayRow, WaitRow};

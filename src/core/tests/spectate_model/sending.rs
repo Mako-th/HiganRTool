@@ -1,20 +1,24 @@
-//! ホストの送信を直接見る: 送り直しの時計と上限、後ろが届いた穴の速い送り直し、流れの制御で止めた`ack`の記録、往復のサンプルの選び方、追いついていない観戦者への送信の上限（通数・量）。
+//! ホストが観戦者へ何をいつ送るかの検査。
+//! - 届かない記録の送り直し: 間隔とその上限、後の記録が先に届いたときの早い送り直し
+//! - 流れの制御: 観戦者が記録を使うのを待って`ack`を止めているときの扱い
+//! - 往復の時間の見積もりに使うサンプルの選び方
+//! - 追いついていない観戦者への送信の上限（通数と量）
+//! - 枠の扱い: ACKを返さない枠、同じ観戦者の2つ目の枠、別の鍵のJOIN
 
 use super::catchup::{Case, MEASURE_SEEDS, Policy, run};
 use super::*;
-use higanr_core::spectate::{
-    BEHIND_RECORDS, CATCHUP_PACKETS_PER_POLL, CATCHUP_PACKETS_PER_WATCHER, RESEND_CAP_MIN_MS,
-};
+use higanr_core::spectate::{BEHIND_RECORDS, CATCHUP_PACKETS_PER_POLL, RESEND_CAP_MIN_MS};
 use higanr_core::spectate_pace::{FF_FPS_DEFAULT, FF_UPDATES_DEFAULT, FF_UPDATES_MAX};
 use higanr_core::spectate_rate::{burst_bytes, total_cap_bps, watcher_cap_bps};
 
-/// 観戦者1をJOINさせる。16記録を積んで送り`rtt` ms後に全部届いたACKを返す。これを`rounds`回くり返したホスト（往復の見積もりが`rtt`に落ち着いた形）。
-/// 戻りは（ホスト, いまの時刻 = 最後のACKの時刻）。
+/// 往復の時間の見積もりが`rtt`に落ち着いたホストを作る。
+/// 観戦者1をJOINさせ、記録を16個送って`rtt` ms後に全部届いたACKを返すことを`rounds`回くり返す。
+/// 戻り値: （ホスト, 最後のACKの時刻）
 fn host_with_rtt(rtt: u32, rounds: u32) -> (SpectateHost, u32) {
     rtt_rounds(SpectateHost::with_capacity(host_cfg(), 4_096), rtt, rounds)
 }
 
-/// `host_with_rtt`を、渡したホストで行う。
+/// `host_with_rtt`と同じことを渡されたホストでする。
 fn rtt_rounds(mut host: SpectateHost, rtt: u32, rounds: u32) -> (SpectateHost, u32) {
     let mut sink = Sink::default();
     join(&mut host, addr(1), 1, 0, &mut sink);
@@ -37,7 +41,7 @@ fn rtt_rounds(mut host: SpectateHost, rtt: u32, rounds: u32) -> (SpectateHost, u
     (host, t)
 }
 
-/// 16記録を積んで`now`に送らせ、その最初の番号を返す。
+/// 記録を16個積んで時刻`now`に送らせる。戻り値はその最初の番号。
 fn send_16(host: &mut SpectateHost, now: u32) -> u32 {
     let first = host.tail();
     for k in 0..16 {
@@ -69,9 +73,12 @@ fn resends_wait_for_the_rto_double_and_cap_at_250ms() {
     join_acked(&mut host, addr(1), 1, 10, &mut sink);
     let mut times = Vec::new();
     for t in 10..1_000u32 {
-        // 観戦者は黙っていない扱い（ackは返さないが、外される前にJOINを送り直して生きている印を更新する）。
-        if t % 3_000 == 0 {
-            join_acked(&mut host, addr(1), 1, t, &mut sink);
+        // 観戦者はACKを返さずJOINだけを送り直す。JOINで送り直しの間隔が変わらないことも見る。
+        if t % 250 == 0 {
+            assert_eq!(
+                join(&mut host, addr(1), 1, t, &mut sink),
+                HostEvent::Refreshed
+            );
         }
         host.poll(t, &mut sink);
         if !sink.0.is_empty() {
@@ -79,8 +86,8 @@ fn resends_wait_for_the_rto_double_and_cap_at_250ms() {
             sink.0.clear();
         }
     }
-    // 最初の10は新しい分。以後の送り直しは100, 200, 250, 250 ms間隔（倍々は400になるところで上限に止まる）。
-    // 往復の見積もりが無い間の上限は`RESEND_CAP_MIN_MS`。
+    // 10 msに最初の送信。送り直しは100, 200, 250, 250 msの間隔になる。倍にすると400になる所は上限で止まる。
+    // 往復の見積もりがない間の上限は`RESEND_CAP_MIN_MS`。
     let mut want = vec![10u32];
     let mut at = 10;
     for gap in [
@@ -98,9 +105,11 @@ fn resends_wait_for_the_rto_double_and_cap_at_250ms() {
     assert_eq!(host.resend_cap_of(addr(1)), Some(RESEND_CAP_MIN_MS));
 }
 
-/// 往復の見積もりがある観戦者では送り直しの間隔を記録ごとに数える。送るたびに倍になり上限`resend_cap`（見積もり50 msなら下の値250 ms）で止まる。
-/// ackが進んでも残りの記録の間隔は戻らない。
-/// 新しく送った記録は自分の時計（見積もり × 倍率）で数える。`ack`の番号の記録は`ack`が届いた時からも数える。
+/// 往復の時間の見積もりがあれば送り直しの間隔を記録ごとに数える。
+/// - 間隔は見積もり × 倍率。送るたびに倍になり、上限（`resend_cap`。見積もり50 msなら下限の250 ms）で止まる
+/// - `ack`が進んでも残りの記録の間隔は短い値に戻らない
+/// - 新しく送った記録は自分を送った時刻から数える
+/// - `ack`の番号の記録は`ack`が届いた時刻からも数え、遅い方で送り直す
 #[test]
 fn resend_clocks_are_per_record_once_the_round_trip_is_known() {
     // 往復50 ms（送り直しの間隔67 ms・上限250 ms）。
@@ -113,7 +122,7 @@ fn resend_clocks_are_per_record_once_the_round_trip_is_known() {
     let mut sink = Sink::default();
     let mut times = Vec::new();
     for now in t..t + 710 {
-        // 黙った観戦者と見られないようJOINの送り直しで生きている印を更新する（ACKは返さない）。
+        // ACKは返さない。黙った観戦者として外されないようにJOINだけを送り直す。
         if (now - t) % 100 == 0 {
             join(&mut host, addr(1), 1, now, &mut sink);
         }
@@ -123,7 +132,7 @@ fn resend_clocks_are_per_record_once_the_round_trip_is_known() {
             sink.0.clear();
         }
     }
-    // 送った0の後は67（1回目の時間切れ。倍率が2になる）・+134・+250・+250。
+    // 最初の送信（0）の67 ms後に1回目の送り直し。ここで倍率が2になり、次は134 ms後。その後は上限の250 msごと。
     assert_eq!(times, vec![0, 67, 201, 451, 701]);
     // r0だけ届いた。新しいr2を送る。
     ack(&mut host, addr(1), 1, r0 + 1, t + 710);
@@ -144,15 +153,15 @@ fn resend_clocks_are_per_record_once_the_round_trip_is_known() {
     assert_eq!(seen, vec![(844, r0 + 2), (960, r0 + 1)]);
 }
 
-/// 送り直しも落ちた穴は、その後に送った記録が届いたら倍にした時計（往復の見積もり × 2）を待たずに送り直す。
+/// 送り直した記録がまた失われてもその後に送った記録が届けば送り直す。倍になった間隔が過ぎるのを待たない。
 #[test]
 fn a_lost_resend_is_resent_once_a_later_record_arrives_without_its_doubled_timer() {
-    // 往復50 msに落ち着いた（見積もり50・ばらつき0 → 送り直しの間隔 50 + 17 = 67 ms・入れ替わりの幅34 ms）。
+    // 見積もり50・ばらつき0なので送り直しの間隔は 50 + 17 = 67 ms。順番の入れ替わりとみなして待つ幅は34 ms。
     let (mut host, t) = host_with_rtt(50, 10);
     assert_eq!(host.rto_of(addr(1)), Some(67));
     let a = send_16(&mut host, t);
     let b = send_16(&mut host, t + 10);
-    // Aは落ち、Bだけ届いた。
+    // Aは失われ、Bだけ届いた。
     ack_sack(&mut host, addr(1), 1, a, bits(b, b + 16, a), t + 60);
     let mut sink = Sink::default();
     for now in t + 61..t + 67 {
@@ -165,11 +174,11 @@ fn a_lost_resend_is_resent_once_a_later_record_arrives_without_its_doubled_timer
         (a..a + 16).collect::<Vec<_>>(),
         "A の 1 回目の送り直し（時計）"
     );
-    // Aの送り直しも落ちた。その後に送ったCは届いた。
+    // Aの送り直しも失われた。その後に送ったCは届いた。
     let c = send_16(&mut host, t + 80);
     ack_sack(&mut host, addr(1), 1, a, bits(b, c + 16, a), t + 130);
     let fast_before = host.counts().records_fast;
-    // Cが届いたと分かった往復50 ＋ 入れ替わりの幅 34 = 送り直しから84 ms（t + 151）。時計なら 67 × 2 = 134 ms（t + 201）。
+    // Aの送り直しから往復50 ＋ 入れ替わりの幅34 = 84 ms後（t + 151）に送り直す。倍になった間隔を待つなら 67 × 2 = 134 ms後（t + 201）になる。
     for now in t + 131..t + 151 {
         host.poll(now, &mut sink);
     }
@@ -183,10 +192,11 @@ fn a_lost_resend_is_resent_once_a_later_record_arrives_without_its_doubled_timer
     assert_eq!(host.counts().records_fast - fast_before, 16);
 }
 
-/// 観戦者が消費を待って`ack`を止めている間（流れの制御。`ack`の記録は届いている）は、消費で`ack`が1表示ごとに進むなら`ack`の記録を送り直さない（送ってから往復の見積もりを越えていても）。
+/// 観戦者は記録を使うのが追いつかないと届いている記録があっても`ack`を止めてホストの送信を待たせる（流れの制御）。
+/// `ack`が1表示ごとに進んでいる間は`ack`の番号の記録を送ってから往復の見積もりより長く経っていても送り直さない。
 #[test]
 fn the_record_at_a_flow_controlled_ack_is_not_resent_while_the_ack_keeps_moving() {
-    // ウィンドウを40 msで出し切るよう送信の量の上限に依らない形で回す。
+    // ウィンドウの分を40 msで送り切れるように送信量の上限を固定したホストを使う。
     let (mut host, t) = rtt_rounds(window_test_host(4_096), 30, 10);
     let rto = host.rto_of(addr(1)).unwrap();
     assert_eq!(rto, 47);
@@ -195,12 +205,12 @@ fn the_record_at_a_flow_controlled_ack_is_not_resent_while_the_ack_keeps_moving(
         host.push(frame(k)).unwrap();
     }
     let mut sink = Sink::default();
-    // 追いついていない観戦者への送信は1 `poll`の通数と量に上限があるのでウィンドウが出そろうまで回す（40 msほど）。
+    // `poll` 1回の通数と量に上限があるのでウィンドウの分を送り終えるまで呼ぶ（40 msほど）。
     assert_eq!(
         indices(&poll_for(&mut host, &mut sink, t, 40)).len(),
         SEND_WINDOW as usize
     );
-    // 出し終えた時点で先頭が届き、ackが1つ進んだ（これ以降のackの止まりは消費を待つ流れの制御だけ）。
+    // 送り終えた時点で先頭が届き、`ack`が1つ進んだ。この後で`ack`が止まるのは観戦者が使うのを待つときだけ。
     let t = t + 40;
     let start = first + 1;
     ack_sack(
@@ -214,8 +224,8 @@ fn the_record_at_a_flow_controlled_ack_is_not_resent_while_the_ack_keeps_moving(
     host.poll(t, &mut sink);
     assert_eq!(indices(&sink.streams()), vec![first + SEND_WINDOW]);
     let resends = host.counts().resends;
-    // 30 ms後から17 msごとにackが1つ進む。
-    // `ack`の記録は送ってから40 ms以上経っているが、届いていてackに入っていないだけ（その後ろの送った記録は全部届いている）。
+    // 30 ms後から17 msごとに`ack`が1つ進む。
+    // `ack`の番号の記録は送ってから40 ms以上経っているが、届いていて使われるのを待っているだけ。後ろの記録も全部届いている。
     let mut now = t + 30;
     for k in 1..=60u32 {
         let next = start + k;
@@ -245,8 +255,8 @@ fn the_record_at_a_flow_controlled_ack_is_not_resent_while_the_ack_keeps_moving(
         resends,
         "届いている `ack` の記録を送り直した"
     );
-    // 消費が止まったら（`ack`が見積もりより長く進まない）`ack`の記録を送り直す。
-    // 最後のACKの後に送った1つも届いたと分からないので送り直す。
+    // `ack`が往復の見積もりより長く止まったら`ack`の番号の記録を送り直す。
+    // 最後のACKの後に送った1つも届いたか分からないので送り直す。
     for _ in 0..rto {
         host.poll(now, &mut sink);
         now += 1;
@@ -258,7 +268,7 @@ fn the_record_at_a_flow_controlled_ack_is_not_resent_while_the_ack_keeps_moving(
     );
 }
 
-/// 後ろの記録が先に届いていた記録（観戦者が消費を待って`ack`を止めていた）が後から`ack`に入ってもその長い待ちを往復のサンプルにしない。
+/// 観戦者が使うのを待って止めていた`ack`が後から進んでもその長い待ちを往復の時間のサンプルにしない。
 #[test]
 fn a_record_freed_by_consumption_is_not_taken_as_a_round_trip_sample() {
     let (mut host, t) = host_with_rtt(30, 10);
@@ -269,7 +279,7 @@ fn a_record_freed_by_consumption_is_not_taken_as_a_round_trip_sample() {
     }
     let mut sink = Sink::default();
     host.poll(t, &mut sink);
-    // 往復30 msで全部届いたが、観戦者は消費を待って`ack`を`a`で止めた。
+    // 往復30 msで全部届いたが、観戦者は使うのを待って`ack`を`a`で止めた。
     ack_sack(
         &mut host,
         addr(1),
@@ -279,7 +289,7 @@ fn a_record_freed_by_consumption_is_not_taken_as_a_round_trip_sample() {
         t + 30,
     );
     assert_eq!(host.rto_of(addr(1)), rto, "後ろの記録の標本は 30 ms");
-    // 500 ms後に消費が進み、`a`がackに入った。
+    // 500 ms後に観戦者が記録を使い、`ack`が`a`の次へ進んだ。
     ack_sack(
         &mut host,
         addr(1),
@@ -291,11 +301,11 @@ fn a_record_freed_by_consumption_is_not_taken_as_a_round_trip_sample() {
     assert_eq!(host.rto_of(addr(1)), rto, "530 ms の待ちを標本にした");
 }
 
-/// 追いついていない観戦者への送信は`poll` 1回で全員`CATCHUP_PACKETS_PER_POLL`通・1人`CATCHUP_PACKETS_PER_WATCHER`通まで。
-/// 追いついた観戦者への新しい分は止めずに先に送る。追いついていない観戦者は`poll`ごとに順に回る。
-/// 量の上限が通数より先に効かないよう、全員が最大の早送り（上限が最も大きい）を名乗る。
+/// 追いついていない観戦者への送信は`poll` 1回に全員の合計で`CATCHUP_PACKETS_PER_POLL`通まで。どの観戦者から送るかは`poll`ごとに順に回る。
+/// 追いついた観戦者への新しい記録は止めずに先に送る。
+/// 量の上限の方が先に効かないように全員がJOINに最大の早送り（上限が最も大きい）を載せる。
 #[test]
-fn catchup_sends_are_capped_per_poll_and_per_spectator_and_a_live_one_is_not_held() {
+fn catchup_sends_are_capped_per_poll_and_a_live_one_is_not_held() {
     let mut host = SpectateHost::with_capacity(host_cfg(), 4_096);
     host.push(Record::Seg { seg: 0 }).unwrap();
     for f in 0..2_000 {
@@ -322,12 +332,12 @@ fn catchup_sends_are_capped_per_poll_and_per_spectator_and_a_live_one_is_not_hel
     ack(&mut host, live, MAX_SPECTATORS as u64, tail - 5, 1_600);
     let mut got = vec![0u32; MAX_SPECTATORS];
     let mut first_poll = None;
-    // 量の上限（観戦者ごとと全体）でも止まるので全員に回るまで200 ms回す。
+    // 量の上限（観戦者ごとと全体）でも送信が止まるので全員に順番が回るまで200 ms続ける。
     for now in 1_600..1_800u32 {
         host.poll(now, &mut sink);
         let mut this = vec![0u32; MAX_SPECTATORS];
         for (to, m) in sink.take() {
-            // 記録を載せた通だけ（入ったばかりの観戦者への生存確認は数えない）。
+            // 記録を載せたパケットだけを数える。入ったばかりの観戦者への生存確認は数えない。
             if let Message::SpectateStream(s) = m
                 && s.count > 0
             {
@@ -352,20 +362,17 @@ fn catchup_sends_are_capped_per_poll_and_per_spectator_and_a_live_one_is_not_hel
         "追いついていない観戦者へ 1 回の poll で送った通数: {first:?}"
     );
     assert!(
-        first.iter().all(|&n| n <= CATCHUP_PACKETS_PER_WATCHER),
-        "1 人へ 1 回の poll で: {first:?}"
-    );
-    assert!(
         got.iter().all(|&n| n > 0),
         "回ってこない観戦者がいる: {got:?}"
     );
     assert!(host.counts().deferred > 0);
 }
 
-/// 早送りの速さ`ff`の観戦者たち（すぐACKを返し、ずっと追いついていない）へ`ms`の間に送ったバイト数を観戦者ごと・1秒ごとに数える。
+/// 追いついていない観戦者たちへ`secs`秒の間に送ったバイト数を、観戦者ごと・1秒ごとに数える。
+/// 観戦者は`ffs`の早送りの速さをJOINに載せ、すぐにACKを返す。記録を多く積んであるのでずっと追いつかない。
 fn bytes_per_second_to_catching_up_spectators(ffs: &[u8], secs: u32) -> Vec<Vec<u64>> {
     let mut host = SpectateHost::with_capacity(host_cfg(), 65_536);
-    // 上りは太いと測れた形（追いつきの送信は全部の上限から始まる）。
+    // 上りが十分に太いと測れたことにする。追いつきの送信が上限の速さから始まる。
     host.note_host_uplink(u32::MAX);
     host.push(Record::Seg { seg: 0 }).unwrap();
     for f in 0..40_000 {
@@ -385,7 +392,7 @@ fn bytes_per_second_to_catching_up_spectators(ffs: &[u8], secs: u32) -> Vec<Vec<
     }
     assert_eq!(host.spectator_count(), ffs.len());
     sink.0.clear();
-    // 鍵の計算（X25519）を便ごとにしないよう観戦者ごとの鍵を先に作る。
+    // 鍵の計算（X25519）をパケットごとにしないよう観戦者ごとの鍵を先に作る。
     let keys: Vec<DirKeys> = (1..=ffs.len() as u64).map(wkeys).collect();
     let mut next = vec![0u32; ffs.len()];
     let mut per_sec = vec![vec![0u64; secs as usize]; ffs.len()];
@@ -427,7 +434,8 @@ fn bytes_per_second_to_catching_up_spectators(ffs: &[u8], secs: u32) -> Vec<Vec<
     per_sec
 }
 
-/// 追いついていない観戦者が10人で全員がすぐACKを返しても、ホストの送信は1秒あたり全体の上限（上限の大きい2人ぶん）＋ 貯めた分まで。
+/// 追いついていない観戦者が10人いて全員がすぐACKを返しても送信は1秒あたり全体の上限 ＋ ためておける分（`burst_bytes`）まで。
+/// 全体の上限は上限の大きい2人の合計。
 #[test]
 fn the_total_cap_holds_with_ten_catching_up_spectators() {
     let ffs = [FF_UPDATES_DEFAULT as u8; MAX_SPECTATORS];
@@ -449,8 +457,8 @@ fn the_total_cap_holds_with_ten_catching_up_spectators() {
     }
 }
 
-/// 観戦者1人への追いつきの送信はその観戦者がJOINで名乗った早送りの速さの上限（`watcher_cap_bps`）まで。
-/// 速さの違う2人でそれぞれが自分の上限に当たる（全体の上限は2人の和なので先に効かない）。
+/// 追いつきの送信は観戦者がJOINに載せた早送りの速さで決まる上限（`watcher_cap_bps`）まで。
+/// 速さの違う2人がそれぞれ自分の上限に達する。全体の上限は2人の合計なので先に効かない。
 #[test]
 fn each_spectator_is_capped_by_the_ff_max_of_its_join() {
     let ffs = [2u8, FF_UPDATES_MAX as u8];
@@ -469,8 +477,9 @@ fn each_spectator_is_capped_by_the_ff_max_of_its_join() {
     }
 }
 
-/// 10人が同時に遅れて入っても追いつきの送信は全体の上限 ＋ 貯めた分まで（追いついた観戦者への1記録ずつの流れは上限に数えないので、その分を足した値で縛る）。
-/// 観戦者1人あたりは上限の下で、10人の合計は上限を越える回線。
+/// 10人が同時に遅れて入っても追いつきの送信は全体の上限 ＋ ためておける分まで。
+/// 1人なら上限に届かず、10人の合計では上限を超える回線で見る。
+/// 追いついた観戦者への記録1個ずつの送信は上限に数えないのでその分を足した値と比べる。
 #[test]
 fn ten_late_spectators_stay_within_the_total_cap() {
     let one = Case {
@@ -490,7 +499,7 @@ fn ten_late_spectators_stay_within_the_total_cap() {
     });
     let cap = u64::from(total_cap_bps([FF_UPDATES_DEFAULT as u8; 10].into_iter()));
     let burst = u64::from(burst_bytes(cap as u32));
-    // 追いついた観戦者1人への流れ: 1秒に60通の1記録のSTREAM。
+    // 追いついた観戦者1人への送信。記録1個のSTREAMが1秒に60通。
     let live = 60 * wire::sealed_frame_stream_len(1) as u64;
     eprintln!(
         "1 人 {} B/s・10 人 {} B/s（全体の上限 {cap}）・10 人の追いつき {:?} ms",
@@ -509,8 +518,8 @@ fn ten_late_spectators_stay_within_the_total_cap() {
     assert!(ten.catchup_ms.is_some(), "10 人が追いつかない");
 }
 
-/// ウィンドウ（512）のどのワードにある穴も送り直しの走査から漏れず、届き済みの記録は送り直さない。
-/// 穴は1つだけで、ワードごと・ワードの境目・ウィンドウの最後の有効なビットまで見る。
+/// ウィンドウ（512個）のどこに届いていない記録があっても送り直し、届いた記録は送り直さない。
+/// 届いた印は64ビットのワード8個に分けて持つ。ワードごと・ワードの境目・最後の有効なビットを、1つずつ届いていないことにして見る。
 #[test]
 fn a_hole_in_any_word_of_the_512_window_is_resent_and_nothing_else_is() {
     let mut cases: Vec<u32> = (0..8).map(|word| 2 + 64 * word + 40).collect();
@@ -528,7 +537,7 @@ fn a_hole_in_any_word_of_the_512_window_is_resent_and_nothing_else_is() {
             SEND_WINDOW as usize,
             "hole {hole}: ウィンドウを出し終えた"
         );
-        // 0は届いてackは1（1はackの記録で届いていない扱い）。穴以外の2..=511は届いた。
+        // 0は届いて`ack`は1。`ack`の番号の1は届いていない扱いになる。2〜511は`hole`のほかは全部届いた。
         let have: Vec<u32> = (2..SEND_WINDOW).filter(|&r| r != hole).collect();
         ack_sack(&mut host, addr(1), 1, 1, sack_of_have(1, &have), 100);
         let mut resent = std::collections::BTreeSet::new();
@@ -548,7 +557,7 @@ fn a_hole_in_any_word_of_the_512_window_is_resent_and_nothing_else_is() {
     }
 }
 
-/// 追いついていない観戦者（ackが積んだ終わりから`BEHIND_RECORDS`より後ろ）は遅れがウィンドウ（512）の中でも追いつきの上限で送る。
+/// 遅れがウィンドウ（512個）の中でも`BEHIND_RECORDS`より多ければ追いついていないとみなして追いつきの上限をかける。
 #[test]
 fn a_watcher_further_back_than_the_behind_margin_is_capped_even_inside_the_send_window() {
     let mut host = window_test_host(1_000);
@@ -557,23 +566,23 @@ fn a_watcher_further_back_than_the_behind_margin_is_capped_even_inside_the_send_
     for f in 0..300 {
         host.push(frame(f)).unwrap();
     }
-    // 積んだ終わり（300）の200手前まで受け取った。ウィンドウ（512）の中だがBEHIND_RECORDS（64）より後ろ。
+    // 積んだ終わり（300）の200個手前まで受け取った。ウィンドウ（512個）の中だが、遅れは`BEHIND_RECORDS`（64個）より多い。
     let lag = 200;
     ack(&mut host, addr(1), 1, 300 - lag, 1);
     host.poll(2, &mut sink);
     assert_eq!(
         sink.streams().len() as u32,
-        CATCHUP_PACKETS_PER_WATCHER,
+        CATCHUP_PACKETS_PER_POLL,
         "遅れ {lag} 記録（13 通ぶん）の送りを 1 回の poll で全部出した"
     );
     assert!(host.counts().deferred > 0);
-    // 境目の両側を見る。3人がちょうどBEHIND_RECORDS遅れなら上限を掛けず全員の分を出す。
-    // 1つ多く遅れたら1回のpollの上限（全員でCATCHUP_PACKETS_PER_POLL通）で止める。
-    // 1人あたりの上限には当たらない遅れなので全員の上限だけが差を作る。
+    // 境目の両側を3人で見る。遅れがちょうど`BEHIND_RECORDS`なら上限をかけずに全員の分を送る。
+    // 1つ多ければ`poll` 1回の上限（全員で`CATCHUP_PACKETS_PER_POLL`通）で止める。
     let watchers = 3u16;
     let per_packet = MAX_STREAM_RECORDS as u32;
     let per_watcher = (BEHIND_RECORDS + 1).div_ceil(per_packet);
-    assert!(per_watcher < CATCHUP_PACKETS_PER_WATCHER);
+    // 1人では上限に届かず、3人なら超える。
+    assert!(per_watcher < CATCHUP_PACKETS_PER_POLL);
     assert!(per_watcher * u32::from(watchers) > CATCHUP_PACKETS_PER_POLL);
     for (lag, capped) in [(BEHIND_RECORDS, false), (BEHIND_RECORDS + 1, true)] {
         let mut host = window_test_host(1_000);
@@ -602,8 +611,8 @@ fn a_watcher_further_back_than_the_behind_margin_is_capped_even_inside_the_send_
     }
 }
 
-/// 往復の延びで下げきって止めている間、ホストは追いついている観戦者へも記録を送らず、生存確認（空のSTREAM）だけを`HEARTBEAT_MS`ごとに送る。
-/// 延びが収まって`RESUME_HOLD_MS`続いたら止めていた記録を送り始める。
+/// 往復の延びで観戦者への送信を止めている間は追いついている観戦者にも記録を送らない。生存確認（空のSTREAM）だけを`HEARTBEAT_MS`ごとに送る。
+/// 延びがおさまって`RESUME_HOLD_MS`続いたら止めていた記録を送り始める。
 #[test]
 fn a_paused_host_sends_only_heartbeats_and_resumes_after_the_calm_hold() {
     use higanr_core::rtt_probe::DelaySnapshot;
@@ -618,7 +627,7 @@ fn a_paused_host_sends_only_heartbeats_and_resumes_after_the_calm_hold() {
         })
     };
     let mut sink = Sink::default();
-    // 返事の無い記録を残して止める（送り直しも止まり、生存確認だけが出る）。
+    // ACKの返っていない記録を残したまま止める。止めている間はこの送り直しもせず、生存確認だけを送る。
     let unacked = host.tail();
     for k in 0..5 {
         host.push(frame(unacked + k)).unwrap();
@@ -628,7 +637,7 @@ fn a_paused_host_sends_only_heartbeats_and_resumes_after_the_calm_hold() {
         indices(&sink.streams()),
         (unacked..unacked + 5).collect::<Vec<_>>()
     );
-    // 延びた往復を渡し続けて下げきって止める（下げる間隔は100 ms）。
+    // 延びた往復の時間を渡し続け、送信量を下限まで減らして止めさせる。減らす間隔は100 ms。
     for _ in 0..6 {
         host.note_delay(snap(t, 80));
         host.poll(t, &mut sink);
@@ -640,7 +649,7 @@ fn a_paused_host_sends_only_heartbeats_and_resumes_after_the_calm_hold() {
         host.throttle_state()
     );
     sink.0.clear();
-    // 止めている3秒の間に積んだ記録は送らず生存確認だけ。
+    // 止めている3秒の間に積んだ記録は送らず、生存確認だけを送る。
     let first = host.tail();
     let mut heartbeats = Vec::new();
     for k in 0..3_000u32 {
@@ -680,8 +689,8 @@ fn a_paused_host_sends_only_heartbeats_and_resumes_after_the_calm_hold() {
     );
 }
 
-/// 同じ観戦者が2つの経路（IPv4とIPv6など）からJOINして2枠になっても、ACKを返すまでは枠ごとに最初の1通と生存確認だけを送る（上限の1人ぶんより少ない）。
-/// ACKを返せばもう片方の枠は外れて1枠になる。
+/// 同じ観戦者が2つの経路（IPv4とIPv6など）からJOINして2枠になっても送信は1人分の上限より少ない。ACKが返るまでは枠ごとに最初の1通と生存確認しか送らないため。
+/// ACKが返ればもう片方の枠を外して1枠にする。
 #[test]
 fn the_second_path_of_the_same_spectator_does_not_raise_the_total_cap() {
     let mut host = SpectateHost::with_capacity(host_cfg(), 4_096);
@@ -691,7 +700,7 @@ fn the_second_path_of_the_same_spectator_does_not_raise_the_total_cap() {
     }
     let ff = FF_UPDATES_MAX as u8;
     let mut sink = Sink::default();
-    // 同じnonce（同じ公開鍵）で送り元だけが違う。
+    // nonceと公開鍵は同じで、送信元だけが違う。
     assert_eq!(
         join_ff(&mut host, addr(1), 1, ff, 0, &mut sink),
         HostEvent::Joined
@@ -743,8 +752,8 @@ fn host_with_1000_records() -> SpectateHost {
     host
 }
 
-/// JOINの送り元（偽の宛先になりうる）がACKを返さないときは、記録は最初の1通だけであとは空のSTREAM。
-/// JOINを送り直されても`UNACKED_MS`で外れる。
+/// ACKを返さない送信元には記録を載せたパケットを最初の1通しか送らない。その後は空のSTREAMだけ。
+/// JOINの送信元は偽れるのでJOINしていない人へ記録を送り続けないようにする。JOINが送り直されても`UNACKED_MS`で外す。
 #[test]
 fn a_slot_that_never_acks_gets_one_record_packet_and_heartbeats_then_is_dropped() {
     use higanr_core::spectate::UNACKED_MS;
@@ -782,7 +791,7 @@ fn a_slot_that_never_acks_gets_one_record_packet_and_heartbeats_then_is_dropped(
     assert_eq!(host.counts().silenced, 0);
 }
 
-/// 対照: 同じ宛先が最初の通にACKを返せば（本物の観戦者）記録は続けて流れ、枠は外れない。
+/// 上の検査との比較。最初の1通にACKを返せば記録の送信が続き、枠も外れない。
 #[test]
 fn a_slot_that_acks_the_first_packet_gets_the_stream_and_stays() {
     use higanr_core::spectate::UNACKED_MS;
@@ -813,8 +822,8 @@ fn a_slot_that_acks_the_first_packet_gets_the_stream_and_stays() {
     assert_eq!(host.counts().unacked_dropped, 0);
 }
 
-/// 観戦用のコードを持ち送り元を偽れる人は、JOINと封じたACKを作れる。
-/// ACKが最初のSTREAMのクッキーを返さなければ枠はACK済みにならず（記録を流さない）、`UNACKED_MS`で外れる。
+/// 観戦用のコードを持っていて送信元を偽れる人はJOINも暗号化したACKも作れる。
+/// 最初のSTREAMのクッキーを返さないACKではACK済みの枠にならない。記録も送らず、`UNACKED_MS`で外す。
 #[test]
 fn an_ack_without_the_cookie_of_the_first_stream_does_not_ack_the_slot() {
     use higanr_core::spectate::UNACKED_MS;
@@ -853,7 +862,7 @@ fn an_ack_without_the_cookie_of_the_first_stream_does_not_ack_the_slot() {
     assert_eq!(host.spectator_count(), 0);
 }
 
-/// クッキーは枠ごとに違い、ACKを受けた後の便には載らない。同じ送り元で鍵を作り直した枠は新しいクッキーになる。
+/// クッキーは枠ごとに違い、同じ送信元でも鍵を作り直せば変わる。ACKを受けた後のパケットには載せない。
 #[test]
 fn the_cookie_differs_per_slot_and_stops_riding_once_the_slot_is_acked() {
     let mut host = host_with_1000_records();
@@ -884,7 +893,7 @@ fn the_cookie_differs_per_slot_and_stops_riding_once_the_slot_is_acked() {
     );
 }
 
-/// 黙りは封じたACKの時刻で見る。ACKが止まった枠は同じ観戦者の平文のJOINが届き続けても`SILENT_MS`で外れる。
+/// 観戦者が黙ったかどうかは暗号化したACKの時刻で決める。平文のJOINが届き続けてもACKが止まれば`SILENT_MS`で外す。
 #[test]
 fn a_slot_kept_only_by_rejoins_is_released_after_silent_ms() {
     let mut host = host_with_acking_spectator(100);
@@ -906,7 +915,7 @@ fn a_slot_kept_only_by_rejoins_is_released_after_silent_ms() {
     assert_eq!(host.counts().silenced, 1);
 }
 
-/// 双子（同じ観戦者の別の経路）を断るのは元の枠が`REJOIN_MS`の内に封じたACKを返しているときだけ。元の枠へのJOINは数えない。
+/// 同じ観戦者の別の経路からのJOINを断るのは元の枠が直前の`REJOIN_MS`の間に暗号化したACKを返しているときだけ。元の枠へのJOINが届いているだけでは断らない。
 #[test]
 fn a_twin_is_refused_by_the_acks_of_the_first_path_not_by_its_rejoins() {
     let mut host = host_with_acking_spectator(100);
@@ -945,7 +954,7 @@ fn the_unacked_limit_is_exactly_unacked_ms() {
     }
 }
 
-/// ACKを返さない枠へのepochを進めたJOINは流れを始め直さない（最初の1通を繰り返し出させない）。
+/// ACKを返さない枠は`epoch`を進めたJOINが来ても記録を最初から送り直さない。最初の1通を何度も送らされないようにする。
 #[test]
 fn rejoins_with_a_higher_epoch_do_not_restart_a_slot_that_never_acked() {
     let mut host = host_with_1000_records();
@@ -968,7 +977,7 @@ fn rejoins_with_a_higher_epoch_do_not_restart_a_slot_that_never_acked() {
     assert_eq!(full, 1, "記録を載せた通が増えた");
 }
 
-/// 同じ観戦者（nonce・公開鍵）の枠は2つまで。送り元を変えたJOINで人数に数えられない枠を埋めさせない。
+/// 同じ観戦者（nonceと公開鍵が同じ）の枠は2つまで。2つ目の枠は人数に数えないので送信元を変えたJOINで枠を埋められないようにする。
 #[test]
 fn the_host_keeps_at_most_two_slots_per_spectator() {
     let mut host = host_with_1000_records();
@@ -1007,8 +1016,8 @@ fn host_with_acking_spectator(ack_at: u32) -> SpectateHost {
     host
 }
 
-/// ACKが届いている枠は別のnonce・公開鍵のJOIN（送り元を偽った第三者）で置き換わらない。
-/// 置き換わっていないことは元の鍵のACKが開けることで見る。
+/// ACKが届いている枠は送信元を偽った第三者のJOIN（別のnonceと公開鍵）が来ても置き換えない。
+/// 置き換わっていないことは元の鍵のACKを受け付けることで見る。
 #[test]
 fn a_join_with_another_key_does_not_replace_a_slot_that_is_acking() {
     let mut host = host_with_acking_spectator(100);
@@ -1028,7 +1037,7 @@ fn a_join_with_another_key_does_not_replace_a_slot_that_is_acking() {
     );
 }
 
-/// 生きているかはACKの受信で見る。元の観戦者のJOINの送り直しが続いていても、ACKが`REJOIN_MS`無ければ、観戦し直したJOINで入れ替わる。
+/// 枠が生きているかどうかはACKだけで決める。元の観戦者のJOINが届き続けていてもACKが`REJOIN_MS`来なければ別の鍵のJOINで入れ替える。
 #[test]
 fn a_slot_is_live_by_its_acks_not_by_its_rejoins() {
     let mut host = host_with_acking_spectator(100);
@@ -1051,7 +1060,7 @@ fn a_slot_is_live_by_its_acks_not_by_its_rejoins() {
     assert_eq!(host.counts().joined, 2);
 }
 
-/// ACKを返したことの無い枠は生きているとみなさない: 観戦者が起動し直して別の鍵でJOINすればすぐ入れ替わる。
+/// ACKを1度も返していない枠は別の鍵のJOINが来れば入れ替える。観戦者が起動し直すと鍵が変わるため。
 #[test]
 fn a_slot_that_never_acked_is_replaced_by_a_join_with_another_key() {
     let mut host = host_with_1000_records();

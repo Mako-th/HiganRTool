@@ -1,7 +1,10 @@
-//! ホストの決め方（`host_pick.rs`）の検査。2つの`Link`を偽のネットワークで接続して見る。公開のAPIだけを使う。
+//! ホストの決め方（`host_pick.rs`）の検査。公開のAPIだけを使い、2つの`Link`を偽のネットワークで接続して結果を見る。
 //!
-//! ネットワークはµsの模型。送り手ごとの上りの太さで1通ずつ順に送り出す（前の便が出終わるまで次は出ない）。届くまでには片道の遅れを足す。
-//! 台Aはrole_nonceが大きい（取りまとめ役）。台Bは小さい。どちらがホストになるかが台の番号と揃わない筋（Bがホスト）を必ず含める。
+//! 偽のネットワークはµs単位の模型。
+//! パケットは送り手の上りの太さに従って1通ずつ出ていく。前のパケットが出終わるまで次は出ない。出終わってから片道の遅れだけ後に届く。
+//!
+//! 台Aはrole_nonceが大きいので取りまとめ役（両者の値からホストを決める側）になる。台Bは小さい。
+//! 台の番号だけでホストが決まる誤りを見逃さないようにBがホストになる場合を必ず含める。
 
 use std::net::SocketAddr;
 
@@ -39,7 +42,7 @@ fn sym() -> NatMark {
 
 const UNKNOWN: NatMark = NatMark::UNKNOWN;
 
-/// 便の種類（落とし方を決めるため。読めない便は`Other`）。
+/// パケットの種類。種類ごとに落とせるように分ける。読めないものとほかの種類は`Other`。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Kind {
     Probe,
@@ -53,10 +56,10 @@ enum Kind {
 struct Side {
     up: u64,
     pick: Option<Setup>,
-    /// rollbackを望むときのD（Noneならdelay方式）。
+    /// rollbackを望むときのD。`None`ならdelay方式。
     rb: Option<u8>,
     latency: u8,
-    /// ホストになったときに座るサイド（先にいたかを名乗らない経路はホストの希望が通る）。
+    /// ホストになったときに座るサイド。先にいたかどうかを名乗らない接続ではホストの希望が通る。
     seat: Seat,
 }
 
@@ -71,17 +74,17 @@ fn side(up: u64, nat: NatMark) -> Side {
 }
 
 struct Net {
-    /// (届くµs, 通し, 宛先の台, バイト列)。
+    /// 送信中のパケット: (届く時刻（µs）, 通し番号, 宛先の台, バイト列)
     q: Vec<(u64, u64, usize, Vec<u8>)>,
     seq: u64,
-    /// 台ごとの上りが空くµs。
+    /// 台ごとの上りが空く時刻（µs）。
     busy: [u64; 2],
     up: [u64; 2],
     one_way_us: u64,
-    /// 便を落とすかどうか（送り手の台, 種類, その種類の何通目）。
+    /// パケットを落とすかどうか。引数は送り手の台, 種類, その種類の何通目か（0から）。
     drop: Box<dyn FnMut(usize, Kind, u32) -> bool>,
     nth: [[u32; 4]; 2],
-    /// 台ごとの種類ごとの送った数。
+    /// 台ごと・種類ごとの送った数。
     sent: [[u32; 4]; 2],
 }
 
@@ -109,7 +112,7 @@ impl Outlet for Out<'_> {
         let nth = n.nth[self.from][kind as usize];
         n.nth[self.from][kind as usize] += 1;
         n.sent[self.from][kind as usize] += 1;
-        // 上りは便を順に送り出す（落ちる便も上りは使う）。
+        // 上りはパケットを順に送り出す。落ちるパケットも上りを使う。
         let start = n.busy[self.from].max(self.now_us);
         let done = start + bytes.len() as u64 * 1_000_000 / n.up[self.from];
         n.busy[self.from] = done;
@@ -143,17 +146,18 @@ fn make_link(i: usize, s: Side, start: u32) -> Link {
 
 struct Run {
     est: [Established; 2],
-    /// 台ごとの接続したms。
+    /// 台ごとの接続した時刻（ms）。
     at: [u32; 2],
     sent: [[u32; 4]; 2],
 }
 
-/// 1 msごとに: 届いた便を宛先の台へ渡す（受けた時刻はµs）→ 両台の`poll`。両台が接続したら止める。
+/// 両方の台が接続するまで1 msごとに進める。
+/// 届いたパケットを宛先の台へ渡し（受けた時刻はµs）、両方の台の`poll`を呼ぶ。
 fn run(sides: [Side; 2], one_way_ms: u32, drop: Box<dyn FnMut(usize, Kind, u32) -> bool>) -> Run {
     run_from(sides, one_way_ms, drop, [0, 0])
 }
 
-/// 台ごとに始めるmsを決められる形の`run`。始める前に届いた便は落ちる（ポートがまだ開いていない）。
+/// 始める時刻（ms）を台ごとに決められる`run`。始める前に届いたパケットはポートがまだ開いていないので捨てる。
 fn run_from(
     sides: [Side; 2],
     one_way_ms: u32,
@@ -233,7 +237,8 @@ fn keep_all() -> Box<dyn FnMut(usize, Kind, u32) -> bool> {
     Box::new(|_, _, _| false)
 }
 
-/// 両台の結果が食い違わないことと、ホストが`host`（台の番号）であることを見る。サイド・delay・D・決め手の材料も両台で同じ。
+/// 両方の台の結果が食い違わないことと、ホストが`host`（台の番号）であることを見る。
+/// サイド・同期方式・ディレイ・決め手・決めるのに使った値も両方の台で同じになる。
 fn check(r: &Run, host: usize, tag: &str) {
     let [a, b] = r.est;
     assert_eq!(
@@ -278,11 +283,11 @@ fn the_fatter_side_hosts_even_when_its_nonce_is_smaller() {
     check(&r, 1, "B が太い");
     let b = r.est[1].pick;
     assert!(b.active && b.basis == Basis::Uplink, "{b:?}");
-    // 見積もりは送り出しの太さ（列の幅 ÷ 番号の差）。模型の到着はµsなので1%の中に入る。
+    // 見積もりは上りから出ていく太さ（列の幅 ÷ 番号の差）。模型の到着はµs単位なので誤差は1%に収まる。
     let near = |got: u32, want: u64| (got as u64).abs_diff(want) * 100 <= want;
     assert!(near(b.own_up, 20 * MBPS), "B の上りの見積もり {}", b.own_up);
     assert!(near(b.peer_up, MBPS), "A の上りの見積もり {}", b.peer_up);
-    // 80 Mbpsの列（幅1.08 ms）も測れる。到着をmsで丸めると1 msか2 msになるので1%に入らない。
+    // 80 Mbpsの列（幅1.08 ms）も測れる。到着をmsに丸めると幅が1 msか2 msになるので1%に収まらない。
     let r = run(
         [side(8 * MBPS, open()), side(80 * MBPS, open())],
         15,
@@ -290,7 +295,7 @@ fn the_fatter_side_hosts_even_when_its_nonce_is_smaller() {
     );
     check(&r, 1, "B が 80 Mbps");
     assert!(near(r.est[1].pick.own_up, 80 * MBPS), "{:?}", r.est[1].pick);
-    // 逆向き: Aが太ければA。
+    // 逆にAが太ければAがホスト。
     let r = run(
         [side(20 * MBPS, open()), side(MBPS, open())],
         15,
@@ -300,7 +305,8 @@ fn the_fatter_side_hosts_even_when_its_nonce_is_smaller() {
     assert_eq!(r.est[0].pick.basis, Basis::Uplink);
 }
 
-/// 列が1 ms未満で届き切る太さ（約86 Mbpsより上）は上限の値: 太い同士はrole_nonce、太いと細いは太い方。
+/// 列が1 ms未満で届き切る太さ（約86 Mbpsより上）は上限の値になる。
+/// 上限どうしならrole_nonceで決まる。上限と細い上りなら太い方がホスト。
 #[test]
 fn lines_above_the_cap_tie_with_each_other_and_beat_thin_ones() {
     let r = run(
@@ -341,7 +347,7 @@ fn a_small_difference_keeps_the_nonce() {
 
 #[test]
 fn every_lost_part_still_gives_one_answer() {
-    // (筋, 落とす便, Bが太いので測れればホストはBだが、測れない筋はnonceのA)
+    // (場合の名前, 落とすパケット, ホストになる台)。Bが太いので測れればBがホスト。測れなければrole_nonceの大きいAがホスト。
     type Drop = fn(usize, Kind, u32) -> bool;
     let cases: [(&str, Drop, usize); 6] = [
         (
@@ -385,7 +391,7 @@ fn every_lost_part_still_gives_one_answer() {
 
 #[test]
 fn a_report_after_the_wait_falls_to_the_nonce() {
-    // 片道300 ms: AがBのHELLOを受けてからBの値が届くまで2片道 ＋ 列の幅 > 500 ms。
+    // 片道300 msではAがBのHELLOを受けてからBの値が届くまで（片道2回と列の幅）が500 msを超える。
     let r = run(
         [side(MBPS, open()), side(20 * MBPS, open())],
         300,
@@ -395,7 +401,7 @@ fn a_report_after_the_wait_falls_to_the_nonce() {
     let a = r.est[0].pick;
     assert_eq!((a.own_up, a.basis), (0, Basis::Nonce), "{a:?}");
     assert!(a.peer_up > 0, "A は B の列を測れている");
-    // 同じ片道100 msなら間に合い、Bがホスト。
+    // 片道100 msなら間に合うのでBがホスト。
     let r = run(
         [side(MBPS, open()), side(20 * MBPS, open())],
         100,
@@ -406,14 +412,14 @@ fn a_report_after_the_wait_falls_to_the_nonce() {
 
 #[test]
 fn nat_kinds_come_before_the_uplink() {
-    // (Aの型, Bの型, Aの太さ, Bの太さ, ホスト, 決め手)
+    // (Aのネットワーク種別, Bのネットワーク種別, Aの太さ, Bの太さ, ホスト, 決め手)
     let cases = [
         (sym(), open(), 20 * MBPS, MBPS, 1, Basis::Nat),
         (open(), sym(), MBPS, 20 * MBPS, 0, Basis::Nat),
         (sym(), sym(), MBPS, 20 * MBPS, 1, Basis::Uplink),
         (UNKNOWN, sym(), MBPS, 20 * MBPS, 1, Basis::Uplink),
         (open(), UNKNOWN, 20 * MBPS, MBPS, 0, Basis::Uplink),
-        // シンメトリックでもUPnPで開けていれば届く型。
+        // シンメトリックでもUPnPでポートを開けていれば外から届く。
         (
             NatMark {
                 symmetry: Symmetry::Yes,
@@ -441,7 +447,7 @@ fn nat_kinds_come_before_the_uplink() {
 
 #[test]
 fn the_decided_host_brings_its_own_seat_and_rollback_d() {
-    // 両者が1Pを望み（名乗らない経路はホストの希望が通る）、rollbackのDはA 2・B 5。
+    // 両者とも1Pを望む。名乗らない接続なのでホストの希望が通る。rollbackのDはAが2でBが5。
     let mut a = side(MBPS, open());
     let mut b = side(20 * MBPS, open());
     a.rb = Some(2);
@@ -450,13 +456,13 @@ fn the_decided_host_brings_its_own_seat_and_rollback_d() {
     check(&r, 1, "B がホスト");
     assert_eq!(r.est[1].seat, Seat::P1);
     assert_eq!((r.est[0].mode, r.est[0].delay), (Mode::Rollback, 5));
-    // AがホストならAの値。
+    // Aがホストなら両者ともAの値を使う。
     let (a2, b2) = (Side { up: 20 * MBPS, ..a }, Side { up: MBPS, ..b });
     let r = run([a2, b2], 15, keep_all());
     check(&r, 0, "A がホスト");
     assert_eq!(r.est[0].seat, Seat::P1);
     assert_eq!((r.est[1].mode, r.est[1].delay), (Mode::Rollback, 2));
-    // 希望が違う（Aは2P、Bは1P）: host_seatは決まったホストの希望。
+    // サイドの希望が違う（Aは2P、Bは1P）ときのhost_seatはホストになった側の希望になる。
     for (ua, ub, host, want) in [
         (MBPS, 20 * MBPS, 1, Seat::P1),
         (20 * MBPS, MBPS, 0, Seat::P2),
@@ -469,7 +475,7 @@ fn the_decided_host_brings_its_own_seat_and_rollback_d() {
         assert_eq!(r.est[1 - host].host_seat, want);
         assert_eq!((r.est[0].seat, r.est[1].seat), (Seat::P2, Seat::P1));
     }
-    // delay方式は両者の希望の大きい方（ホストに依らない）。
+    // delay方式は両者の希望の大きい方を使う。どちらがホストかによらない。
     let (mut a3, mut b3) = (side(MBPS, open()), side(20 * MBPS, open()));
     a3.latency = 6;
     b3.latency = 1;
@@ -528,13 +534,12 @@ fn random_losses_never_split_the_roles() {
         check(&r, host, &format!("回 {round}"));
         hosts[host] += 1;
     }
-    // 効く期間: 60回のうち両方の台がホストになった回がある（台の番号で決まっていない）。
+    // 60回のうちにどちらの台もホストになっている。片方だけならホストが台の番号で決まっている疑いがある。
     assert!(hosts[0] > 0 && hosts[1] > 0, "{hosts:?}");
 }
 
-/// 接続までの時間の増分（模型）。決め方を使わない場合と比べる。
-/// 近い相手（片道15 ms）と遠い相手（片道150 ms）のそれぞれで、同時に始める場合とBが1片道遅れて始める場合を出す。
-/// 細い側は1 Mbpsか0.4 Mbps、太い側は8 Mbps。
+/// ホストの決め方を使うと接続までの時間がどれだけ増えるかを模型で測って使わない場合と比べる。
+/// 近い相手（片道15 ms）と遠い相手（片道150 ms）のそれぞれで同時に始める場合とBが片道の時間だけ遅れて始める場合を測る。
 #[test]
 fn connect_time_increase_in_the_model() {
     const KBPS400: u64 = 50_000;
@@ -571,7 +576,7 @@ fn connect_time_increase_in_the_model() {
             on.at,
             off.at
         );
-        // 増える待ちは取りまとめ役が値を待つ上限（500 ms）とAGREEの片道を越えない。
+        // 増える待ちは取りまとめ役が値を待つ上限（500 ms）とAGREEの片道の和を超えない。
         assert!(
             inc.iter().all(|&d| {
                 d >= 0 && d <= i64::from(host_pick::REPORT_WAIT_MS) + i64::from(one_way)

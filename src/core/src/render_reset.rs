@@ -1,23 +1,25 @@
-//! コピーの中の「描画が消すフィールド」を描画の後の値に置き換える（カットインの赤い点滅の修正）。
-//! 花映塚には「更新が毎tick立て、描画が使ってから消す」フィールドがある（Stageの背景の色`+0x642C`。アドレスはdllの`th09_addr::RENDER_RESETS`）。
-//! 描画を通らない進め直しで取ったコピーにはその値が残る。
-//! 書き戻すたびにその値が戻ると描画が色を掛け続ける。
-//! コピーを取るたびにコピーの中のそのフィールドだけを描画の後の値へ置き換える。ゲームのメモリには書かない。
-//! ブロックのバイト列とフィールドの表を受け取るだけの純粋な関数（確保・パニックしない。ゲームスレッドから呼ぶ）。
-//! はみ出すフィールドがあれば1バイトも書かずに断る。
+//! rollback用の状態のコピーを直してカットインの赤い点滅を防ぐ。
+//! 花映塚には更新が毎tick値を入れ、描画が使ってから消すフィールドがある（Stageの背景に掛ける色`+0x642C`）。
+//! rollbackの進め直しは描画をしない。その途中で取ったコピーには消す前の値が残る。巻き戻すたびにその値が戻り、描画が色を掛け続けてしまう。
+//! そこでコピーを取るたびにコピーの中のそのフィールドだけを描画の後の値に置き換える。ゲームのメモリには書かない。
+//!
+//! フィールドの表はDLLの`th09_addr::RENDER_RESETS`が持つ。
+//! ゲームのスレッドで呼ぶので確保もパニックもしない。
 
-/// 置き換えるフィールド1つ。`off`はブロックの先頭からのバイト。`after`は描画の後の値（長さがフィールドの長さ）。
+/// 置き換えるフィールド1つ。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Field<'a> {
+    /// ブロックの先頭からの位置（バイト）。
     pub off: u32,
+    /// 描画の後の値。この長さだけ置き換える。
     pub after: &'a [u8],
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Refused {
-    /// フィールドの長さが0（何も置き換えないのに「直した」と数えないため断る）。
+    /// 長さが0。何も置き換えないのに直したように見えるので断る。
     Empty { index: usize },
-    /// フィールドがブロックの外へはみ出す（`off + after.len() > block_len`）か、アドレスの計算が溢れる。
+    /// ブロックの外へはみ出すか、位置の計算が溢れる。
     OutOfBlock {
         index: usize,
         off: u32,
@@ -26,7 +28,7 @@ pub enum Refused {
     },
 }
 
-/// 表が長さ`block_len`のブロックに収まるかどうか（置き換える前と表を組むとき）。
+/// 全部のフィールドが長さ`block_len`のブロックに収まるかを調べる。表を組むときと置き換える前に呼ぶ。
 pub fn check(block_len: usize, fields: &[Field<'_>]) -> Result<(), Refused> {
     for (index, f) in fields.iter().enumerate() {
         if f.after.is_empty() {
@@ -47,13 +49,13 @@ pub fn check(block_len: usize, fields: &[Field<'_>]) -> Result<(), Refused> {
     Ok(())
 }
 
-/// ブロックの中の表のフィールドを描画の後の値に置き換え、元の値が違っていたフィールドの数を返す（Presentの後のコピーでは0）。
-/// 1つでもブロックに収まらなければ何も書かずに断る。
+/// ブロックの中のフィールドを描画の後の値に置き換える。1つでもブロックに収まらなければ何も書かずに`Err`。
+/// 戻り値: 元の値が違っていたフィールドの数。画面の差し替えの後に取ったコピーでは0になる
 pub fn apply(block: &mut [u8], fields: &[Field<'_>]) -> Result<u32, Refused> {
     check(block.len(), fields)?;
     let mut changed = 0u32;
     for f in fields {
-        // `check`で範囲を見たのでブロックの中（`get_mut`はパニックしないため）。
+        // 範囲は`check`が調べてある。添字だとパニックしうるので`get_mut`を使う。
         let start = f.off as usize;
         let Some(dst) = block.get_mut(start..start + f.after.len()) else {
             continue;

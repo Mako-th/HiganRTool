@@ -1,20 +1,54 @@
-//! `logs\`のログを何日残すかと名前の日付の古さの計算。DLL（`dll_…`）とローダー（`loader_…`）が同じ日数・同じ式で消す。
+//! 日付の計算と、`logs\`の古いログを消すかどうかの判定。
+//! DLLのログ（`dll_…`）とローダーのログ（`loader_…`）を同じ日数で消すために1か所に置く。
 
-/// `logs\`に残す日数。名前の日付が今日からこの日数より前のログは起動のたびに消す（3日前の回は残し、4日前から消す）。
+use std::time::{SystemTime, UNIX_EPOCH};
+
+/// `logs\`にログを残す日数。3日前のログは残し、4日前から消す。日付はファイル名で見る。消すのは起動するたび。
 pub const KEEP_LOG_DAYS: i64 = 3;
 
-/// 西暦1970-01-01を0とする通算日。グレゴリオ暦（閏年の規則込み）。
+/// 1970-01-01を0とする通算日。グレゴリオ暦で数える。
 pub fn day_number(year: i64, month: i64, day: i64) -> i64 {
+    // 3月を年の始まりとして数える。うるう日が年の最後に来るので月の始まりまでの日数を1つの式で出せる。
     let y = if month <= 2 { year - 1 } else { year };
     let era = y.div_euclid(400);
     let yoe = y - era * 400;
     let mp = (month + 9) % 12;
     let doy = (153 * mp + 2) / 5 + day - 1;
     let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    // 146,097 = 400年の日数、719,468 = 0年3月1日から1970年1月1日までの日数。
     era * 146_097 + doe - 719_468
 }
 
-/// ファイル名の`YYYYMMDD`（ASCIIの数字ちょうど8文字）から（年, 月, 日）。月1〜12・日1〜31の外はNone。
+/// `day_number`の逆。通算日を（年, 月, 日）にする。確保しない。
+pub fn date_of(days: i64) -> (i64, u32, u32) {
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z.rem_euclid(146_097);
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = yoe + era * 400 + i64::from(month <= 2);
+    (year, month as u32, day as u32)
+}
+
+/// `t`をUTCの（年, 月, 日, 時, 分, 秒）にする。1970年より前の時刻は1970-01-01 00:00:00にする。
+pub fn utc_parts(t: SystemTime) -> (i64, u32, u32, u64, u64, u64) {
+    let secs = t.duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs());
+    let (year, month, day) = date_of((secs / 86_400) as i64);
+    let rem = secs % 86_400;
+    (year, month, day, rem / 3_600, rem / 60 % 60, rem % 60)
+}
+
+/// ファイル名に使うUTCの`YYYYMMDD_HHMMSS`。
+pub fn utc_stamp(t: SystemTime) -> String {
+    let (y, m, d, hour, min, sec) = utc_parts(t);
+    format!("{y:04}{m:02}{d:02}_{hour:02}{min:02}{sec:02}")
+}
+
+/// ファイル名の`YYYYMMDD`を（年, 月, 日）にする。
+/// ASCIIの数字8文字でないものと、月が1〜12・日が1〜31の外のものは`None`。その月にある日かどうかまでは見ない。
 pub fn parse_date8(digits: &str) -> Option<(i64, i64, i64)> {
     if digits.len() != 8 || !digits.bytes().all(|b| b.is_ascii_digit()) {
         return None;
@@ -24,7 +58,8 @@ pub fn parse_date8(digits: &str) -> Option<(i64, i64, i64)> {
     ((1..=12).contains(&m) && (1..=31).contains(&d)).then_some((y, m, d))
 }
 
-/// `date`が`today`から`keep_days`日より前ならtrue。今日より先（時計を戻した）はfalse。どちらも（年, 月, 日）。
+/// `date`のログを消してよいかどうか。`today`から`keep_days`日より前ならtrue。
+/// 日付が今日より先のログは残す（PCの時計を戻したときなど）。日付はどちらも（年, 月, 日）。
 pub fn is_expired(today: (i64, i64, i64), date: (i64, i64, i64), keep_days: i64) -> bool {
     let now = day_number(today.0, today.1, today.2);
     now - day_number(date.0, date.1, date.2) > keep_days
@@ -42,6 +77,36 @@ mod tests {
         assert_eq!(day_number(2028, 3, 1) - day_number(2028, 2, 28), 2);
         assert_eq!(day_number(2100, 3, 1) - day_number(2100, 2, 28), 1);
         assert_eq!(day_number(2027, 1, 1) - day_number(2026, 12, 31), 1);
+    }
+
+    /// 1600年から2500年までの全部の日を日付に直して戻す。同じ日に戻り、日付が前の日より後になることを見る。
+    #[test]
+    fn every_day_turns_into_a_date_and_back() {
+        let (first, last) = (day_number(1600, 1, 1), day_number(2500, 12, 31));
+        assert_eq!(date_of(0), (1970, 1, 1));
+        assert_eq!(date_of(first), (1600, 1, 1));
+        assert_eq!(date_of(last), (2500, 12, 31));
+        let mut before = date_of(first - 1);
+        for n in first..=last {
+            let (y, m, d) = date_of(n);
+            assert_eq!(day_number(y, i64::from(m), i64::from(d)), n);
+            assert!(
+                (1..=12).contains(&m) && (1..=31).contains(&d),
+                "{y}-{m}-{d}"
+            );
+            assert!((y, m, d) > before, "{y}-{m}-{d}");
+            before = (y, m, d);
+        }
+    }
+
+    #[test]
+    fn a_time_is_split_and_stamped_in_utc() {
+        let at = |s: u64| UNIX_EPOCH + std::time::Duration::from_secs(s);
+        assert_eq!(utc_parts(at(951_827_696)), (2000, 2, 29, 12, 34, 56));
+        assert_eq!(utc_stamp(at(951_827_696)), "20000229_123456");
+        assert_eq!(utc_stamp(at(0)), "19700101_000000");
+        let before_epoch = UNIX_EPOCH - std::time::Duration::from_secs(1);
+        assert_eq!(utc_stamp(before_epoch), "19700101_000000");
     }
 
     #[test]

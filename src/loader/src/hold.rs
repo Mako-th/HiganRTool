@@ -1,12 +1,10 @@
-//! 断って終わるときに黒いウィンドウをすぐ閉じずEnterまで残すかどうか。
-//! ショートカット等で起動したウィンドウが一瞬で閉じると断った理由の1行が読めないため。
-//!
-//! 残すのは終了コードが0でなく、かつウィンドウがこのexeだけのものとき。
-//! コマンドプロンプトや検査のツールから起動したときは親のウィンドウに理由が残るので待たない（検査が止まらない）。
+//! 起動に失敗したときに黒いウィンドウをEnterが押されるまで残すかどうかを決める。
+//! ショートカットなどから起動したウィンドウはすぐ閉じるので残さないと理由の文を読めない。
+//! コマンドプロンプトや検査のツールから起動したときは待たない。文が親のウィンドウに残るうえに待つと検査が止まるため。
 
 use higanr_core::lang::Tx;
 
-/// `console_procs`はウィンドウに付いているプロセスの数（取れなければNone）。
+/// `console_procs`: ウィンドウに付いているプロセスの数（取れなければNone）。1ならこのexeだけのウィンドウ。
 pub fn should_hold(exit_code: i32, console_procs: Option<u32>) -> bool {
     exit_code != 0 && console_procs == Some(1)
 }
@@ -16,7 +14,7 @@ pub const HOLD_TEXT: Tx = Tx {
     en: "HiganRTool: Please report this on GitHub Issues (https://github.com/Mako-th/HiganRTool/issues) with the reason lines above and the logs folder as a zip. Press Enter to close.",
 };
 
-/// 同じth09.exeが動いているため何も起動しなかったときの終了コード（`single`）。故障ではないので報告を頼む`HOLD_TEXT`は出さない。
+/// 花映塚がすでに動いていて何も起動しなかったときの終了コード（`single`）。故障ではないので報告を頼む`HOLD_TEXT`は出さない。
 pub const ALREADY_RUNNING_EXIT_CODE: i32 = 3;
 
 pub const CLOSE_ONLY_TEXT: Tx = Tx {
@@ -38,8 +36,7 @@ pub const PANIC_HOLD_TEXT: Tx = Tx {
     en: "HiganRTool: Stopped by an unexpected error. Please report this on GitHub Issues (https://github.com/Mako-th/HiganRTool/issues) with the logs folder as a zip. Press Enter to close.",
 };
 
-/// 主スレッドがパニックしたとき（`crash_log::install_panic_hook`）は、ウィンドウが消える前に読めるようEnterまで待つ。
-/// 待つ条件は断って終わるときと同じ（このexeだけの黒いウィンドウのとき）。
+/// メインスレッドがパニックしたときに呼ぶ（`crash_log::install_panic_hook`）。待つ条件は失敗して終わるときと同じ。
 pub fn wait_after_panic() {
     if should_hold(PANIC_EXIT_CODE, crate::real::console_process_count()) {
         eprintln!("{}", PANIC_HOLD_TEXT.get(crate::crash_log::lang()));

@@ -1,13 +1,20 @@
-//! 観戦者の接続コードを監視する処理（iniの`code_side = spectate`）。
+//! 観戦用のコードをファイルから読んで観戦を始める（iniの`code_side = spectate`）。
+//! ゲーム内のメニューから観戦するときは`spectate_join.rs`が`Reader`だけを使う。
 //!
-//! コードのフォルダの`peer_code.txt`を`POLL`（250 ms）ごとに見る。
-//! 中身が前に見たものと違えば、観戦用のコード（ホストが`spectate_code.txt`に書いたもの。種別3）として読む。
-//! 読めたら`WatchSlot`に観戦者の設定（session・秘密の乱数・ホストの候補）を書く。
-//! 返答のコードは書かない（観戦者はホストへJOINを送るだけ）。
-//! `status.txt`にウィンドウの文を書く（ローダーのウィンドウが「状態」に出す）。
-//! - 対戦用のコード（種別1・2）は種別で断り、`status.txt`に理由を書く（`CodeError::WrongSide`）。ホストの候補はネットワークのガード（`guard::check_peer`。iniの`scope`）を通ったものだけを`WatchSlot`へ渡す。
-//! - ゲームのスレッドはファイルに触らない（`WatchSlot`のアトミック変数と待たないロックだけ）。接続した・観戦が終わったら監視も終わる。
-//!   期間（`HANDSHAKE_RETRY_MS` = 30分）の間に観戦者が使えるコードを貼らなければ、監視は諦める。
+//! 監視のスレッドがコードのフォルダを`POLL`（250 ms）ごとに見る:
+//! 1. 利用者がホストの`spectate_code.txt`の中身を`peer_code.txt`に貼って保存する
+//! 2. 中身が前に見たものと違えば観戦用のコード（種別3）として読む
+//! 3. 読めたら観戦者の設定（session・秘密の乱数・ホストの候補）を`WatchSlot`へ渡す。観戦者はホストへJOINを送るだけなので返答コードは書かない
+//! 4. 観戦が終わるまで待つ
+//!
+//! 状態は`status.txt`に書く。ローダーのウィンドウが「状態」に出す。
+//!
+//! 使わないコード:
+//! - 対戦用のコード（種別1・2）は断り、理由を`status.txt`に書く（`CodeError::WrongSide`）
+//! - ホストの候補のうちiniの`scope`の範囲の外のものは除く（`guard::check_peer`）。1つも残らなければ断る
+//!
+//! 期間（`HANDSHAKE_RETRY_MS` = 30分）の間に使えるコードが1つも貼られなければ諦める。
+//! ゲームのスレッドはファイルに触らない。受け渡しは`WatchSlot`のアトミック変数と待たないロックだけ。
 #![forbid(unsafe_code)]
 
 use std::panic::{AssertUnwindSafe, catch_unwind};
@@ -23,7 +30,7 @@ use higanr_core::handshake::Name;
 use higanr_core::spectate::WatcherConfig;
 
 use crate::net_code::{
-    PEER_CODE_FILE, STATUS_FILE, Timing, addrs_text, gate, read_peer_file, replace_file,
+    PEER_CODE_FILE, STATUS_FILE, Timing, addrs_text, gate, read_small_file, replace_file,
     status_text, text_of,
 };
 use crate::net_config::{CodeSide, NetSettings};
@@ -34,13 +41,14 @@ use crate::ui_lang;
 
 const NOTES_MAX: usize = 64;
 
-/// 監視の処理が出す文。`log`は本ログへ詳しいまま書き、`show`は`status.txt`へ書く。
+/// 監視の処理が出す文。`log`は本ログに書く詳しい文（日本語）。`show`は`status.txt`に書く文（画面の言語）。
 struct Line {
     log: String,
     show: String,
 }
 
-/// 観戦用のコードのファイルを読めなかった。`e`（日本語の誤りの文）は本ログに必ず残す。ウィンドウには言語に合う文だけを出す。
+/// 観戦用のコードのファイルを読めなかったときの文。
+/// `e`は日本語の誤りの文。本ログには必ず残し、ウィンドウには言語に合う文だけを出す。
 fn file_error_line(lang: higanr_core::lang::Lang, e: &str) -> Line {
     Line {
         log: e.to_string(),
@@ -107,15 +115,19 @@ impl Drop for WatchCode {
     }
 }
 
-/// 監視の1回の結果（ファイルの読み書きを含まない判断）。
+/// ファイルを1回見た結果。文は（本ログの文, `status.txt`の文）の順。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Step {
+    /// 前に見た中身と同じかファイルがない。
     Same,
+    /// 使えない中身。最後は試験のまとめに出す分類。まだ貼られていないだけ（空のファイル）なら`None`。
     Refused(String, String, Option<Refusal>),
+    /// 読めた。最初は`WatchSlot`へ渡す設定。
     Ready(Box<WatcherConfigEq>, String, String),
 }
 
-/// `WatcherConfig`は`PartialEq`でないので検査が比べられる形で包む（session・nonce・ホストのアドレスの並び）。
+/// `WatcherConfig`を比べられるようにする包み。`WatcherConfig`は`PartialEq`を持たない。
+/// 比べるのはsession・秘密の乱数・nonce・ホストの候補だけ。
 #[derive(Debug, Clone)]
 pub struct WatcherConfigEq(pub WatcherConfig);
 
@@ -131,15 +143,16 @@ impl PartialEq for WatcherConfigEq {
 
 impl Eq for WatcherConfigEq {}
 
-/// 受け渡しの状態（pure。ファイルの読み書きは監視のスレッドが行う）。
+/// 貼られたコードを読んで観戦者の設定にする。ファイルの読み書きは監視のスレッドがする。
 #[derive(Debug, Clone)]
 pub struct Reader {
     scope: higanr_core::guard::Scope,
     name: Name,
     nonce: u64,
-    /// IPv6のソケットを開いているかどうか(既定は開いていない。開く`script_win::open_watch_net`だけが`with_v6`で立てる)。
-    /// 開いていなければIPv4の候補が残るかぎりIPv6の候補へはJOINを送らない（送っても誤りになるだけ）。
+    /// IPv6のソケットを開いているかどうか。既定はfalse。開く側の`script_win::open_watch_net`だけが`with_v6`で設定する。
+    /// falseでIPv4の候補が残るならIPv6の候補へはJOINを送らない。送ってもエラーになるだけなため。
     v6: bool,
+    /// 前に見たファイルの中身。
     seen: Option<Vec<u8>>,
 }
 
@@ -159,7 +172,8 @@ impl Reader {
         self
     }
 
-    /// ホストの候補から自分が送れないアドレスファミリを除く。除くと空になるならそのままにする（届かないことを時間切れで知る）。
+    /// ホストの候補から自分が送れないIPv6を除く。
+    /// IPv6しかなければ除かずに返す。届かないことは時間切れで分かる。
     fn sendable(&self, cands: &Candidates) -> Candidates {
         if self.v6 {
             return *cands;
@@ -171,8 +185,9 @@ impl Reader {
         if out.is_empty() { *cands } else { out }
     }
 
+    /// `peer_code.txt`の中身を1回調べる。`bytes`はファイルがなければ`None`。`now`は期限を調べるためのUNIX時刻（秒）。
     pub fn on_peer_file(&mut self, bytes: Option<&[u8]>, now: u64) -> Step {
-        // ファイルが消えた（人が消した）だけなら前に見た中身は忘れない（同じ文字を貼り直しても読み直さない）。
+        // ファイルが消えても前に見た中身は忘れない。同じコードを貼り直しても読み直さない。
         let Some(b) = bytes else {
             return Step::Same;
         };
@@ -209,14 +224,14 @@ impl Reader {
             Err(say) => return Step::Refused(say.log, say.show, Some(Refusal::NoRoute)),
         };
         let Some(secret) = c.secret else {
-            // 観戦用のコードは必ず秘密の乱数を持つ（`code::read_spectate`が検証する）。持たないコードが来たら実装の誤り。
+            // 観戦用のコードは必ず秘密の乱数を持つ（`code::read_spectate`が検証する）。ここに来たら実装の誤り。
             return Step::Refused(
                 "観戦用のコードに秘密が無い".to_string(),
                 st::INTERNAL.get(ui_lang::current()).to_string(),
                 Some(Refusal::Internal),
             );
         };
-        // 観戦者の使い捨ての鍵: JOINごとにOSの乱数で生成する。生成できなければ接続しない。
+        // 観戦者の使い捨ての鍵の種。コードを読むたびにOSの乱数で作る。作れなければ接続しない。
         let key_seed = match crate::net_udp::draw_key_seed() {
             Ok(k) => k,
             Err(e) => {
@@ -248,7 +263,7 @@ impl Reader {
     }
 }
 
-/// 観戦用のコードを読めなかった理由を（本ログの文, ウィンドウの文, 試験のまとめの分類）にする。
+/// 観戦用のコードを読めなかった理由を（本ログの文, `status.txt`の文, 試験のまとめの分類）にする。
 fn refusal(e: CodeError) -> (String, String, Option<Refusal>) {
     let lang = ui_lang::current();
     match e {
@@ -264,7 +279,7 @@ fn refusal(e: CodeError) -> (String, String, Option<Refusal>) {
             st::WATCH_BROKEN.get(lang).to_string(),
             Some(Refusal::Broken),
         ),
-        // ホストのHiganRToolのバージョンが違う。本ログの文は日本語。ウィンドウの文は今の言語。
+        // ホストのHiganRToolのバージョンが違う。
         CodeError::BadVersion(theirs) => {
             let log =
                 higanr_core::net_menu::other_version_text(higanr_core::wire::PROTO_VER, theirs);
@@ -275,7 +290,7 @@ fn refusal(e: CodeError) -> (String, String, Option<Refusal>) {
             );
             (log, show, Some(Refusal::OtherVersion { theirs }))
         }
-        // ホストのビルドが違う。本ログの文は日本語。ウィンドウの文は今の言語。
+        // ホストのビルドが違う。
         CodeError::OtherBuild { theirs } => {
             let log =
                 higanr_core::net_menu::other_build_text(higanr_core::update::wire_build(), theirs);
@@ -299,7 +314,8 @@ fn refusal(e: CodeError) -> (String, String, Option<Refusal>) {
     }
 }
 
-/// 開く（`script_win::open_net`から。ネットワークを動かす前）: コードのフォルダを作り、監視のスレッドを作る。戻り値の文は本ログの「ネットワーク: 開いた」の行に足す。
+/// コードのフォルダと監視のスレッドを作る。ネットワークを動かす前に`script_win::open_net`から呼ぶ。
+/// 戻り値の文は本ログの「ネットワーク: 開いた」の行に足す。
 pub fn start(
     s: &NetSettings,
     dir: PathBuf,
@@ -337,10 +353,10 @@ pub fn start(
     let join = std::thread::Builder::new()
         .name("higanr-watch-code".into())
         .spawn(move || {
-            // パニックは受けて外へ出さない（スレッドの入口）。受けたら監視をやめる。
+            // パニックをスレッドの外へ出さない。受けたら監視をやめる。
             let _ = catch_unwind(AssertUnwindSafe(|| w.run()));
         })
-        .map_err(|e| format!("観戦用のコードの見張りのスレッドの作成不能: {e}"))?;
+        .map_err(|e| format!("観戦用のコードの監視の開始不能: {e}"))?;
     Ok((
         WatchCode {
             shared,
@@ -350,6 +366,7 @@ pub fn start(
     ))
 }
 
+/// 文を出すときに試験のまとめ（`CodeFacts`）にも残すイベントの種類。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Kind {
     Info,
@@ -371,6 +388,7 @@ struct Runner {
 }
 
 impl Runner {
+    /// 文を本ログと`status.txt`に書き、試験のまとめにも残す。
     fn say(&mut self, s: &Line, kind: Kind) {
         let secs = self.t0.elapsed().as_secs_f32();
         {
@@ -406,7 +424,7 @@ impl Runner {
         let mut connected = false;
         loop {
             if connected {
-                // 接続した後は終わりだけを見る。溜めた記録の上限で終えたときだけ理由を「状態」に出す。
+                // 接続した後は観戦の終わりだけを待つ。溜めた記録が上限に達して終わったときだけ理由を「状態」に出す。
                 if self.shared.stop.load(Ordering::Relaxed) {
                     return;
                 }
@@ -414,7 +432,7 @@ impl Runner {
                     if self.slot.buffer_full() {
                         self.say(
                             &Line {
-                                log: "観戦を終了しました（手元に溜めた試合の記録が上限に到達。約 1 時間分）"
+                                log: "観戦を終了しました（手元に溜めたマッチの記録が上限に到達。約 1 時間分）"
                                     .to_string(),
                                 show: higanr_core::net_menu::T_SPECTATE_BUFFER_FULL
                                     .get(ui_lang::current())
@@ -431,7 +449,7 @@ impl Runner {
             if self.shared.stop.load(Ordering::Relaxed) {
                 self.say(
                     &Line {
-                        log: "見張りを止めた（ネットワークを開けなかった）".to_string(),
+                        log: "監視を止めた（ネットワークを開けなかった）".to_string(),
                         show: crate::net_code::show_not_started().to_string(),
                     },
                     Kind::Info,
@@ -461,6 +479,7 @@ impl Runner {
                 );
                 return;
             }
+            // 諦めるのは使えるコードを1つも読めていないときだけ。読めた後は接続を待ち続ける。
             if self.slot.generation() == 0 && self.t0.elapsed() >= self.timing.window {
                 self.slot.give_up();
                 let secs = self.timing.window.as_secs();
@@ -479,12 +498,13 @@ impl Runner {
     }
 
     fn poll_once(&mut self) {
-        let bytes = match read_peer_file(&self.dir) {
+        let bytes = match read_small_file(&self.dir, PEER_CODE_FILE) {
             Ok(b) => {
                 self.last_error = None;
                 b
             }
             Err(e) => {
+                // 同じエラーが続く間は最初の1回だけ書く。
                 if self.last_error.as_deref() != Some(e.as_str()) {
                     self.say(
                         &file_error_line(ui_lang::current(), &e),

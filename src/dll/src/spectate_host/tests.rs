@@ -1,8 +1,9 @@
-//! 観戦のホストの検査（本物のUDP・受信スレッド・リングバッファ。観戦者はcoreの`Watcher`を別のスレッドで走らせる）。
+//! 観戦のホストの検査。本物のUDP・受信スレッド・リングバッファを使う。観戦者はcoreの`Watcher`を別のスレッドで動かす。
 use super::*;
 use crate::net_udp;
 use crate::netplay::Net;
 use crate::spectate_testkit::{Behavior, NOACK_WINDOW, Observer};
+use crate::test_dir::temp_dir;
 use higanr_core::auth::AuthKey;
 use higanr_core::candidate::Candidates;
 use higanr_core::wire::{
@@ -47,7 +48,7 @@ fn sel(seed: u16) -> Select {
     }
 }
 
-/// ゲームのスレッドが書く記録の並び（seg 0の選択 → マッチ → seg 1のマッチ → 終わり）。`frames`はseg 0のマッチの長さ。
+/// ゲームのスレッドが書く記録の並び。seg 0の選択 → マッチ（`frames`フレーム） → seg 1のマッチ → 終わり。
 fn script(frames: u32) -> Vec<Record> {
     let mut v = vec![
         Record::Seg { seg: 0 },
@@ -83,7 +84,7 @@ fn script(frames: u32) -> Vec<Record> {
     v
 }
 
-/// 受信スレッドが観戦のホストを取得するまで待つ（設定した直後に届いたJOINは対戦のセッションへ回るので黙る観戦者が入れなくなる）。
+/// 受信スレッドが観戦のホストを受け取るまで待つ。それより前に届いたJOINは対戦のセッションへ回るのでJOINを送り直さない観戦者が入れなくなる。
 pub(super) fn wait_active(rx: &net_udp::RecvThread) {
     let deadline = Instant::now() + Duration::from_secs(5);
     while !rx.spectate_active() {
@@ -107,13 +108,7 @@ pub(super) fn wait_joined(rx: &net_udp::RecvThread, n: u64) {
     }
 }
 
-fn temp_dir(tag: &str) -> PathBuf {
-    let d = std::env::temp_dir().join(format!("higanr_spectate_{}_{tag}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&d);
-    d
-}
-
-/// 対戦の相手（この検査のソケット）が送る対戦のsession・鍵のPING。受信スレッドはsessionで経路を分けるだけで中を開かない。そのため封じる鍵は検査の値でよい。
+/// 対戦の相手が送るPING。受信スレッドはsessionだけを見て対戦と観戦に分け、中を開かないので暗号化の鍵は検査用の値でよい。
 pub(super) fn match_ping(seq: u32) -> Vec<u8> {
     let _ = AuthKey::derive(&MATCH_SECRET, MATCH_SESSION);
     let dir = higanr_core::seal::DirKeys::from_raw([0x4D; 32], [0x4D; 32]);
@@ -141,18 +136,12 @@ fn every_record_the_game_wrote_reaches_a_watcher_in_order_and_match_packets_stil
     let spectate_session = p.sender.session_id();
     assert!(rx.install_spectate(p.sender));
     wait_active(&rx);
-    // 受け待ちの上限を短くしない（1 msにすると対戦の相手のパケットが20走行に1走行ほど落ちた。`net_udp::RECV_POLL`）。
-    assert_eq!(
-        net.recv_timeout(),
-        Some(net_udp::RECV_POLL),
-        "観戦のホストを置いたら受け待ちの上限が変わった"
-    );
     assert!(
         !rx.install_spectate(prepare(&settings(peer_addr, true), me).unwrap().sender),
         "2 つ目を受け付けた"
     );
     let obs = Observer::spawn(&p.code_text, Behavior::Normal, 7);
-    // 観戦者が入ってから書く（遅れて入った観戦者はいまのsegの始まりから流れる）。
+    // 観戦者が入ってから書く。遅れて入った観戦者には今のマッチの始まりから送るため。
     wait_joined(&rx, 1);
     let want = script(500);
     for r in &want {
@@ -252,7 +241,7 @@ fn silent_noack_and_vanishing_watchers_do_not_stop_the_receive_thread() {
         Observer::spawn(&p.code_text, Behavior::Normal, 4),
     ];
     wait_joined(&rx, 4);
-    // ACKを返さない観戦者が最初の1通で止まるのが見えるよう、ウィンドウより多く積む。
+    // ACKを返さない観戦者への送信が最初の1通で止まるのを見るためウィンドウより多く書く。
     let want = script(NOACK_WINDOW as u32 + 200);
     assert!(want.len() > NOACK_WINDOW + 200);
     for r in &want {
@@ -279,7 +268,7 @@ fn silent_noack_and_vanishing_watchers_do_not_stop_the_receive_thread() {
         rx.spectate_snapshot()
     );
     let mut normal = None;
-    // 普通の観戦者を先に待つ（全部が届くまで待つ間にACKを返さない観戦者へもウィンドウぶんが届き終える）。
+    // 普通の観戦者を先に待つ。全部届くのを待つ間にACKを返さない観戦者にも送れる分が届き終わる。
     for o in observers.into_iter().rev() {
         match o.behavior {
             Behavior::Normal => {
@@ -365,7 +354,7 @@ fn two_hosts_with_the_same_secret_and_session_get_different_keys() {
     assert_ne!(pa, [0u8; 32], "公開鍵が空");
 }
 
-/// 開発用の`[spectate] fake_uplink`はiniの経路の観戦のホストの送り手（SpectateSender）に届く。
+/// 開発用の`[spectate] fake_uplink`はiniの経路の`SpectateSender`に届く。
 #[test]
 fn the_dev_fake_uplink_reaches_the_sender_of_the_ini_path() {
     let ini = |extra: &str| {
@@ -400,7 +389,8 @@ fn arm_and_commit_write_a_spectate_code_only_when_enabled() {
         key_seed: higanr_core::seal::KeySeed([0x4B; 32]),
     };
     let mut np = NetPlay::new(link_cfg, crate::netplay::Config::default(), &mut net);
-    let off = temp_dir("off");
+    let off_root = temp_dir("off");
+    let off = off_root.join("code");
     let (pending, note) = arm(
         &settings(peer_addr, false),
         Some(off.clone()),
@@ -409,7 +399,8 @@ fn arm_and_commit_write_a_spectate_code_only_when_enabled() {
     );
     assert!(pending.is_none() && note.is_empty(), "{note}");
     assert!(!off.exists());
-    let dir = temp_dir("on");
+    let on_root = temp_dir("on");
+    let dir = on_root.join("code");
     let (pending, note) = arm(
         &settings(peer_addr, true),
         Some(dir.clone()),
@@ -442,7 +433,9 @@ fn arm_and_commit_write_a_spectate_code_only_when_enabled() {
         pending.is_none() && note.contains("観戦は使いません") && note_has_problem(&note),
         "{note}"
     );
-    let _ = std::fs::remove_dir_all(&dir);
+    for d in [off_root, on_root] {
+        let _ = std::fs::remove_dir_all(d);
+    }
 }
 
 #[test]
@@ -462,7 +455,7 @@ fn the_spectate_setup_failure_phrases_are_seen_as_problems_and_a_success_is_not(
     assert!(!note_has_problem(""));
 }
 
-/// `tick`を検査が直に呼ぶ（受信スレッドの周回を待たない）のでリングバッファの溢れの形が決まる。
+/// `tick`を直接呼ぶのでリングバッファが溢れる位置がいつも同じになる。
 #[test]
 fn an_overflowed_ring_tells_the_host_the_stream_was_cut_before_the_new_seg() {
     let sock = UdpSocket::bind(lo(0)).unwrap();
@@ -500,7 +493,7 @@ fn an_overflowed_ring_tells_the_host_the_stream_was_cut_before_the_new_seg() {
     );
 }
 
-/// パニックは検査用のフック（`panic_on_tick`）で観戦のホストの最初の周回に起こす。
+/// 観戦のホストの最初の周回で検査用の`panic_on_tick`がパニックさせる。
 #[test]
 fn a_panic_in_the_spectate_host_stops_only_the_spectating() {
     let peer = UdpSocket::bind(lo(0)).unwrap();
@@ -535,7 +528,7 @@ fn a_panic_in_the_spectate_host_stops_only_the_spectating() {
     assert!(text.contains("パニックで観戦を止めた"), "{text}");
 }
 
-/// 集計の数を3通り設定する（自分で抜けた2・応答が無く外した5・リングバッファの溢れ7）。語と数がペアになって出る。
+/// 3つの数に違う値を入れ、それぞれの語の後に正しい数が出るかどうかを見る。
 #[test]
 fn the_snapshot_line_tells_leaving_by_bye_from_being_dropped_for_silence() {
     let mut s = Snapshot::default();
@@ -567,7 +560,7 @@ fn the_snapshot_line_counts_acks_dropped_for_a_missing_cookie() {
 
 // ---------------- 穴あけ ----------------
 //
-// `SpectateSender::tick` / `on_datagram`を検査が直に呼ぶので時刻`now`を自分で決められる。宛先は本物のUDP（loopback）のソケット。
+// `SpectateSender::tick`と`on_datagram`を直接呼び、時刻`now`は検査が決める。宛先はloopbackの本物のUDPソケット。
 
 use higanr_core::spectate::{
     PUNCH_INTERVAL_MS, PUNCH_PACKET, PUNCH_ROUNDS, Watcher, WatcherConfig,
@@ -599,7 +592,7 @@ fn punch_target() -> UdpSocket {
     s
 }
 
-/// ソケットに届いているものを来なくなるまで数える。戻りは（穴あけの印HGRp, それ以外）。
+/// ソケットに届いているパケットを来なくなるまで数える。戻り値は（穴あけの印`HGRp`の数, ほかの数）。
 fn drain_seen(s: &UdpSocket) -> (usize, usize) {
     let (mut punches, mut others) = (0, 0);
     let mut buf = [0u8; 2048];
@@ -613,7 +606,7 @@ fn drain_seen(s: &UdpSocket) -> (usize, usize) {
     (punches, others)
 }
 
-/// ソケットに届いている穴あけの印の数（それ以外が混ざっていたら落ちる）。
+/// ソケットに届いている穴あけの印の数。ほかのパケットが混ざっていたら検査を失敗させる。
 fn punches_seen(s: &UdpSocket) -> usize {
     let (p, o) = drain_seen(s);
     assert_eq!(o, 0, "穴あけの印以外が届いた");
@@ -624,7 +617,7 @@ fn cands_of(addrs: &[SocketAddr]) -> Candidates {
     Candidates::from_addrs(addrs).unwrap()
 }
 
-/// 観戦用のコード（`SPEC_SESSION`・`SPEC_SECRET`）で作ったJOIN（`secret`を替えるとタグが合わない）。
+/// 観戦用のコードで作ったJOIN。`secret`を`SPEC_SECRET`以外にするとタグが合わなくなる。
 fn join_bytes(secret: Secret, nonce: u64) -> Vec<u8> {
     struct Collect(Vec<Vec<u8>>);
     impl Outlet for Collect {
@@ -732,7 +725,7 @@ fn punches_to_a_destination_outside_the_scope_are_refused_at_the_door() {
     assert_eq!(sender.punch_counts.sent, 10, "予定は 2 候補 × 5 回");
 }
 
-/// 受け取りの待ちを短くした穴あけの宛先（複数を数える検査用）。
+/// 受信の待ちを短くした穴あけの宛先。たくさんの宛先を順に数える検査で使う。
 fn quick_target() -> UdpSocket {
     let s = UdpSocket::bind(lo(0)).unwrap();
     s.set_read_timeout(Some(Duration::from_millis(10))).unwrap();
@@ -754,7 +747,7 @@ fn a_request_for_another_viewer_adds_a_plan_and_a_repeat_restarts_only_that_view
     }
     assert_eq!(punches_seen(&t1), 3, "1 人目の予定が後の頼みで消えた");
     assert_eq!(punches_seen(&t2), 5, "2 人目の予定は 5 回");
-    // 同じ観戦者の頼み直し（候補が重なる）はその人の予定を作り直し、ほかの人の予定は動かさない。
+    // 同じ観戦者（候補が重なる）についてもう一度頼むとその人の予定だけを始めからやり直す。
     shared.request_punch(cands_of(&[a1]));
     for k in 0..9 {
         sender.tick(&sock, 3_000 + k * 200);
@@ -846,7 +839,7 @@ fn with_every_plan_busy_the_one_furthest_along_makes_room_and_finished_plans_are
     let (mut sender, sock, shared) = punch_sender(Scope::Loopback);
     let ts: Vec<UdpSocket> = (0..=PUNCH_PLANS).map(|_| quick_target()).collect();
     let req = |i: usize| shared.request_punch(cands_of(&[ts[i].local_addr().unwrap()]));
-    // 0番だけ先に始め、3回送ったところで残りの9人が加わる（枠が全部埋まる）。
+    // 0番だけ先に始め、3回送ったところで残りの9人を加える。これで枠が全部埋まる。
     req(0);
     for k in 0..3 {
         sender.tick(&sock, k * PUNCH_INTERVAL_MS);
@@ -856,7 +849,7 @@ fn with_every_plan_busy_the_one_furthest_along_makes_room_and_finished_plans_are
     }
     sender.tick(&sock, 3 * PUNCH_INTERVAL_MS);
     assert_eq!(sender.punch_counts.evicted, 0);
-    // 11人目: 送り終えた予定が無いのでいちばん先まで送った0番の予定（4回送った）を押し出す。
+    // 11人目: 送り終えた予定がないので一番先まで進んだ0番の予定（4回送った）と入れ替える。
     req(PUNCH_PLANS);
     for k in 4..14 {
         sender.tick(&sock, k * PUNCH_INTERVAL_MS);
@@ -866,7 +859,7 @@ fn with_every_plan_busy_the_one_furthest_along_makes_room_and_finished_plans_are
     want[0] = 4;
     assert_eq!(seen, want, "押し出されたのは 0 番だけ");
     assert_eq!(sender.punch_counts.evicted, 1);
-    // 全部送り終えた後の頼みは送り終えた枠を使い、押し出さない。
+    // 送り終えた予定があればその枠を使う。途中の予定とは入れ替えない。
     let late = quick_target();
     shared.request_punch(cands_of(&[late.local_addr().unwrap()]));
     for k in 20..30 {
@@ -897,7 +890,7 @@ fn a_joining_viewer_stops_only_its_own_plan_among_several() {
     assert_eq!(sender.punch_counts.stopped, 1);
 }
 
-/// 測りのペアPAIR（ホストとの鍵で封じた1,200 B）。`peek_type`が見分ける形。中身を開くのは番を持つ観戦者の鍵だけ。
+/// 上りの測定のPAIR（1,200 B）。`peek_type`は種別を見分けられる。中を開くのは測定の番が来ている観戦者の鍵だけなので、検査用の鍵で暗号化してある。
 fn pair_bytes() -> Vec<u8> {
     let dir = higanr_core::seal::DirKeys::from_raw([0x51; 32], [0x51; 32]);
     let mut b = [0u8; MAX_DATAGRAM];
@@ -976,7 +969,7 @@ fn the_snapshot_lines_add_the_tree_and_measure_rows_only_when_they_have_numbers(
     assert_eq!(rows.len(), 4, "{lines}");
     assert!(rows[1].starts_with("観戦者のツリー:") && rows[2].starts_with("上り回線速度の測定:"));
     assert!(rows[3].starts_with("観戦帯域の調整:"));
-    // 片方だけに数があればその行だけ。
+    // 片方にだけ数があればその行だけが出る。
     let only_measure = Snapshot {
         host: HostCounts {
             measures: 1,
@@ -1022,9 +1015,9 @@ fn the_tree_row_adds_the_swaps_only_when_there_are_some() {
 
 // ---------------- IPv4とIPv6の両方の経路 ----------------
 //
-// 観戦者は観戦用のコードのIPv4・IPv6の全候補へJOINを送り、最初にSTREAMが返った経路に決める。
-// ホストはIPv6の受信スレッドでも観戦者のパケットを受け、返事は宛先のアドレスファミリのソケットから出す。
-// IPv6のloopback（`::1`）が使えないPCでは、その旨を標準エラーに書いて検査を測らずに戻る。
+// 観戦者はIPv4とIPv6の全部の候補へJOINを送り、最初にSTREAMが返った経路を使う。
+// ホストはIPv6の受信スレッドでも観戦者のパケットを受け、返事は宛先のアドレスファミリのソケットから送る。
+// IPv6のloopback（`::1`）が使えないPCでは標準エラーにそう書いて何も調べずに検査を終える。
 
 fn v6lo(port: u16) -> SocketAddr {
     SocketAddr::new(std::net::IpAddr::V6(std::net::Ipv6Addr::LOCALHOST), port)
@@ -1042,7 +1035,7 @@ fn v6_available(what: &str) -> bool {
     }
 }
 
-/// どこも待っていないIPv4のloopbackのアドレス（届かない候補）。
+/// 誰も受信していないIPv4のloopbackのアドレス。届かない候補として使う。
 fn dead_v4() -> SocketAddr {
     let s = UdpSocket::bind(lo(0)).unwrap();
     s.local_addr().unwrap()
@@ -1054,12 +1047,12 @@ struct DualHost {
     v4: SocketAddr,
     v6: SocketAddr,
     code_text: String,
-    // 受信ソケットを閉じないために持つ。
+    // 受信ソケットが閉じないように持つ。
     net: net_udp::GameNet,
     _peer: UdpSocket,
 }
 
-/// IPv4とIPv6の受信ソケットを持つホストを作り、観戦のホストを組み込む。
+/// IPv4とIPv6の受信ソケットを持つ観戦のホストを作る。
 fn dual_host() -> DualHost {
     let peer = UdpSocket::bind(lo(0)).unwrap();
     let peer_addr = peer.local_addr().unwrap();
@@ -1081,7 +1074,7 @@ fn dual_host() -> DualHost {
     }
 }
 
-/// 観戦用のコードの候補だけを替えたコード（session・秘密の乱数・鍵は同じ）。
+/// 観戦用のコードの候補だけを変えたコード。session・秘密の乱数・鍵は同じ。
 fn code_with(code_text: &str, cands: &[SocketAddr]) -> String {
     let c = code::read_spectate(code_text, net_udp::now_unix()).unwrap();
     code::write_spectate(
@@ -1107,7 +1100,7 @@ fn watcher_for(code_text: &str, nonce: u64) -> Watcher {
     })
 }
 
-/// 観戦者の側を`limit`まで回す（本物のソケット。`GameNet`が宛先のアドレスファミリでソケットを選ぶ）。`done`が真になったらtrue。
+/// `done`がtrueを返すまで観戦者を動かす。上限は`limit`。戻り値: `done`がtrueになったかどうか。
 fn drive(
     net: &mut net_udp::GameNet,
     w: &mut Watcher,
@@ -1130,7 +1123,7 @@ fn drive(
     false
 }
 
-/// 観戦者の側のソケット（IPv4と、`v6`ならIPv6）。
+/// 観戦者のソケット。IPv4は必ず開き、`v6`がtrueならIPv6も開く。
 fn viewer_net(v6: bool) -> (net_udp::GameNet, net_udp::RecvThread) {
     let (net, rx) = net_udp::open(lo(0), &[lo(9)]).unwrap();
     if v6 {
@@ -1139,7 +1132,7 @@ fn viewer_net(v6: bool) -> (net_udp::GameNet, net_udp::RecvThread) {
     (net, rx)
 }
 
-/// ホストへ記録を書いて観戦者がそれを全部受け取るまで回す。
+/// ホストに記録を書き、観戦者が全部受け取るまで動かす。
 fn deliver_script(h: &DualHost, vnet: &mut net_udp::GameNet, w: &mut Watcher) {
     let want = script(60);
     for r in &want {
@@ -1214,7 +1207,7 @@ fn when_both_paths_answer_the_first_one_wins_and_the_other_is_dropped_and_left_a
         h.rx.spectate_snapshot()
     );
     let chosen_v6 = w.host_addr().unwrap().is_ipv6();
-    // 余った経路の枠が外れて1人になる（返事を待つ間は両方の枠が立っていてよい）。
+    // 使わなかった経路の枠が外れて観戦者が1人になる。返事を待つ間は両方の枠があってよい。
     let settled = drive(&mut vnet, &mut w, Duration::from_secs(5), |_| {
         h.rx.spectate_snapshot().is_some_and(|s| s.spectators == 1)
     });
@@ -1269,7 +1262,7 @@ fn a_host_with_an_ipv6_socket_still_serves_an_ipv4_only_watcher() {
     assert_eq!((snap.spectators, snap.spectators_v6), (1, 0), "{snap:?}");
     assert_eq!((snap.via.recv_v6, snap.send.sent_v6), (0, 0), "{snap:?}");
     assert_eq!(snap.send.errors, 0, "送りの誤り: {snap:?}");
-    // コードにIPv6の候補が先頭にあっても観戦者がIPv6のソケットを持たなければIPv4で接続する。
+    // コードの先頭にIPv6の候補があっても観戦者にIPv6のソケットがなければIPv4で接続する。
     let both = code_with(&h.code_text, &[h.v6, h.v4]);
     let mut w2 = watcher_for(&both, 0x64);
     let (mut vnet2, _vrx2) = viewer_net(false);
@@ -1322,7 +1315,7 @@ fn punches_leave_from_the_socket_of_the_destinations_family() {
     );
 }
 
-/// 隣の検査が範囲の中のIPv6には送れることを見る。
+/// 範囲の中のIPv6へ送れることは1つ上の検査で見る。
 #[test]
 fn punches_to_an_ipv6_destination_outside_the_scope_are_refused_at_the_door() {
     let (mut sender, sock, shared) = punch_sender(Scope::Loopback);
@@ -1338,7 +1331,7 @@ fn punches_to_an_ipv6_destination_outside_the_scope_are_refused_at_the_door() {
     );
 }
 
-/// IPv4の待ちの位相が偶然合って通ることがないよう、20回のうち17回以上が15 ms以内に収まることを条件にする。
+/// IPv4の受信の待ちがたまたま切れてリングバッファが空になることもある。偶然で通らないように20回のうち17回以上が15 ms以内なら合格にする。
 #[test]
 #[ignore = "実時間の 15 ms を測る(他の検査と処理を取り合うと揺れる)ので単独の組で走らせる。全件の回で --ignored の直列の組に入る"]
 fn a_match_datagram_on_the_ipv6_socket_drains_the_spectate_ring_at_once() {
@@ -1351,7 +1344,7 @@ fn a_match_datagram_on_the_ipv6_socket_drains_the_spectate_ring_at_once() {
     assert!(h.ring.push(Record::Seg { seg: 0 }));
     let (mut quick, mut slowest) = (0, Duration::ZERO);
     for i in 0..20u32 {
-        // 前の記録が空になるのを待ってから1件積む（他の周回が先に空にした分は数えない）。
+        // 前の記録がなくなってから1件書く。ほかの周回が先に空にすると測れない。
         let settle = Instant::now();
         while u64::from(h.ring.counts().pushed) != pushed()
             && settle.elapsed() < Duration::from_secs(1)
@@ -1382,7 +1375,7 @@ fn a_match_datagram_on_the_ipv6_socket_drains_the_spectate_ring_at_once() {
     );
 }
 
-/// 観戦者の側のJOIN(`Watcher::poll`が出すもの)を宛先つきで集める。
+/// 観戦者が送るJOINを宛先と一緒に集める。
 fn join_packets(code_text: &str, nonce: u64) -> Vec<(SocketAddr, Vec<u8>)> {
     struct Collect(Vec<(SocketAddr, Vec<u8>)>);
     impl Outlet for Collect {
@@ -1406,7 +1399,7 @@ fn a_busy_spectate_host_never_holds_up_the_receive_threads_and_keeps_the_watcher
     let peer4 = UdpSocket::bind(lo(0)).unwrap();
     let peer6 = UdpSocket::bind(v6lo(0)).unwrap();
     let guard = h.rx.hold_spectate_sender();
-    // 観戦者のJOIN(IPv4・IPv6)と、対戦のPINGを5通ずつ。
+    // 観戦者のJOIN（IPv4とIPv6）と対戦のPINGを5通ずつ送る。
     for (to, bytes) in join_packets(&text, 0x71) {
         let sock: &UdpSocket = if to.is_ipv6() { &peer6 } else { &peer4 };
         sock.send_to(&bytes, to).unwrap();
@@ -1431,9 +1424,14 @@ fn a_busy_spectate_host_never_holds_up_the_receive_threads_and_keeps_the_watcher
         "錠を持たれている間に観戦のホストが動いた"
     );
     drop(guard);
-    // 離した後の周回で積んであったJOINを処理する(失われていない)。
+    // ロックを放した後の周回で待っていたJOINが処理される。IPv4とIPv6は別の受信スレッドが処理するので両方を待つ。
     let t0 = Instant::now();
-    while h.rx.spectate_snapshot().map_or(0, |s| s.host.joined) < 1 {
+    while h
+        .rx
+        .spectate_snapshot()
+        .map_or(0, |s| s.via.recv_v4 + s.via.recv_v6)
+        < 2
+    {
         assert!(
             t0.elapsed() < Duration::from_secs(3),
             "積んだ JOIN が処理されない: {:?}",
@@ -1447,6 +1445,7 @@ fn a_busy_spectate_host_never_holds_up_the_receive_threads_and_keeps_the_watcher
         (1, 1, 0),
         "{snap:?}"
     );
+    assert!(snap.host.joined >= 1, "積んだJOINが断られた: {snap:?}");
     h.net.wait(1_000);
 }
 
@@ -1495,8 +1494,8 @@ fn the_queue_behind_a_busy_lock_is_bounded_and_counts_what_it_drops() {
     drop(net);
 }
 
-/// ゲームのスレッドが書いた対戦の往復の要約（`Net::note_delay`）が受信スレッドの観戦者への送信に届く。
-/// 往復が延びていれば送信を止める（遅れた観戦者へ記録を速く送る追いつきの送信が無いので半分にしない）。延びていない要約と「サンプルなし」では下げない。
+/// ゲームのスレッドが書いた対戦の往復時間の要約（`Net::note_delay`）が観戦者へ送る受信スレッドに届く。
+/// 往復が延びていれば観戦者への送信を止める。遅れた観戦者への追いつきの送信があればまず半分にするが、この検査にはないのですぐ止まる。
 #[test]
 fn the_delay_noted_on_the_game_thread_reaches_the_spectate_sender() {
     use higanr_core::rtt_probe::DelaySnapshot;
@@ -1523,7 +1522,7 @@ fn the_delay_noted_on_the_game_thread_reaches_the_spectate_sender() {
             base_ms: 30,
         }));
     };
-    // 延びていない要約・サンプルなしを0.3秒渡し続けても下げない（受信スレッドは50 msごとには回る）。
+    // 延びていない要約と「サンプルなし」を0.3秒渡し続けても下げない。受信スレッドはその間に何度も回る（長くても50 msごと）。
     let t0 = Instant::now();
     while t0.elapsed() < Duration::from_millis(300) {
         note(&mut net, 35);
@@ -1535,7 +1534,7 @@ fn the_delay_noted_on_the_game_thread_reaches_the_spectate_sender() {
     let t0 = Instant::now();
     loop {
         note(&mut net, 80);
-        // 遅れた観戦者へ記録を速く送る追いつきの送信が無いので半分にせず止める。
+        // 追いつきの送信がないので半分にせずに止める。
         if level(&rx) == (FULL_PPM, true) {
             break;
         }
@@ -1548,7 +1547,7 @@ fn the_delay_noted_on_the_game_thread_reaches_the_spectate_sender() {
     drop(net);
 }
 
-/// ゲームのスレッドが書いた自分の上り（`Net::note_host_uplink`）が受信スレッドの観戦者への送信に届く。
+/// ゲームのスレッドが書いた自分の上り回線の速さ（`Net::note_host_uplink`）が観戦者へ送る受信スレッドに届く。
 #[test]
 fn the_own_uplink_noted_on_the_game_thread_reaches_the_spectate_sender() {
     let peer = UdpSocket::bind(lo(0)).unwrap();

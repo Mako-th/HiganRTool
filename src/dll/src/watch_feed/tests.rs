@@ -1,15 +1,17 @@
-//! 一覧の接続のスレッド（`watch_feed.rs`）の検査。偽のルームサーバー（loopback）と本物のWinHTTPで実時間に回すものは`#[ignore]`。
-//! 外へは接続しない（`127.0.0.1`と`Proxy::Direct`）。名前・ルーム名は合成の値だけ。
+//! 観戦の一覧の接続（`watch_feed.rs`）の検査。`#[ignore]`の検査は偽のルームサーバーに本物のWinHTTPで接続するので数秒かかる。
+//! 外へは接続しない（`127.0.0.1`と`Proxy::Direct`）。名前とルーム名は架空のもの。
 use super::*;
 
-use std::time::Instant;
+use std::sync::atomic::Ordering;
+use std::time::{Duration, Instant};
 
 use higanr_core::room_queue::AssignedRoom;
 use higanr_core::watch_list::{Posting, WatchName, WatchRow, WatchSnapshot};
 use higanr_core::wire::Mode;
 
+use crate::list_feed::failure_line;
 use crate::net_room::fake::FakeServer;
-use crate::net_room::{Base, HostListConn};
+use crate::net_room::{Base, HostListConn, TransportNote};
 use crate::room_win::{Proxy, Timeouts};
 
 const BUILD: u32 = 11;
@@ -29,7 +31,7 @@ fn opts(base: &str) -> RoomOptions {
     }
 }
 
-/// 偽サーバーが`q`の割り当てのルームについて発行したチケットを付けた投稿。
+/// 観戦の一覧に載せる内容。`q`は割り当てられたルーム名。チケットは偽サーバーがその観戦用のルームに発行したもの。
 fn posting(srv: &FakeServer, p1: &str, q: &str) -> Posting {
     let room = AssignedRoom::parse(q).unwrap();
     Posting {
@@ -43,7 +45,7 @@ fn posting(srv: &FakeServer, p1: &str, q: &str) -> Posting {
     }
 }
 
-/// 一覧のバッファを読む側（ゲームのスレッドの代わり）。
+/// 一覧のバッファを読む側。製品ではゲームのスレッドが読む。
 struct Reader {
     link: Arc<UiLink>,
     seen: u32,
@@ -85,7 +87,7 @@ impl Reader {
     }
 }
 
-/// 一覧に載せる接続で1件投稿し、載るまでポーリングする（対戦のホストの代わり）。
+/// 対戦のホストの代わりに1件を投稿し、一覧に載るまで待つ。
 fn host(srv: &FakeServer, p1: &str, q: &str) -> HostListConn {
     let mut c =
         HostListConn::start_post(&opts(&srv.base()), BUILD, posting(srv, p1, q), 0).unwrap();
@@ -96,7 +98,7 @@ fn host(srv: &FakeServer, p1: &str, q: &str) -> HostListConn {
         c.poll();
         std::thread::sleep(Duration::from_millis(5));
     }
-    // 載った通知（listed）を受けて観戦者の数をルームサーバーへ送信できる状態にする。
+    // 載った通知（listed）を受けておく。受けるまでは観戦者の数をルームサーバーへ送信できない。
     std::thread::sleep(Duration::from_millis(100));
     c.poll();
     c
@@ -119,11 +121,43 @@ fn a_stopped_feed_can_no_longer_write_the_box_and_a_new_one_can() {
     publish(&link, old, ListStatus::Ready, &[row]);
     r.poll();
     assert_eq!(r.snap.len(), 1, "いまの世代は書ける");
-    // 世代が進んだ（止めた・次を作った）ら古い世代は書き込めない。
+    // 止めたときと次を始めたときは世代が進み、古い世代は書き込めなくなる。
     link.next_watch_generation();
+    let v = link.watch_list_version();
     publish(&link, old, ListStatus::Ready, &[]);
     r.poll();
     assert_eq!(r.snap.len(), 1, "止めた後の古いスレッドが入れ物を書いた");
+    assert_eq!(
+        link.watch_list_version(),
+        v,
+        "止めた後の古いスレッドがバッファを書いた"
+    );
+}
+
+#[test]
+fn a_watch_list_written_under_the_previous_generation_is_not_taken() {
+    let link = Arc::new(UiLink::new());
+    let old = link.next_watch_generation();
+    let mut r = Reader::new(&link);
+    let row = WatchRow {
+        hash: [9; 8],
+        p1: WatchName::parse("a").unwrap(),
+        p2: WatchName::parse("b").unwrap(),
+        mode: Mode::Delay,
+        delay: 0,
+        watchers: 0,
+        cap: 10,
+    };
+    // 一覧を書いた直後に画面が開き直された場合。
+    publish(&link, old, ListStatus::Ready, &[row]);
+    link.next_watch_generation();
+    r.poll();
+    assert!(r.snap.is_empty(), "前の世代の一覧を受け取った");
+    assert_eq!(r.seen, link.watch_list_version(), "毎回読み直す");
+    // いまの世代で書いた一覧は読める。
+    link.publish_watch_list(ListStatus::Failed, &[]);
+    r.poll();
+    assert_eq!(r.snap.status, ListStatus::Failed);
 }
 
 #[test]
@@ -133,7 +167,7 @@ fn the_feed_shows_the_servers_list_follows_its_changes_and_closes_when_stopped()
     let link = Arc::new(UiLink::new());
     let mut rd = Reader::new(&link);
     let feed = WatchFeed::start(Arc::clone(&link), opts(&srv.base()), BUILD).unwrap();
-    // 空の一覧が届く（取得中 → 0件）。
+    // 空の一覧が届くと「取得中」から0件になる。
     rd.wait("空の一覧が届く", |s| s.status == ListStatus::Ready);
     assert_eq!(rd.snap.len(), 0);
     assert_eq!(
@@ -141,7 +175,7 @@ fn the_feed_shows_the_servers_list_follows_its_changes_and_closes_when_stopped()
         1,
         "一覧の画面の間は 1 本だけ見ている"
     );
-    // 載ると全体が届く（観戦用のルーム名は割り当ての名から導いたもの）。
+    // 1件載ると一覧の全体が届く。観戦用のルーム名は割り当てられた名前から作る。
     let mut a = host(&srv, "alice", Q);
     rd.wait("1 件載る", |s| s.len() == 1);
     let row = rd.snap.rows()[0];
@@ -185,7 +219,7 @@ fn the_feed_shows_the_servers_list_follows_its_changes_and_closes_when_stopped()
     assert_eq!(rd.snap.rows()[0].p1.as_str(), "carol");
     b.cancel();
     rd.wait("0 件になる", |s| s.is_empty());
-    // 止めると見る口の接続が閉じる。
+    // 止めると一覧を見る接続が閉じる。
     let t = Instant::now();
     feed.join();
     assert!(
@@ -210,12 +244,12 @@ fn the_failure_line_carries_the_transport_step_and_code_only() {
         step: Step::ReceiveResponse,
         code: 12002,
     }];
-    let line = failure_line(&"X", &notes);
+    let line = failure_line("観戦の一覧", &"X", &notes);
     assert!(
         line.contains("ReceiveResponse") && line.contains("12002"),
         "{line}"
     );
-    assert!(!failure_line(&"X", &[]).contains("運び"));
+    assert!(!failure_line("観戦の一覧", &"X", &[]).contains("運び"));
 }
 
 #[test]
@@ -255,7 +289,7 @@ fn the_feed_silently_rejoins_when_the_view_expires_and_keeps_doing_so_after_each
     let views = || srv.seen.watch_view_upgrades.load(Ordering::Acquire);
     assert_eq!(views(), 1);
 
-    // 期限切れ → 黙って入り直す。入り直した接続の一覧（2件目の追加）が届くまで画面は失敗にならない。
+    // 期限が切れたら画面はそのままで接続し直す。2件目が載った一覧が届くまで失敗の表示にならない。
     srv.expire_views(BUILD);
     let t0 = Instant::now();
     while views() < 2 {
@@ -268,7 +302,7 @@ fn the_feed_silently_rejoins_when_the_view_expires_and_keeps_doing_so_after_each
     rd.wait("入り直した接続で 2 件届く", |s| s.len() == 2);
     assert_eq!(rd.snap.status, ListStatus::Ready);
 
-    // 一覧を受けた後の2回目の期限切れも入り直す（入り直しの回数がリセットされている）。
+    // 接続し直した後に一覧を受けていれば次の期限切れでも接続し直す。一覧を受けないうちにまた切れたら失敗になる。
     srv.expire_views(BUILD);
     let t0 = Instant::now();
     while views() < 3 {

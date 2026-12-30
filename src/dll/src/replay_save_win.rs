@@ -1,13 +1,9 @@
-//! 自動保存の、ゲームのスレッドの層とWin32の層（unsafeはここにもある。1つずつ`// SAFETY:`）。判断は`replay_save.rs`（pure）。
-//! 有効にするのは`HiganRTool.ini`の`[replay]`に`enable = 1`があるときだけ（`arm`）。有効にしなければ`on_tick`はアトミック変数を1つ読んで戻る。
-//! - 入口`on_tick`（台本・ネットワークの分岐`script_win::script_on_tick`の先頭からゲームのスレッドで毎tick呼ばれる）とゲームのスレッドの状態（`DRIVER`）。
-//!   触るのはゲームのスレッドだけなので`try_lock`は必ず取れる。待たない。
-//! - ゲームのメモリの読み書きと保存関数の呼び出し（`RealSaveIo`）。保存関数は素のアセンブリのトランポリン`save_call`で呼ぶ。
-//!   `call`の直前に、ゲームの見積もりのループ（`0x00420CA0`）が読む10ワードを読んで記録する。
-//!   そこへヘッダの本当のフラグを書く（自分のスタックのespより下だけ）。
-//!   書いた後の10ワードで見積もりを計算し、要る上限より小さければ呼ばない。
-//! - 保管庫のスレッド（`arm`が作る）とそのWin32のインターフェース（`RealVaultOs`）。
-//!   このインターフェースはゲームのexeのフォルダを読み、ANSIのパスを`CreateFileA`で開いて確保したファイルと同じかどうかを見る。
+//! リプレイの自動保存のうち、ゲームのメモリ・保存関数の呼び出し・Win32を扱う層。いつ保存するかの判断は`replay_save.rs`。
+//! `HiganRTool.ini`の`[replay]`に`enable = 1`があるときだけ`arm`が有効にする。
+//!
+//! - ゲームのスレッド（`on_tick`）: 入力の処理から毎tick呼ばれる。状態（`DRIVER`）に触るのはこのスレッドだけなのでロックは必ず取れて待たない
+//! - ゲームのメモリ（`RealSaveIo`）: 値を読み書きし、保存関数を呼ぶ。呼び出しはアセンブリのトランポリン`save_call`を通し、そこでゲームの見積もりの誤りを避ける
+//! - 保管庫のスレッド（`arm`が作る）: 保存先のファイルを準備する。Win32の部分が`RealVaultOs`。保存関数と同じ`CreateFileA`でパスを開き、確保したファイルと同じかどうかを調べる
 
 #[cfg(not(target_arch = "x86"))]
 compile_error!(
@@ -36,14 +32,14 @@ use windows_sys::Win32::Storage::FileSystem::{
     OPEN_EXISTING,
 };
 use windows_sys::Win32::System::Diagnostics::Debug::WriteProcessMemory;
-use windows_sys::Win32::System::Performance::{QueryPerformanceCounter, QueryPerformanceFrequency};
 use windows_sys::Win32::System::Threading::GetCurrentProcess;
 
-use crate::menu::MemRead;
-use crate::menu_win::OwnProcess;
+use crate::menu_watch::MemRead;
+use crate::menu_watch_win::OwnProcess;
 use crate::names::{LocalTime, is_same_or_inside, side_file_name};
 use crate::net_config::NetSettings;
 use crate::netplay::NetPlay;
+use crate::pacing_win;
 use crate::replay_save::{
     CHAIN_LIMIT, CallOut, Driver, EstimateReal, Handoff, LOG_SUFFIX, NameEnv, NetView, Outcome,
     RNG_BYTES, STAGES, SaveIo, VaultOs, WORKER_PERIOD_MS, Watching, Worker, read_sides,
@@ -62,18 +58,18 @@ use crate::trial_summary::ReplayFacts;
 use crate::win::{self, read_own_into, read_own_memory};
 use higanr_core::replay_rounds::Boundary;
 
-/// 自動保存が有効かどうか。0から1にするのは`arm`（アドレスを保存して保管庫のスレッドを作った後）。1から0にするのはパニックを受けたとき。
+/// 自動保存が有効かどうか。`arm`がアドレスを保存して保管庫のスレッドを作った後に1にする。パニックを受けたら0に戻す。
 pub static ARMED: AtomicU32 = AtomicU32::new(0);
 pub static PANICKED: AtomicU32 = AtomicU32::new(0);
 pub static HANDOFF: Handoff = Handoff::new();
 /// ゲームのスレッドの状態。触るのはゲームのスレッドの`on_tick`だけ（`try_lock`で取れなければ何もしない）。
 static DRIVER: Mutex<Driver> = Mutex::new(Driver::new());
-/// QueryPerformanceFrequency（`arm`が設定する。0なら所要は0と書く）。
+/// QueryPerformanceFrequencyの値。`arm`が設定する。0なら所要時間は0と書く。
 static QPC_FREQ: AtomicU64 = AtomicU64::new(0);
-/// 今のマッチで保存関数を呼んだかどうか（`Driver::saved_this_seg`のコピー。`on_tick`が毎tick書く）。ロックを取らずに読むためのコピー。
+/// 今のマッチで保存関数を呼んだかどうか。`on_tick`が毎tick`Driver::saved_this_seg`からコピーする。ロックを取らずに読めるようにするため。
 static SEG_SAVED: AtomicU32 = AtomicU32::new(0);
 
-/// ゲームのスレッドが直接読むアドレス（`arm`が読み取り可能と検証してから保存する。検査では自分の静的変数）。
+/// ゲームのスレッドが直接読むアドレス。`arm`が読み取れることを検証してから保存する。検査では自分の静的変数を指す。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SaveAddrs {
     pub supervisor: u32,
@@ -86,14 +82,14 @@ pub struct SaveAddrs {
     pub rng: u32,
     pub save_fn: u32,
     pub est_base_site: u32,
-    /// `completed_rounds`・`round_frames`（ラウンドごとの記録）。
+    /// 終わったラウンドの数と、今のラウンドが始まってからのフレーム数。
     pub completed_rounds: u32,
     pub round_frames: u32,
-    /// 1P・2PのPlayerへのポインタのフィールドとスコアを持つブロックへのポインタのフィールド。フィールドそのものは直接読み、先は例外を出さない読み方でたどる。
+    /// 1P・2PのPlayerへのポインタと、スコアを持つブロックへのポインタが入っているアドレス。直接読むのはポインタだけ。先は例外を出さない読み方でたどる。
     pub players: [u32; 2],
     pub stats: [u32; 2],
-    /// ゲームの設定のコピーへのポインタのフィールド（`[欄]+0xB4` / `+0xB5`が生きた試合の1P / 2Pのチャージ型）。
-    /// フィールドそのものは`arm`が読み取り可能と検証し、先は例外を出さない読み方でたどる。
+    /// ゲームのオプションのコピーへのポインタが入っているアドレス。コピーの`+0xB4` / `+0xB5`が今のマッチの1P / 2Pのチャージ型。
+    /// 直接読むのはポインタだけ。先は例外を出さない読み方でたどる。
     pub options_copy: u32,
 }
 
@@ -141,6 +137,18 @@ impl SaveAddrs {
             (self.stats[1], 4),
             (self.options_copy, 4),
         ]
+    }
+
+    /// 直接読むアドレスが全部読み取れるかを検証する。
+    pub fn check_readable(&self) -> Result<(), String> {
+        for (addr, len) in self.direct_ranges() {
+            if read_own_memory(addr, len as usize).is_none() {
+                return Err(format!(
+                    "直接読むアドレス 0x{addr:08X}（{len} バイト）が読み取り不能"
+                ));
+            }
+        }
+        Ok(())
     }
 
     fn words(&self) -> [u32; ADDR_WORDS] {
@@ -215,9 +223,18 @@ pub fn facts() -> ReplayFacts {
     }
 }
 
-/// 入力の地点（ゲームのスレッド）から毎tick。`np`はネットワークが動いていればネットワークのセッション。`watching`は観戦者の実行で見えるもの。
-/// パニックは受けて外へ出さず、自動保存を止める（台本とネットワークはそのまま）。
+/// 入力の処理からゲームのスレッドで毎tick呼ばれる。
+/// `np`: ネットワークが動いているときのセッション / `watching`: 観戦者かどうかと、観戦しているマッチの2人の名前
 pub fn on_tick(np: Option<&NetPlay>, watching: Watching) {
+    with_driver(|d, io| {
+        d.tick_watching(&HANDOFF, io, np.and_then(NetView::of), watching);
+        SEG_SAVED.store(u32::from(d.saved_this_seg()), Ordering::Relaxed);
+    });
+}
+
+/// 自動保存が有効なら`DRIVER`を取って`f`を呼ぶ（ゲームのスレッド用）。無効ならアトミック変数を1つ読むだけで戻る。
+/// `f`のパニックは外へ出さず自動保存だけを止める。台本とネットワークは続ける。
+fn with_driver(f: impl FnOnce(&mut Driver, &mut RealSaveIo)) {
     if ARMED.load(Ordering::Acquire) == 0 {
         return;
     }
@@ -228,14 +245,17 @@ pub fn on_tick(np: Option<&NetPlay>, watching: Watching) {
         let mut io = RealSaveIo {
             a: SaveAddrs::load(),
         };
-        d.tick_watching(&HANDOFF, &mut io, np.and_then(NetView::of), watching);
-        SEG_SAVED.store(u32::from(d.saved_this_seg()), Ordering::Relaxed);
+        f(&mut d, &mut io);
     }));
     if r.is_err() {
         SEG_SAVED.store(0, Ordering::Relaxed);
-        ARMED.store(0, Ordering::SeqCst);
-        PANICKED.store(1, Ordering::SeqCst);
+        stop_after_panic();
     }
+}
+
+fn stop_after_panic() {
+    ARMED.store(0, Ordering::SeqCst);
+    PANICKED.store(1, Ordering::SeqCst);
 }
 
 #[cfg(test)]
@@ -249,36 +269,17 @@ pub(crate) fn confirmed_hook_calls() -> u32 {
     CONFIRMED_HOOK_CALLS.with(core::cell::Cell::get)
 }
 
-/// rollbackで確定したtickの直後（`GameWindow::tick`からゲームのスレッドで呼ばれる）。
-/// ラウンドの境目の値をそのtickのまま読む。
-/// 有効にしていない実行はアトミック変数を1つ読んで戻る。
-/// `DRIVER`は`on_tick`が終わった後（フレームの始まりの後）にしか来ないので`try_lock`は取れる。
-/// パニックは受けて外へ出さず、自動保存を止める。
+/// rollbackで確定したtickの直後に`GameWindow::tick`がゲームのスレッドで呼ぶ。ラウンドの境目の値をそのtickの状態のまま読む。
+/// `on_tick`が終わった後にしか呼ばれないので`DRIVER`のロックは取れる。
 pub fn on_confirmed_tick() {
     #[cfg(test)]
     CONFIRMED_HOOK_CALLS.with(|c| c.set(c.get() + 1));
-    if ARMED.load(Ordering::Acquire) == 0 {
-        return;
-    }
-    let r = catch_unwind(AssertUnwindSafe(|| {
-        let Ok(mut d) = DRIVER.try_lock() else {
-            return;
-        };
-        let mut io = RealSaveIo {
-            a: SaveAddrs::load(),
-        };
-        d.note_confirmed_tick(&mut io);
-    }));
-    if r.is_err() {
-        SEG_SAVED.store(0, Ordering::Relaxed);
-        ARMED.store(0, Ordering::SeqCst);
-        PANICKED.store(1, Ordering::SeqCst);
-    }
+    with_driver(|d, io| d.note_confirmed_tick(io));
 }
 
-/// このツールの自動保存が今のマッチで保存関数を呼んだかどうか。
-/// 次の場合はfalse: 有効にしていない実行・パニックで止めた後・このマッチで呼んでいない（見積もりで呼ばなかった・準備が間に合わなかった・試みていない）。
-/// 同じtickの`on_tick`の後に読むこと。
+/// 今のマッチで自動保存が保存関数を呼んだかどうか。
+/// 自動保存が無効なとき・パニックで止めた後・準備が間に合わないなどの理由で呼ばなかったときはfalse。
+/// 同じtickの`on_tick`より後に読む。
 pub fn saved_this_seg() -> bool {
     ARMED.load(Ordering::Acquire) != 0 && SEG_SAVED.load(Ordering::Relaxed) != 0
 }
@@ -290,8 +291,8 @@ pub(crate) fn set_seg_saved_for_test(armed: bool, saved: bool) {
     ARMED.store(u32::from(armed), Ordering::SeqCst);
 }
 
-/// `[addr, addr + N)`を直接読む（1バイトずつ）。
-/// 呼んでよいのは`SaveAddrs::direct_ranges`の範囲の中（`arm`が読み取り可能と検証したth09.exeの .dataと .text）と、保存関数の先頭の署名の12バイトだけ。
+/// `[addr, addr + N)`を1バイトずつ直接読む。
+/// 渡してよいのは、`arm`が読み取れることを検証した`SaveAddrs::direct_ranges`の範囲（th09.exeの .dataと .text）と、保存関数の先頭の12バイトだけ。
 fn rd<const N: usize>(addr: u32) -> [u8; N] {
     core::array::from_fn(|i| {
         // SAFETY: 呼び出し元が`arm`が検証した範囲のアドレスだけを渡す。volatileはゲームのスレッドが書き換えるフィールドの読みをコンパイラにまとめさせないため。
@@ -316,14 +317,7 @@ fn to_timestamp(t: LocalTime) -> Timestamp {
 }
 
 fn qpc_now_us() -> u64 {
-    let f = QPC_FREQ.load(Ordering::Relaxed);
-    if f == 0 {
-        return 0;
-    }
-    let mut q: i64 = 0;
-    // SAFETY: `q`は書き込み可能なi64（LARGE_INTEGERと同じ大きさ）。XP以降は失敗しない。
-    unsafe { QueryPerformanceCounter(&mut q) };
-    (u128::from(q.max(0) as u64) * 1_000_000 / u128::from(f)) as u64
+    higanr_core::pacing::ticks_to_us_floor(pacing_win::qpc(), QPC_FREQ.load(Ordering::Relaxed))
 }
 
 pub struct RealSaveIo {
@@ -401,7 +395,7 @@ impl SaveIo for RealSaveIo {
     fn write_rng(&mut self, v: &[u8; RNG_BYTES]) {
         for (i, b) in v.iter().enumerate() {
             // SAFETY: `[rng, rng + 12)`は`arm`が読み取り可能と検証したth09.exeの .data（乱数の状態と抽選回数 —— `th09_addr::RNG_ADDR`）。
-            // 書くのは同じスレッドが直前に読んだ値だけ（保存が行った3回の抽選を無かったことにする）。
+            // 書くのは同じスレッドが直前に読んだ値だけ（保存が行った3回の抽選をなかったことにする）。
             unsafe { core::ptr::write_volatile((self.a.rng as usize + i) as *mut u8, *b) };
         }
     }
@@ -488,8 +482,8 @@ impl SaveIo for RealSaveIo {
     }
 }
 
-/// 面ごとのチャンクの数（先頭のチャンクを含む）。先頭のチャンクはReplayManager `rm`の中に埋め込まれていて、そこから次をたどる（`0x00420CB0`〜`0x00420CBF`）。
-/// 読み取れない・`CHAIN_LIMIT`を超えるなら`None`。確保しない。ゲームのスレッドで使える。
+/// 面ごとのチャンクの数。先頭のチャンクはReplayManager（`rm`）の中に埋め込まれているので使っていない面でも1になる。その次からはポインタをたどる（`0x00420CB0`〜`0x00420CBF`）。
+/// 読み取れないか`CHAIN_LIMIT`を超えたら`None`。確保しないのでゲームのスレッドで使える。
 pub(crate) fn count_chunks<M: MemRead>(m: &mut M, rm: u32) -> Option<[u32; STAGES]> {
     let mut chunks = [0u32; STAGES];
     for (i, slot) in chunks.iter_mut().enumerate() {
@@ -508,7 +502,7 @@ pub(crate) fn count_chunks<M: MemRead>(m: &mut M, rm: u32) -> Option<[u32; STAGE
     Some(chunks)
 }
 
-/// 自分のプロセスへ1バイトを例外を出さない書き方で書く（アドレスが確保されていない・書き込めないならfalse。例外は出ない）。
+/// 自分のプロセスのメモリへ1バイト書く。確保されていないアドレスや書き込めないアドレスでも例外を出さない。戻り値: 書けたかどうか。
 fn write_own_u8(addr: u32, v: u8) -> bool {
     let mut n: usize = 0;
     // SAFETY: 自分のプロセスの擬似ハンドルと書き込み先のアドレス・書き込み元（スタックの`v`）・長さ1・書き込んだバイト数の格納先を渡すだけ。
@@ -525,31 +519,37 @@ fn write_own_u8(addr: u32, v: u8) -> bool {
     ok != 0 && n == 1
 }
 
-/// `call`の時点のesp（E）から、ゲームの見積もりのループが読む10ワードの始まりまで（`E − 0x200`）。
+/// 保存関数を呼ぶ`call`の時点のespから、見積もりのループが読む10ワードの始まりまでのバイト数（0x200）。
 const SNAP_BELOW: u32 = REPLAY_SAVE_FRAME_SHIFT + SAVE_EST_FLAGS_EBP;
 
-// SAFETY（`#[unsafe(naked)]`）: cdeclの関数（引数11個`[esp+4]`〜`[esp+44]`、戻り値eax）。ebx・esi・edi・ebpはpushして最後にpopで戻す。
-// - 名前を積んだ直後のespをEとする。
-//   `[E − 0x200 + 4i]`（i = 0〜9）は、保存関数の先頭の`push ebp; mov ebp,esp`の後の`-0x1F8(%ebp,%esi,4)`（`0x00420CA0`）と同じアドレス（ebp = E − 8）。
-//   保存関数の先頭から`0x00420CA0`までにそこへ書く命令は無い。
-// - 処理は次の順:
-//   ① その10ワードを`before`へコピーする。
-//   ② 本当のフラグ（ヘッダ`[this+8]`の`+0x20`の10ワードのコピー`flags`）をそこへ書く。
-//   ③ 読み戻して`after`へコピーする。
-//   ④ `after`で見積もりを計算する。
-//   ゲームのループはフラグが0かどうかしか見ない（`0x00420CA7 test %eax,%eax`）。
-//   そのため本当のフラグを書けば、ゲームが確保の後`0x00420CEB`でヘッダをコピーしてから使うのと同じ面を数える。
-//   コピーは確保の後に同じ値で上書きされるので、書いた値がゲームのその後に残ることは無い。
-// - 書くのはこのスレッドのスタックの、espより0x200〜0x1DCバイト下の40バイトだけ（ゲームのメモリにもコードにも書かない）。
-//   espより下は保存関数のフレームになる所で、呼び出し元の値は無い。
-//   また1ページ（4 KiB）の内側なので、スタックのガードページを越えない。
-//   割り込みはユーザーモードのスタックを使わず、この間にシステムコールも無い。
-//   ②から`call`までの間にpushも呼び出しも挟まない（挟めば書いた10ワードがEからずれるか、呼んだ関数のフレームで壊れる）。
-//   見積もりはeax・ecx・edx・esiだけで計算して`est_out`へ書く。`need`より小さければ名前を積み下ろして0を返す（保存関数を呼ばない）。
-// - 呼ぶときは ecx = this、edx = path、`[esp]` = 名前（fastcall。保存関数は`ret $0x4`で名前を後始末する）。
-//   保存関数はebx・esi・edi・ebpを保つ（`0x00420C69`・`0x00420C7F`〜`0x00420C80`のpushと`0x0042112B`〜`0x00421132`のpop。早い出口`0x0042112D`はebx・esiに触らない）。
-//   DFは呼ぶ側のRustの決まりで0。
-/// 保存関数を呼ぶトランポリン（`RealSaveIo::call_save`・メニューの保存の入口`menu_save_win`と検査からだけ呼ぶ）。
+// SAFETY（`#[unsafe(naked)]`）: cdeclの関数。引数は11個（`[esp+4]`〜`[esp+44]`）、戻り値はeax。ebx・esi・edi・ebpはpushして最後にpopで戻す。
+//
+// 手順（名前を積んだ直後のespをEとする）:
+// ① `E − 0x200`からの10ワードを、書き換える前に`before`へコピーする
+// ② そこへ、面を使ったかどうかの本当の印`flags`（ヘッダ`[this+8]`の`+0x20`の10ワード）を書く
+// ③ 読み戻して`after`へコピーする
+// ④ `after`からゲームと同じ見積もりを計算して`est_out`へ書く。`need`より小さければ名前を下ろして0を返し、保存関数は呼ばない
+// ⑤ 保存関数を呼ぶ。ecx = this、edx = path、`[esp]` = 名前（fastcall）。名前は保存関数が`ret $0x4`で下ろす
+//
+// ②で見積もりが正しくなる理由:
+// - 保存関数の先頭の`push ebp; mov ebp,esp`の後は ebp = E − 8。見積もりのループが読む`-0x1F8(%ebp,%esi,4)`（`0x00420CA0`）は`E − 0x200 + 4i`（i = 0〜9）と同じアドレスになる
+// - 保存関数の先頭から`0x00420CA0`までにそこへ書く命令はない
+// - ループは印が0かどうかしか見ない（`0x00420CA7 test %eax,%eax`）
+// - 確保の後にゲームはヘッダを同じ場所へコピーしてから使う（`0x00420CEB`）。書いた値は同じ値で上書きされるので後に残らない
+//
+// スタックを壊さない理由:
+// - 書くのはこのスレッドのスタックの、espより0x200〜0x1DCバイト下の40バイトだけ。ゲームのメモリにもコードにも書かない
+// - espより下は保存関数のフレームになる所で、呼び出し元の値はない。1ページ（4 KiB）の内側なのでスタックのガードページも越えない
+// - 割り込みはユーザーモードのスタックを使わず、この間にシステムコールもない
+// - ②から`call`までの間にpushも関数の呼び出しもしない。すると書いた10ワードの位置がEからずれるか、呼んだ関数のフレームで壊れる
+//
+// 保存関数はebx・esi・edi・ebpを保つ（`0x00420C69`・`0x00420C7F`〜`0x00420C80`のpushと`0x0042112B`〜`0x00421132`のpop。早い出口`0x0042112D`はebx・esiに触らない）。
+// DFは呼ぶ側のRustの決まりで0。
+/// ゲームの保存関数を見積もりの誤りを避けて呼ぶトランポリン。
+/// ゲームは作業領域の大きさを見積もるときにまだ値の入っていないローカル変数を「面を使ったかどうか」の印として読む。
+/// その場所に本当の印を書いてから呼ぶと必要な大きさが確保される。
+/// 戻り値: 1 = 呼んだ、0 = 見積もりが`need`より小さいので呼ばなかった。
+/// 使ってよいのは`RealSaveIo::call_save`・`menu_save_win`・検査だけ。
 #[allow(clippy::too_many_arguments)]
 // 引数の並びは素のアセンブリの`[ebp + 8]`〜`[ebp + 48]`と1対1（構造体にするとアドレスの計算が増える）
 #[unsafe(naked)]
@@ -582,7 +582,7 @@ pub(crate) unsafe extern "C" fn save_call(
         "inc ecx",
         "cmp ecx, {stages}",
         "jl 6b",
-        // ② 本当のフラグを、ゲームのループが読む場所へ書く。
+        // ② 本当の印を、ゲームのループが読む場所へ書く。
         "mov esi, dword ptr [ebp + 28]",
         "xor ecx, ecx",
         "7:",
@@ -591,7 +591,7 @@ pub(crate) unsafe extern "C" fn save_call(
         "inc ecx",
         "cmp ecx, {stages}",
         "jl 7b",
-        // ③ 書いた10ワードを読み戻す（ここからcallまでpushも呼び出しも無い）。
+        // ③ 書いた10ワードを読み戻す（ここからcallまでpushも呼び出しもない）。
         "mov edi, dword ptr [ebp + 32]",
         "xor ecx, ecx",
         "8:",
@@ -600,7 +600,7 @@ pub(crate) unsafe extern "C" fn save_call(
         "inc ecx",
         "cmp ecx, {stages}",
         "jl 8b",
-        // ④ ゲームの見積もり（eax）= 初期値 ＋ 読み戻したフラグが0でない面の0x60 ＋ 0x54D9 × チャンクの数。
+        // ④ ゲームの見積もり（eax）= 初期値 ＋ 読み戻した印が0でない面の0x60 ＋ 0x54D9 × チャンクの数。
         "mov esi, dword ptr [ebp + 36]",
         "mov eax, dword ptr [ebp + 40]",
         "xor ecx, ecx",
@@ -649,7 +649,7 @@ fn file_id(h: HANDLE) -> Result<(u32, u32, u32), String> {
     // SAFETY: `h`は呼び出しの間開いているファイルのハンドル。`info`は書き込み可能な構造体そのもの。
     let ok = unsafe { GetFileInformationByHandle(h, &mut info) };
     if ok == 0 {
-        // SAFETY: 引数の無い呼び出し。直前の呼び出しの結果を指す。
+        // SAFETY: 引数のない呼び出し。直前の呼び出しの結果を指す。
         let code = unsafe { GetLastError() };
         return Err(format!("GetFileInformationByHandle が失敗（{code}）"));
     }
@@ -660,8 +660,8 @@ fn file_id(h: HANDLE) -> Result<(u32, u32, u32), String> {
     ))
 }
 
-/// `path`をこのプロセスから開いたファイルの識別子。属性を読む権利だけで開く（データを読み書きしない）。
-/// VirtualStoreの差し替えが有効ならOSが差し替え先を開く。
+/// `path`のファイルの識別子（ボリュームの番号とファイルの番号）。属性を読む権利だけで開くので中身には触らない。
+/// VirtualStoreへの差し替えが有効なら差し替え先のファイルの識別子になる。
 fn file_id_of_path(path: &Path) -> Result<(u32, u32, u32), String> {
     use std::os::windows::fs::OpenOptionsExt;
     let f = OpenOptions::new()
@@ -672,8 +672,8 @@ fn file_id_of_path(path: &Path) -> Result<(u32, u32, u32), String> {
     file_id(f.as_raw_handle() as HANDLE)
 }
 
-/// ANSIのパス`ansi`（NULなし）を保存関数と同じ`CreateFileA`の経路で開き、`file`と同じファイルかどうかを返す。
-/// 同じとは、ボリュームの番号とファイルの番号が同じこと。開くのは属性を読むためだけ。
+/// 保存関数と同じ`CreateFileA`で`ansi`（NULなしのANSIのパス）を開いたときに`file`と同じファイルになるかどうか。
+/// ボリュームの番号とファイルの番号で比べる。属性を読むためだけに開く。
 pub fn same_file_ansi(ansi: &[u8], file: &File) -> Result<bool, String> {
     if ansi.contains(&0) {
         return Err("パスに NUL が含まれています".to_string());
@@ -694,7 +694,7 @@ pub fn same_file_ansi(ansi: &[u8], file: &File) -> Result<bool, String> {
         )
     };
     if h == INVALID_HANDLE_VALUE {
-        // SAFETY: 引数の無い呼び出し。直前のCreateFileAの結果を指す。
+        // SAFETY: 引数のない呼び出し。直前のCreateFileAの結果を指す。
         let code = unsafe { GetLastError() };
         return Err(format!("CreateFileA で開けません（GetLastError = {code}）"));
     }
@@ -705,9 +705,9 @@ pub fn same_file_ansi(ansi: &[u8], file: &File) -> Result<bool, String> {
     Ok(a? == b)
 }
 
-/// 確保したファイルを更新時刻を書くためだけに開く（属性の書き込みの権利`FILE_WRITE_ATTRIBUTES`だけを指定し、共有は全部許し、既にあるファイルだけを開く）。
-/// データの読み書きの権利を持たないハンドルは共有の判定に数えられない。
-/// そのためゲームの保存が`CreateFileA(GENERIC_WRITE, 共有 0, CREATE_ALWAYS)`で開いても断られない（検査`touch_handle_does_not_block_the_games_create_always`）。
+/// 確保したファイルを更新時刻を書くためだけに開く。指定する権利は`FILE_WRITE_ATTRIBUTES`だけ。
+/// データを読み書きする権利のないハンドルは共有の判定に数えられない。
+/// そのためゲームの保存が同時に`CreateFileA(GENERIC_WRITE, 共有 0, CREATE_ALWAYS)`で開いても断られない。
 fn open_attributes_only(file: &Path) -> std::io::Result<File> {
     use std::os::windows::fs::OpenOptionsExt;
     OpenOptions::new()
@@ -743,7 +743,7 @@ impl VaultOs for RealVaultOs {
 
 // ---- 有効にする（読み取りのスレッド） ----
 
-/// リプレイ名の上限に使う環境を読む。Wineの判定は`ntdll`から関数を取得するので保存のスレッドで呼ぶ。
+/// リプレイの名前の長さの上限を決めるのに使う環境を読む。Wineの判定は`ntdll`から関数を取得するので保管庫のスレッドで呼ぶ。
 fn name_env_from_os() -> NameEnv {
     let var = |k: &str| {
         std::env::var_os(k)
@@ -768,7 +768,8 @@ fn name_env_from_os() -> NameEnv {
     }
 }
 
-/// 保管庫のスレッドのログの書き込み関数。簡潔なときはファイルを作らず捨てる。詳細のときもユーザー名とゲームのフォルダ・IPのアドレスは伏せて書く。
+/// 保管庫のスレッドのログの書き込み先。詳細なログでなければファイルを作らずに捨てる。
+/// 詳細なログでもユーザー名・ゲームのフォルダ・IPアドレスは伏せて書く。
 fn open_worker_log(
     detail: bool,
     dir: &Path,
@@ -789,9 +790,12 @@ fn open_worker_log(
     )))
 }
 
-/// `HiganRTool.ini`の本文から`[replay]`を読み、`enable = 1`なら自動保存を有効にする。
-/// 有効にする手順は、保存関数の署名とアドレスを検証し、保管庫のスレッドのログを開き、保管庫のスレッドを作り、`ARMED` = 1 にすること。
-/// 有効にしたら、その旨の1行を`Ok(Some(...))`で返す。設定に無ければ`Ok(None)`。台本の分岐を開く前に呼ぶ。
+/// `HiganRTool.ini`の本文`ini_text`の`[replay]`に`enable = 1`があれば自動保存を有効にする。台本の分岐を開く前に呼ぶ。
+/// 1. 保存関数の署名と、直接読むアドレスを検証する
+/// 2. 保管庫のスレッドのログを開く
+/// 3. 保管庫のスレッドを作り、`ARMED`を1にする
+///
+/// 戻り値: 有効にしたら本ログ用の1行、設定になければ`None`。
 pub fn arm(
     ini_text: Option<&str>,
     net: Option<&NetSettings>,
@@ -818,13 +822,7 @@ pub fn arm(
         ));
     }
     let a = SaveAddrs::th09();
-    for (addr, len) in a.direct_ranges() {
-        if read_own_memory(addr, len as usize).is_none() {
-            return Err(format!(
-                "直接読むアドレス 0x{addr:08X}（{len} バイト）が読み取り不能"
-            ));
-        }
-    }
+    a.check_readable()?;
     let log = run_path.ok_or("本ログの場所が未決定")?;
     let dir = log.parent().ok_or("本ログのフォルダが不明")?;
     let exe = exe_dir.ok_or("exe のフォルダが不明")?;
@@ -848,10 +846,7 @@ pub fn arm(
         "M5b の自動保存（区切り方 {:?}）。保存関数 0x{REPLAY_SAVE_FN:08X} の署名が一致",
         settings.split,
     );
-    let mut f: i64 = 0;
-    // SAFETY: `f`は書き込み可能なi64。
-    unsafe { QueryPerformanceFrequency(&mut f) };
-    QPC_FREQ.store(f.max(0) as u64, Ordering::SeqCst);
+    QPC_FREQ.store(pacing_win::qpf(), Ordering::SeqCst);
     a.store();
     // ネットワークを組み込んだ実行では接続している間にだけ名前を確保する（`Worker::may_reserve`）。
     let mut worker = Worker::new(settings.split, self_name, net.is_some(), file)
@@ -869,8 +864,7 @@ pub fn arm(
                 }
             }));
             if r.is_err() {
-                ARMED.store(0, Ordering::SeqCst);
-                PANICKED.store(1, Ordering::SeqCst);
+                stop_after_panic();
                 win::debug_out("HiganRTool: 保管庫のスレッドでパニックを受けた。自動保存を止める");
             }
         })
@@ -899,7 +893,7 @@ mod tests {
     use crate::th09_addr::{GAME_MODE_MATCH, SAVE_EST_BASE};
     use core::sync::atomic::AtomicU8;
 
-    /// 偽の保存関数と偽のゲームは1セットしか無いので、1本ずつ走らせる。
+    /// 偽の保存関数と偽のゲームは1セットしかないので、1本ずつ走らせる。
     static SERIAL: Mutex<()> = Mutex::new(());
 
     static HITS: AtomicU32 = AtomicU32::new(0);
@@ -1003,7 +997,7 @@ mod tests {
     // SAFETY（`#[unsafe(naked)]`）: cdecl（引数1つ = 21ワードの表のアドレス）。呼ぶ側が保つレジスタをpush / popで戻す。
     // トランポリンを呼ぶ前に、`E − 0x200`からの10ワードへパターンを書く。
     // パターンは本物のゲームで「呼び出し元のスタックの残り」に当たる値。
-    // そこはトランポリンの積みと保存関数のフレームより下で、呼ぶ前に上書きされない。
+    // そこはトランポリンが積む所より下なので、保存関数を呼ぶ前に上書きされない。
     // 引数を積んで`save_call`を呼び、後始末して戻り値をそのまま返す。
     #[unsafe(naked)]
     unsafe extern "C" fn harness(_table: u32) -> u32 {
@@ -1054,7 +1048,7 @@ mod tests {
         est: u32,
     }
 
-    /// `pattern`は呼び出し元のスタックの残り（書く前の値）、`real`はヘッダの本当のフラグ。
+    /// `pattern`: 呼び出し元のスタックの残りの代わりの値 / `real`: 面を使ったかどうかの本当の印
     fn run_harness(
         func: u32,
         pattern: [u32; STAGES],
@@ -1097,7 +1091,7 @@ mod tests {
         core::array::from_fn(|i| SEEN_FLAGS[i].load(Ordering::SeqCst))
     }
 
-    /// 本当のフラグのサンプル: ワードごとに違う値にして0の面を混ぜる（0の面を数えたら見積もりが変わる）。
+    /// 本当の印のサンプル。ワードごとに違う値にして0の面も混ぜる。0の面を数えると見積もりが変わるので分かる。
     fn real_sample() -> [u32; STAGES] {
         let mut r: [u32; STAGES] = core::array::from_fn(|i| 0x0BB4_7000 + i as u32 * 0x44);
         r[1] = 0;
@@ -1681,9 +1675,7 @@ mod tests {
     #[test]
     fn the_worker_log_is_not_created_when_brief_and_hides_the_game_folder_and_addresses_when_detailed()
      {
-        let dir = std::env::temp_dir().join(format!("higanr_worker_log_{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
+        let dir = crate::test_dir::temp_dir("worker_log");
         // 公開用の走査が拾わないよう、ユーザーのフォルダのパスは組み立てて作る。
         let home = format!("C:{0}Users{0}alice", '\\');
         let game = format!("{home}\\Games\\th09");
@@ -1841,6 +1833,37 @@ mod tests {
         // 有効にしていない実行（`ARMED` = 0）で呼んでもゲームのメモリに触らず、パニックもしない。
         // 他の検査が`ARMED`を立てている間に当たっても、マッチが始まっていない記録は読まずに戻る。
         on_confirmed_tick();
+    }
+
+    #[test]
+    fn a_panic_on_the_game_thread_stops_the_saver() {
+        let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        let _h = crate::stub::testkit::REAL_HOOK_TESTS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let state = || [&ARMED, &SEG_SAVED, &PANICKED].map(|a| a.load(Ordering::SeqCst));
+        let before = PANICKED.swap(0, Ordering::SeqCst);
+        set_seg_saved_for_test(false, true);
+        with_driver(|_, _| panic!("検査: 有効でないのに呼んだ"));
+        assert_eq!(state(), [0, 1, 0]);
+        set_seg_saved_for_test(true, true);
+        with_driver(|_, _| {});
+        assert_eq!(state(), [1, 1, 0]);
+        with_driver(|_, _| panic!("検査: 自動保存の中のパニック"));
+        assert_eq!(state(), [0, 0, 1]);
+        DRIVER.clear_poison();
+        PANICKED.store(before, Ordering::SeqCst);
+    }
+
+    #[test]
+    fn an_unreadable_direct_address_is_named() {
+        let mut a = fake_addrs(0);
+        assert_eq!(a.check_readable(), Ok(()));
+        a.menu_flag = 1;
+        assert_eq!(
+            a.check_readable(),
+            Err("直接読むアドレス 0x00000001（1 バイト）が読み取り不能".to_string())
+        );
     }
 
     #[test]

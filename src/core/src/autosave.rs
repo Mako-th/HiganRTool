@@ -1,10 +1,10 @@
-//! マッチの終わりのリプレイの自動保存の判断のうちゲームのアドレスに依らないもの（pure）。
-//! - いつ保存を呼ぶか（`SaveGate`。場面・メニューのフラグ・読み込みの3つをdllが真偽にして渡す）
-//! - 印の結果（`result_of`。勝ち数から）と保存関数に渡す名前（`clock_name`。8バイトの`HH:MM:SS`）
-//! - exeのフォルダの形の検証（`exe_dir_of`）と保存関数へ渡すANSIのパス（`ansi_vault_path`）
-//! - `HiganRTool.ini`の`[replay]`の読み方（`settings_from_ini`）
-//!
-//! ゲームのアドレス・場面の番号・フォルダの中身はここに無い（dllが読んで渡す）。
+//! リプレイの自動保存の判断のうちゲームのアドレスに依らないもの。ゲームのメモリとフォルダの中身はDLLが読んで渡す。
+//! - `SaveGate`: いつ保存を呼ぶか
+//! - `result_of`: リプレイの印に書くマッチの結果
+//! - `clock_name`: 保存関数に渡す名前（8文字の`HH:MM:SS`）
+//! - `exe_dir_of`・`ansi_vault_path`: 保存関数に渡すパス
+//! - `sync_header_charge`: 保存の前にリプレイのヘッダのチャージ型を直す
+//! - `settings_from_ini`: `HiganRTool.ini`の`[replay]`の設定
 #![forbid(unsafe_code)]
 
 use crate::ansi::Ansi;
@@ -16,8 +16,8 @@ use crate::vault::Split;
 /// 保管庫のフォルダの名前（exeのフォルダの直下）。
 pub const VAULT_DIR: &str = "Replay_HiganRTool";
 pub const SECTION: &str = "replay";
-/// 保存関数に渡す名前の文字数。ゲームは長さを見ないstrcpyでヘッダの9バイトのフィールドへコピーする。
-/// NULを含めて収まる8文字までにする（9文字以上は隣の難易度のフィールドを壊す）。
+/// 保存関数に渡す名前の文字数。
+/// ゲームは長さを見ないstrcpyでヘッダの9バイトのフィールドへコピーする。9文字以上だと隣の難易度のフィールドを壊す。
 pub const NAME_LEN: usize = 8;
 /// 名前を入れるバッファの大きさ（8文字 ＋ NUL ＋ パディングの0。4の倍数）。
 pub const NAME_BUF: usize = 12;
@@ -28,28 +28,29 @@ pub const ANSI_PATH_MAX: usize = 259;
 pub enum SaveKind {
     /// マッチ終了時のメニューが出ている。
     MenuShown,
-    /// 場面2を抜ける・入り直すtick（保険）。
-    /// `menu_seen`がfalseならマッチは途中で終わった（一時停止から「タイトルへ」など）。
-    /// そのため印の結果はabort。
+    /// マッチの場面（2）を抜けるか再戦で作り直すtick。メニューの間に保存できなかったときの保険。
+    /// `menu_seen`: マッチ終了時のメニューを見たかどうか。falseならマッチは途中で終わった（一時停止から「タイトルへ」など）ので結果はabortになる
     Leaving { menu_seen: bool },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct GateScene {
     pub in_match: bool,
-    /// 次の要求がマッチでない（場面2を抜ける・作り直すtick）。`in_match`のときだけ意味がある。
+    /// 場面2を抜けるか作り直すtickかどうか（次の場面の要求がマッチでない）。`in_match`のときだけ意味がある。
     pub leaving: bool,
+    /// マッチ終了時のメニューが出ているかどうか。
     pub menu: bool,
-    /// 読み込み中（読み込みのスレッドがリプレイの物に触りうる間）。
+    /// 読み込み中かどうか。この間は読み込みのスレッドがリプレイのデータに触りうる。
     pub loading: bool,
 }
 
-/// いつ保存を呼ぶかを決める（ゲームのスレッドがtickごとに`tick`を呼ぶ）。
+/// マッチごとに1回だけ保存を呼ぶための判断。ゲームのスレッドが毎tick `tick`を呼ぶ。
 ///
-/// - マッチ（場面2に入ってから抜ける・作り直すまで）ごとに保存は1回だけ。
-///   メニューのフラグが`settle` tick続いたら`MenuShown`を返す。`finish`まで毎tick返す（パスの準備が間に合わなければ再試行できる）。
-///   場面2を抜ける・入り直すtickで未保存なら1回だけ`Leaving`を返す（描画だけのフレームで同じtickが繰り返されても2回は返さない）。
-/// - 呼んだ（か呼ばないと決めた）ら`finish`。場面2のまま次の要求も2に戻ったら（「再戦」）新しいマッチとして数え直す。
+/// 1. メニューが`settle` tick続いたら`MenuShown`を返す。`finish`が呼ばれるまで毎tick返すのでパスの準備が間に合わなければ次のtickにまた試せる
+/// 2. 保存しないまま場面2を抜ける（か作り直す）tickで1回だけ`Leaving`を返す。描画だけのフレームで同じtickが繰り返されても2回は返さない
+/// 3. 抜けるtickの後も場面2のままなら「再戦」なので新しいマッチとして数え直す
+///
+/// 呼び手は保存を呼んだときも呼ばないと決めたときも`finish`を呼ぶ。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SaveGate {
     settle: u32,
@@ -57,16 +58,17 @@ pub struct SaveGate {
     menu_seen: bool,
     done: bool,
     leaving: bool,
-    /// このマッチで保存関数を呼んだ（`mark_called`）。数え直しで解除される。
-    /// ネットワーク対戦の「リプレイを保存して終了」でゲームの保存の画面を飛ばしてよいかの材料（`save_skip`）。
+    /// このマッチで保存関数を呼んだかどうか（`mark_called`）。数え直すとfalseに戻る。
+    /// ネット対戦の「リプレイを保存して終了」でゲームの保存の画面を飛ばしてよいかの判断に使う（`save_skip`）。
     called: bool,
-    /// マッチの数（場面2に入る・再戦で作り直すたびに1増える。数え直しでは戻らない）。マッチごとの記録の区切りに使う。
+    /// マッチの番号。場面2に入るか再戦で作り直すたびに1増え、数え直しでは戻らない。マッチごとの記録の区切りに使う。
     epoch: u32,
+    /// 今のマッチをもう`epoch`に数えたかどうか。
     in_seg: bool,
 }
 
 impl SaveGate {
-    /// `settle`はメニューのフラグが何tick続いたら呼ぶか（dllはadonis rev5と同じ6）。
+    /// `settle`: メニューが何tick続いたら保存を呼ぶか。
     pub const fn new(settle: u32) -> Self {
         SaveGate {
             settle,
@@ -93,7 +95,7 @@ impl SaveGate {
         }
     }
 
-    /// マッチの番号。`tick`が新しいマッチの最初のtickで1増やす。
+    /// マッチの番号。新しいマッチの最初の`tick`で1増える。
     pub fn epoch(&self) -> u32 {
         self.epoch
     }
@@ -115,7 +117,7 @@ impl SaveGate {
             });
         }
         if self.leaving {
-            // 抜けるtickの後に場面2のまま次の要求も2に戻った（「再戦」）。
+            // 抜けるtickの後も場面2のまま。「再戦」が選ばれた。
             self.fresh();
             self.enter_seg();
         }
@@ -140,15 +142,16 @@ impl SaveGate {
         self.called = true;
     }
 
-    /// 場面2を抜けるtickの後も次のマッチに数え直すまでは残る（抜けるtickの後半でネットワーク処理が「保存して終了」を見るため）。
+    /// 場面2を抜けるtickの後も次のマッチを数え始めるまで残る。抜けるtickの後半でネットワークの処理が「保存して終了」を見るため。
     pub fn called(&self) -> bool {
         self.called
     }
 }
 
-/// 印の結果（自分から見た）。勝ち数はサイドごと。`required`は勝ちに要る数（ゲームは勝ち数を1増やした後に`required`と比べてラウンドの演出を決める）。
+/// 自分から見たマッチの結果。リプレイの印に書く。
+/// `p1_wins`・`p2_wins`: 取ったラウンドの数 / `required`: 勝ちに要るラウンドの数。ゲームも勝ち数を1増やした後に`required`と比べる
 /// メニューを見ずに抜けたマッチはabort。
-/// 両サイドの勝ち数がrequiredに届いた場合と両サイドとも届いていない場合（メニューが出ていれば起きないはず）はdrawにする。
+/// 両サイドとも`required`に届いた場合と、どちらも届いていない場合（メニューが出ていれば起きないはず）はdrawにする。
 pub fn result_of(
     kind: SaveKind,
     me: Side,
@@ -172,7 +175,7 @@ pub fn result_of(
     }
 }
 
-/// 保存関数に渡す名前`HH:MM:SS`（8文字）の後ろにNULとパディングの0。範囲外の値（時計の誤り）でも2桁ずつに切るので8文字を越えない。
+/// 保存関数に渡す名前`HH:MM:SS`。後ろはNULとパディングの0。範囲外の値（時計の誤り）でも2桁ずつに切るので8文字を越えない。
 pub fn clock_name(t: &Timestamp) -> [u8; NAME_BUF] {
     let mut out = [0u8; NAME_BUF];
     for (i, v) in [t.hour, t.minute, t.second].into_iter().enumerate() {
@@ -198,7 +201,7 @@ pub enum ExeDirError {
     NotAnsi,
 }
 
-/// バッファからexeのフォルダ（末尾の`/`を含む。NULは含まない）を取り出す。`ansi`で読めない文字があれば断る。
+/// バッファからexeのフォルダを取り出す。末尾の`/`は含み、NULは含まない。`ansi`で読めない文字があれば断る。
 pub fn exe_dir_of<'a>(buf: &'a [u8], ansi: &dyn Ansi) -> Result<&'a [u8], ExeDirError> {
     let n = buf.iter().position(|&b| b == 0).ok_or(ExeDirError::NoNul)?;
     let dir = &buf[..n];
@@ -236,7 +239,7 @@ pub fn is_single_part(p: &str) -> bool {
 }
 
 /// `<exe のフォルダ>/Replay_HiganRTool\<folder>\<file>`のANSIのバイト列（NULは含まない）。
-/// `exe_dir`は`exe_dir_of`が返した形（末尾の`/`を含む。すでにANSI）。ゲームの保存もexeのフォルダを前置した形で開く。
+/// `exe_dir`は`exe_dir_of`が返した形（末尾の`/`を含むANSI）。ゲーム自身の保存もexeのフォルダを前に付けて開く。
 pub fn ansi_vault_path(
     ansi: &dyn Ansi,
     exe_dir: &[u8],
@@ -272,10 +275,10 @@ pub struct ReplaySettings {
     pub name: String,
 }
 
-/// 読み取るキー。これ以外は断る（綴りの誤りで既定の値のまま走らないように）。
+/// 使えるキー。ほかは断る。綴りの誤りに気付かず既定の値で動くのを防ぐ。
 const KEYS: [&str; 3] = ["enable", "layout", "name"];
 
-/// `[replay]`を読む。節が無い・`enable`が無いか0なら`Ok(None)`（自動保存は動かない。既定）。
+/// `[replay]`を読む。カテゴリがない・`enable`がないか0なら`Ok(None)`（自動保存は動かない。既定）。
 pub fn settings_from_ini(ini: &Ini) -> Result<Option<ReplaySettings>, String> {
     if !ini.has_section(SECTION) {
         return Ok(None);
@@ -306,9 +309,9 @@ pub fn settings_from_ini(ini: &Ini) -> Result<Option<ReplaySettings>, String> {
     Ok(Some(ReplaySettings { split, name }))
 }
 
-/// 保存の直前にヘッダのチャージ型をゲームの設定のコピー（生きた試合が使った値）に合わせた結果。
-/// ヘッダは読み込みスレッドがそのPCの`th09.cfg`からコピーしたまま。
-/// そのまま保存すると相手と設定が違う試合を素の花映塚で再生したときにずれる。
+/// リプレイのヘッダのチャージ型を直した結果（`sync_header_charge`）。
+/// ヘッダには読み込みのスレッドがそのPCの`th09.cfg`の値を入れる。マッチで使った値はゲームの設定のコピーにある。
+/// 相手と設定が違うと2つは食い違う。そのまま保存すると素の花映塚で再生したときにずれる。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum ChargeSync {
     /// 試みていない（保存の記録の初期値）。
@@ -329,7 +332,7 @@ pub enum ChargeSync {
 }
 
 impl ChargeSync {
-    /// 保存の記録（アトミック変数の1ワード）へ。下位8ビットが種類。次の8ビットが1P。その次の8ビットが2P。
+    /// 保存の記録（アトミック変数）に入れる1ワードにする。bit0〜7 = 種類、bit8〜15 = 1Pのチャージ型、bit16〜23 = 2Pのチャージ型。
     pub fn to_word(self) -> u32 {
         match self {
             ChargeSync::NotTried => 0,
@@ -357,9 +360,10 @@ impl ChargeSync {
     }
 }
 
-/// 設定のコピーのチャージ型2バイト（`copy + copy_off`。1P・2Pの順）をヘッダの同じ並びの2バイト（`header + header_off`）へコピーする。
-/// ポインタが0のとき・読み取れないときは1バイトも書かない。サイドは入れ替えない（1Pは1Pへ・2Pは2Pへ）。
-/// `read` / `write`は例外を出さない読み書き（読み取れない・書き込めないアドレスは`None` / falseを返す）。
+/// マッチで使ったチャージ型を設定のコピーからリプレイのヘッダへコピーする。
+/// 読むのは`copy + copy_off`、書くのは`header + header_off`から。どちらも1P・2Pの順に1バイトずつで、サイドは入れ替えない。
+/// ポインタが0のときと読み取れないときは1バイトも書かない。
+/// `read`と`write`には例外を出さないものを渡す。読み取れないアドレスでは`None`、書き込めないアドレスではfalseを返す。
 pub fn sync_header_charge(
     copy: Option<u32>,
     header: Option<u32>,
@@ -406,7 +410,7 @@ mod tests {
         EncodingAnsi::gbk()
     }
 
-    // 既存の検査は日本語のWindows（CP932）の動き。
+    // 下の2つは日本語のWindows（CP932）で呼ぶ形。
     fn exe_dir_of(buf: &[u8]) -> Result<&[u8], ExeDirError> {
         super::exe_dir_of(buf, &sjis())
     }
@@ -789,7 +793,7 @@ mod tests {
                 name: "th9_ud{num}".to_string()
             }))
         );
-        // 名前の記法は読むだけで断らない（不適切ならdllが既定の名前で保存して知らせる）。
+        // 名前の記法は読むだけで断らない（不適切ならDLLが既定の名前で保存して知らせる）。
         assert_eq!(
             settings_from_ini(&ini("[replay]\nenable = 1\nname = a{foo}:b ; 注\n"))
                 .unwrap()
@@ -900,7 +904,7 @@ mod tests {
         let mut m = Mem::new();
         m.ro.push(0x2000 + 0x190);
         assert_eq!(m.sync(Some(0x1000), Some(0x2000)), ChargeSync::WriteFailed);
-        // ヘッダの先が無い（書き込めない）。
+        // ヘッダの先がない（書き込めない）。
         let mut m = Mem::new();
         assert_eq!(m.sync(Some(0x1000), Some(0x3000)), ChargeSync::WriteFailed);
     }

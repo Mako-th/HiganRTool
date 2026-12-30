@@ -1,10 +1,10 @@
-//! tickごとの記録を読むWin32の層（unsafeはここにもある。1つずつ`// SAFETY:`）。
+//! `observe.rs`が使う読み取りと出力ファイル（`observe::RecordEnv`の本物）。読み取りのスレッドで走る。ゲームのスレッドではない。
+//! - 記録のリングバッファ（tick・描画・台本の入力・ネットワーク）・撮影のバッファ・入口がコピーする範囲の表
+//! - 時計: TSC（`rdtsc`）とQueryPerformanceCounterのペア・QueryPerformanceFrequency・CPUIDのinvariant TSC・ゲームの時計の分母`[0x4B30C4]`
+//! - 本ログの隣に作るファイル（`_ticks.csv`・`_changes.csv`・`_snap.bin`・`_menu.csv`など）
+//! - メニューとライフを読むスレッド（`menu_watch_win`）
 //!
-//! `observe::RecordEnv`の本物。次を持つ。
-//! リングバッファの読み取り。TSC（`rdtsc`）とQueryPerformanceCounterのペア。QueryPerformanceFrequency。CPUIDのinvariant TSC。
-//! ゲームの時計の分母`[0x4B30C4]`の読み取り（`win::read_own_memory`。読むだけ）。入口のコピーの表の読み返し。
-//! 本ログの隣のファイル（`_ticks.csv` / `_changes.csv` / `_snap.bin` / `_menu.csv`）。メニューとライフのスレッド（`menu_win`）。
-//! 読む順・判定・ログの文は`observe.rs`などにだけ書く。このコードは読み取りのスレッドで走る（ゲームのスレッドではない）。
+//! 読む順・判定・ログの文は`observe.rs`などにある。
 
 #[cfg(not(target_arch = "x86"))]
 compile_error!(
@@ -20,8 +20,8 @@ use windows_sys::Win32::System::Performance::{QueryPerformanceCounter, QueryPerf
 
 use crate::draw::{self, DrawRead};
 use crate::feeds::{FEED_RING, FeedRead};
-use crate::menu::TickStats;
-use crate::menu_win::MenuThread;
+use crate::menu_watch::TickStats;
+use crate::menu_watch_win::MenuThread;
 use crate::names::{is_same_or_inside, side_file_name};
 use crate::net_watch::{NET_FRAMES, NetFrameRing, NetSnapshot};
 use crate::observe::{MENU_SUFFIX, RecordEnv, WatchLog};
@@ -34,16 +34,16 @@ use crate::trial_summary::HostFacts;
 use crate::win::read_own_memory;
 use crate::{script_win, shot_win};
 
-/// CPUIDの拡張の葉の最大を返す葉とinvariant TSCの葉。
-/// `0x80000007`のEDX bit 8が「TSCが電力の状態によらず一定の速さで進む」を表す。
+/// CPUIDの番号。`0x80000000`は`0x80000000`以上で使える番号の最大を返す。
+/// `0x80000007`のEDX bit 8はTSCがCPUの省電力の状態によらず一定の速さで進むかどうか。
 const CPUID_EXT_MAX: u32 = 0x8000_0000;
 const CPUID_POWER_MGMT: u32 = 0x8000_0007;
 const INVARIANT_TSC_BIT: u32 = 1 << 8;
 
 pub struct RealRecord {
-    /// 実行ごとの名前のパス（隣のファイルの名前の元。日ごとの本ログでは実在しない。`None`なら隣のファイルは開かない）。
+    /// 本ログの隣に作るファイルの名前の元になるパス。実行ごとに違う。本ログは日ごとのファイルなのでこのパスのファイルは実在しない。`None`なら隣のファイルを作れない。
     run_path: Option<PathBuf>,
-    /// ゲームのフォルダ（exeのフォルダ）。ここと同じかその下には書かない（本ログと同じ守り）。
+    /// ゲームのexeのフォルダ。この中には書かない。
     exe_dir: Option<PathBuf>,
     menu: Option<MenuThread>,
 }
@@ -57,8 +57,8 @@ impl RealRecord {
         }
     }
 
-    /// 本ログの隣に本ログの名前の先頭 ＋ `suffix`のファイルを`create_new`で開く（既存を上書きしない）。
-    /// 出力先がexeのフォルダと同じかその下なら断る。
+    /// 本ログのフォルダに「`run_path`の名前の先頭 ＋ `suffix`」のファイルを作る。既にあれば上書きせずに断る。
+    /// ゲームのフォルダに書かないよう出力先がexeのフォルダと同じかその下なら断る。exeのフォルダが分からないときも断る。
     fn open_raw(&self, suffix: &str) -> Result<(String, File), String> {
         let log = self.run_path.as_ref().ok_or("本ログの場所が未決定")?;
         let dir = log.parent().ok_or("本ログのフォルダが不明")?;
@@ -94,7 +94,7 @@ impl RealRecord {
 }
 
 fn rdtsc() -> u64 {
-    // SAFETY: `rdtsc`は読むだけの命令。ユーザーモードで許されている。引数も副作用も無い。
+    // SAFETY: `rdtsc`は読むだけの命令。ユーザーモードで許されている。引数も副作用もない。
     unsafe { core::arch::x86::_rdtsc() }
 }
 
@@ -118,13 +118,13 @@ impl RecordEnv for RealRecord {
 
     fn qpc_frequency(&self) -> i64 {
         let mut f: i64 = 0;
-        // SAFETY: 同上。
+        // SAFETY: `f`は書き込み可能なi64（LARGE_INTEGERと同じ大きさ）。XP以降は失敗しない。
         unsafe { QueryPerformanceFrequency(&mut f) };
         f
     }
 
     fn invariant_tsc(&self) -> Option<bool> {
-        // 葉0x80000007は拡張の葉の最大がそこまであるときだけ問う（無い葉を問うと別の葉の値が返るCPUがある）。
+        // 使える番号の最大を先に調べる。ない番号を聞くと別の番号の値を返すCPUがあるため。
         let max = core::arch::x86::__cpuid(CPUID_EXT_MAX).eax;
         if max < CPUID_POWER_MGMT {
             return None;
@@ -143,11 +143,9 @@ impl RecordEnv for RealRecord {
     }
 
     fn open_output(&mut self, suffix: &str) -> Result<(String, Box<dyn Write>), String> {
-        // `.gz`で終わる名前（大きいCSV）はgzipで書く。
-        // 圧縮は書き込み先を持つスレッドで行う。ゲームのスレッドには乗らない。
-        // `BufWriter`は挟まない（圧縮器が自分でブロックにして書く）。
-        // ゲームを閉じるとこのスレッドごと消えて`Drop`が走らない。
-        // そのためファイルはsync flushのたびに終端マーカーの仮を書く形（`new_seekable`）で開く。
+        // `.gz`で終わる名前（大きいCSV）はgzipで書く。圧縮するのは書き込むスレッドなのでゲームのスレッドは遅くならない。
+        // 圧縮器が自分でまとめて書くので`BufWriter`は挟まない。
+        // ゲームを閉じるとスレッドごと消えて`Drop`が走らない。そこまでの分を読めるようsync flushのたびに仮の終わりの印を書く`new_seekable`を使う。
         if gzlog::is_gz_name(suffix) {
             let (name, f) = self.open_raw(suffix)?;
             return Ok((name, Box::new(GzLogWriter::new_seekable(f))));
@@ -185,14 +183,6 @@ impl RecordEnv for RealRecord {
         draw::draw_calls()
     }
 
-    fn start_render_only(&mut self, n: u32) -> bool {
-        stub::try_start_render_only(n)
-    }
-
-    fn render_only_left(&self) -> u32 {
-        stub::render_only_left()
-    }
-
     fn feed_next_seq(&self) -> u32 {
         FEED_RING.next_seq()
     }
@@ -226,7 +216,7 @@ impl RecordEnv for RealRecord {
     }
 
     fn net_status(&self) -> Option<(NetSnapshot, String)> {
-        // ゲーム内のメニューの実行はネットワークを開く前でも本ログの「ネットワークの外」の行を出す。
+        // ゲーム内のメニューから始めた実行ではネットワークを開く前でも本ログに「ネットワークの外」の行を出す。
         (script_win::net_armed() || script_win::net_pending()).then(script_win::net_status)
     }
 
@@ -251,16 +241,7 @@ impl RecordEnv for RealRecord {
 mod tests {
     //! 本物のWin32を検査のプロセス自身に当てる（花映塚は使わない）。ファイルは一時フォルダだけ。
     use super::*;
-
-    fn temp_dir(tag: &str) -> PathBuf {
-        let d = std::env::temp_dir().join(format!(
-            "higanrtool_record_win_{tag}_{}",
-            std::process::id()
-        ));
-        let _ = std::fs::remove_dir_all(&d);
-        std::fs::create_dir_all(&d).unwrap();
-        d
-    }
+    use crate::test_dir::temp_dir;
 
     #[test]
     fn tsc_and_qpc_move_forward() {
@@ -343,7 +324,7 @@ mod tests {
         let rows = "seg,frame\n0,0\n0,1\n";
         w.write_all(rows.as_bytes()).unwrap();
         w.flush().unwrap();
-        // 閉じずに（`Drop`を走らせずに）読む = ゲームを閉じた後のファイル。
+        // `Drop`を走らせずに読む。ゲームを閉じた後のファイルと同じ状態。
         let live = gzlog::read_log_text(&d.join(&name)).unwrap();
         assert_eq!((live.text.as_str(), live.cut), (rows, false));
         drop(w);
@@ -357,12 +338,15 @@ mod tests {
         assert!(r.menu_stats().is_none());
         assert_eq!(r.start_menu().as_deref(), Ok("dll_m_menu.csv"));
         assert!(r.start_menu().is_err(), "2 本目を起こした");
-        std::thread::sleep(std::time::Duration::from_millis(50));
+        let t = std::time::Instant::now();
+        while r.menu_stats().is_some_and(|s| s.samples == 0) && t.elapsed().as_secs() < 10 {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
         let s = r.stop_menu().expect("止めた後の集計");
         assert!(s.samples >= 1);
         assert!(r.stop_menu().is_none());
         let text = std::fs::read_to_string(d.join("dll_m_menu.csv")).unwrap();
-        assert!(text.starts_with(crate::menu::MENU_CSV_HEADER));
+        assert!(text.starts_with(crate::menu_watch::MENU_CSV_HEADER));
         let _ = std::fs::remove_dir_all(&d);
     }
 

@@ -1,23 +1,21 @@
-//! ペースB（先頭で待つだけ）と「入力 → Present」の時刻のフック（pure。unsafe無し）。
-//! 持つのは順番と判定と記録のリングバッファだけ。Win32（QPC・待機タイマー・入口のアセンブリ・書き出しのスレッド）は`PacingHost`と`PaceClock`の向こう（本物は`pacing_win.rs`）に分ける。
+//! フレームの進め方（iniの`[pacing]`）。ゲーム自身の待ちの代わりに60 fpsで待ち、入力から画面の差し替え（Present）までの時刻を記録する。
+//! 時計・タイマー・スレッドなどのWin32の呼び出しは`PacingHost`と`PaceClock`の先（`pacing_win.rs`）にある。
 //!
-//! - 既定の形: iniが無い・`[pacing]`が無い・`mode`を書かないときはauto（60 fps）。
-//!   フレームの最初の先頭のフックで画面の形（`th09_addr::OPTION_WINDOWED`。フルスクリーンならデバイスのPresentationIntervalも）を読む。
-//!   ウィンドウと垂直同期を取らないフルスクリーンなら`wait`の方式（既定b-hybrid）にする。垂直同期を取るフルスクリーンのときと画面の形を読めないときは、ゲーム自身の時計の経路へ任せる。
-//!   先頭を書かずゲーム自身の待ちのままにするのは`mode = game`と書いたときだけ。
-//! - 設置（`install`。読み取りのスレッド）: 使う行（gameなら`present_call`、bなら`PACING_SITES`の6行）を全部読んで照合する。1行でも違えば何も書かない（vpatchが先頭を書き換えていればここで断る）。
-//!   書き出しを作ってからPresentのcallのrel32を書き、入力の入口の時刻の記録を有効にし、bなら先頭のcallのrel32を書く。
-//!   どのcallも、入口が読む静的変数（元の飛び先・着地）を、そのcallを書く前に設定する（`hook::install_call_hook_at`の`prepare`）。
-//! - 先頭（`Pacer::head`。ゲームのスレッド）: 期限までの残りが1 msより多ければ最大1 ms寝て「まだ」を返す（do_frameが0を返し、ゲームのメッセージループへ戻る）。
-//!   1 ms以下なら期限までQPCを読み続けて「始める」を返す。遅れていればすぐ「始める」を返す。
-//! - 記録のリングバッファ（`PACE_RING`）: 1フレーム（Present 1回）につき1枠。書くのはゲームのスレッドだけ。読むのは書き出しのスレッド（100 msごと）。
-//!   終わり（`finish`）で書き出しを止め、集計を本ログへ書く。
-//! - 切り分けの形:
-//!   `mode = b-spin`はBの格子のまま期限の前は寝ずに`Sleep(0)`でメッセージループへ戻す。autoのウィンドウのときの方式。
-//!   `mode = cycle`はgame → b → b-spinを`cycle_secs`ごとに入れ替える。
-//!   `mode = vpatch`は測定専用（`higanr_core::pacing_vpatch`）。先頭で「期限 − 準備時間」まで普通の待機タイマーで寝てから始め、Presentの直前で期限まで待つ。既定の経路は変えない。
-//! - b-hybrid（`higanr_core::pacing_hybrid`）: Bの格子のまま、残りが「回し読み1 ms + 余裕」より多い間は待機タイマーで寝る。余裕の間は`Sleep(0)`で譲り、最後の1 msはQPCを読み続ける。
-//!   処理の重さを下げるための形で、autoの既定の待ち方。寝る長さと余裕の決め方はcoreにだけ書く。
+//! 進め方（iniの`mode`）:
+//! - `auto`（既定）: ウィンドウモードと垂直同期を取らないフルスクリーンではこのツールが待つ。ほかはゲーム自身に任せる
+//! - `game`: いつもゲーム自身に任せる。先頭のフックも入れない
+//! - `b-hybrid`・`b-spin`・`b`: 画面の形によらず下の待ち方で待つ
+//! - `cycle`: 比べるための測定用。`game`・`b`・`b-spin`を`cycle_secs`ごとに入れ替える
+//!
+//! このツールの待ち方。フレームの先頭で、次のフレームを始める時刻（期限）まで待つ:
+//! - `b-hybrid`: 期限の手前までタイマーで寝る。最後の1 msは時計を読み続ける。処理が軽い。`auto`の既定（`wait = passive`）
+//! - `b-spin`: 寝ない。`Sleep(0)`でほかのスレッドへ譲りながら待つ。`auto`で`wait = active`のとき
+//! - `b`: 1 msずつ寝る。最後の1 msは時計を読み続ける
+//!
+//! 動く場所:
+//! - 設置（`install`）: 読み取りのスレッド。フック地点を全部照合し、1つでも違えば何も書かない。ほかのツールが書き換えていることがあるため
+//! - 先頭（`Pacer::head`）: ゲームのスレッド。期限まで遠ければ最大1 ms待って「まだ」を返す。ゲームはウィンドウのメッセージを処理してまた先頭に来る。期限が来たら「始める」を返す
+//! - 記録（`PACE_RING`）: 1フレームに1枠。ゲームのスレッドが書き、書き出しのスレッドが100 msごとに読む
 #![forbid(unsafe_code)]
 
 use core::sync::atomic::{AtomicI32, AtomicI64, AtomicU32, AtomicU64, Ordering, fence};
@@ -28,7 +26,6 @@ use higanr_core::pacing::{
     ReplayFrames, ReplayRead, ReplaySpeed, Report, Screen, Splitter,
 };
 use higanr_core::pacing_hybrid::{Doze, HybridParams, Wait};
-use higanr_core::pacing_vpatch::{self as vpatch, Begin, Vpatch};
 
 use crate::hook::{self, HookEnv};
 use crate::log_mode::detail_out;
@@ -39,31 +36,32 @@ use crate::th09_addr::{
 };
 use crate::trial_summary::PaceEnd;
 
-/// 最後にQPCを読み続ける幅（µs）。vpatchのSleepType≠0と同じ1 ms。高分解能の待機タイマーの起床の遅れがこれを越えるとフレームが遅れて始まる（`_pacing.csv`の`wake_late_us`）。
+/// 期限の前に時計を読み続ける長さ（µs）。タイマーで起きるのがこれより遅れるとフレームが遅れて始まる。
 pub const SPIN_US: u64 = 1_000;
-/// 1回に寝る長さの上限（µs）。寝たら「まだ」でメッセージループへ戻す（寝続けるとメッセージを汲まない）。
+/// 1回に寝る長さの上限（µs）。長く寝るとその間ウィンドウのメッセージを処理できない。
 pub const CHUNK_US: u32 = 1_000;
-/// 本ログの隣のCSVの名前の末尾。`.gz`で終わる名前はgzipで書く（`higanr_core::gzlog`が読む）。
+/// 記録のCSVの名前の末尾。本ログの隣に書く。`.gz`で終わるのでgzipで圧縮する。
 pub const CSV_SUFFIX: &str = "_pacing.csv.gz";
 pub const WRITER_POLL_MS: u64 = 100;
-/// 書き出しのスレッドを止める上限（秒。開発用と配布バージョンの両方）= 12時間。`finish`が呼ばれなかった実行でもスレッドが止まる保険。ここで止まると集計も止まる。
-/// 台本の実行（20分）より長いのは、人が遊ぶネットワークの実行に上限が無いため。長くしても集計のメモリは伸びない（列のサンプルは`higanr_core::pacing::SERIES_CAP`で頭打ち）。
+/// 書き出しのスレッドを止めるまでの秒数（12時間）。`finish`が呼ばれずに終わってもスレッドが残り続けないようにする。
+/// 人が遊ぶ時間に上限はないので長くした。集計に使うメモリは増え続けない（`SERIES_CAP`）。
 pub const WRITER_THREAD_MAX_SECONDS: u64 = 12 * 60 * 60;
-/// 開発用でCSVに行を書く上限（秒）。台本の実行（`observe::SCRIPT_MAX_SECONDS`）に60秒足した値。
+/// 開発用でCSVに書く秒数。台本の実行の上限より60秒長い。
 pub const WRITER_CSV_MAX_SECONDS_DEV: u64 = crate::observe::SCRIPT_MAX_SECONDS as u64 + 60;
-/// 配布バージョンで本ログの隣のCSVに行を書く上限（秒）。起動から10分（600 + 60秒）。1起動の`_pacing.csv`が12〜15 MBになり大きすぎたため。
-/// この上限を越えてもリングバッファは読み続けて集計に入れる（書かなかった行は`WriterTally::csv_capped`）。
+/// 配布バージョンでCSVに書く秒数（11分）。遊んだ時間だけ書くとファイルが大きくなりすぎるため。この後も集計は続ける。
 pub const WRITER_CSV_MAX_SECONDS_DIST: u64 = 600 + 60;
 
-/// 書き出しの上限（秒）。`csv_seconds`はCSVに行を書く上限、`thread_seconds`はスレッドを止める上限（集計もここで止まる）。
-/// 分けるのは、配布バージョンでファイルを軽くしつつ起動から11分より後のマッチの分布を本ログに残すため。
+/// 書き出しをいつまで続けるか。
+/// `csv_seconds`: CSVに書く秒数 / `thread_seconds`: スレッドを動かして集計を続ける秒数
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct WriterLimits {
     pub csv_seconds: u64,
     pub thread_seconds: u64,
+    /// 集計するかどうか。集計の表は詳細なログにだけ書くので、簡潔なログでは行の数だけ数える。
+    pub summarize: bool,
 }
 
-/// このバージョンの書き出しの上限。`dist`を引数で受けるのは配布バージョンの値を開発用のビルドの検査でも見るため。
+/// `dist`: 配布バージョンかどうか。引数で受けるのは開発用のビルドの検査で両方の値を見るため。
 pub const fn writer_limits(dist: bool) -> WriterLimits {
     WriterLimits {
         csv_seconds: if dist {
@@ -72,33 +70,39 @@ pub const fn writer_limits(dist: bool) -> WriterLimits {
             WRITER_CSV_MAX_SECONDS_DEV
         },
         thread_seconds: WRITER_THREAD_MAX_SECONDS,
+        summarize: true,
     }
 }
 
-/// 先頭の入口への答え（`pacing_win::pacing_head_entry`が分岐する値）。0 = ゲーム自身の経路（元の飛び先の時計へ）。
+// 先頭のフック（`pacing_win::pacing_head_entry`）への答え。
+// 0 = ゲーム自身の待ちに任せる、1 = フレームを始める、2 = まだ始めない（ゲームのメッセージループへ戻る）
 pub const HEAD_FALLBACK: u32 = 0;
 pub const HEAD_RUN: u32 = 1;
 pub const HEAD_NOT_YET: u32 = 2;
 
-/// 入力の入口（`stub::input_wait_entry`）が時刻を記録するかどうか。0の間、入口のこの経路の命令は`cmp`と`je`の2つだけ。1にするのは`install`がPresentのcallを書いた後だけ。
+/// 入力の地点の入口（`stub::input_wait_entry`）が時刻を記録するかどうか。0 = しない、1 = する。
+/// 1にするのは`install`がPresentのcallを書いた後だけ。1フレームの記録はPresentの後に閉じるため。
+/// 0の間に入口で増える命令は`cmp`と`je`の2つだけ。
 pub static INPUT_STAMP_ON: AtomicU32 = AtomicU32::new(0);
 
-// ---- リプレイの高速再生（画面はそのままで1回の表示の中でゲームの更新だけを増やす）----
-/// 走査のcallを書く要求の状態。0 = 要求なし / 1 = 要求あり（書き出しのスレッドが書く） / 2 = 書く手順を済ませた（成否にかかわらず二度と書かない）。
+// ---- リプレイの高速再生 ----
+// 垂直同期を取るフルスクリーンでは画面を速く更新できないので1回の表示の中でゲームの更新を余分に進める。
+// 更新を余分に進めるには「更新の走査」（1回で更新を1つ進めるゲームの関数）のcallをフックする。フックは最初に要るときに書く。
+/// フックを書く要求の状態。0 = 要求なし、1 = 要求あり（書き出しのスレッドが書く）、2 = 試した（書けなくても二度と試さない）
 const ARM_IDLE: u32 = 0;
 const ARM_REQUESTED: u32 = 1;
 const ARM_TRIED: u32 = 2;
 
-/// 余分な更新のカウント（Skipを押していた区間ごとに本ログへ1行）。
+/// 余分に進めた更新の集計。Skipを離すたびに本ログへ1行書いて0に戻す。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ReplayExtraStats {
-    /// 余分な更新を回した表示の数。
+    /// 余分な更新をした表示の数。
     pub displays: u32,
-    /// 回した余分な更新の数。
+    /// 余分に進めた更新の数。
     pub ran: u32,
     /// 時間の上限で打ち切った表示の数。
     pub cutoffs: u32,
-    /// 余分な更新を回した表示で余分な更新に使った時間（µs）の合計。
+    /// 余分な更新に使った時間（µs）の合計。
     pub used_us: u64,
     /// 1表示の余分な更新に使った時間（µs）の最大。
     pub max_us: u32,
@@ -116,16 +120,18 @@ impl ReplayExtraStats {
     }
 }
 
-/// 先頭（ペースの判断）・走査の包み（どちらもゲームのスレッド）・書き出しのスレッドの受け渡し。確保しない・待たない。
+/// 高速再生の受け渡し。フレームの先頭と更新の走査（どちらもゲームのスレッド）と書き出しのスレッドが使う。
+/// ゲームのスレッドで使うので確保しない。待たない。
 pub struct ReplayExtraCell {
     planned: AtomicU32,
+    /// フックを書く要求の状態（`ARM_IDLE`など）。
     arm: AtomicU32,
     displays: AtomicU32,
     ran: AtomicU32,
     cutoffs: AtomicU32,
     used_us: AtomicU64,
     max_us: AtomicU32,
-    /// 余分な更新の処理でパニックを受けた後は1にする。以後は予定を立てない。
+    /// `disable`を呼んだかどうか（0か1）。
     disabled: AtomicU32,
 }
 
@@ -141,12 +147,12 @@ pub static REPLAY_EXTRA: ReplayExtraCell = ReplayExtraCell {
 };
 
 impl ReplayExtraCell {
-    /// 次の表示に足す更新の数（先頭がフレームごとに書き直す）。
+    /// 次の表示で余分に進める更新の数。フレームの先頭がフレームごとに決める。
     pub fn planned(&self) -> u32 {
         self.planned.load(Ordering::Relaxed)
     }
 
-    /// 無効にした後は0しか立てない。
+    /// `disable`の後は`n`によらず0にする。
     pub fn set_planned(&self, n: u32) {
         let n = if self.disabled.load(Ordering::Relaxed) != 0 {
             0
@@ -156,20 +162,20 @@ impl ReplayExtraCell {
         self.planned.store(n, Ordering::Relaxed);
     }
 
-    /// 余分な更新の処理でパニックを受けたとき。予定を0にし、以後は立てない。
+    /// 余分な更新の処理でパニックが起きたときに呼ぶ。以後は余分な更新をしない。
     pub fn disable(&self) {
         self.disabled.store(1, Ordering::Relaxed);
         self.planned.store(0, Ordering::Relaxed);
     }
 
-    /// 走査のcallの書き込みを要求する（ゲームのスレッド）。まだ要求していなければ要求を立てる。
+    /// 更新の走査のcallをフックするよう要求する（ゲームのスレッド）。要求済みのときと試した後は何もしない。
     pub fn request_arm(&self) {
         let _ =
             self.arm
                 .compare_exchange(ARM_IDLE, ARM_REQUESTED, Ordering::AcqRel, Ordering::Relaxed);
     }
 
-    /// 要求があれば受け取る（書き出しのスレッド）。受け取ったら真を返し、書く手順を済ませたことを示すフラグを立てる。
+    /// 要求を受け取り、状態を「試した」にする（書き出しのスレッド）。戻り値: 要求があったかどうか
     pub fn take_arm_request(&self) -> bool {
         self.arm
             .compare_exchange(
@@ -181,14 +187,15 @@ impl ReplayExtraCell {
             .is_ok()
     }
 
-    /// 受け取った要求を書かずに戻す（対戦のセッションが立っていたとき）。後でまた要求できる。
+    /// 受け取った要求を書かずに戻す。対戦か観戦のセッションがあって書けないときに呼ぶ。後でまた要求できる。
     pub fn cancel_arm(&self) {
         let _ = self
             .arm
             .compare_exchange(ARM_TRIED, ARM_IDLE, Ordering::AcqRel, Ordering::Relaxed);
     }
 
-    /// 1回の表示で余分な更新を回し終えた（走査の包み）。`used_us`はその表示の余分な更新に使った時間。
+    /// 1回の表示の更新が終わったときに呼ぶ（ゲームのスレッド）。
+    /// `ran`: 余分に進めた数 / `cutoff`: 時間の上限で打ち切ったかどうか / `used_us`: その表示の余分な更新に使った時間
     pub fn note_display(&self, ran: u32, cutoff: bool, used_us: u32) {
         if ran == 0 && !cutoff {
             return;
@@ -205,7 +212,7 @@ impl ReplayExtraCell {
         }
     }
 
-    /// カウントを取り出して0に戻す（書き出しのスレッドと終わり）。何も回していなければ`None`。
+    /// 集計を取り出して0に戻す（書き出しのスレッドと`finish`）。余分な更新も打ち切りもなければ`None`。
     pub fn take_stats(&self) -> Option<ReplayExtraStats> {
         let s = ReplayExtraStats {
             displays: self.displays.swap(0, Ordering::Relaxed),
@@ -231,7 +238,7 @@ impl ReplayExtraCell {
     }
 }
 
-/// 書き出しのスレッドが100 msごとに呼ぶ。Skipを離した後のカウントを本ログの詳細に出す（押している間は区間の終わりまで溜める）。
+/// Skipを離した後に集計を本ログの詳細に書く。書き出しのスレッドが100 msごとに呼ぶ。押している間は書かずに溜める。
 pub fn drain_replay_extra(mut push: impl FnMut(String)) {
     if REPLAY_EXTRA.planned() == 0
         && let Some(s) = REPLAY_EXTRA.take_stats()
@@ -240,8 +247,8 @@ pub fn drain_replay_extra(mut push: impl FnMut(String)) {
     }
 }
 
-/// 開発用の切り替え: `[pacing_dev]`の`replay_extra = 1`のとき、垂直同期を取らない道（格子）でもSkipで更新を増やす（実機でフルスクリーンの垂直同期を取れない環境でこの経路を通すため）。
-/// 配布バージョン（`dist`）は常に偽。iniの読み込み不能や書式の誤りも偽。
+/// 開発用の切り替え（iniの`[pacing_dev]`の`replay_extra = 1`）が有効かどうか。配布バージョン（`dist`）では常にfalse。iniを読めないときと書式の誤りがあるときもfalse。
+/// trueならこのツールが待つフレームでもSkipの間は余分な更新で速くする。実機で垂直同期を取るフルスクリーンにできない環境でもこの処理を試すため。
 pub fn dev_replay_extra(read: Result<Option<String>, String>, dist: bool) -> bool {
     if dist {
         return false;
@@ -258,22 +265,31 @@ pub fn dev_replay_extra(read: Result<Option<String>, String>, dist: bool) -> boo
         .unwrap_or(false)
 }
 
-// ---- 格子の寄せ ----
-/// 寄せた枠として数える最小の寄せ幅（ppm）。`pacing_sum`も同じ値で数える。
+// ---- 時刻合わせ（1フレームの長さの調整）----
+// rollbackでは2台の進み具合をそろえるために1フレームの長さを少し変える。入力の地点で要求を決め、次のフレームの先頭が期限をずらす。
+/// 本ログで「長さを変えた」と数える最小の要求（ppm）。`pacing_sum`も同じ値で数える。
 pub const GLIDE_COUNT_PPM: u32 = pace::GLIDE_COUNT_PPM;
 const GLIDE_DEFAULT_FRAME_US: u32 = 1_000_000 / pace::DEFAULT_FPS as u32;
 
-/// rollbackの時刻合わせが決めた「次の枠の長さの変化」を、先頭（ペースBの格子）へ渡す変数と、寄せの数え。書くのも読むのもゲームのスレッドだけなので順序は`Relaxed`で足りる。確保しない・待たない。
+/// 時刻合わせの要求をrollbackからフレームの先頭へ渡す。本ログに書く集計も持つ。
+/// 要求を書くのも読むのもゲームのスレッドだけなので順序は`Relaxed`で足りる。確保しない。待たない。
 pub struct GlideCell {
+    /// 次のフレームで使う要求（ppm）。正 = フレームを長くする。先頭が読むと0に戻る。
     req: AtomicI32,
+    /// 1フレームの長さ（µs）。0 = 未設定。
     frame_us: AtomicU32,
+    // ここから下は集計。`max_abs_steady`までは出した要求、その後は先頭が期限をずらした結果。
     req_frames: AtomicU32,
+    /// `req_frames`のうち往復の時間が調整してよい範囲だった数（`Rollback::glide_on`）。
     gate_open: AtomicU32,
     sum_ppm: AtomicI64,
+    /// マッチの始まりの`SYNC_HEAD_FRAMES`フレームを除いた要求の最大（ppmの絶対値）。
     max_abs_steady: AtomicU32,
     nonzero: AtomicU32,
+    /// `nonzero`のうち`GLIDE_COUNT_PPM`以上の数。
     counted: AtomicU32,
     max_abs_ppm: AtomicU32,
+    /// 期限をずらした量（QPCのカウント）。`abs_ticks`は絶対値の合計、`net_ticks`は符号つきの合計。
     abs_ticks: AtomicU64,
     net_ticks: AtomicI64,
 }
@@ -299,6 +315,7 @@ impl GlideCell {
         self.req.store(ppm, Ordering::Relaxed);
     }
 
+    /// `steady`: マッチの始まりの`SYNC_HEAD_FRAMES`フレームを過ぎたかどうか / `open`: 往復の時間が調整してよい範囲かどうか
     pub fn note_request(&self, ppm: i32, steady: bool, open: bool) {
         self.req_frames.fetch_add(1, Ordering::Relaxed);
         if open {
@@ -378,12 +395,12 @@ impl GlideCell {
     }
 }
 
-/// 格子を寄せる要求を持つ変数（ひとつだけ。ゲームの1つのマッチの経路が使う）。じかに使わず`glide()`を通す。
+/// 時刻合わせの受け渡し。使うときは`glide()`を通す。
 #[cfg(not(test))]
 static GLIDE: GlideCell = GlideCell::new();
 
-/// 格子を寄せる要求を持つ型。製品では1つの静的変数（書き手`rollback_scan`と読み手`Pacer::head`は同じゲームのスレッド）。
-/// 検査ではスレッドごとの変数にする: cargo testは検査を並列のスレッドで走らせ、rollbackの検査が書いた要求を別の検査の先頭が読んで期限を動かしうるため。
+/// 時刻合わせの受け渡し。書くのは`NetPlay::rollback_scan`、読むのは`Pacer::head`。どちらもゲームのスレッドで走る。
+/// 検査ではスレッドごとに分ける。cargo testは検査を並列に走らせるので別の検査の要求で期限がずれることがあるため。
 #[cfg(not(test))]
 pub fn glide() -> &'static GlideCell {
     &GLIDE
@@ -397,14 +414,16 @@ pub fn glide() -> &'static GlideCell {
     T_GLIDE.with(|g| *g)
 }
 
-/// リングバッファの件数（60 fpsで約68秒ぶん。書き出しは100 msごとに読むので周回で失うのは書き出しが1分止まったときだけ）。
+/// リングバッファの枠の数。60 fpsで約68秒ぶん。100 msごとに読むので書き出しのスレッドが1分ほど止まらない限り失わない。
 pub const PACE_RING_LEN: u32 = 4_096;
 const PACE_RING_MASK: u32 = PACE_RING_LEN - 1;
 const _: () = assert!(PACE_RING_LEN.is_power_of_two());
-/// 1枠のワードの数（128バイト。32ワードを全部使う）。
+/// 1枠のワード（u32）の数。128バイト。空きはない。
 const SLOT_WORDS: usize = 32;
 
-// 枠の中のワードの位置。64ビットの時刻は下位・上位の2ワード。
+// 枠の中のワードの位置。意味は`FrameRow`の同じ名前のフィールドにある。
+// 時刻（QPC）とサイクル数は64ビットなので2ワード使う（下位が先）。
+/// 枠の番号 + 1。0 = まだ読めない（書いている途中か未使用）。
 const W_TICKET: usize = 0;
 const W_FRAME: usize = 1;
 const W_FLAGS: usize = 2;
@@ -419,22 +438,23 @@ const W_START: usize = 12;
 const W_INPUT: usize = 14;
 const W_PRESENT_BEGIN: usize = 16;
 const W_PRESENT_END: usize = 18;
-// 以下、CPUの番号は「平らな番号 + 1」（0は「無い」）。
 const W_PHASE: usize = 20;
+// CPUの番号は「論理CPUの番号（`flat_cpu`） + 1」。0 = 記録なし。
 const W_HEAD_CPU: usize = 21;
 const W_INPUT_CPU: usize = 22;
 const W_PRESENT_CPU: usize = 23;
 const W_INPUT_CYCLES: usize = 24;
 const W_PRESENT_CYCLES: usize = 26;
-// 格子の寄せのワード。どちらも符号つき32ビット（要求はppm。動かした量はQPCのカウント）。
+// 時刻合わせのワード。どちらも符号つき32ビット。`REQ`は要求（ppm）、`MOVED`は期限をずらした量（QPCのカウント）。
 const W_GLIDE_REQ: usize = 28;
 const W_GLIDE_MOVED: usize = 29;
-// b-hybridのワード。余裕はµs（0は判断が無い）。寝過ごしは「µs + 1」（0は寝ていない）。どちらも枠の中の最大。
+// b-hybridのワード。どちらもフレームの中の最大。余裕はµs（0 = 寝るか譲るかを決めていない）、寝過ごしはµs + 1（0 = 寝ていない）。
 const W_HYBRID_MARGIN: usize = 30;
 const W_OVERSLEEP: usize = 31;
 const W_USED: usize = 32;
 const _: () = assert!(W_USED <= SLOT_WORDS);
 
+// `W_FLAGS`のビット。
 const F_PACED: u32 = 1;
 const F_LATE: u32 = 2;
 const F_REBASED: u32 = 4;
@@ -444,12 +464,13 @@ pub struct PaceSlot {
     w: [AtomicU32; SLOT_WORDS],
 }
 
-/// リプレイ再生を出たときのフレーム数の枠の数。再生を出る操作は人の手で、読み手は100 msごとに空にするので溢れない。
+/// フレーム数を溜める枠の数。リプレイ再生を出るのは人の操作で、読む側は100 msごとに空にするのであふれない。
 const REPLAY_SLOTS: usize = 4;
 
-/// リプレイ再生を出るたびの速さごとのフレーム数をゲームのスレッド（書き手1本）から本ログへ頼むスレッド（読み手1本）へ渡す。
-/// ゲームのスレッドでは確保しない・待たない。
+/// リプレイ再生を出るたびに速さごとのフレーム数を本ログへ書くスレッドに渡す。書くのはゲームのスレッドだけ、読むスレッドも1本だけ。
+/// ゲームのスレッドでは確保しない。待たない。
 pub struct ReplayFramesHandoff {
+    /// 書いた回数。`taken`は読み終えた回数。どちらも`REPLAY_SLOTS`で割った余りが枠の番号になる。
     written: AtomicU32,
     taken: AtomicU32,
     slots: [[AtomicU32; 3]; REPLAY_SLOTS],
@@ -464,7 +485,7 @@ impl ReplayFramesHandoff {
         }
     }
 
-    /// 枠を埋めてから回数を`Release`で進める。
+    /// 枠に書いてから`written`を`Release`で進める。読む側が書きかけの枠を読まないようにするため。
     pub fn publish(&self, f: &ReplayFrames) {
         let n = self.written.load(Ordering::Relaxed);
         let slot = &self.slots[n as usize % REPLAY_SLOTS];
@@ -474,12 +495,12 @@ impl ReplayFramesHandoff {
         self.written.store(n.wrapping_add(1), Ordering::Release);
     }
 
-    /// 書かれた分を古い順に`f`へ渡す。書き手に追い越された分は捨てて数を返す。読み手は同時に1本だけ。
+    /// 書かれた分を古い順に`f`へ渡す。同時に呼ぶスレッドは1本だけにする。戻り値: 上書きされて読めなかった数
     pub fn drain(&self, mut f: impl FnMut(ReplayFrames)) -> u32 {
         let mut lost = 0u32;
         let w = self.written.load(Ordering::Acquire);
         let mut read = self.taken.load(Ordering::Relaxed);
-        // 書き手が次に書く枠は読めない。そのため信じるのは新しい`REPLAY_SLOTS - 1`回分まで。
+        // 残り1枠は書く側が次に使うので読んでいる途中で書き換わることがある。そのため新しい`REPLAY_SLOTS - 1`回分だけを読む。
         let keep = REPLAY_SLOTS as u32 - 1;
         if w.wrapping_sub(read) > keep {
             lost += w.wrapping_sub(read) - keep;
@@ -512,9 +533,10 @@ impl ReplayFramesHandoff {
     }
 }
 
-/// 記録のリングバッファ。書くのはゲームのスレッドだけ（入力の入口・先頭・Presentの入口はどれもゲームのスレッドで走る）。
+/// フレームごとの記録のリングバッファ。書くのはゲームのスレッドだけ（フレームの先頭・入力の地点・Presentの前後）。
 pub struct PaceRing {
     slots: [PaceSlot; PACE_RING_LEN as usize],
+    /// 今書いているフレームの番号。書き終えたフレームの数でもある。
     cur: AtomicU32,
     replay_frames: ReplayFramesHandoff,
 }
@@ -568,8 +590,8 @@ impl PaceRing {
         self.cur_slot().w[W_PHASE].store(phase.code(), Ordering::Relaxed);
     }
 
-    /// 先頭が読んだ格子の寄せの要求（ppm）と、実際に動かしたカウント。要求が0でないときだけ呼ぶ。
-    /// ゲーム自身の区間では寝て戻る先頭のたびに読むので、0で上書きして前に読んだ要求を消さないようにする。
+    /// 時刻合わせの要求と期限を実際にずらした量を書く。要求が0でないときだけ呼ぶ。
+    /// ゲームに任せるフレームでは1フレームに何度も先頭へ来る。2回目からは要求が0なので書くと最初に読んだ要求が消える。
     pub fn on_glide(&self, req_ppm: i32, moved_ticks: i64) {
         let s = self.cur_slot();
         s.w[W_GLIDE_REQ].store(req_ppm as u32, Ordering::Relaxed);
@@ -604,7 +626,7 @@ impl PaceRing {
         Self::bump(self.cur_slot(), W_SLEEPS);
     }
 
-    /// b-hybridの先頭が寝るか譲るかを決めたときの余裕（µs）。枠の中の最大を残す。
+    /// `b-hybrid`が寝るか譲るかを決めたときの余裕（µs）。フレームの中の最大を残す。
     pub fn on_hybrid_margin(&self, us: u32) {
         let w = &self.cur_slot().w[W_HYBRID_MARGIN];
         if us > w.load(Ordering::Relaxed) {
@@ -612,6 +634,7 @@ impl PaceRing {
         }
     }
 
+    /// `b-hybrid`が寝過ごした時間（µs）。フレームの中の最大を残す。
     pub fn on_oversleep(&self, us: u32) {
         let w = &self.cur_slot().w[W_OVERSLEEP];
         let v = us.saturating_add(1);
@@ -634,8 +657,8 @@ impl PaceRing {
         s.w[W_SKIPPED].store(skipped.min(u32::MAX as u64) as u32, Ordering::Relaxed);
     }
 
-    /// いまのフレームを始めた時刻（QPC）。始めていなければ0（ゲーム自身の処理フローの区間・Presentの後から次の先頭まで）。
-    /// 書き手と同じゲームのスレッドから読む。
+    /// 今のフレームを始めた時刻（QPC）。0 = 始めていない。Presentの後から次に始めるまでの間とゲームに任せるフレームでは0。
+    /// 書く側と同じゲームのスレッドから読む。
     pub fn current_start(&self) -> u64 {
         let s = self.cur_slot();
         u64::from(s.w[W_START].load(Ordering::Relaxed))
@@ -660,7 +683,8 @@ impl PaceRing {
         Self::put64(s, W_PRESENT_CYCLES, cycles);
     }
 
-    /// Presentから戻った。チケットを立て（それまでの書き込みより後に見える）、番号を進め、次の枠を空にする（チケットを0にしてから中身を消す）。
+    /// Presentから戻ったときに呼ぶ。今の枠を読めるようにし、次の枠を空にする。
+    /// 今の枠は中身を書き終えてから`W_TICKET`を書く。次の枠は`W_TICKET`を0にしてから中身を消す。どちらも読む側が書きかけの枠を正しい記録とみなさないようにするため。
     pub fn on_present_end(&self, now: u64) {
         let n = self.cur.load(Ordering::Relaxed);
         let s = self.slot(n);
@@ -676,6 +700,7 @@ impl PaceRing {
         self.cur.store(next, Ordering::Release);
     }
 
+    /// `n`番のフレームを読む。中身を読む前と後に`W_TICKET`を見て途中で上書きされていないかを調べる。
     pub fn read(&self, n: u32) -> PaceRead {
         let s = self.slot(n);
         let want = n.wrapping_add(1);
@@ -747,34 +772,33 @@ impl PaceRing {
 pub trait PaceClock {
     fn now(&mut self) -> u64;
     fn sleep_us(&mut self, us: u32);
-    /// 普通の（高分解能でない）待機タイマーで最大`us` µs寝る。`mode = vpatch`だけが使う。
-    fn sleep_plain_us(&mut self, us: u32);
     fn yield_now(&mut self);
     fn cpu(&mut self) -> u32;
-    /// 花映塚の画面の形（`mode = auto`がフレームの最初の先頭のフックで1回だけ読む）。本物は`OPTION_WINDOWED`の1バイトを読むだけ。設置で読めると検証できなかったときは読まずに`Screen::Unknown`。
+    /// 画面の形。`mode = auto`のときフレームごとに1回だけ読む。設置時に読めないと分かったアドレスは読まずに`Screen::Unknown`を返す。
     fn screen(&mut self) -> Screen;
-    /// リプレイ再生の速さを決める材料（フレームに1回）。設置で読めると検証できなかったときは読まずに`None`。本物は1バイトと2バイトを読むだけ。
+    /// リプレイ再生の速さを決める値。フレームごとに1回だけ読む。設置時に読めないと分かったアドレスは読まずに`None`を返す。
     fn replay_read(&mut self) -> Option<ReplayRead>;
 }
 
+/// 時計を読み続けるループの回数の上限。時計が進まなくなってもループから抜けるため。
 const SPIN_GUARD: u32 = 20_000_000;
 
-/// リプレイ再生中の速さの切り替え（`replay_skip_fps` / `replay_slow_fps`）。
+/// リプレイ再生中の速さ（iniの`replay_skip_fps`と`replay_slow_fps`）。
 struct ReplayPace {
-    /// 格子を刻む形（auto・b・b-spin・b-hybrid）でだけ読む。game・cycle・vpatchは速さを変えない。
+    /// 速さを変えるかどうか（`Mode::paces_replay`）。`game`と`cycle`では変えない。
     on: bool,
     /// 通常 / Skip / Slowの順のfps。
     fps: [u64; 3],
-    /// いまの格子の速さ。
+    /// 今の期限の間隔がどの速さのものか。
     speed: ReplaySpeed,
-    /// 前のフレームでリプレイ再生中だったかどうか（出たときにフレーム数を渡す）。
+    /// 前のフレームがリプレイ再生中だったかどうか。再生を出たときにフレーム数を渡すために持つ。
     inside: bool,
     frames: ReplayFrames,
-    /// 開発用の切り替え（`dev_replay_extra`）。格子の道でもSkipを余分な更新で作る。
+    /// `dev_replay_extra`の値。
     dev_extra: bool,
-    /// `replay_extra_updates`の持ち越し。
+    /// `replay_extra_updates`で割り切れなかった分。
     carry: u64,
-    /// 更新を増やしているフレームかどうか。格子は通常のままなので`speed`では分からない。
+    /// 余分な更新で速くしているフレームかどうか。このとき期限の間隔は通常のままなので`speed`は`Normal`になる。
     extra: bool,
 }
 
@@ -788,25 +812,30 @@ impl ReplayPace {
     }
 }
 
+/// フレームの進め方を決めてフレームの先頭で期限まで待つ。
+/// 期限は1/fps秒おきに並ぶ時刻（格子）。フレームが遅れても並びは変えず、次に来る期限から元のペースに戻る。
 pub struct Pacer {
     pace: Pace,
+    /// まだ期限を決めていない`pace`。ゲームに任せた後で期限を取り直すときに使う。
     fresh: Pace,
+    /// `SPIN_US`をQPCのカウントにした値。`b-hybrid`は`doze`の値を使う。
     spin: u64,
     cycle: Option<Cycle>,
     auto: bool,
+    /// `auto`で待つときの待ち方（iniの`wait`）。
     wait: Phase,
+    /// `auto`でも`cycle`でもないときの進め方。
+    fixed: Phase,
+    /// 今のフレームの進め方。`frame`はそのフレームの番号。
     phase: Phase,
     frame: Option<u32>,
-    /// b-hybridの余裕の見積もりとb-spinへ戻す応答（寝る長さを決める。数値はiniの`hybrid_*`）。
+    /// `b-hybrid`の寝る長さと余裕（iniの`hybrid_*`）。
     doze: Doze,
-    /// この枠でb-hybridの先頭が1回以上寝たかどうか（遅れて始めた枠が「寝た後の遅れ」かを決める）。
-    slept: bool,
-    /// `mode = vpatch`の期限と準備時間（他の方式ではNone）。
-    vp: Option<Vpatch>,
     replay: ReplayPace,
 }
 
 impl Pacer {
+    /// `mode = game`のときとQPFより大きいfpsを刻もうとしたときは`None`。
     pub fn new(qpf: u64, cfg: &PacingIni) -> Option<Pacer> {
         let pace = Pace::new(qpf, cfg.fps)?;
         let (phase, cycle, auto) = match cfg.mode {
@@ -814,7 +843,6 @@ impl Pacer {
             Mode::B => (Phase::B, None, false),
             Mode::BSpin => (Phase::BSpin, None, false),
             Mode::BHybrid => (Phase::BHybrid, None, false),
-            Mode::Vpatch => (Phase::Vpatch, None, false),
             Mode::Cycle => {
                 let c = Cycle::with_phases(qpf, cfg.cycle_secs, cfg.cycle_phases)?;
                 (c.phase(), Some(c), false)
@@ -830,19 +858,14 @@ impl Pacer {
             spin: pace::us_to_ticks_ceil(SPIN_US, qpf),
             cycle,
             auto,
-            wait: cfg.wait,
+            wait: cfg.wait.phase(),
+            fixed: phase,
             phase,
             frame: None,
             doze: Doze::with_params(qpf, &cfg.hybrid),
-            slept: false,
-            vp: if cfg.mode == Mode::Vpatch {
-                Vpatch::new(qpf, cfg.fps)
-            } else {
-                None
-            },
             replay: ReplayPace {
                 on: cfg.mode.paces_replay(),
-                // 刻めないfps（QPFより大きい）は通常のfpsのままにして、速さを変えても格子を作り損ねない。
+                // QPFより大きいfpsは刻めないので通常のfpsにする。
                 fps: [
                     cfg.fps,
                     usable(cfg.replay_skip_fps),
@@ -858,7 +881,7 @@ impl Pacer {
         })
     }
 
-    /// 開発用の切り替えを設定する（設置時に1回。配布バージョンでは呼ばれない）。
+    /// `dev_replay_extra`の値を設定する。設置時に1回だけ呼ぶ。配布バージョンでは呼ばない。
     pub fn set_dev_replay_extra(&mut self, on: bool) {
         self.replay.dev_extra = on;
     }
@@ -868,10 +891,10 @@ impl Pacer {
         &self.pace
     }
 
-    /// フレームの最初の先頭のフックで方式を決め、枠にタグを書く。
-    /// cycle・autoでgameからb / b-spinへ移るときは格子を設定し直す。
-    /// gameの区間の間にBの格子点は何百も過ぎているので、設定し直さないと最初のフレームが「遅れて始めた」になり飛ばした格子点を数え続ける。
-    /// b → b-spinは同じ格子のまま。autoの画面の形もここ（フレームに1回）でだけ読み、1フレームの途中で方式を変えない。
+    /// フレームで最初に先頭へ来たときに進め方を決めて枠に書く。画面の形もここでだけ読み、フレームの途中では変えない。
+    /// ゲームに任せるフレームから移るときは期限を今から取り直す。任せた間に過ぎた期限が何百もあり、取り直さないと最初のフレームが大きく遅れたと記録される。
+    /// `b`から`b-spin`のようにこのツールが待つ進め方どうしで替わるときは期限を引き継ぐ。
+    /// 戻り値: フレームで最初に来たかどうか
     fn phase_for_frame(&mut self, now: u64, clock: &mut dyn PaceClock, ring: &PaceRing) -> bool {
         let n = ring.completed();
         if self.frame == Some(n) {
@@ -883,29 +906,27 @@ impl Pacer {
             self.phase = c.at_frame(now).0;
         } else if self.auto {
             self.phase = pace::auto_phase_with(clock.screen(), self.wait);
+        } else {
+            self.phase = self.fixed;
         }
         self.replay_for_frame(clock, ring);
-        // b-hybridで寝た後に期限を越える枠が続いてb-spinへ戻した後は、b-hybridの枠をb-spinとして走らせてタグもb-spinにする。
-        if self.phase == Phase::BHybrid && self.doze.fell_back() {
-            self.phase = Phase::BSpin;
-        }
         if prev == Phase::Game && self.phase != Phase::Game {
             self.pace = self.fresh.clone();
         }
-        self.doze.on_frame();
-        self.slept = false;
         ring.on_phase(self.phase);
         true
     }
 
-    /// 先頭が実際に使うSkip・Slowのfps（QPFで刻めないものは通常のfpsに置き換え済み）。
+    /// SkipとSlowの間に実際に使うfps。刻めない値は通常のfpsに置き換えてある。
     pub fn replay_fps(&self) -> (u64, u64) {
         (self.replay.fps[1], self.replay.fps[2])
     }
 
-    /// リプレイ再生中の速さを読み、変わったフレームで格子を作り直す（基点は次の期限を決めるときの時刻になる）。フレームに1回だけ。
-    /// 垂直同期を取るフルスクリーン（`Phase::Game`）ではPresentが垂直同期を待つ。そのため格子の速さは上げられない。
-    /// Skipは、格子は通常のままで1回の表示の中のゲームの更新を増やして作る（`REPLAY_EXTRA`。走査の包みが回す）。低速だけは格子の方式に切り替えて効かせる。
+    /// リプレイ再生の速さを読み、変わったフレームで期限の間隔を変えて今から取り直す。フレームで最初に先頭へ来たときに1回だけ呼ぶ。
+    ///
+    /// 垂直同期を取るフルスクリーン（`Phase::Game`）ではPresentが垂直同期を待つので期限を早めても速くならない。そのため次のようにする。
+    /// - Skip: 期限は通常のままで1回の表示の中でゲームの更新を余分に進める（`REPLAY_EXTRA`）
+    /// - Slow: 押している間だけゲームに任せず、このツールが待つ
     fn replay_for_frame(&mut self, clock: &mut dyn PaceClock, ring: &PaceRing) {
         if !self.replay.on {
             return;
@@ -931,14 +952,14 @@ impl Pacer {
             speed = ReplaySpeed::Normal;
         }
         self.plan_extra(extra);
-        // 格子は通常のままでも更新を増やして作った高速のフレームは高速に数える。
+        // 余分な更新で速くしたフレームもSkipに数える。
         self.replay
             .frames
             .add(if extra { ReplaySpeed::Skip } else { speed });
         self.set_speed(speed);
     }
 
-    /// 次の表示に足す更新の数を決めて公開する。足すなら走査のcallの書き込みを要求する（まだ書いていなければ書き出しのスレッドが書く）。
+    /// 次の表示で余分に進める更新の数を決める。余分に進めるなら更新の走査のcallのフックも要求する。
     fn plan_extra(&mut self, extra: bool) {
         self.replay.extra = extra;
         if !extra {
@@ -970,7 +991,7 @@ impl Pacer {
         self.replay.speed = speed;
     }
 
-    /// リプレイ再生を出た。格子を通常の速さへ戻し、その再生のフレーム数を本ログへ頼むスレッドへ渡す。
+    /// リプレイ再生中でないフレームで呼ぶ。再生を出た最初のフレームなら速さを通常に戻し、その再生のフレーム数を本ログへ渡す。
     fn leave_replay(&mut self, ring: &PaceRing) {
         self.plan_extra(false);
         self.set_speed(ReplaySpeed::Normal);
@@ -984,30 +1005,27 @@ impl Pacer {
         }
     }
 
-    /// 先頭へ来たときの判断。`HEAD_RUN`・`HEAD_NOT_YET`（寝た・譲った後）・`HEAD_FALLBACK`（cycleのgameの区間・autoのフルスクリーンのフレーム）を返し、枠に書く。
+    /// フレームの先頭に来るたびに呼ぶ。結果を枠に書く。
+    /// 戻り値: `HEAD_RUN`・`HEAD_NOT_YET`（寝るか譲った後）・`HEAD_FALLBACK`（ゲームに任せるフレーム）
     pub fn head(&mut self, clock: &mut dyn PaceClock, ring: &PaceRing) -> u32 {
         let now = clock.now();
         let first = self.phase_for_frame(now, clock, ring);
         if self.phase == Phase::Game {
-            // ゲーム自身の経路は期限の前なら`Sleep(0)`の後にdo_frameから0を返してまた先頭へ来る。どの1回がフレームを始めるかは分からないので論理CPUは来るたびに取り直す。
+            // ゲームは期限の前なら`Sleep(0)`してdo_frameから0を返し、また先頭へ来る。どの回でフレームを始めるかはここでは分からない。そのため論理CPUは来るたびに書き直して最後の値を残す。
             ring.on_head_pass(now);
             ring.on_head_cpu(clock.cpu());
-            // 格子を持たない区間（フルスクリーン）は寄せられないので溜めずに捨てる。
+            // 期限を持たないフレームではずらせないので要求を捨てる。残すと後で待つフレームに古い要求が効く。
             let dropped = glide().take();
             if dropped != 0 {
                 ring.on_glide(dropped, 0);
             }
             return HEAD_FALLBACK;
         }
-        if self.phase == Phase::Vpatch {
-            return self.head_vpatch(now, clock, ring);
-        }
-        // 格子を寄せる（rollbackの時刻合わせ）: これから始める枠の期限を、前の枠の入力の地点が決めた分だけ前後させる。
-        // 動かすのは期限を決める（`decide`）より前で、枠の最初の先頭のフックに1回だけ（寝て戻る先頭で動かすと同じ枠の期限が先頭の数だけずれる）。
-        // 変わるのは期限だけ。入力を読む順は変わらない。
+        // 時刻合わせ: 前のフレームの入力の地点が決めた分だけこのフレームの期限をずらす。変わるのは期限だけで入力を読む順は変わらない。
+        // 期限を決める`decide`より前にフレームで最初に来たときに1回だけずらす。寝て戻るたびにずらすとその回数だけずれる。
         if first {
             let ppm = glide().take();
-            // 格子がまだ無い枠（フルスクリーンからウィンドウモードへ移った最初の枠など）は動かせないので寄せた枠に数えない。
+            // 期限がまだないフレーム（フルスクリーンからウィンドウモードへ移った最初のフレームなど）はずらせない。要求だけを枠に書く。
             let mut moved = 0;
             if ppm != 0 && self.pace.grid().is_some() {
                 moved = self.pace.nudge(ppm);
@@ -1018,7 +1036,7 @@ impl Pacer {
             }
         }
         let rebased0 = self.pace.rebased();
-        // 最後にQPCを読み続ける幅: b-hybridの枠はiniの`hybrid_spin_us`。b / b-spinは`SPIN_US`。
+        // 期限の直前に時計を読み続ける幅。`b-hybrid`だけiniで変えられる（`hybrid_spin_us`）。
         let spin = if self.phase == Phase::BHybrid {
             self.doze.spin()
         } else {
@@ -1032,13 +1050,12 @@ impl Pacer {
                 match self.phase {
                     Phase::BSpin => clock.yield_now(),
                     Phase::BHybrid => {
-                        // 寝るか譲るかと寝る長さはcore（`Doze::choose`）が決める。`Head::Sleep`は残りがQPCを読み続ける幅より大きいときだけ来る。
+                        // `rest`は時計を読み続ける幅を除いた残り。`Head::Sleep`が来るのは残りがその幅より大きいときなので0にならない。
                         ring.on_hybrid_margin(self.doze.margin_us());
                         let rest = deadline.saturating_sub(now).saturating_sub(spin);
                         match self.doze.choose(rest) {
                             Wait::Sleep { us } => {
                                 ring.on_sleep();
-                                self.slept = true;
                                 clock.sleep_us(us);
                                 let over = self.doze.woke(us, clock.now().saturating_sub(now));
                                 ring.on_oversleep(self.over_us(over));
@@ -1046,8 +1063,8 @@ impl Pacer {
                             Wait::Yield => clock.yield_now(),
                         }
                     }
-                    // b、およびここへは来ないgameとvpatch。寝過ごしは測らない（測るためのQPCの読みを足さない）。
-                    Phase::B | Phase::Game | Phase::Vpatch => {
+                    // 来るのは`b`だけ（`Game`は上で返している）。寝過ごしは測らない。測ると時計を読む回数が増える。
+                    Phase::B | Phase::Game => {
                         ring.on_sleep();
                         clock.sleep_us(us);
                     }
@@ -1067,65 +1084,8 @@ impl Pacer {
             }
             Head::Run { deadline, late } => {
                 ring.on_head(now, deadline);
-                // 寝た後に期限を越えた枠を数える（数がiniの`hybrid_fallback_*`に達したら次の枠からb-spinへ戻す）。
-                // リプレイ再生で速さを変えている間（格子を変えている間と、更新を増やしている間）は数えない。
-                // 数えないのは高速では1枠が短いか更新で長くなり、一度戻すとその実行の残り（後の対戦も）がb-spinになるため。
-                if late
-                    && self.slept
-                    && self.phase == Phase::BHybrid
-                    && self.replay.speed == ReplaySpeed::Normal
-                    && !self.replay.extra
-                {
-                    self.doze.late_after_sleep();
-                }
                 self.start(now, late, rebased, clock, ring)
             }
-        }
-    }
-
-    /// vpatch相当の先頭。起きる時刻（期限 − 準備時間）の`SPIN_US`手前まで普通の待機タイマーで寝て、残りはQPCを読み続ける。
-    /// その後1回で「始める」を返す（メッセージループへは戻さない。vpatchも先頭のフックの中で待つ）。
-    /// 期限を過ぎていれば待たずに始める（基点の設定し直しは`Vpatch::begin`）。格子の寄せは受けない。
-    fn head_vpatch(&mut self, now: u64, clock: &mut dyn PaceClock, ring: &PaceRing) -> u32 {
-        let dropped = glide().take();
-        if dropped != 0 {
-            ring.on_glide(dropped, 0);
-        }
-        let (spin, qpf) = (self.spin, self.pace.qpf());
-        let Some(vp) = self.vp.as_mut() else {
-            return HEAD_FALLBACK;
-        };
-        vp.sample(now);
-        let seen = vp.rebased();
-        match vp.begin(now) {
-            Begin::Rebased => {
-                vp.woke(now);
-                ring.on_head(now, now);
-                ring.on_start(now, seen > 0, true, 0);
-            }
-            Begin::At { wake_at, .. } => {
-                ring.on_head(now, wake_at);
-                if vp_wait(clock, now, wake_at, spin, qpf) {
-                    ring.on_sleep();
-                }
-                let t = clock.now();
-                vp.woke(t);
-                ring.on_start(t, now > wake_at, false, 0);
-            }
-        }
-        ring.on_head_cpu(clock.cpu());
-        HEAD_RUN
-    }
-
-    /// Presentの直前（`mode = vpatch`だけ）。サンプルを足し、同じ手順で期限まで待つ。他の方式では何もしない。
-    pub fn before_present(&mut self, clock: &mut dyn PaceClock) {
-        let (spin, qpf) = (self.spin, self.pace.qpf());
-        let Some(vp) = self.vp.as_mut() else {
-            return;
-        };
-        let now = clock.now();
-        if let Some(target) = vp.before_present(now) {
-            vp_wait(clock, now, target, spin, qpf);
         }
     }
 
@@ -1153,38 +1113,24 @@ impl Pacer {
     }
 }
 
-/// `target`まで待つ（vpatch相当）。`target − spin`までは普通の待機タイマーで寝て、その後`target`までQPCを読み続ける。寝たかどうかを返す。
-fn vp_wait(clock: &mut dyn PaceClock, now: u64, target: u64, spin: u64, qpf: u64) -> bool {
-    let slept = vpatch::sleep_ticks(now, target, spin);
-    if let Some(r) = slept {
-        let us = pace::ticks_to_us_floor(r, qpf).clamp(1, u64::from(u32::MAX)) as u32;
-        clock.sleep_plain_us(us);
-    }
-    let mut t = clock.now();
-    let mut guard = 0u32;
-    while t < target && guard < SPIN_GUARD {
-        core::hint::spin_loop();
-        t = clock.now();
-        guard += 1;
-    }
-    slept.is_some()
-}
-
+/// 書き出しのスレッドの結果。
 #[derive(Debug, Clone)]
 pub struct WriterTally {
+    /// 読んだフレームの数。
     pub rows: u64,
+    /// 読む前に上書きされたフレームの数。
     pub lost: u64,
     pub write_failed: bool,
     pub limits: WriterLimits,
+    /// `rows`のうち`limits.csv_seconds`を過ぎたのでCSVに書かなかった数。
     pub csv_capped: u64,
     pub report: Report,
 }
 
-/// リングバッファを`stop()`がtrueになるまで（か`limits.thread_seconds`まで）`WRITER_POLL_MS`ごとに読み、全部の行を集計に入れる。
-/// 1フレーム1行は`out`に書く。`limits.csv_seconds`を越えた後は書かず`csv_capped`に数える。
-/// 止めた後にもう1回読み切ってから返す。`fps`は集計のペース。
-/// 論理CPUの効率クラスは`classes`（設置の時に1回読んだ表）から、このスレッドで取得する。
-#[allow(clippy::too_many_arguments)] // 書き出しのスレッドの入口1か所から呼ぶだけで、束ねる型を作るほどの口ではない
+/// リングバッファを`WRITER_POLL_MS`ごとに読み、`out`に1フレーム1行のCSVを書いて集計する。書き出しのスレッドで走る。
+/// `stop`がtrueを返すか`limits.thread_seconds`が過ぎたら残りを読み切ってから返す。
+/// `fps`: 集計の基準にするペース / `classes`: 論理CPUごとの効率クラス（設置時に1回だけ読んだ表）
+#[allow(clippy::too_many_arguments)] // 呼ぶのは書き出しのスレッドの入口だけなので引数をまとめる型を作らない
 pub fn writer_loop(
     ring: &PaceRing,
     pre: &Preamble,
@@ -1199,16 +1145,16 @@ pub fn writer_loop(
     let csv_polls = limits.csv_seconds * 1_000 / WRITER_POLL_MS;
     let max_polls = limits.thread_seconds * 1_000 / WRITER_POLL_MS;
     let mut sum = Splitter::new(qpf, fps, &pre.eff_classes, pre.mode.fixed_phase());
-    // 最初の行は`# qpf=… mode=… eff_classes=… cycle_secs=…`（あとから集計する`pacing_sum`が読む）。次の行が列の名前。
+    // 1行目は実行の条件（`# qpf=… mode=… eff_classes=… cycle_secs=…`）。後から集計する`pacing_sum`が読む。2行目は列の名前。
     let mut ok = writeln!(out, "{}", pace::csv_preamble(pre))
         .and_then(|_| writeln!(out, "{}", pace::CSV_HEADER))
         .is_ok();
     let (mut rows, mut lost, mut csv_capped) = (0u64, 0u64, 0u64);
     let mut next = 0u32;
     let mut prev: Option<FrameRow> = None;
-    // gameの実行は先頭を書かないのでタグが付かない。行には`game`を書く。
+    // `mode = game`では先頭をフックしないので枠に進め方が入っていない。
     let fill_phase = (pre.mode == Mode::Game).then_some(Phase::Game);
-    // `write_csv`がfalse（CSVの上限の後）なら行は書かず集計にだけ入れる。リングバッファは止めるまで読み続ける。
+    // CSVに書く秒数を過ぎてもリングバッファは止めるまで読み続ける。
     let mut drain = |ok: &mut bool, sum: &mut Splitter, write_csv: bool| {
         let upto = ring.completed();
         while next != upto {
@@ -1223,7 +1169,9 @@ pub fn writer_loop(
                     } else if *ok {
                         *ok = writeln!(out, "{}", r.csv_line(prev.as_ref(), qpf)).is_ok();
                     }
-                    sum.push(&r);
+                    if limits.summarize {
+                        sum.push(&r);
+                    }
                     prev = Some(r);
                     rows += 1;
                 }
@@ -1260,19 +1208,23 @@ pub struct WriterEnd {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+/// 先頭のフックの状態を使えずゲームに任せた回数。進め方が`game`のフレームは数えない。
 pub struct PaceCounters {
+    /// フックの中で受けたパニックの数。
     pub fallbacks: u32,
     pub panics: u32,
 }
 
+/// `install`と`finish`が使うWin32の処理。本物は`pacing_win::RealPacingHost`。
 pub trait PacingHost {
     fn read_ini(&mut self) -> Result<Option<String>, String>;
     fn qpf(&self) -> u64;
     fn head_entry(&self) -> u32;
     fn present_entry(&self) -> u32;
-    /// Bの待ち（高分解能の待機タイマー）と先頭のフック（形・ペース・cycleの秒は`cfg`）を用意する。作れなければErr（先頭は書かない）。
-    /// `screen_flag`はautoの先頭が読む画面の形のアドレス。設置で読めると検証したときだけ`OPTION_WINDOWED`で、それ以外は0（先頭は読まずに`Screen::Unknown`）。
-    /// `window`はゲーム自身の時計の経路で「この先頭の1回がフレームを始めるか」を見るウィンドウの構造体のアドレス。読めると検証したときだけ`WINDOW_ADDR`で、それ以外は0（その経路では先頭のフックの中の待ちを呼ばない）。
+    /// 先頭のフックが使う状態（`Pacer`・待機タイマー・読むアドレス）を用意する。`Err`なら先頭のcallは書かない。
+    /// `screen_flag`: 画面の形のアドレス（`OPTION_WINDOWED`）。`mode = auto`で読めるとき以外は0。0なら読まずに`Screen::Unknown`とみなす
+    /// `window`: ウィンドウの構造体のアドレス（`WINDOW_ADDR`）。ゲームに任せるフレームでこの回にフレームが始まるかを見る。読めないときは0。0ならそのフレームでは相手の入力を先頭で待たない
+    /// 戻り値: 本ログに書く説明
     fn arm_pacer(
         &mut self,
         qpf: u64,
@@ -1280,33 +1232,39 @@ pub trait PacingHost {
         screen_flag: u32,
         window: u32,
     ) -> Result<String, String>;
-    /// リプレイ再生の速さの判定が読む2つのアドレス（グローバル状態の1バイトと1Pの入力ワードの2バイト）を渡す。`arm_pacer`が成功した後に、設置で両方を読めると検証したときだけ呼ぶ。
-    /// 呼ばれなければ先頭は読まず、リプレイ再生の速さは変えない。
-    /// 戻り値は先頭が実際に使う（高速・低速）のfps（QPFで刻めない値は通常のfpsに置き換えた後）。先頭の箱を触れなかったときは`None`。
+    /// リプレイ再生の速さを決めるアドレスを設定する。`arm_pacer`が成功し、設置時に両方のアドレスを読めたときだけ呼ぶ。呼ばなければ速さは変わらない。
+    /// `_state`: グローバル状態（1バイト） / `_cur`: 1Pの入力ワード（2バイト）
+    /// 戻り値: 実際に使うSkipとSlowのfps（`Pacer::replay_fps`）。先頭のフックが使う状態に触れなければ`None`
     fn arm_replay_speed(&mut self, _state: u32, _cur: u32) -> Option<(u64, u64)> {
         None
     }
-    /// 開発用の切り替え（`dev_replay_extra`）を先頭の箱へ渡す。`arm_replay_speed`が成功した後で、切り替えが有効なときだけ呼ぶ。
+    /// `dev_replay_extra`がtrueのときだけ`arm_replay_speed`が成功した後に呼ぶ。
     fn arm_replay_extra_dev(&mut self) {}
     fn cpu_classes(&mut self) -> Result<CpuClasses, String>;
-    /// 記録のリングバッファを空にし、書き出しのスレッドを作る（CSVを開く）。戻り値は開いたファイルの名前。`fps`は集計のペース。
+    /// 記録のリングバッファを空にして書き出しのスレッドを作る。`fps`は集計の基準にするペース。戻り値: 開いたCSVの名前
     fn start_writer(
         &mut self,
         pre: Preamble,
         fps: u64,
         classes: CpuClasses,
     ) -> Result<String, String>;
+    /// 書き出しのスレッドを止めて結果を受け取る。作っていなければ`None`。
     fn stop_writer(&mut self) -> Option<Result<WriterEnd, String>>;
     fn set_present_original(&mut self, original: u32);
+    /// 先頭の入口が使う飛び先を設定して入口を有効にする。先頭のcallを書く前に呼ぶ。
     fn set_head_targets(&mut self, original: u32, resume: u32, early_exit: u32);
+    /// 入力の地点の時刻の記録を始める（`INPUT_STAMP_ON`）。
     fn start_stamps(&mut self);
     fn counters(&self) -> PaceCounters;
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Installed {
+    /// 何もフックしていない。
     Nothing,
+    /// 時刻の記録だけ。待つのはゲーム自身。
     Stamps,
+    /// 先頭もフックした。
     Paced,
 }
 
@@ -1334,8 +1292,8 @@ fn verify_row(env: &mut dyn HookEnv, d: &SiteDef) -> Result<(), String> {
     Ok(())
 }
 
-/// autoの先頭が読む画面の形のアドレスを、設置の時に1バイト読めるかどうかでチェックする（読めなければ0を返し、先頭は読まない）。
-/// ここで読んだ値は本ログに残すだけで形は決めない。設置は花映塚の設定の読み込みより前に走りうるので、この時点の0は「フルスクリーン」とは限らない。
+/// 画面の形のアドレスを読めるかどうかを調べ、読めなければ0を返す。
+/// 読んだ値は本ログに書くだけで進め方は決めない。設置は花映塚が設定を読み込むより前に走ることがあり、そのときの0はフルスクリーンとは限らない。
 fn checked_screen_flag(env: &mut dyn HookEnv, out: &mut dyn Write) -> u32 {
     let mut b = [0u8; 1];
     if !env.read_code(OPTION_WINDOWED, &mut b) {
@@ -1353,8 +1311,8 @@ fn checked_screen_flag(env: &mut dyn HookEnv, out: &mut dyn Write) -> u32 {
     OPTION_WINDOWED
 }
 
-/// ゲーム自身の時計の経路（autoのフルスクリーン・cycleのgameの区間）で先頭が読むウィンドウの構造体（時計の分母`+0x14`・期限`+0x3C`）を、設置の時に読めるかどうかでチェックする。
-/// 読めなければ0を返し、その経路では先頭のフックの中の待ちを呼ばない。中の値は設置の時には決まっていないことがあるので読めるかどうかだけを見る。
+/// ウィンドウの構造体を読めるかどうかを調べ、読めなければ0を返す。ゲームに任せるフレームで先頭が時計の分母`+0x14`と期限`+0x3C`を読むため。
+/// 設置時はまだ値が入っていないことがあるので中の値は見ない。
 fn checked_window(env: &mut dyn HookEnv, out: &mut dyn Write) -> u32 {
     let mut b = [0u8; WINDOW_SPAN as usize];
     if !env.read_code(WINDOW_ADDR, &mut b) {
@@ -1367,8 +1325,8 @@ fn checked_window(env: &mut dyn HookEnv, out: &mut dyn Write) -> u32 {
     WINDOW_ADDR
 }
 
-/// リプレイ再生の速さの判定が読む2つのアドレス（グローバル状態の1バイト・1Pの入力ワードの2バイト）を設置の時に読めるかどうかでチェックする。
-/// 読めなければ`None`を返し、その実行ではリプレイ再生の速さを変えない。値は設置の時には決まっていないので読めるかどうかだけを見る。
+/// リプレイ再生の速さを決める2つのアドレス（グローバル状態の1バイトと1Pの入力ワードの2バイト）を読めるかどうかを調べる。読めなければ`None`を返し、速さは変えない。
+/// 設置時はまだ値が入っていないので中の値は見ない。
 fn checked_replay_addrs(env: &mut dyn HookEnv, out: &mut dyn Write) -> Option<(u32, u32)> {
     let cur = INPUT_MANAGERS[0] + IM_CUR;
     let (mut state_b, mut cur_b) = ([0u8; 1], [0u8; 2]);
@@ -1382,8 +1340,9 @@ fn checked_replay_addrs(env: &mut dyn HookEnv, out: &mut dyn Write) -> Option<(u
     Some((GLOBAL_STATE, cur))
 }
 
-/// iniから形を決める。`Ok((形, 既定になった理由))`、`Err`は本ログへ書く理由（何も触らない）。iniが無い・節が無い・`mode`を書かないときは既定のauto（`pace::DEFAULT_MODE`）。
-/// 読めないini・節の中の誤りは触らない（誤った設定のまま黙って既定を走らせない）。`mode = auto`と明示したときは既定の行を出さない。
+/// iniの`[pacing]`を読む。戻り値: （設定, 既定の`mode`にした理由）。`mode`が書いてあれば理由は`None`
+/// iniがないとき・`[pacing]`がないとき・`mode`がないときは既定（`pace::DEFAULT_MODE`）にする。
+/// iniを読めないときと`[pacing]`に誤りがあるときは`Err`にして何もフックしない。誤った設定に気付かないまま既定で動くのを防ぐ。
 fn cfg_from_ini(
     read: Result<Option<String>, String>,
 ) -> Result<(PacingIni, Option<String>), String> {
@@ -1410,14 +1369,18 @@ fn cfg_from_ini(
     Ok((cfg, why))
 }
 
-/// 設置の結果と、求められた形・実際に使う形（試験のまとめの「フレームのペース」の行）。
+/// 設置の結果。試験のまとめの「フレームのペース」の行に使う。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PaceInstall {
     pub installed: Installed,
+    /// iniが求めた`mode`。
     pub requested: Option<Mode>,
+    /// 実際に動いている`mode`。
     pub used: Option<Mode>,
 }
 
+/// フック地点を全部照合してから書き出しのスレッドを作り、Presentのcall、先頭のcallの順に書く。
+/// 先頭の用意か書き込みに失敗したら時刻の記録だけで動く（`Installed::Stamps`）。
 pub fn install(
     env: &mut dyn HookEnv,
     host: &mut dyn PacingHost,
@@ -1437,7 +1400,7 @@ pub fn install(
     }
 }
 
-/// `install`の中身。`modes`には、形が決まったときに「求められた形」と「先頭を用意できた後の形」を書き込む。
+/// `install`の本体。`modes`に（iniが求めた`mode`, 先頭の用意ができたかを見て決めた`mode`）を書く。決まる前に止まれば`None`のまま。
 fn install_modes(
     env: &mut dyn HookEnv,
     host: &mut dyn PacingHost,
@@ -1449,7 +1412,7 @@ fn install_modes(
     let cfg = match cfg_from_ini(read) {
         Ok((c, None)) => c,
         Ok((c, Some(why))) => {
-            // 既定になったことを本ログで見分けられるよう、どの経路で既定になったかを1行書く。
+            // 既定の`mode`で動いていることとその理由を本ログに残す。
             let _ = writeln!(
                 detail_out(out),
                 "ペース: {why}ので既定の mode = {}（{} fps）で設置します。ゲーム自身の待ちのままにするなら [{}] に mode = game と書いてください",
@@ -1486,7 +1449,7 @@ fn install_modes(
     }
     let names: &[&str] = match mode {
         Mode::Game => &[PRESENT_SITE],
-        Mode::B | Mode::BSpin | Mode::BHybrid | Mode::Vpatch | Mode::Cycle | Mode::Auto => &[
+        Mode::B | Mode::BSpin | Mode::BHybrid | Mode::Cycle | Mode::Auto => &[
             crate::th09_addr::PACING_ENTRY_SITE,
             PACING_HEAD_SITE,
             crate::th09_addr::PACING_SKIPPED_SITE,
@@ -1514,7 +1477,7 @@ fn install_modes(
     if !bad.is_empty() {
         let _ = writeln!(
             out,
-            "ペース: mode = {} のフック地点 {} 行のうち {} 行が合わないので 1 バイトも書きません。ゲーム自身の待ちのまま動きます（vpatch などが先に書き換えている見込み）: {}",
+            "ペース: mode = {} のフック地点 {} 行のうち {} 行が合わないので 1 バイトも書きません。ゲーム自身の待ちのまま動きます（ほかのツールが先に書き換えている見込み）: {}",
             mode.name(),
             defs.len(),
             bad.len(),
@@ -1600,7 +1563,7 @@ fn install_modes(
     }
     let used_mode = if paced { mode } else { Mode::Game };
     modes.1 = Some(used_mode);
-    // 先頭のフックを設置できなかったらゲーム自身のペース（60）で集計する。iniのfpsはb / b-spinにしか効かない。
+    // 先頭をフックしないときはゲーム自身の60 fpsになる。iniの`fps`は効かない。
     let used_fps = if paced { fps } else { pace::DEFAULT_FPS };
     let pre = Preamble {
         qpf,
@@ -1667,20 +1630,11 @@ fn install_modes(
         );
         return Installed::Stamps;
     }
-    // vpatchの先頭のフックは寝てもメッセージループへ戻らない（先頭のフックの中で待つ）ので、本ログにB用の文を書かない。
-    if mode == Mode::Vpatch {
-        let _ = writeln!(
-            detail_out(out),
-            "ペース: vpatch の先頭のフックを設置しました（期限は QPC の整数で {fps}.000 fps、メッセージループへは戻さず先頭のフックの中で待ちます。開始時は fldcw 0x{:04X}。着地 0x{resume:08X} / まだ 0x{early:08X}）",
-            crate::th09_addr::GAME_FPU_CW
-        );
-    } else {
-        let _ = writeln!(
-            detail_out(out),
-            "ペース: B を設置しました（期限は QPC の整数で {fps}.000 fps、1 回に最大 {CHUNK_US} µs 寝てメッセージループへ戻し、残り {SPIN_US} µs からは QPC を読み続けます。開始時は fldcw 0x{:04X}。着地 0x{resume:08X} / まだ 0x{early:08X}）",
-            crate::th09_addr::GAME_FPU_CW
-        );
-    }
+    let _ = writeln!(
+        detail_out(out),
+        "ペース: B を設置しました（期限は QPC の整数で {fps}.000 fps、1 回に最大 {CHUNK_US} µs 寝てメッセージループへ戻し、残り {SPIN_US} µs からは QPC を読み続けます。開始時は fldcw 0x{:04X}。着地 0x{resume:08X} / まだ 0x{early:08X}）",
+        crate::th09_addr::GAME_FPU_CW
+    );
     match mode {
         Mode::BSpin => {
             let _ = writeln!(
@@ -1696,7 +1650,7 @@ fn install_modes(
             );
         }
         Mode::Auto => {
-            let how = if wait == Phase::BHybrid {
+            let how = if wait.phase() == Phase::BHybrid {
                 format!("b-hybrid —— {}", hybrid_text(&hybrid))
             } else {
                 format!("b-spin —— 残り {SPIN_US} µs より前は寝ずに Sleep(0) で譲る")
@@ -1704,7 +1658,7 @@ fn install_modes(
             let _ = writeln!(
                 detail_out(out),
                 "ペース: 形は auto（フレームの最初の先頭のフックで画面の形を読み、ウィンドウと垂直同期を取らないフルスクリーンなら wait = {}（{how}）。垂直同期を取るフルスクリーン・読めないときは先頭の入口が元の call 先（ゲーム自身の時計と垂直同期）の処理フローへ任せます。ゲーム自身の処理フローから移るときは格子を設定し直します）",
-                pace::wait_name(wait)
+                wait.name()
             );
         }
         Mode::Cycle => {
@@ -1722,19 +1676,10 @@ fn install_modes(
                 );
             }
         }
-        Mode::Vpatch => {
-            let _ = writeln!(
-                detail_out(out),
-                "ペース: 形は vpatch（測定専用。vpatch の通常のペースの再現: 期限 = 基点 + n × QPF ÷ fps、先頭で「期限 − 準備時間」まで普通の待機タイマーで寝て（目標の {SPIN_US} µs 手前まで）QPC を読み続け、Present の直前で期限まで同じ手順で待ちます。準備時間は起動してから Present の直前までの直近 {} 本から {}〜{} ms。期限を過ぎて先頭へ来たら基点を現在時刻に設定し直します。先頭のフックの中で待つのでメッセージループへは戻りません）",
-                vpatch::PREP_WINDOW,
-                vpatch::PREP_MIN_MS,
-                vpatch::PREP_MAX_MS
-            );
-        }
         Mode::B | Mode::Game => {}
     }
     if fps != pace::DEFAULT_FPS {
-        // 製品の実行で誤って使ったときに本ログで見分けられるよう既定と違えば必ず1行足す。
+        // ゲームの速さが変わる検査用の設定なので普段の対戦で誤って使ったときに分かるよう簡潔なログにも残す。
         let _ = writeln!(
             out,
             "ペース: ★検査用: fps = {fps}（ゲームが {fps}/{} 倍で進む。普段の対戦では使わない）。",
@@ -1745,16 +1690,8 @@ fn install_modes(
 }
 
 fn hybrid_text(p: &HybridParams) -> String {
-    let back = if p.fallback_count == 0 {
-        "b-spin へは戻さない".to_string()
-    } else {
-        format!(
-            "寝た後に期限を越えた枠が {} 枠の中で {} 回に達したら、その走りの残りは b-spin に戻す",
-            p.fallback_frames, p.fallback_count
-        )
-    };
     format!(
-        "B と同じ格子で、残りが {} µs + 余裕より多い間は待機タイマーで 1 回最大 {} µs 寝てメッセージループへ戻し、余裕の間は寝ずに Sleep(0) で譲り、最後の {} µs は QPC を読み続ける。余裕は {} µs から、寝過ごしの山 + {} µs まで広げる（上限 {} µs。山は寝るたびに 1/2^{} 減る）。{back}。数値は ini の [pacing] の hybrid_*（★ は既定と違う値）: {}",
+        "B と同じ格子で、残りが {} µs + 余裕より多い間は待機タイマーで 1 回最大 {} µs 寝てメッセージループへ戻し、余裕の間は寝ずに Sleep(0) で譲り、最後の {} µs は QPC を読み続ける。余裕は {} µs から、寝過ごしの山 + {} µs まで広げる（上限 {} µs。山は寝るたびに 1/2^{} 減る）。数値は ini の [pacing] の hybrid_*（★ は既定と違う値）: {}",
         p.spin_us,
         p.chunk_us,
         p.spin_us,
@@ -1766,18 +1703,19 @@ fn hybrid_text(p: &HybridParams) -> String {
     )
 }
 
-/// リプレイ再生を出たときのフレーム数の行（`ReplayFrames::line`）を渡された分だけ`out`へ書く。書き出しのスレッドと`finish`が呼ぶ（同時には呼ばない）。
+/// リプレイ再生のフレーム数と高速再生の集計のうちまだ本ログに書いていない分を`out`に書く。書き出しのスレッドが止まった後に呼ぶ。
 fn drain_replay_frames(out: &mut dyn Write) {
     PACE_RING.replay_frames().drain(|f| {
         let _ = writeln!(out, "{}", f.line());
     });
-    // Skipを押したまま終わった区間のカウントもここで出す。
+    // Skipを押したまま終わった分。
     if let Some(s) = REPLAY_EXTRA.take_stats() {
         let _ = writeln!(out, "{}", s.line());
     }
 }
 
-/// 書き出しを止め、集計を本ログへ書く（`session::run`が計測の後に呼ぶ）。戻り値は試験のまとめの材料（書き出しを作っていない・終わりを受け取れなければNone）。
+/// 書き出しのスレッドを止め、集計を本ログに書く。`session::run`が計測の後に呼ぶ。
+/// 戻り値: 試験のまとめに使う数。書き出しのスレッドがないときと結果を受け取れなかったときは`None`
 pub fn finish(host: &mut dyn PacingHost, out: &mut dyn Write) -> Option<PaceEnd> {
     let end = host.stop_writer()?;
     let c = host.counters();
@@ -1787,7 +1725,7 @@ pub fn finish(host: &mut dyn PacingHost, out: &mut dyn Write) -> Option<PaceEnd>
             None
         }
         Ok(e) => {
-            // 集計の節は詳細だけ。パニックと書き出しの失敗は試験のまとめ（ペースの項）が簡潔にも残す。
+            // 集計は詳細なログにだけ書く。パニックか書き出しの失敗があったときは簡潔なログにも残す。
             let out: &mut dyn Write = if c.panics > 0 || e.tally.write_failed {
                 out
             } else {
@@ -1807,16 +1745,24 @@ pub fn finish(host: &mut dyn PacingHost, out: &mut dyn Write) -> Option<PaceEnd>
                 c.fallbacks,
                 c.panics
             );
-            // CSVの上限を越えた行は書かず、集計にだけ入れた。
-            if e.tally.csv_capped > 0 {
+            // 簡潔なログでは集計していないので表を書かない。
+            if !e.tally.limits.summarize {
                 let _ = writeln!(
                     out,
-                    "ペース: 書き出しを始めて {} 秒の後は CSV に書かず、その後の {} 行は集計にだけ入れました（上の集計は {} 行すべて）。",
-                    e.tally.limits.csv_seconds, e.tally.csv_capped, e.tally.rows
+                    "ペース: 集計は詳細なログのときだけ作ります（読んだ行は {} 行）。",
+                    e.tally.rows
                 );
-            }
-            for l in e.tally.report.lines() {
-                let _ = writeln!(out, "{l}");
+            } else {
+                if e.tally.csv_capped > 0 {
+                    let _ = writeln!(
+                        out,
+                        "ペース: 書き出しを始めて {} 秒の後は CSV に書かず、その後の {} 行は集計にだけ入れました（上の集計は {} 行すべて）。",
+                        e.tally.limits.csv_seconds, e.tally.csv_capped, e.tally.rows
+                    );
+                }
+                for l in e.tally.report.lines() {
+                    let _ = writeln!(out, "{l}");
+                }
             }
             let _ = writeln!(out, "{}", glide().line(host.qpf()));
             drain_replay_frames(&mut detail_out(out));
@@ -1834,125 +1780,25 @@ pub fn finish(host: &mut dyn PacingHost, out: &mut dyn Write) -> Option<PaceEnd>
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
-    use crate::hook::{ThreadRef, WriteDone};
     use crate::sites::Use;
     use crate::stub::testkit::REAL_HOOK_TESTS;
+    use crate::test_code::MapCode;
     use crate::th09_addr::{PACING_ENTRY_SITE, PACING_SKIPPED_SITE};
-    use crate::ticks::CopyRow;
+    use higanr_core::pacing::WaitMode;
     use higanr_core::patch;
-    use std::collections::BTreeMap;
 
     pub(crate) fn lock() -> std::sync::MutexGuard<'static, ()> {
         REAL_HOOK_TESTS.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    pub(crate) struct FakeCode {
-        pub mem: BTreeMap<u32, u8>,
-        pub writes: Vec<(u32, Vec<u8>)>,
-        pub setup_at_write: Vec<u32>,
-        pub setup: std::rc::Rc<core::cell::Cell<u32>>,
-        pub fail_write_at: Option<u32>,
-    }
-
-    impl FakeCode {
-        /// 表の全行の期待バイト列と、画面の形の1バイト（1 = ウィンドウ）と、ウィンドウの構造体の範囲（0）を設定した偽物。
-        pub(crate) fn original() -> FakeCode {
-            let mut mem = BTreeMap::new();
-            for d in PACING_SITES {
-                for (i, b) in d.expected.iter().enumerate() {
-                    mem.insert(d.addr + i as u32, *b);
-                }
-            }
-            mem.insert(OPTION_WINDOWED, 1);
-            mem.insert(GLOBAL_STATE, 0);
-            for i in 0..2 {
-                mem.insert(INPUT_MANAGERS[0] + IM_CUR + i, 0);
-            }
-            for i in 0..WINDOW_SPAN {
-                mem.insert(WINDOW_ADDR + i, 0);
-            }
-            FakeCode {
-                mem,
-                writes: Vec::new(),
-                setup_at_write: Vec::new(),
-                setup: Default::default(),
-                fail_write_at: None,
-            }
-        }
-
-        pub(crate) fn put(&mut self, addr: u32, bytes: &[u8]) {
-            for (i, b) in bytes.iter().enumerate() {
-                self.mem.insert(addr + i as u32, *b);
-            }
-        }
-    }
-
-    impl HookEnv for FakeCode {
-        fn open_other_threads(&mut self) -> Result<Vec<ThreadRef>, u32> {
-            Ok(vec![ThreadRef(1)])
-        }
-        fn suspend(&mut self, _t: ThreadRef) -> bool {
-            true
-        }
-        fn resume(&mut self, _t: ThreadRef) -> bool {
-            true
-        }
-        fn close(&mut self, _t: ThreadRef) {}
-        fn eip(&mut self, _t: ThreadRef) -> Option<u32> {
-            Some(0x7000_0000)
-        }
-        fn read_code(&mut self, addr: u32, buf: &mut [u8]) -> bool {
-            for (i, b) in buf.iter_mut().enumerate() {
-                match self.mem.get(&(addr + i as u32)) {
-                    Some(v) => *b = *v,
-                    None => return false,
-                }
-            }
-            true
-        }
-        fn write_code(&mut self, addr: u32, bytes: &[u8]) -> Result<WriteDone, u32> {
-            if self
-                .fail_write_at
-                .is_some_and(|a| addr >= a && addr < a + 5)
-            {
-                return Err(5);
-            }
-            self.put(addr, bytes);
-            self.writes.push((addr, bytes.to_vec()));
-            self.setup_at_write.push(self.setup.get());
-            Ok(WriteDone {
-                protect_restored: true,
-                flushed: true,
-            })
-        }
-        fn set_original_target(&mut self, _target: u32) {
-            panic!("ペースは入力の入口の静的変数に触らない");
-        }
-        fn set_window(&mut self, _addr: u32) {
-            panic!("ペースは入力の入口の静的変数に触らない");
-        }
-        fn set_copy_table(&mut self, _rows: &[CopyRow]) {
-            panic!("ペースは入力の入口の静的変数に触らない");
-        }
-        fn set_render_only_exit(&mut self, _addr: u32) {
-            panic!("ペースは入力の入口の静的変数に触らない");
-        }
-        fn entry_address(&self) -> u32 {
-            0x1000_0000
-        }
-        fn match_entry_address(&self) -> u32 {
-            0x1000_1000
-        }
-        fn set_match_original(&mut self, _target: u32) {
-            panic!("ペースは開始のフックに触らない");
-        }
-        fn sleep_ms(&mut self, _ms: u32) {}
-        fn now_ms(&self) -> u64 {
-            0
-        }
-        fn counter(&self) -> u32 {
-            0
-        }
+    /// `PACING_SITES`の期待バイト列と`install`が読めるかを調べるアドレスを置いた偽のコード。画面の形は1（ウィンドウ）。
+    pub(crate) fn original_code() -> MapCode {
+        let mut code = MapCode::new(PACING_SITES, 1, 0x1000_0000);
+        code.put(OPTION_WINDOWED, &[1]);
+        code.put(GLOBAL_STATE, &[0]);
+        code.put(INPUT_MANAGERS[0] + IM_CUR, &[0; 2]);
+        code.put(WINDOW_ADDR, &[0; WINDOW_SPAN as usize]);
+        code
     }
 
     pub(crate) const HEAD_ENTRY: u32 = 0x1000_5000;
@@ -1967,6 +1813,9 @@ pub(crate) mod tests {
         pub writer_fail: bool,
         pub writer_capped: u64,
         pub writer_extra_rows: u32,
+        /// 簡潔なログの書き出しの終わり（CSVの行は0・集計なし）を返す。
+        pub writer_brief: bool,
+        pub panics: u32,
         pub events: Vec<String>,
         pub present_original: Option<u32>,
         pub head_targets: Option<(u32, u32, u32)>,
@@ -1980,9 +1829,9 @@ pub(crate) mod tests {
         pub armed_replay: Option<(u32, u32)>,
         /// `arm_replay_speed`が返す（高速・低速）のfps。`None`なら読んだiniの値。
         pub replay_fps: Option<(u64, u64)>,
-        /// 先頭の箱を触れなかった（`arm_replay_speed`が`None`を返す）。
+        /// `arm_replay_speed`が`None`を返すかどうか。
         pub replay_box_fail: bool,
-        /// `arm_replay_extra_dev`が呼ばれた。
+        /// `arm_replay_extra_dev`が呼ばれたかどうか。
         pub dev_extra_armed: bool,
         pub writer_pre: Option<Preamble>,
         pub writer_classes: Option<CpuClasses>,
@@ -2080,28 +1929,39 @@ pub(crate) mod tests {
                 &pre.eff_classes,
                 pre.mode.fixed_phase(),
             );
-            s.push(&FrameRow {
-                frame: 0,
-                present_begin: 5,
-                present_end: 6,
-                ..Default::default()
-            });
-            for f in 1..=self.writer_extra_rows {
+            let rows = 1 + u64::from(self.writer_extra_rows) + self.writer_capped;
+            let (limits, csv_capped) = if self.writer_brief {
+                let limits = WriterLimits {
+                    csv_seconds: 0,
+                    summarize: false,
+                    ..writer_limits(false)
+                };
+                (limits, rows)
+            } else {
                 s.push(&FrameRow {
-                    frame: f,
-                    present_begin: 5 + u64::from(f) * 166_667,
-                    present_end: 6 + u64::from(f) * 166_667,
+                    frame: 0,
+                    present_begin: 5,
+                    present_end: 6,
                     ..Default::default()
                 });
-            }
+                for f in 1..=self.writer_extra_rows {
+                    s.push(&FrameRow {
+                        frame: f,
+                        present_begin: 5 + u64::from(f) * 166_667,
+                        present_end: 6 + u64::from(f) * 166_667,
+                        ..Default::default()
+                    });
+                }
+                (writer_limits(false), self.writer_capped)
+            };
             Some(Ok(WriterEnd {
                 file: "synthetic_pacing.csv".into(),
                 tally: WriterTally {
-                    rows: 1 + u64::from(self.writer_extra_rows) + self.writer_capped,
+                    rows,
                     lost: 0,
                     write_failed: false,
-                    limits: writer_limits(false),
-                    csv_capped: self.writer_capped,
+                    limits,
+                    csv_capped,
                     report: s.finish(),
                 },
             }))
@@ -2121,7 +1981,10 @@ pub(crate) mod tests {
             self.stamps = true;
         }
         fn counters(&self) -> PaceCounters {
-            PaceCounters::default()
+            PaceCounters {
+                fallbacks: 0,
+                panics: self.panics,
+            }
         }
     }
 
@@ -2129,7 +1992,7 @@ pub(crate) mod tests {
         row(name).unwrap()
     }
 
-    fn run(code: &mut FakeCode, host: &mut FakeHost) -> (Installed, String) {
+    fn run(code: &mut MapCode, host: &mut FakeHost) -> (Installed, String) {
         code.setup = std::rc::Rc::clone(&host.setup);
         let mut out = Vec::new();
         let r = install(code, host, &mut out).installed;
@@ -2141,7 +2004,7 @@ pub(crate) mod tests {
 
     #[test]
     fn game_mode_writes_only_the_present_call() {
-        let mut code = FakeCode::original();
+        let mut code = original_code();
         let mut host = FakeHost::with_ini(INI_GAME);
         let (r, log) = run(&mut code, &mut host);
         assert_eq!(r, Installed::Stamps, "{log}");
@@ -2189,7 +2052,7 @@ pub(crate) mod tests {
 
     #[test]
     fn b_mode_writes_present_then_head() {
-        let mut code = FakeCode::original();
+        let mut code = original_code();
         let mut host = FakeHost::with_ini(INI_B);
         let (r, log) = run(&mut code, &mut host);
         assert_eq!(r, Installed::Paced, "{log}");
@@ -2234,7 +2097,7 @@ pub(crate) mod tests {
 
     #[test]
     fn b_mode_passes_the_ini_fps_and_marks_the_log() {
-        let mut code = FakeCode::original();
+        let mut code = original_code();
         let mut host = FakeHost::with_ini(INI_B_240);
         let (r, log) = run(&mut code, &mut host);
         assert_eq!(r, Installed::Paced, "{log}");
@@ -2249,7 +2112,7 @@ pub(crate) mod tests {
         let fin = String::from_utf8(out).unwrap();
         assert!(fin.contains("ペース 240 fps"), "{fin}");
         for (qpf, want) in [(239u64, Installed::Nothing), (240, Installed::Paced)] {
-            let mut code = FakeCode::original();
+            let mut code = original_code();
             let mut host = FakeHost {
                 qpf,
                 ..FakeHost::with_ini(INI_B_240)
@@ -2265,7 +2128,7 @@ pub(crate) mod tests {
                 assert_eq!(host.events, vec!["read_ini"]);
             }
         }
-        let mut code = FakeCode::original();
+        let mut code = original_code();
         let mut host = FakeHost {
             arm_fail: true,
             ..FakeHost::with_ini(INI_B_240)
@@ -2277,34 +2140,35 @@ pub(crate) mod tests {
             (Some(Mode::Game), Some(60))
         );
         assert!(!log.contains("★検査用"), "{log}");
-        let mut code = FakeCode::original();
+        let mut code = original_code();
         let mut host = FakeHost::with_ini("[pacing]\nmode = game\nfps = 240\n");
         let (r, log) = run(&mut code, &mut host);
         assert_eq!(r, Installed::Nothing, "{log}");
         assert!(code.writes.is_empty());
         assert!(
-            log.contains("mode = b / b-spin / b-hybrid / vpatch のときだけ有効です"),
+            log.contains("mode = b / b-spin / b-hybrid のときだけ有効です"),
             "{log}"
         );
     }
 
-    /// vpatch（FpuPatchの5バイト・Vsync≥0の8バイト）やrev5 #20が先頭を書き換えた実行で、bが何も書かず書き出しも作らない。サンプルは実際に出る形から取る。どの形でもgameならPresentのフックだけは付く。
+    /// ほかのツールが先頭のcallを書き換えていたら`b`では何も書かず書き出しのスレッドも作らない。`game`ではPresentだけをフックする。
+    /// 書き換えた形は実際に出るもの（callだけの5バイトと後ろのjmpまでの8バイト）。
     #[test]
-    fn vpatch_forms_at_the_head_write_nothing() {
+    fn a_head_rewritten_by_another_tool_writes_nothing() {
         let h = site(PACING_HEAD_SITE).addr;
-        let mut rev5 = patch::call_rel32(h, 0x6201_CC80).to_vec();
-        rev5.extend_from_slice(&[0xEB, 0x42, 0x90]);
-        let mut vsync = patch::call_rel32(h, 0x6000_40B0).to_vec();
-        vsync.extend_from_slice(&[0xEB, 0x42, 0x90]);
-        // FpuPatchの飛び先は読んでいない（vpatchのDLLの中のどこか）ので合成のアドレス。形（E8 rel32の5バイト）だけ実物。
-        let fpu = patch::call_rel32(h, 0x6000_3F00).to_vec();
+        let mut call_jmp_a = patch::call_rel32(h, 0x6201_CC80).to_vec();
+        call_jmp_a.extend_from_slice(&[0xEB, 0x42, 0x90]);
+        let mut call_jmp_b = patch::call_rel32(h, 0x6000_40B0).to_vec();
+        call_jmp_b.extend_from_slice(&[0xEB, 0x42, 0x90]);
+        // 飛び先は合成のアドレス。形（E8 rel32の5バイト）だけ実物。
+        let call_only = patch::call_rel32(h, 0x6000_3F00).to_vec();
         let mut n = 0;
         for (label, bytes) in [
-            ("rev5 #20", rev5),
-            ("vpatch Vsync", vsync),
-            ("vpatch FpuPatch", fpu),
+            ("8バイトの形 1", call_jmp_a),
+            ("8バイトの形 2", call_jmp_b),
+            ("5バイトの形", call_only),
         ] {
-            let mut code = FakeCode::original();
+            let mut code = original_code();
             code.put(h, &bytes);
             let mut host = FakeHost::with_ini(INI_B);
             let (r, log) = run(&mut code, &mut host);
@@ -2316,7 +2180,7 @@ pub(crate) mod tests {
             );
             assert!(log.contains("1 バイトも書きません"), "{label}: {log}");
             assert!(log.contains(PACING_HEAD_SITE), "{label}: {log}");
-            let mut code = FakeCode::original();
+            let mut code = original_code();
             code.put(h, &bytes);
             let mut host = FakeHost::with_ini(INI_GAME);
             let (r, log) = run(&mut code, &mut host);
@@ -2325,7 +2189,7 @@ pub(crate) mod tests {
             n += 1;
         }
         assert_eq!(n, 3);
-        let mut code = FakeCode::original();
+        let mut code = original_code();
         let mut host = FakeHost::with_ini(INI_B);
         assert_eq!(run(&mut code, &mut host).0, Installed::Paced);
     }
@@ -2341,14 +2205,14 @@ pub(crate) mod tests {
         ] {
             let d = site(name);
             let last = d.addr + d.expected.len() as u32 - 1;
-            let mut code = FakeCode::original();
+            let mut code = original_code();
             code.mem
                 .insert(last, d.expected[d.expected.len() - 1] ^ 0x01);
             let mut host = FakeHost::with_ini(INI_B);
             let (r, log) = run(&mut code, &mut host);
             assert_eq!(r, Installed::Nothing, "{name}: {log}");
             assert!(code.writes.is_empty(), "{name}");
-            let mut code = FakeCode::original();
+            let mut code = original_code();
             code.mem.remove(&last);
             let mut host = FakeHost::with_ini(INI_B);
             let (r, log) = run(&mut code, &mut host);
@@ -2356,7 +2220,7 @@ pub(crate) mod tests {
             assert!(log.contains("が読み取り不能"), "{name}: {log}");
         }
         let d = site(PRESENT_SITE);
-        let mut code = FakeCode::original();
+        let mut code = original_code();
         code.mem.insert(d.addr + 2, 0x00);
         let mut host = FakeHost::with_ini(INI_GAME);
         assert_eq!(run(&mut code, &mut host).0, Installed::Nothing);
@@ -2366,7 +2230,7 @@ pub(crate) mod tests {
     #[test]
     fn install_reports_requested_and_used_modes() {
         let go = |ini: &str, arm_fail: bool, bad_head: bool| {
-            let mut code = FakeCode::original();
+            let mut code = original_code();
             if bad_head {
                 let h = site(PACING_HEAD_SITE).addr;
                 code.put(h, &patch::call_rel32(h, 0x6000_3F00));
@@ -2398,8 +2262,8 @@ pub(crate) mod tests {
             (r.installed, r.requested, r.used),
             (Installed::Nothing, Some(Mode::B), None)
         );
-        let mut code = FakeCode::original();
-        code.fail_write_at = Some(site(PACING_HEAD_SITE).addr);
+        let mut code = original_code();
+        code.fail_write_at = Some(site(PACING_HEAD_SITE).addr + 1);
         let mut host = FakeHost::with_ini(INI_B);
         code.setup = std::rc::Rc::clone(&host.setup);
         let r = install(&mut code, &mut host, &mut Vec::new());
@@ -2408,7 +2272,7 @@ pub(crate) mod tests {
             (Installed::Stamps, Some(Mode::B), Some(Mode::Game)),
             "先頭の書き込みを断られた"
         );
-        let mut code = FakeCode::original();
+        let mut code = original_code();
         let mut host = FakeHost {
             read_fail: true,
             ..FakeHost::with_ini(INI_B)
@@ -2422,7 +2286,7 @@ pub(crate) mod tests {
 
     #[test]
     fn missing_pieces_degrade_or_refuse() {
-        let mut code = FakeCode::original();
+        let mut code = original_code();
         let mut host = FakeHost {
             arm_fail: true,
             ..FakeHost::with_ini(INI_B)
@@ -2432,7 +2296,7 @@ pub(crate) mod tests {
         assert_eq!(code.writes.len(), 1);
         assert_eq!(host.writer_mode, Some(Mode::Game));
         assert!(log.contains("b は書かず時刻のフックだけ付けます"), "{log}");
-        let mut code = FakeCode::original();
+        let mut code = original_code();
         let mut host = FakeHost {
             writer_fail: true,
             ..FakeHost::with_ini(INI_B)
@@ -2450,7 +2314,7 @@ pub(crate) mod tests {
                 Some("[pacing]\nmode = c\n"),
                 false,
                 10_000_000,
-                "game / b / b-spin / b-hybrid / vpatch / cycle / auto のどれか",
+                "game / b / b-spin / b-hybrid / cycle / auto のどれか",
             ),
             (
                 Some("[pacing]\nmdoe = b-spin\n"),
@@ -2461,7 +2325,7 @@ pub(crate) mod tests {
             (Some("[pacing]\nmode = b\n"), false, 59, "刻めません"),
             (Some("[netplay]\nenable = 0\n"), false, 59, "刻めません"),
         ] {
-            let mut code = FakeCode::original();
+            let mut code = original_code();
             let mut host = FakeHost {
                 ini: ini.map(str::to_string),
                 read_fail,
@@ -2492,7 +2356,7 @@ pub(crate) mod tests {
                 "ペース: [pacing] に mode が無いの",
             ),
         ] {
-            let mut code = FakeCode::original();
+            let mut code = original_code();
             let mut host = FakeHost {
                 ini: ini.map(str::to_string),
                 ..FakeHost::with_ini("")
@@ -2534,14 +2398,14 @@ pub(crate) mod tests {
             );
             assert!(!log.contains("★検査用"), "{log}");
         }
-        let mut code = FakeCode::original();
+        let mut code = original_code();
         let mut host = FakeHost::with_ini("[pacing]\nmode = auto\n");
         let (r, log) = run(&mut code, &mut host);
         assert_eq!(r, Installed::Paced, "{log}");
         assert_eq!(host.armed, Some(PacingIni::DEFAULT));
         assert_eq!(host.armed_screen_flag, Some(OPTION_WINDOWED));
         assert!(!log.contains(default_line), "{log}");
-        let mut code = FakeCode::original();
+        let mut code = original_code();
         code.mem.remove(&OPTION_WINDOWED);
         let mut host = FakeHost::with_ini("");
         let (r, log) = run(&mut code, &mut host);
@@ -2551,7 +2415,7 @@ pub(crate) mod tests {
             log.contains("ペース: 画面の形 0x004B3539 を読めません。auto は全フレームをゲーム自身の待ちの処理フローへ任せます"),
             "{log}"
         );
-        let mut code = FakeCode::original();
+        let mut code = original_code();
         code.mem.remove(&(WINDOW_ADDR + WINDOW_SPAN - 1));
         let mut host = FakeHost::with_ini("");
         let (r, log) = run(&mut code, &mut host);
@@ -2567,7 +2431,7 @@ pub(crate) mod tests {
             ("[pacing]\nmode = b-spin\n", Mode::BSpin, 0),
             ("[pacing]\nmode = cycle\n", Mode::Cycle, WINDOW_ADDR),
         ] {
-            let mut code = FakeCode::original();
+            let mut code = original_code();
             let mut host = FakeHost::with_ini(ini);
             let (r, log) = run(&mut code, &mut host);
             assert_eq!(r, Installed::Paced, "{ini:?}: {log}");
@@ -2578,7 +2442,7 @@ pub(crate) mod tests {
             assert!(!log.contains("画面の形"), "{ini:?}: {log}");
             assert!(!log.contains(default_line), "{ini:?}: {log}");
         }
-        let mut code = FakeCode::original();
+        let mut code = original_code();
         let mut host = FakeHost::with_ini("[netplay]\nenable = 0\n[pacing]\nmode = game\n");
         let (r, log) = run(&mut code, &mut host);
         assert_eq!(r, Installed::Stamps, "{log}");
@@ -2596,7 +2460,7 @@ pub(crate) mod tests {
             ("Present", p.addr + 4, vec![p.expected[4] ^ 0x01]),
         ] {
             for ini in [None, Some("[pacing]\n")] {
-                let mut code = FakeCode::original();
+                let mut code = original_code();
                 code.put(at, &bytes);
                 let mut host = FakeHost {
                     ini: ini.map(str::to_string),
@@ -2620,7 +2484,7 @@ pub(crate) mod tests {
         let mut out = Vec::new();
         finish(&mut host, &mut out);
         assert!(out.is_empty());
-        let mut code = FakeCode::original();
+        let mut code = original_code();
         let _ = run(&mut code, &mut host);
         let mut out = Vec::new();
         finish(&mut host, &mut out);
@@ -2640,7 +2504,7 @@ pub(crate) mod tests {
             writer_capped: 5,
             ..FakeHost::with_ini(INI_GAME)
         };
-        let mut code = FakeCode::original();
+        let mut code = original_code();
         let _ = run(&mut code, &mut host);
         let mut out = Vec::new();
         finish(&mut host, &mut out);
@@ -2652,6 +2516,39 @@ pub(crate) mod tests {
             ),
             "{log}"
         );
+    }
+
+    #[test]
+    fn brief_finish_with_a_panic_writes_one_line_instead_of_an_empty_summary() {
+        let go = |panics: u32| {
+            let mut host = FakeHost {
+                panics,
+                writer_brief: true,
+                writer_extra_rows: 2,
+                ..FakeHost::with_ini(INI_GAME)
+            };
+            let mut code = original_code();
+            let _ = run(&mut code, &mut host);
+            let mut out = Vec::new();
+            let end = crate::log_mode::with_detail(false, || finish(&mut host, &mut out));
+            (String::from_utf8(out).unwrap(), end.unwrap())
+        };
+        let (log, end) = go(1);
+        assert!(
+            log.contains("synthetic_pacing.csv に 0 行（周回で読めなかった 0 件）"),
+            "{log}"
+        );
+        assert!(log.contains("パニック 1 回"), "{log}");
+        assert!(
+            log.contains("ペース: 集計は詳細なログのときだけ作ります（読んだ行は 3 行）。"),
+            "{log}"
+        );
+        assert!(!log.contains("ペースの集計"), "空の表を書いた:\n{log}");
+        assert!(!log.contains("集計にだけ入れました"), "{log}");
+        assert_eq!((end.rows, end.panics), (3, 1));
+        let (quiet, end) = go(0);
+        assert!(quiet.is_empty(), "{quiet}");
+        assert_eq!(end.rows, 3);
     }
 
     #[test]
@@ -2839,12 +2736,59 @@ pub(crate) mod tests {
             WriterLimits {
                 csv_seconds: 0,
                 thread_seconds: 10,
+                summarize: true,
             },
         );
         let text = String::from_utf8(buf).unwrap();
         assert_eq!(text.lines().count(), 2, "見出しの 2 行だけ: {text}");
         assert_eq!((t.rows, t.csv_capped), (5, 5));
         assert_eq!(t.report.all.rows, 5);
+    }
+
+    #[test]
+    fn writer_loop_without_summarize_counts_the_same_rows_but_keeps_none() {
+        let _g = lock();
+        let ring = &PACE_RING;
+        let frames = u64::from(PACE_RING_LEN) + 3;
+        let frame = |i: u64| {
+            ring.on_present_begin(i * 166_667 + 1, 0, 0);
+            ring.on_present_end(i * 166_667 + 2);
+        };
+        let go = |summarize: bool| {
+            ring.reset();
+            (0..frames).for_each(frame);
+            let sleeps = core::cell::Cell::new(0u64);
+            let t = writer_loop(
+                ring,
+                &Preamble::new(10_000_000, Mode::B),
+                60,
+                &CpuClasses::default(),
+                &mut std::io::sink(),
+                &|| sleeps.get() >= 3,
+                &mut |_| {
+                    frame(frames + sleeps.get());
+                    sleeps.set(sleeps.get() + 1);
+                },
+                WriterLimits {
+                    csv_seconds: 0,
+                    thread_seconds: 10,
+                    summarize,
+                },
+            );
+            (t, sleeps.get())
+        };
+        let (detail, detail_sleeps) = go(true);
+        let (brief, brief_sleeps) = go(false);
+        assert_eq!(detail.report.all.rows as u64, detail.rows);
+        assert_eq!(brief.report.all.rows, 0, "集計にためた");
+        assert!(brief.report.by_phase.is_empty() && brief.report.by_core.is_empty());
+        assert_eq!((brief.rows, brief.lost), (u64::from(PACE_RING_LEN) + 2, 4));
+        assert_eq!(
+            (brief.rows, brief.lost, brief.csv_capped),
+            (detail.rows, detail.lost, detail.csv_capped)
+        );
+        assert_eq!((brief_sleeps, detail_sleeps), (3, 3));
+        ring.reset();
     }
 
     #[test]
@@ -2886,6 +2830,7 @@ pub(crate) mod tests {
             WriterLimits {
                 csv_seconds: 10,
                 thread_seconds: 10,
+                summarize: true,
             },
         );
         let text = String::from_utf8(buf).unwrap();
@@ -2950,6 +2895,7 @@ pub(crate) mod tests {
             WriterLimits {
                 csv_seconds: 1_260,
                 thread_seconds: 0,
+                summarize: true,
             },
         );
         assert_eq!((t.rows, t.lost), (PACE_RING_LEN as u64 - 1, 4));
@@ -2958,13 +2904,11 @@ pub(crate) mod tests {
         ring.reset();
     }
 
-    /// 偽の時計: `now`を返すたびに`step`進み、寝ると寝たµsぶん進む（10 MHzで1 µs = 10カウント）。譲ると5 µs進む。
+    /// 偽の時計（10 MHz。1 µs = 10カウント）。`now`を読むと`step`、寝ると頼んだ長さ + `overshoot`、譲ると5 µs進む。
     struct FakeClock {
         now: u64,
         step: u64,
         slept: Vec<u32>,
-        /// 普通の待機タイマーで寝た長さ（µs）。
-        plain: Vec<u32>,
         yields: u32,
         cpu: u32,
         overshoot: u64,
@@ -2980,7 +2924,6 @@ pub(crate) mod tests {
                 now,
                 step,
                 slept: Vec::new(),
-                plain: Vec::new(),
                 yields: 0,
                 cpu: 3,
                 overshoot: 700,
@@ -3001,10 +2944,6 @@ pub(crate) mod tests {
         fn sleep_us(&mut self, us: u32) {
             self.slept.push(us);
             self.now += us as u64 * 10 + self.overshoot; // 起床の遅れ（既定70 µs）
-        }
-        fn sleep_plain_us(&mut self, us: u32) {
-            self.plain.push(us);
-            self.now += us as u64 * 10 + self.overshoot;
         }
         fn yield_now(&mut self) {
             self.yields += 1;
@@ -3088,160 +3027,6 @@ pub(crate) mod tests {
         };
         assert!(r.late && r.head_calls == 1 && r.sleeps == 0);
         ring.reset();
-    }
-
-    /// 1フレーム進める: 先頭 → 作業`work`カウント → Presentの直前（待ちがあれば待つ）→ Presentの前後の時刻の記録。先頭の答えと、Presentの直前のフックを呼ぶ前の時刻を返す。
-    fn vpatch_frame(p: &mut Pacer, c: &mut FakeClock, ring: &PaceRing, work: u64) -> (u32, u64) {
-        let code = p.head(c, ring);
-        c.now += work;
-        let entry = c.now;
-        p.before_present(c);
-        ring.on_present_begin(c.now, 0, 0);
-        ring.on_present_end(c.now + 1);
-        (code, entry)
-    }
-
-    #[test]
-    fn vpatch_head_sleeps_once_with_the_plain_timer_and_starts_at_deadline_minus_prep() {
-        let _g = lock();
-        let ring = &PACE_RING;
-        ring.reset();
-        let qpf = 10_000_000;
-        let mut p = Pacer::new(qpf, &cfg(Mode::Vpatch)).unwrap();
-        let mut c = FakeClock::at(1_000_000, 3);
-        let (code, base) = vpatch_frame(&mut p, &mut c, ring, 0);
-        assert_eq!(code, HEAD_RUN);
-        assert!(
-            c.plain.is_empty() && c.slept.is_empty(),
-            "最初の先頭のフックは基点を置くだけ"
-        );
-        let PaceRead::Row(r0) = ring.read(0) else {
-            panic!()
-        };
-        assert!(
-            r0.rebased && !r0.late,
-            "最初の 1 回は置き直しだが遅れではない"
-        );
-        let t1 = base + qpf / 60;
-        let wake = t1 - 30_000;
-        c.now += 50_000;
-        let entry = c.now;
-        assert_eq!(
-            p.head(&mut c, ring),
-            HEAD_RUN,
-            "先頭のフックの中で待ち、メッセージループへ戻さない"
-        );
-        let spin = pace::us_to_ticks_ceil(SPIN_US, qpf);
-        assert_eq!(c.plain, vec![((wake - spin - entry) / 10) as u32]);
-        assert!(c.slept.is_empty(), "高分解能の寝かたを使った");
-        // 作業1 msの後Presentの直前で期限まで待つ（目標の1 ms手前まで普通のタイマーで寝る）。
-        c.now += 10_000;
-        let before = c.now;
-        p.before_present(&mut c);
-        assert_eq!(c.plain.len(), 2);
-        assert_eq!(c.plain[1], ((t1 - spin - before) / 10) as u32);
-        assert!(
-            c.now >= t1 && c.now - t1 < 10,
-            "期限ちょうどに出る: {}",
-            c.now - t1
-        );
-        ring.on_present_begin(c.now, 0, 0);
-        ring.on_present_end(c.now + 1);
-        let PaceRead::Row(r) = ring.read(1) else {
-            panic!()
-        };
-        assert_eq!(r.deadline, wake, "枠の期限の欄は起きる時刻");
-        assert!(
-            r.start >= wake && r.start - wake < 10,
-            "起きる時刻ちょうどに始める"
-        );
-        assert_eq!((r.head_calls, r.sleeps), (1, 1));
-        assert!(!r.late && !r.rebased && r.paced);
-        ring.reset();
-    }
-
-    #[test]
-    fn vpatch_prep_follows_the_measured_work() {
-        let _g = lock();
-        let ring = &PACE_RING;
-        ring.reset();
-        let qpf = 10_000_000;
-        let period = qpf / 60;
-        let mut p = Pacer::new(qpf, &cfg(Mode::Vpatch)).unwrap();
-        let mut c = FakeClock::at(1_000_000, 3);
-        let (_, base) = vpatch_frame(&mut p, &mut c, ring, 0);
-        c.now += 10_000;
-        // 作業8 ms（起きてから8 ms後にPresentの直前。期限は起きた3 ms後なので過ぎている）。
-        let (code, at) = vpatch_frame(&mut p, &mut c, ring, 80_000);
-        assert_eq!(code, HEAD_RUN);
-        assert!(at > base + period, "作業が期限を越えた");
-        let PaceRead::Row(r) = ring.read(1) else {
-            panic!()
-        };
-        assert_eq!(
-            r.deadline,
-            base + period - 30_000,
-            "標本が無い間は下限 3 ms"
-        );
-        let (code, _) = vpatch_frame(&mut p, &mut c, ring, 0);
-        assert_eq!(code, HEAD_RUN);
-        let PaceRead::Row(r) = ring.read(2) else {
-            panic!()
-        };
-        // サンプル = 起きた時刻（偽の時計は読むたびに3カウント進む）からPresentの直前のフックまで = 作業80,000 + 3。
-        assert_eq!(
-            r.deadline,
-            base + 2 * qpf / 60 - 80_003,
-            "期限 − 8 ms で起きる"
-        );
-        ring.reset();
-    }
-
-    // 位相を保つBと同じ「元の格子の次の点」に合わせない。
-    #[test]
-    fn vpatch_late_head_runs_at_once_and_moves_the_base() {
-        let _g = lock();
-        let ring = &PACE_RING;
-        ring.reset();
-        let qpf = 10_000_000;
-        let period = qpf / 60;
-        let mut p = Pacer::new(qpf, &cfg(Mode::Vpatch)).unwrap();
-        let mut c = FakeClock::at(1_000_000, 3);
-        let (_, base) = vpatch_frame(&mut p, &mut c, ring, 0);
-        // 次の期限（base + period）を5 ms過ぎて先頭へ来る。
-        c.now = base + period + 50_000;
-        let plain = c.plain.len();
-        let (code, at) = vpatch_frame(&mut p, &mut c, ring, 1_000);
-        assert_eq!(code, HEAD_RUN);
-        assert_eq!(c.plain.len(), plain, "遅れているのに寝た");
-        let PaceRead::Row(r) = ring.read(1) else {
-            panic!()
-        };
-        assert!(r.late && r.rebased, "{r:?}");
-        assert!(r.sleeps == 0 && r.head_calls == 1);
-        // 次のフレームの期限は設定し直したPresentの時刻から1周期。元の格子（base + 2 × period）ではない。
-        c.now += 10_000;
-        p.head(&mut c, ring);
-        c.now += 1_000;
-        p.before_present(&mut c);
-        assert!(
-            c.now >= at + period && c.now < at + period + 10,
-            "待ちの終わり {} は {at} + 1 周期",
-            c.now
-        );
-        assert_ne!(at + period, base + 2 * period);
-        ring.reset();
-    }
-
-    #[test]
-    fn before_present_does_nothing_outside_vpatch() {
-        for mode in [Mode::B, Mode::BSpin, Mode::BHybrid, Mode::Cycle, Mode::Auto] {
-            let mut p = Pacer::new(10_000_000, &cfg(mode)).unwrap();
-            let mut c = FakeClock::at(5_000, 3);
-            p.before_present(&mut c);
-            assert_eq!(c.now, 5_000, "{mode:?}: 時計を読んだ");
-            assert!(c.plain.is_empty() && c.slept.is_empty() && c.yields == 0);
-        }
     }
 
     #[test]
@@ -3385,7 +3170,8 @@ pub(crate) mod tests {
         ring.reset();
     }
 
-    /// 偽の時計で1フレームを回す。gameの区間（先頭が`HEAD_FALLBACK`）はゲーム自身の経路が1/60秒ごとに進めることにして検査の関数が時計を進める。b / b-spinの区間は先頭が待つ。どのフレームも作業2 msの後に入力とPresent。
+    /// 1フレームを進める。どのフレームも作業2 msの後に入力とPresentを記録する。
+    /// ゲームに任せるフレーム（`HEAD_FALLBACK`）では先頭が待たないのでこの関数が時計を1/60秒まで進める。
     fn run_one(p: &mut Pacer, c: &mut FakeClock, ring: &PaceRing, n: u32) {
         let mut calls = 0;
         let code = loop {
@@ -3415,103 +3201,6 @@ pub(crate) mod tests {
                 other => panic!("{n}: {other:?}"),
             })
             .collect()
-    }
-
-    #[test]
-    fn late_frames_while_the_replay_speed_is_changed_do_not_send_b_hybrid_back_to_b_spin() {
-        let _g = lock();
-        let ring = &PACE_RING;
-        for (read, falls_back) in [
-            (rd(PLAYING, 0, false), true),
-            (rd(PLAYING, CTRL, false), false),
-            (rd(PLAYING, SHIFT, false), false),
-            (None, true),
-        ] {
-            ring.reset();
-            let cfg = PacingIni {
-                hybrid: HybridParams {
-                    fallback_count: 2,
-                    ..HybridParams::DEFAULT
-                },
-                replay_skip_fps: 120,
-                ..cfg(Mode::BHybrid)
-            };
-            let mut p = Pacer::new(10_000_000, &cfg).unwrap();
-            let mut c = FakeClock::at(1_000_000_000, 3);
-            c.overshoot = 150_000;
-            c.replay = read;
-            let rows = run_frames(&mut p, &mut c, ring, 12);
-            assert_eq!(p.doze().fell_back(), falls_back, "{read:?}");
-            assert_eq!(
-                p.doze().late_after_sleep_count() > 0,
-                falls_back,
-                "{read:?}: 数えたかどうか"
-            );
-            // 数えなかったときも、遅れて寝た枠そのものは起きている（検査が空振りでないこと）。
-            assert!(rows.iter().any(|r| r.late && r.sleeps > 0), "{read:?}");
-        }
-        // 速さを戻したら数え始め、戻す条件に達すれば戻す。
-        ring.reset();
-        let cfg = PacingIni {
-            hybrid: HybridParams {
-                fallback_count: 2,
-                ..HybridParams::DEFAULT
-            },
-            replay_skip_fps: 120,
-            ..cfg(Mode::BHybrid)
-        };
-        let mut p = Pacer::new(10_000_000, &cfg).unwrap();
-        let mut c = FakeClock::at(1_000_000_000, 3);
-        c.overshoot = 150_000;
-        c.replay = rd(PLAYING, CTRL, false);
-        for n in 0..6 {
-            run_one(&mut p, &mut c, ring, n);
-        }
-        assert!(!p.doze().fell_back());
-        c.replay = rd(PLAYING, 0, false);
-        for n in 6..12 {
-            run_one(&mut p, &mut c, ring, n);
-        }
-        assert!(p.doze().fell_back());
-        ring.reset();
-    }
-
-    #[test]
-    fn late_frames_while_extra_updates_run_do_not_send_b_hybrid_back_to_b_spin() {
-        let _g = lock();
-        let ring = &PACE_RING;
-        REPLAY_EXTRA.reset_for_test();
-        // 開発用の切り替えで更新を増やす間は格子が通常のままでも数えない。離せば数える。
-        for (read, falls_back) in [
-            (rd(PLAYING, CTRL, false), false),
-            (rd(PLAYING, 0, false), true),
-        ] {
-            ring.reset();
-            let cfg = PacingIni {
-                hybrid: HybridParams {
-                    fallback_count: 2,
-                    ..HybridParams::DEFAULT
-                },
-                replay_skip_fps: 6_000,
-                ..cfg(Mode::BHybrid)
-            };
-            let mut p = Pacer::new(10_000_000, &cfg).unwrap();
-            p.set_dev_replay_extra(true);
-            let mut c = FakeClock::at(1_000_000_000, 3);
-            c.overshoot = 150_000;
-            c.replay = read;
-            let rows = run_frames(&mut p, &mut c, ring, 12);
-            assert_eq!(p.pace().fps(), 60, "{read:?}: 格子を上げた");
-            assert_eq!(p.doze().fell_back(), falls_back, "{read:?}");
-            assert_eq!(
-                p.doze().late_after_sleep_count() > 0,
-                falls_back,
-                "{read:?}: 数えたかどうか"
-            );
-            assert!(rows.iter().any(|r| r.late && r.sleeps > 0), "{read:?}");
-        }
-        REPLAY_EXTRA.reset_for_test();
-        ring.reset();
     }
 
     #[test]
@@ -3649,7 +3338,7 @@ pub(crate) mod tests {
         let ring = &PACE_RING;
         ring.reset();
         let spin = PacingIni {
-            wait: Phase::BSpin,
+            wait: WaitMode::Active,
             ..cfg(Mode::Auto)
         };
         let mut p = Pacer::new(10_000_000, &spin).unwrap();
@@ -3721,14 +3410,8 @@ pub(crate) mod tests {
                 Some(45u64),
                 "ペース: 形は cycle（45 秒ごとに game → b → b-spin → game",
             ),
-            (
-                "[pacing]\nmode = vpatch\n",
-                Mode::Vpatch,
-                None,
-                "ペース: 形は vpatch（測定専用",
-            ),
         ] {
-            let mut code = FakeCode::original();
+            let mut code = original_code();
             let mut host = FakeHost::with_ini(ini);
             let (r, log) = run(&mut code, &mut host);
             assert_eq!(r, Installed::Paced, "{log}");
@@ -3747,7 +3430,7 @@ pub(crate) mod tests {
             assert_eq!((pre.mode, pre.cycle_secs), (mode, secs));
             assert_eq!(pre.eff_classes, vec![0, 1]);
             assert!(log.contains(line), "{log}");
-            let mut code = FakeCode::original();
+            let mut code = original_code();
             let mut host = FakeHost {
                 arm_fail: true,
                 ..FakeHost::with_ini(ini)
@@ -3821,7 +3504,6 @@ pub(crate) mod tests {
             "{:?}",
             r.oversleep_us
         );
-        assert!(p.doze().over_margin() == 0);
         c.now = p.pace().grid().unwrap().at(2) - 116_000;
         c.overshoot = 150_000;
         while p.head(&mut c, ring) != HEAD_RUN {}
@@ -3832,7 +3514,6 @@ pub(crate) mod tests {
         };
         assert!(r.late && r.sleeps == 1, "{r:?}");
         assert!(matches!(r.oversleep_us, Some(15_000..=15_001)), "{r:?}");
-        assert_eq!(p.doze().over_margin(), 1);
         assert_eq!(
             p.doze().margin_us(),
             higanr_core::pacing_hybrid::MAX_MARGIN_US
@@ -3861,34 +3542,35 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn b_hybrid_falls_back_to_b_spin_after_late_frames() {
+    fn late_frames_do_not_change_the_chosen_wait() {
         let _g = lock();
         let ring = &PACE_RING;
-        ring.reset();
-        let cfg = PacingIni {
-            hybrid: HybridParams {
-                fallback_count: 2,
-                ..HybridParams::DEFAULT
-            },
-            ..cfg(Mode::BHybrid)
-        };
-        let mut p = Pacer::new(10_000_000, &cfg).unwrap();
-        let mut c = FakeClock::at(1_000_000_000, 3);
-        c.overshoot = 150_000;
-        let rows = run_frames(&mut p, &mut c, ring, 12);
-        for (n, r) in rows.iter().enumerate().take(3).skip(1) {
-            assert_eq!(r.phase, Some(Phase::BHybrid), "{n}: {r:?}");
-            assert!(r.late && r.sleeps > 0, "{n}: {r:?}");
-        }
-        assert!(p.doze().fell_back());
-        for (n, r) in rows.iter().enumerate().skip(3) {
-            assert_eq!(r.phase, Some(Phase::BSpin), "{n}: {r:?}");
-            assert!(r.sleeps == 0 && !r.late, "{n}: {r:?}");
-            assert_eq!(
-                (r.hybrid_margin_us, r.oversleep_us),
-                (0, None),
-                "{n}: {r:?}"
-            );
+        for (mode, wait, want) in [
+            (Mode::Auto, WaitMode::Passive, Phase::BHybrid),
+            (Mode::Auto, WaitMode::Active, Phase::BSpin),
+            (Mode::BHybrid, WaitMode::Passive, Phase::BHybrid),
+        ] {
+            ring.reset();
+            let cfg = PacingIni { wait, ..cfg(mode) };
+            let mut p = Pacer::new(10_000_000, &cfg).unwrap();
+            let mut c = FakeClock::at(1_000_000_000, 3);
+            c.screen = Screen::Windowed;
+            c.overshoot = 150_000;
+            let mut late = 0;
+            for n in 0..200 {
+                run_one(&mut p, &mut c, ring, n);
+                let PaceRead::Row(r) = ring.read(n) else {
+                    panic!("{n}")
+                };
+                assert_eq!(r.phase, Some(want), "{mode:?} {wait:?} {n}: {r:?}");
+                late += u32::from(r.late && r.sleeps > 0);
+            }
+            // 寝る待ち方では遅れが続いている（検査が空振りでないこと）。
+            if want == Phase::BHybrid {
+                assert!(late > 100, "{mode:?}: {late}");
+            } else {
+                assert_eq!(late, 0, "{mode:?}");
+            }
         }
         ring.reset();
     }
@@ -3899,7 +3581,7 @@ pub(crate) mod tests {
         let ring = &PACE_RING;
         ring.reset();
         let auto = PacingIni {
-            wait: Phase::BHybrid,
+            wait: WaitMode::Passive,
             ..cfg(Mode::Auto)
         };
         let mut p = Pacer::new(10_000_000, &auto).unwrap();
@@ -3969,7 +3651,7 @@ pub(crate) mod tests {
                 "ペース: 形は cycle（30 秒ごとに b-spin → b-hybrid → b-spin … と入れ替えます。",
             ),
         ] {
-            let mut code = FakeCode::original();
+            let mut code = original_code();
             let mut host = FakeHost::with_ini(ini);
             let (r, log) = run(&mut code, &mut host);
             assert_eq!(r, Installed::Paced, "{log}");
@@ -3985,46 +3667,42 @@ pub(crate) mod tests {
             assert!(log.contains(line), "{log}");
             assert!(
                 log.contains(
-                    "余裕は 3000 µs から、寝過ごしの山 + 250 µs まで広げる（上限 8000 µs。山は寝るたびに 1/2^10 減る）。寝た後に期限を越えた枠が 60 枠の中で 10 回に達したら、その走りの残りは b-spin に戻す"
+                    "余裕は 3000 µs から、寝過ごしの山 + 250 µs まで広げる（上限 8000 µs。山は寝るたびに 1/2^10 減る）。数値は ini の [pacing] の hybrid_*"
                 ),
                 "{log}"
             );
         }
-        let mut code = FakeCode::original();
+        let mut code = original_code();
         let mut host = FakeHost::with_ini(
-            "[pacing]\nmode = b-hybrid\nhybrid_spin_us = 1500\nhybrid_chunk_us = 500\nhybrid_fallback_count = 0\n",
+            "[pacing]\nmode = b-hybrid\nhybrid_spin_us = 1500\nhybrid_chunk_us = 500\n",
         );
         let (r, log) = run(&mut code, &mut host);
         assert_eq!(r, Installed::Paced, "{log}");
         let h = host.armed.unwrap().hybrid;
-        assert_eq!(
-            (h.spin_us, h.chunk_us, h.fallback_count, h.margin_us),
-            (1_500, 500, 0, 2_000)
-        );
+        assert_eq!((h.spin_us, h.chunk_us, h.margin_us), (1_500, 500, 2_000));
         for want in [
             "残りが 1500 µs + 余裕より多い間は待機タイマーで 1 回最大 500 µs 寝て",
             "最後の 1500 µs は QPC を読み続ける",
-            "b-spin へは戻さない",
-            "★hybrid_chunk_us = 500、★hybrid_spin_us = 1500、★hybrid_fallback_count = 0",
+            "★hybrid_chunk_us = 500、★hybrid_spin_us = 1500",
             "hybrid_margin_us = 2000、",
         ] {
             assert!(log.contains(want), "{want}: {log}");
         }
-        let mut code = FakeCode::original();
+        let mut code = original_code();
         let mut host = FakeHost::with_ini("");
         let (r, log) = run(&mut code, &mut host);
         assert_eq!(r, Installed::Paced, "{log}");
-        assert_eq!(host.armed.unwrap().wait, Phase::BHybrid);
+        assert_eq!(host.armed.unwrap().wait, WaitMode::Passive);
         assert!(host.armed.unwrap().uses_hybrid());
         assert!(
             log.contains("フルスクリーンなら wait = passive（b-hybrid —— "),
             "{log}"
         );
-        let mut code = FakeCode::original();
+        let mut code = original_code();
         let mut host = FakeHost::with_ini("[pacing]\nwait = active\n");
         let (r, log) = run(&mut code, &mut host);
         assert_eq!(r, Installed::Paced, "{log}");
-        assert_eq!(host.armed.unwrap().wait, Phase::BSpin);
+        assert_eq!(host.armed.unwrap().wait, WaitMode::Active);
         assert!(
             log.contains(
                 "フルスクリーンなら wait = active（b-spin —— 残り 1000 µs より前は寝ずに Sleep(0) で譲る）"
@@ -4043,7 +3721,7 @@ pub(crate) mod tests {
                 "ペース: 効率クラスの表が 0 件です",
             ),
         ] {
-            let mut code = FakeCode::original();
+            let mut code = original_code();
             let mut host = FakeHost {
                 classes,
                 ..FakeHost::with_ini(INI_B)
@@ -4067,50 +3745,6 @@ pub(crate) mod tests {
             .map(|d| d.name)
             .collect();
         assert_eq!(calls, vec![PACING_HEAD_SITE, PRESENT_SITE]);
-    }
-
-    #[cfg(dev_assets)]
-    #[test]
-    fn ini_samples_select_game_and_b_without_the_net() {
-        for (text, mode, fps) in [
-            (
-                include_str!("../../../scripts/m7_pacing_game.ini"),
-                Mode::Game,
-                60,
-            ),
-            (
-                include_str!("../../../scripts/m7_pacing_b.ini"),
-                Mode::B,
-                60,
-            ),
-            (
-                include_str!("../../../scripts/m7_pacing_b_240.ini"),
-                Mode::B,
-                240,
-            ),
-            (
-                include_str!("../../../scripts/m7_pacing_cycle.ini"),
-                Mode::Cycle,
-                60,
-            ),
-            (
-                include_str!("../../../scripts/m7_pacing_vpatch.ini"),
-                Mode::Vpatch,
-                60,
-            ),
-        ] {
-            let ini = higanr_core::ini::parse(text).unwrap();
-            assert_eq!(
-                pace::mode_from_ini(&ini),
-                Ok(pace::PacingIni {
-                    mode,
-                    fps,
-                    cycle_secs: pace::DEFAULT_CYCLE_SECS,
-                    ..pace::PacingIni::DEFAULT
-                })
-            );
-            assert_eq!(crate::net_config::from_text(text), Ok(None));
-        }
     }
 
     struct SpyHost(std::rc::Rc<core::cell::RefCell<Vec<&'static str>>>);
@@ -4257,14 +3891,16 @@ pub(crate) mod tests {
             writer_limits(true),
             WriterLimits {
                 csv_seconds: 660,
-                thread_seconds: 43_200
+                thread_seconds: 43_200,
+                summarize: true,
             }
         );
         assert_eq!(
             writer_limits(false),
             WriterLimits {
                 csv_seconds: 1_260,
-                thread_seconds: 43_200
+                thread_seconds: 43_200,
+                summarize: true,
             }
         );
         assert_eq!(
@@ -4301,6 +3937,7 @@ pub(crate) mod tests {
             WriterLimits {
                 csv_seconds: 1,
                 thread_seconds: 3,
+                summarize: true,
             },
         );
         assert_eq!(
@@ -4337,6 +3974,7 @@ pub(crate) mod tests {
             WriterLimits {
                 csv_seconds: 1,
                 thread_seconds: 1,
+                summarize: true,
             },
         );
         assert_eq!(reads.get(), 10, "スレッドの上限で止まらなかった");
@@ -4439,7 +4077,7 @@ pub(crate) mod tests {
                 writer_extra_rows: extra,
                 ..FakeHost::with_ini(INI_GAME)
             };
-            let mut code = FakeCode::original();
+            let mut code = original_code();
             let _ = run(&mut code, &mut host);
             let mut out = Vec::new();
             finish(&mut host, &mut out);
@@ -4687,14 +4325,12 @@ pub(crate) mod tests {
         let ring = &PACE_RING;
         ring.reset();
         assert!(Pacer::new(10_000_000, &cfg(Mode::Game)).is_none());
-        for mode in [Mode::Cycle, Mode::Vpatch] {
-            let mut p = Pacer::new(10_000_000, &cfg(mode)).unwrap();
-            let mut c = FakeClock::at(1_000_000, 3);
-            c.replay = rd(PLAYING, CTRL, false);
-            p.head(&mut c, ring);
-            assert_eq!(c.replay_reads, 0, "{mode:?}");
-            assert_eq!(p.pace().fps(), 60, "{mode:?}");
-        }
+        let mut p = Pacer::new(10_000_000, &cfg(Mode::Cycle)).unwrap();
+        let mut c = FakeClock::at(1_000_000, 3);
+        c.replay = rd(PLAYING, CTRL, false);
+        p.head(&mut c, ring);
+        assert_eq!(c.replay_reads, 0);
+        assert_eq!(p.pace().fps(), 60);
         for mode in [Mode::Auto, Mode::B, Mode::BSpin, Mode::BHybrid] {
             let mut p = Pacer::new(10_000_000, &cfg(mode)).unwrap();
             let mut c = FakeClock::at(1_000_000, 3);
@@ -4835,9 +4471,8 @@ pub(crate) mod tests {
             ("[pacing]\nmode = b-hybrid\n", Some(state_cur)),
             (INI_GAME, None),
             ("[pacing]\nmode = cycle\n", None),
-            ("[pacing]\nmode = vpatch\n", None),
         ] {
-            let mut code = FakeCode::original();
+            let mut code = original_code();
             let mut host = FakeHost::with_ini(ini);
             let (r, log) = run(&mut code, &mut host);
             assert!(r != Installed::Nothing, "{ini:?}: {log}");
@@ -4854,7 +4489,7 @@ pub(crate) mod tests {
                 );
             }
         }
-        let mut code = FakeCode::original();
+        let mut code = original_code();
         let mut host =
             FakeHost::with_ini("[pacing]\nmode = b\nreplay_skip_fps = 500\nreplay_slow_fps = 20\n");
         let (_, log) = run(&mut code, &mut host);
@@ -4866,8 +4501,8 @@ pub(crate) mod tests {
             log.contains("リプレイ再生の高速 500 fps・低速 20 fps（Skip・Slow を押している間）"),
             "{log}"
         );
-        // 行に出す数は先頭が実際に使う値（置き換え後）。iniの値ではない。
-        let mut code = FakeCode::original();
+        // 本ログに出すのは実際に使う値。iniの値ではない。
+        let mut code = original_code();
         let mut host = FakeHost {
             replay_fps: Some((60, 20)),
             ..FakeHost::with_ini(
@@ -4880,8 +4515,8 @@ pub(crate) mod tests {
             "{log}"
         );
         assert!(!log.contains("高速 500 fps"), "{log}");
-        // 先頭の箱を触れなかったときは行を出さない。
-        let mut code = FakeCode::original();
+        // 先頭のフックが使う状態に触れなかったときは行を出さない。
+        let mut code = original_code();
         let mut host = FakeHost {
             replay_box_fail: true,
             ..FakeHost::with_ini(INI_B)
@@ -4891,7 +4526,7 @@ pub(crate) mod tests {
         assert!(!log.contains("リプレイ再生の高速"), "{log}");
         // アドレスが読めなければ速さを変えず、読めなかったと本ログに残す（簡潔にも）。
         for missing in [GLOBAL_STATE, INPUT_MANAGERS[0] + IM_CUR + 1] {
-            let mut code = FakeCode::original();
+            let mut code = original_code();
             code.mem.remove(&missing);
             let mut host = FakeHost::with_ini(INI_B);
             let (r, log) = crate::log_mode::with_detail(false, || run(&mut code, &mut host));
@@ -4904,15 +4539,15 @@ pub(crate) mod tests {
                 "{log}"
             );
         }
-        // 不正な値のiniはペース全体を触らない。
-        let mut code = FakeCode::original();
+        // 値に誤りがあれば何もフックしない。
+        let mut code = original_code();
         let mut host = FakeHost::with_ini("[pacing]\nreplay_skip_fps = 0\n");
         let (r, log) = run(&mut code, &mut host);
         assert_eq!(r, Installed::Nothing, "{log}");
         assert!(log.contains("replay_skip_fps の値"), "{log}");
     }
 
-    // ---- リプレイの高速再生（更新を増やす道）----
+    // ---- リプレイの高速再生（余分な更新）----
 
     fn extra_cfg(mode: Mode, skip_fps: u64) -> PacingIni {
         PacingIni {
@@ -4921,7 +4556,7 @@ pub(crate) mod tests {
         }
     }
 
-    /// 垂直同期を取るフルスクリーンの1フレーム（先頭はゲーム自身の経路を返す）。
+    /// 垂直同期を取るフルスクリーンの1フレーム。
     fn vsync_frame(p: &mut Pacer, c: &mut FakeClock, ring: &PaceRing, r: Option<ReplayRead>) {
         c.screen = Screen::Fullscreen;
         c.replay = r;
@@ -4945,7 +4580,7 @@ pub(crate) mod tests {
             "押していないのに要求した"
         );
         vsync_frame(&mut p, &mut c, ring, rd(PLAYING, CTRL, false));
-        // 格子は通常のまま、更新を3回足す（1表示4回 = 240 / 60）。
+        // 期限の間隔は通常のままで更新を3回足す（1回の表示で4回 = 240 / 60）。
         assert_eq!(p.pace().fps(), 60);
         assert_eq!(REPLAY_EXTRA.planned(), 3);
         assert_eq!(REPLAY_EXTRA.arm_state_for_test(), 1);
@@ -4962,12 +4597,12 @@ pub(crate) mod tests {
             !REPLAY_EXTRA.take_arm_request(),
             "試した後にもう一度要求した（1プロセスで1回だけ）"
         );
-        // 低速は格子の道（予定なし）。
+        // Slowはこのツールが待つので余分な更新をしない。
         c.screen = Screen::Fullscreen;
         c.replay = rd(PLAYING, SHIFT, false);
         replay_frame(&mut p, &mut c, ring);
         assert_eq!(REPLAY_EXTRA.planned(), 0);
-        // 再生を出た・対戦のセッションが立っているときは0。
+        // 再生を出たときと対戦のセッションがあるときは0。
         vsync_frame(&mut p, &mut c, ring, rd(PLAYING, CTRL, false));
         assert_eq!(REPLAY_EXTRA.planned(), 3);
         vsync_frame(&mut p, &mut c, ring, rd(PLAYING, CTRL, true));
@@ -5004,7 +4639,7 @@ pub(crate) mod tests {
         let ring = &PACE_RING;
         ring.reset();
         REPLAY_EXTRA.reset_for_test();
-        // 格子の道は開発用の切り替えが無ければ今までどおりfpsを上げる。更新は足さず要求も立てない。
+        // このツールが待つフレームは開発用の切り替えがなければfpsを上げる。余分な更新も要求もしない。
         let mut p = Pacer::new(10_000_000, &extra_cfg(Mode::B, 240)).unwrap();
         let mut c = FakeClock::at(1_000_000, 3);
         c.replay = rd(PLAYING, CTRL, false);
@@ -5014,7 +4649,7 @@ pub(crate) mod tests {
             (REPLAY_EXTRA.planned(), REPLAY_EXTRA.arm_state_for_test()),
             (0, 0)
         );
-        // 速さが通常以下の設定ならフルスクリーンでも足さず要求しない。
+        // Skipのfpsが通常以下ならフルスクリーンでも余分な更新も要求もしない。
         for skip in [60, 30] {
             let mut p = Pacer::new(10_000_000, &extra_cfg(Mode::Auto, skip)).unwrap();
             let mut c = FakeClock::at(1_000_000, 3);
@@ -5025,19 +4660,17 @@ pub(crate) mod tests {
                 "skip {skip}"
             );
         }
-        // 刻めない高速（通常のfpsに置き換え済み）でも足さない。
+        // 刻めないfpsは通常のfpsに置き換わるので余分な更新をしない。
         let mut p = Pacer::new(500, &extra_cfg(Mode::Auto, 1_000)).unwrap();
         let mut c = FakeClock::at(1_000_000, 1);
         vsync_frame(&mut p, &mut c, ring, rd(PLAYING, CTRL, false));
         assert_eq!(REPLAY_EXTRA.planned(), 0);
-        // リプレイの速さを変えない形（cycle・vpatch）は読みもしない。
-        for mode in [Mode::Cycle, Mode::Vpatch] {
-            let mut p = Pacer::new(10_000_000, &extra_cfg(mode, 240)).unwrap();
-            let mut c = FakeClock::at(1_000_000, 3);
-            c.replay = rd(PLAYING, CTRL, false);
-            p.head(&mut c, ring);
-            assert_eq!(REPLAY_EXTRA.planned(), 0, "{mode:?}");
-        }
+        // リプレイの速さを変えない`cycle`では読みもしない。
+        let mut p = Pacer::new(10_000_000, &extra_cfg(Mode::Cycle, 240)).unwrap();
+        let mut c = FakeClock::at(1_000_000, 3);
+        c.replay = rd(PLAYING, CTRL, false);
+        p.head(&mut c, ring);
+        assert_eq!(REPLAY_EXTRA.planned(), 0);
         REPLAY_EXTRA.reset_for_test();
         ring.reset();
     }
@@ -5056,7 +4689,7 @@ pub(crate) mod tests {
         assert_eq!(p.pace().fps(), 60, "格子を上げた");
         assert_eq!(REPLAY_EXTRA.planned(), 3);
         assert_eq!(REPLAY_EXTRA.arm_state_for_test(), 1);
-        // 低速は今までどおり格子を下げる。離せば0。
+        // 開発用の切り替えがあってもSlowは期限の間隔を広げる。離せば60に戻る。
         c.replay = rd(PLAYING, SHIFT, false);
         replay_frame(&mut p, &mut c, ring);
         assert_eq!((p.pace().fps(), REPLAY_EXTRA.planned()), (30, 0));
@@ -5065,12 +4698,12 @@ pub(crate) mod tests {
         c.replay = rd(PLAYING, 0, false);
         replay_frame(&mut p, &mut c, ring);
         assert_eq!((p.pace().fps(), REPLAY_EXTRA.planned()), (60, 0));
-        // 切り替えを切れば同じ入力でfpsを上げて足さない。
+        // 切り替えがなければ同じ入力でfpsを上げて余分な更新はしない。
         p.set_dev_replay_extra(false);
         c.replay = rd(PLAYING, CTRL, false);
         replay_frame(&mut p, &mut c, ring);
         assert_eq!((p.pace().fps(), REPLAY_EXTRA.planned()), (240, 0));
-        // フレーム数は更新を増やして作った高速も高速に数える（高速 3 = 開発用の 2 + 格子の 1）。
+        // 余分な更新で速くしたフレームもSkipに数える（3 = 余分な更新の2 + fpsを上げた1）。
         c.replay = rd(0x04, 0, false);
         replay_frame(&mut p, &mut c, ring);
         assert_eq!(published(ring), vec![frames(1, 3, 1)]);
@@ -5087,13 +4720,13 @@ pub(crate) mod tests {
         let mut p = Pacer::new(10_000_000, &extra_cfg(Mode::Auto, 100)).unwrap();
         let mut c = FakeClock::at(1_000_000, 3);
         let mut seen = Vec::new();
-        // 5表示で離す。ここで持ち越しは20（割り切れる周期の途中）。
+        // 5表示で離す。割り切れなかった分が20残っている。
         for _ in 0..5 {
             vsync_frame(&mut p, &mut c, ring, rd(PLAYING, CTRL, false));
             seen.push(REPLAY_EXTRA.planned());
         }
         assert_eq!(seen, vec![0, 1, 1, 0, 1]);
-        // 離すと持ち越しも捨てる。次の押下は最初から（0, 1, 1）。捨てなければ最初が1になる。
+        // 離すと残りを捨てるので次に押したときは最初から（0, 1, 1）。捨てなければ最初が1になる。
         vsync_frame(&mut p, &mut c, ring, rd(PLAYING, 0, false));
         let mut again = Vec::new();
         for _ in 0..3 {
@@ -5130,7 +4763,7 @@ pub(crate) mod tests {
     #[test]
     fn install_hands_the_dev_switch_to_the_pacer_only_when_asked_and_not_in_a_dist_build() {
         let dev_ini = "[pacing]\nmode = auto\n[pacing_dev]\nreplay_extra = 1\n";
-        let mut code = FakeCode::original();
+        let mut code = original_code();
         let mut host = FakeHost::with_ini(dev_ini);
         let (r, log) = run(&mut code, &mut host);
         assert_eq!(r, Installed::Paced, "{log}");
@@ -5139,14 +4772,14 @@ pub(crate) mod tests {
             !cfg!(feature = "dist"),
             "開発用の切り替えの受け渡し: {log}"
         );
-        // 切り替えが無いiniでは渡さない。
-        let mut code = FakeCode::original();
+        // 切り替えがないiniでは呼ばない。
+        let mut code = original_code();
         let mut host = FakeHost::with_ini("[pacing]\nmode = auto\n");
         let (_, log) = run(&mut code, &mut host);
         assert!(!host.dev_extra_armed, "{log}");
         assert!(!log.contains("開発用の切り替え"), "{log}");
-        // リプレイの速さを変えない形（game）では渡さない。
-        let mut code = FakeCode::original();
+        // リプレイの速さを変えない`game`では呼ばない。
+        let mut code = original_code();
         let mut host =
             FakeHost::with_ini("[pacing]\nmode = game\n[pacing_dev]\nreplay_extra = 1\n");
         let (_, _) = run(&mut code, &mut host);
@@ -5164,9 +4797,9 @@ pub(crate) mod tests {
         REPLAY_EXTRA.note_display(3, false, 360);
         REPLAY_EXTRA.note_display(1, true, 12_000);
         REPLAY_EXTRA.note_display(0, true, 12_050);
-        // 何も回さず打ち切りもない表示は数えない。
+        // 余分な更新も打ち切りもない表示は数えない。
         REPLAY_EXTRA.note_display(0, false, 99_999);
-        // 押している間は区間の終わりまで溜める。
+        // 押している間は書かずに溜める。
         REPLAY_EXTRA.set_planned(3);
         drain_replay_extra(|l| lines.push(l));
         assert!(lines.is_empty(), "押している途中で行を出した");
@@ -5179,11 +4812,11 @@ pub(crate) mod tests {
                     .to_string()
             ]
         );
-        // 出した分は二度出さない。
+        // 同じ集計を二度書かない。
         lines.clear();
         drain_replay_extra(|l| lines.push(l));
         assert!(lines.is_empty());
-        // 受け取った要求は対戦のセッションを理由に戻せば後でまた要求できる。
+        // 受け取った要求を戻せば後でまた要求できる。
         REPLAY_EXTRA.request_arm();
         assert!(REPLAY_EXTRA.take_arm_request());
         REPLAY_EXTRA.cancel_arm();

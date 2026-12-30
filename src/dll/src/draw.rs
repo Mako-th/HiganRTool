@@ -1,38 +1,40 @@
-//! 描画の地点（`0x0042DD51`）の素のアセンブリの入口と、描画のリングバッファ（unsafeはアセンブリだけ）。
+//! 描画のフックの入口（アセンブリ）と描画の記録のリングバッファ。
+//! EndSceneの直前にある`0x0042DD51`の`mov eax,[0x4B3108]`をinline detour（`detour.rs`）で差し替え、描画のたびに入口を通す。
 //!
-//! EndSceneの直前の`mov eax,[0x4B3108]`をinline detour（`detour.rs`）で差し替え、この入口へ飛ばす。
-//! 入口は回数を`lock inc`し、リングバッファ（1件16バイト: TSC 8 / その時点のtickの番号`SEQ`の値4 / チケット4）に1件書く。
-//! その後、盗んだ`mov eax,[0x4B3108]`を実行して`0x0042DD56`へ戻るトランポリンへ`jmp`する。
-//! **ゲームのスレッドでRustのコードは走らない**: ただし次は全部のレジスタとフラグを保って呼ぶ。
-//! `overlay_win::OVERLAY_ON`が0でないときは`overlay_on_draw`（右下に1行）。
-//! `shot_win::SHOT_REQ`が0でないときは`shot_on_draw`（バックバッファの撮影）。
-//! 文字の描画が先で、撮った絵に文字が写る。
-//! 読み方はtickのリングバッファと同じseqlock（`ticks::classify`）。
+//! 入口がすること:
+//! 1. 通った回数を数え、時刻（TSC）とその時点のtickの番号をリングバッファに1件書く
+//! 2. `OVERLAY_ON`が0でなければ`overlay_on_draw`を呼ぶ。メニュー・左上の行・マッチ中の行などの文字を描く
+//! 3. `SHOT_REQ`が0でなければ`shot_on_draw`を呼ぶ。バックバッファを撮影する。2の後なので撮った絵に文字が写る
+//! 4. トランポリンへ`jmp`する。元の命令を実行して`0x0042DD56`へ戻る
+//!
+//! ゲームのスレッドで走る。Rustのコードを呼ぶのは2と3だけで、その前後でも全部のレジスタとフラグを保つ。
+//! リングバッファの読み方はtickの記録と同じ（`ticks::classify`）。
 
 use core::sync::atomic::{AtomicU32, Ordering, fence};
 
-use crate::ticks::{RING_MASK, SlotState, classify};
+use crate::ring_read::RingRead;
+use crate::ticks::{RING_MASK, classify, tsc_to_us};
 
-/// 描画のリングバッファの件数（2の冪）。
+/// 描画のリングバッファの件数。番号から枠を選ぶのに`DRAW_RING_MASK`とのANDを使うので2の累乗にする。
 pub const DRAW_RING_LEN: u32 = 4096;
 pub const DRAW_SLOT_WORDS: usize = 4;
 pub const DRAW_SLOT_SHIFT: u32 = 4;
 
-// 枠の中のバイトの位置（入口のアセンブリが`const`で使う。値はここだけ）。
-/// TSC（`rdtsc`）の下位 / 上位。
+// 1件（16バイト）の中のバイトの位置。入口のアセンブリも使う。
+/// `rdtsc`で読んだ時刻の下位と上位。
 pub const DOFF_TSC_LO: u32 = 0;
 pub const DOFF_TSC_HI: u32 = 4;
-/// その時点のtickの番号（`stub::SEQ`。描画がどの更新の後に走ったかを結びつける）。
+/// 描画した時点の`stub::SEQ`（次に書くtickの番号）。描画がどの更新の後に走ったかを結び付ける。
 pub const DOFF_TICK_SEQ: u32 = 8;
-/// チケット番号（seq + 1）。0は「書いている途中」。中身の後ろに書く（tickのリングバッファと同じseqlock）。
+/// チケット = 番号 + 1。0 = 書いている途中。中身を書き終えてから書く。
 pub const DOFF_TICKET: u32 = 12;
 
-/// 描画の地点を通った回数。入口が`lock inc`、読み取りのスレッドが読む。
+/// 入口を通った回数。入口が増やし、読み取りのスレッドが読む。
 pub static DRAW_CALLS: AtomicU32 = AtomicU32::new(0);
-/// 描画のリングバッファの次の番号。入口が`lock xadd`で1つずつ取る。
+/// 次に書く件の番号。入口が`lock xadd`で1つずつ取る。
 pub static DRAW_SEQ: AtomicU32 = AtomicU32::new(0);
-/// 入口がトランポリンへ飛ぶためのアドレス。`detour::install_detour`がJMPを書く前に設定する（0の間はこの入口へ向くJMPはまだ無い）。
-/// **0なら入口は0アドレスへ飛ぶので、設定する前にJMPを書いてはならない。**
+/// トランポリンのアドレス。入口は最後にここへ`jmp`する。
+/// 0のまま`E9`を書くと入口が0アドレスへ飛ぶ。`detour::install_detour`が`E9`を書く前に設定する。
 pub static DRAW_TRAMPOLINE: AtomicU32 = AtomicU32::new(0);
 
 /// 描画のリングバッファの1件（16バイト）。
@@ -55,19 +57,18 @@ pub static DRAW_RING: DrawRing = DrawRing {
 };
 
 pub const DRAW_RING_MASK: u32 = DRAW_RING_LEN - 1;
-// 描画のリングバッファの番号もtickのリングバッファと同じ大きさ（4096）なので`RING_MASK`と同じ（読み手の分岐を減らす）。
+// tickのリングバッファと同じ件数（4096）にそろえる。
 const _: () = assert!(DRAW_RING_MASK == RING_MASK);
 
 // SAFETY（`#[unsafe(naked)]`）: 本体は`naked_asm!`だけ。
-// 差し替えた`mov eax,[0x4B3108]`（`A1 08 31 4B 00`）の代わりに呼ばれ、最後にトランポリンへ飛ぶ。
-// フラグとeax・ecx・edx・ebxをpushして逆順にpopし、esi・edi・ebp・espは変えない。
-// 書くのはDLLの静的変数だけで、ゲームのメモリは読まない。
-// DRAW_TRAMPOLINEはJMPを書く前に設定される（`detour::install_detour`）。
-// 枠の番号は`and DRAW_RING_MASK`でリングバッファの中に収まる。
-// 文字の描画・撮影の経路は次の順に進む: `pushad` → `cld`（Rustの関数が前提にする DF = 0。フラグは先頭の`pushfd`で取ってあり最後の`popfd`で戻る）→ `extern "C"`の呼び出し（中は全部`catch_unwind`）→ `popad`。
-// スタックは`pushad`の32バイトだけ使い、`popad`の後は入った時と同じ位置に戻る。
-// `0x0042DD51`は`SetTexture`のcallの直後で、x87のスタックは空の見込み。
-// ゲームのコードはXMMを使っていない見込みなので、RustがXMMを使っても壊さない。x87の制御語は変えない。
+// - 差し替えた`mov eax,[0x4B3108]`（`A1 08 31 4B 00`）の代わりに`jmp`で入り、最後にトランポリンへ`jmp`する。DRAW_TRAMPOLINEは`E9`を書く前に設定される（`detour::install_detour`）。
+// - フラグとeax・ecx・edx・ebxはpushして逆順にpopする。esi・edi・ebp・espは変えない。
+// - アセンブリが書くのはDLLの静的変数だけ。ゲームのメモリは読まない。枠の番号は`and DRAW_RING_MASK`でリングバッファの中に収まる。
+// - 文字の描画と撮影は`pushad` → `cld` → `extern "C"`の呼び出し → `popad`の順。呼ぶ関数の中は全部`catch_unwind`で包んである。
+//   `cld`はRustの関数がDF = 0を前提にするため。元のフラグは先頭の`pushfd`で取ってあり最後の`popfd`で戻る。
+//   スタックは`pushad`の32バイトだけ使う。`popad`の後は入った時と同じ位置に戻る。
+// - `0x0042DD51`は`SetTexture`のcallの直後なのでx87のスタックは空の見込み。x87の制御語は変えない。
+// - ゲームのコードはXMMを使っていない見込みなのでRustがXMMを使っても壊さない。
 /// 描画の地点（`0x0042DD51`）の差し替え先。Rustからは呼ばない（アドレスを取るだけ）。
 #[unsafe(naked)]
 pub extern "C" fn draw_entry() {
@@ -90,10 +91,10 @@ pub extern "C" fn draw_entry() {
         "mov dword ptr [{ring} + ebx + {o_tsc_hi}], edx",
         "mov eax, dword ptr [{tick_seq}]",
         "mov dword ptr [{ring} + ebx + {o_tick_seq}], eax",
-        // チケット = seq + 1（中身の書き込みより後に見える。x86は書き込みの順を入れ替えない）。
+        // チケット = seq + 1。x86は書き込みの順を入れ替えないのでチケットが見えたら中身は書き終わっている。
         "inc ecx",
         "mov dword ptr [{ring} + ebx + {o_ticket}], ecx",
-        // 文字の描画（有効なら）。撮影より先に描く（撮った絵に文字が写る）。0なら素通り（cmpとjeの2つだけ）。
+        // 文字の描画。撮影より先に描いて撮った絵に写す。0ならcmpとjeの2命令だけで素通りする。
         "cmp dword ptr [{ov_on}], 0",
         "je 3f",
         "pushad",
@@ -101,7 +102,7 @@ pub extern "C" fn draw_entry() {
         "call {ov_draw}",
         "popad",
         "3:",
-        // 撮影（要求が0でなければ）。0なら素通り。
+        // 撮影。要求がなければ素通りする。
         "cmp dword ptr [{shot_req}], 0",
         "je 2f",
         "pushad",
@@ -145,7 +146,7 @@ pub fn draw_next_seq() -> u32 {
     DRAW_SEQ.load(Ordering::Acquire)
 }
 
-/// トランポリンのアドレスを設定する（JMPを書く前に呼ぶこと。0なら入口は0アドレスへ飛ぶ）。
+/// トランポリンのアドレスを設定する。`E9`を書く前に呼ぶ（`DRAW_TRAMPOLINE`）。
 pub fn set_draw_trampoline(addr: u32) {
     DRAW_TRAMPOLINE.store(addr, Ordering::SeqCst);
 }
@@ -157,12 +158,7 @@ pub struct DrawRecord {
     pub tick_seq: u32,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum DrawRead {
-    Record(DrawRecord),
-    NotYet,
-    Overwritten,
-}
+pub type DrawRead = RingRead<DrawRecord>;
 
 pub fn read_draw_slot(seq: u32) -> DrawRead {
     let slot = &DRAW_RING.slots[(seq & DRAW_RING_MASK) as usize];
@@ -171,15 +167,45 @@ pub fn read_draw_slot(seq: u32) -> DrawRead {
     let w: [u32; DRAW_SLOT_WORDS] = core::array::from_fn(|i| slot.words[i].load(Ordering::Relaxed));
     fence(Ordering::Acquire);
     let t2 = ticket.load(Ordering::Relaxed);
-    match classify(seq, t1, t2) {
-        SlotState::Complete => DrawRead::Record(DrawRecord {
-            seq,
-            tsc: (w[(DOFF_TSC_HI / 4) as usize] as u64) << 32
-                | w[(DOFF_TSC_LO / 4) as usize] as u64,
-            tick_seq: w[(DOFF_TICK_SEQ / 4) as usize],
-        }),
-        SlotState::NotYet => DrawRead::NotYet,
-        SlotState::Overwritten => DrawRead::Overwritten,
+    DrawRead::of(classify(seq, t1, t2), || DrawRecord {
+        seq,
+        tsc: (w[(DOFF_TSC_HI / 4) as usize] as u64) << 32 | w[(DOFF_TSC_LO / 4) as usize] as u64,
+        tick_seq: w[(DOFF_TICK_SEQ / 4) as usize],
+    })
+}
+
+pub const DRAWS_HEADER: &str = "seq,tick_seq,t_us,dt_us";
+
+/// 描画の記録をCSVの行にする。古い順に1件ずつ`row`へ渡す。
+/// `t_us` = 最初の件からのµs、`dt_us` = 前の件からのµs。TSCの周波数が分からなければどちらも空
+#[derive(Debug, Clone, Default)]
+pub struct DrawCsv {
+    pub freq_hz: Option<f64>,
+    first_tsc: Option<u64>,
+    prev_tsc: Option<u64>,
+}
+
+impl DrawCsv {
+    pub fn new(freq_hz: Option<f64>) -> Self {
+        DrawCsv {
+            freq_hz,
+            first_tsc: None,
+            prev_tsc: None,
+        }
+    }
+
+    pub fn row(&mut self, r: &DrawRecord) -> String {
+        let first = *self.first_tsc.get_or_insert(r.tsc);
+        let t = self
+            .freq_hz
+            .map(|f| format!("{:.3}", tsc_to_us(r.tsc.wrapping_sub(first), f)))
+            .unwrap_or_default();
+        let dt = match (self.prev_tsc, self.freq_hz) {
+            (Some(p), Some(f)) => format!("{:.3}", tsc_to_us(r.tsc.wrapping_sub(p), f)),
+            _ => String::new(),
+        };
+        self.prev_tsc = Some(r.tsc);
+        format!("{},{},{t},{dt}", r.seq, r.tick_seq)
     }
 }
 
@@ -266,6 +292,26 @@ mod tests {
         assert_ne!(rec.tsc, 0, "TSC を取っていない");
         assert_eq!(draw_ticket(s0), s0.wrapping_add(1), "札");
         set_draw_trampoline(0);
+    }
+
+    #[test]
+    fn draw_csv_rows() {
+        let mut csv = DrawCsv::new(Some(3.0e9));
+        let r0 = DrawRecord {
+            seq: 0,
+            tsc: 1000,
+            tick_seq: 100,
+        };
+        let r1 = DrawRecord {
+            seq: 1,
+            tsc: 1000 + 3_000_000,
+            tick_seq: 101,
+        };
+        assert_eq!(csv.row(&r0), "0,100,0.000,");
+        assert_eq!(csv.row(&r1), "1,101,1000.000,1000.000");
+        let mut csv = DrawCsv::new(None);
+        assert_eq!(csv.row(&r1), "1,101,,");
+        assert_eq!(DRAWS_HEADER, "seq,tick_seq,t_us,dt_us");
     }
 
     #[test]

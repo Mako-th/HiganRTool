@@ -1,11 +1,14 @@
-//! rollbackのステートマシン（`src/core/src/rollback.rs`）の検査。
-//! - **偽のゲーム**（`FakeGame`）: 入力の履歴で決まる状態、コピー1枠と書き戻し、ライフ0で更新の列が変わる場面の境目、一時停止（走査は進まないが入力は読むtick）、状態の外のフィールド（つなぎ・場面の要求。書き戻しで戻す）、戻せない副作用、進め直しの間の出力（SEの数）。
-//! - **偽のネットワーク**（`run`）: 1 ms刻みの時計、片道の遅れ、決め打ちの列と固定seedの乱れ（落とす・遅らせる・重ねる）。送るものはwireのencode → decodeを通す。
-//!   両端はrollbackのステートマシン ＋ 偽のゲーム（片端をdelay方式にした形も）。
-//! - **参照**（`reference`）: 同じ入力を本物の`Lockstep`（delay方式）で回した実行。
-//!   合格は、rollbackの両端が出力した確定の (seg, frame, p1, p2)の列と、30フレームごとの確定の始まりの状態（CHECKの値）が、参照と一致すること。
+//! rollbackのステートマシン（`src/core/src/rollback.rs`）を偽のゲームと偽のネットワークで動かし、delay方式の実行と同じ結果になるかを見る。
 //!
-//! 期待値は参照の実行から取る（rollbackの式から作らない）。式の検査（⑤）はゲームの側が数えた更新・コピー・書き戻しの回数と、ステートマシンの`stats()`、参照のsegの長さを突き合わせる。
+//! - 偽のゲーム（`FakeGame`）: 状態は入力の履歴だけで決まる。どちらかのライフが0になると場面が終わる
+//! - 偽のネットワーク（`run`）: 1 ms刻みの時計で2台を動かす。片道の遅れに加えて、パケットを捨てる・遅らせる・重ねる。乱数のseedは固定。パケットは本物の`wire`で暗号化して送り、復号して受ける
+//! - 参照（`reference`）: 同じ入力を本物の`Lockstep`（delay方式）で回した実行。期待値はここから取る。rollbackの式から作ると同じ誤りを見逃す
+//!
+//! 合格の条件は`judge`にある。
+//!
+//! 記号は`rollback.rs`と同じ:
+//! - N = 次に更新するフレーム、F = 確定の前線、R = 予測で先へ進める上限、D = 自分の入力のディレイ
+//! - 台0 = ホスト・サイド2P、台1 = ゲスト・サイド1P。サイドと台の番号をわざと逆にして、取り違えが見つかるようにする
 
 use higanr_core::auth::{AuthKey, Secret};
 use higanr_core::check::is_check_frame;
@@ -22,7 +25,7 @@ use higanr_core::wire::{self, Check, Input, LatChange, MAX_DATAGRAM, Message, Se
 // ---------------------------------------------------------------- 偽のゲーム
 
 const LIFE: u8 = 6;
-/// 一時停止の押下（どちらのワードのこのビットでも。押した瞬間に切り替わる）。
+/// 一時停止のキー。どちらかの入力ワードでこのビットが立った瞬間に切り替わる。
 const PAUSE_BIT: u16 = 0x4000;
 
 fn mix(h: u64, x: u64) -> u64 {
@@ -42,12 +45,12 @@ struct World {
     paused_ticks: u32,
 }
 
-/// コピーの範囲の外のフィールド（実物のつなぎ`0x4ACFC8`〜とSupervisorの`+0x58C` / `+0x590`に当たる）。
+/// コピーの範囲の外にあり、`restore`が別に戻す値。実物では更新のリストのレジストリ（`0x4ACFC8`〜）とSupervisorの`+0x58C`（今の場面）・`+0x590`（次の場面の要求）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct Outside {
-    /// 更新の列の種類（要求が立つと変わる）。
+    /// 更新のリストの種類。0 = 場面の途中、1 = 場面の終わりを要求した後
     link: u32,
-    /// 次の場面の要求。
+    /// 次の場面の要求が出ているかどうか。
     req: bool,
 }
 
@@ -55,12 +58,12 @@ struct Outside {
 enum Sabotage {
     None,
     SkipRestore,
-    /// つなぎと場面の要求を戻さない（範囲の中だけ戻す）。
+    /// `World`だけを戻し、`Outside`を戻さない。
     SkipOutside,
 }
 
 struct FakeGame {
-    /// 場面の始まりのライフ（既定は`LIFE`）。
+    /// 場面の始まりのライフ。
     life: u8,
     world: World,
     outside: Outside,
@@ -69,7 +72,7 @@ struct FakeGame {
     sabotage: Sabotage,
     se_count: u32,
     se_saved: u32,
-    /// 場面の要求が立ったまま更新が走った数（実物では場面の切替が走る。戻せない副作用）。
+    /// 場面の要求が出たまま更新した数。実物ではここで場面が切り替わり、巻き戻しても元に戻せない。
     stray_transitions: u32,
     tick_counts: [u32; 3],
     saves: u32,
@@ -173,12 +176,12 @@ impl Window for FakeGame {
         };
         self.tick_counts[k] += 1;
         if self.outside.req {
-            // 場面の要求が立ったまま更新が走った: 実物ではここで場面が切り替わる（戻せない）。
+            // 実物ではここで場面が切り替わる。
             self.stray_transitions += 1;
             self.outside.req = false;
             self.world.chain = mix(self.world.chain, 0xDEAD);
         }
-        // 一時停止: 押した瞬間に切り替わる。止まっている間は世界を進めない（走査が1を返す）が、入力は読む。
+        // 止まっている間は世界を進めないが入力は読む。実物では更新の走査が1を返す。
         let held = (t.p1 | t.p2) & PAUSE_BIT != 0;
         if held && !self.world.pause_held {
             self.world.paused = !self.world.paused;
@@ -238,7 +241,7 @@ impl Window for FakeGame {
     }
 }
 
-/// 台`node`がseg `seg`のcapture_frame `c`に取るワード（台本）。5フレームほど同じワードが続く（人の入力に近い形）。
+/// 台`node`がマッチ`seg`のフレーム`c`で取る入力ワード。人の入力に近づけるため5フレームずつ同じ値にする。
 fn word(node: usize, seg: u16, c: u32) -> u16 {
     let block = u64::from(c + 2 * node as u32) / 5;
     let z = mix(mix(node as u64 + 1, u64::from(seg)), block);
@@ -249,7 +252,7 @@ fn word(node: usize, seg: u16, c: u32) -> u16 {
     w
 }
 
-/// 台 0 = サイド2P、台 1 = サイド1P（サイドと台の番号をわざと入れ違いにする）。
+/// 台ごとのサイドと役。
 const SEATS: [Seat; 2] = [Seat::P2, Seat::P1];
 const ROLES: [Role; 2] = [Role::Host, Role::Guest];
 
@@ -262,7 +265,7 @@ struct RefRun {
     paused_ticks: u32,
 }
 
-/// 本物の`Lockstep`を2台ネットワークなし（即時に届く）で回す。同じ入力・同じ偽のゲーム。Dは全部のsegで`delay`。
+/// `Lockstep`を2台、遅れなしで回す。Dは全部のマッチで`delay`。
 fn reference(delay: u8, segs: u32) -> RefRun {
     reference_seq(&vec![delay; segs as usize])
 }
@@ -271,7 +274,7 @@ fn reference_life(delay: u8, segs: u32, life: u8) -> RefRun {
     reference_seq_life(&vec![delay; segs as usize], life)
 }
 
-/// segごとのD（`delays[k]`がseg kのD）で回す参照。Dはsegの始まりで決まり途中では変わらない。そのためsegごとに`Lockstep`を作り直す。
+/// マッチごとにDを変える参照（`delays[k]`がマッチkのD）。Dはマッチの途中では変わらないのでマッチごとに`Lockstep`を作り直す。
 fn reference_seq(delays: &[u8]) -> RefRun {
     reference_seq_life(delays, LIFE)
 }
@@ -358,7 +361,7 @@ fn net_key() -> AuthKey {
     AuthKey::derive(&Secret([0x7E; 16]), 0x5EED)
 }
 
-/// 偽のネットワークの向きの鍵（封じた形だけを通す。偽のネットワークは両方向に同じ1本を使う）。
+/// 暗号化の鍵。偽のネットワークは両方向に同じ鍵を使う。
 fn net_dir() -> higanr_core::seal::DirKeys {
     higanr_core::seal::DirKeys::from_raw([0x7F; 32], [0x7F; 32])
 }
@@ -376,18 +379,17 @@ enum Kind {
 #[derive(Debug, Clone, Copy)]
 struct SendInfo {
     from: usize,
-    #[allow(dead_code)] // 乱れの決め方に使いたいとき用（いまは使う検査が無い）
     kind: Kind,
-    /// その送信元がそのsegのINPUTを送った通し番号（0から。前のsegのINPUTへの返信（バックアップ）は数えない）。乱れの決め方に使う。
+    /// その台がそのマッチで送ったINPUTの通し番号（0から）。前のマッチのINPUTの再送（`Kind::PrevReply`）は数えず、いつも0。
     nth: u32,
-    /// 送るINPUTのseg（前のsegのバックアップの返信ではその前のseg）。
+    /// 送るINPUTのマッチの番号。`Kind::PrevReply`では前のマッチ。
     seg: u16,
-    /// 載せたlat（ホストのDの予定・ゲストの要求）。
+    /// INPUTに載せたlat。ホストならDの予定、ゲストならDの要求。
     lat: Option<LatChange>,
 }
 
-/// マッチの途中のCtrl＋数字の押下（台`node`がseg `seg`の取得のフレーム`frame`の取得の前に`press_delay(x)`する）。
-/// ホスト（台0）なら予定、ゲスト（台1）なら要求。
+/// マッチの途中のCtrl+数字の押下。台`node`がマッチ`seg`のフレーム`frame`を取る前に`press_delay(x)`を呼ぶ。
+/// 台0（ホスト）が押すとDの予定になり、台1（ゲスト）が押すとホストへの要求になる。
 #[derive(Debug, Clone, Copy)]
 struct PressAt {
     node: usize,
@@ -400,55 +402,52 @@ struct PressAt {
 enum Fate {
     Deliver,
     Drop,
-    /// 片道の遅れに足す（後に送ったものに追い越される）。
+    /// 片道の遅れにこの時間（ms）を足す。後から送ったパケットに追い越される。
     Delay(u64),
-    /// 1通はふつうに、もう1通を足した遅れで。
+    /// 普通に1通届け、この時間（ms）遅れてもう1通届ける。
     Dup(u64),
 }
 
 struct Scenario {
     cfg: [Config; 2],
     segs: u32,
-    /// segごとのD（`delays[k]`がseg kのD）。rollbackではホスト = 台0がマッチの終わりに`press_delay`で押す。
-    /// seg 0は`cfg`のD（AGREEの値）と同じにしておく。
+    /// マッチごとのD。rollbackでは台0がマッチの終わりに`press_delay`で次の値を押す。
+    /// `delays[0]`は`cfg`のDと同じにすること。
     delays: Vec<u8>,
     one_way_ms: u64,
     start_ms: [u64; 2],
     load_ms: [u64; 2],
     sabotage: Sabotage,
-    /// 台ごとの1フレームの長さ（µs）。既定は両方`FRAME_MS`。違えると速い側が少しずつ先へずれる（時刻合わせの検査用）。
-    /// 1 ms刻みの時計の上では枠の始まりをµsで数え、そのµsを越えた最初のmsに走らせる。
+    /// 台ごとの1フレームの長さ（µs）。2台で変えると速い側が少しずつ先へずれる。
+    /// フレームの始まりはµsで計算し、その時刻を過ぎた最初のmsで動かす。
     period_us: [u64; 2],
     life: u8,
     max_ms: u64,
-    /// 台ごとに格子を寄せられるかどうか（b-spinのウィンドウ = true、ゲーム自身の時計のフルスクリーン = false）。
-    /// 寄せられる台は枠の始まりで`Rollback::glide_ppm_with(&glide_params)`が返した量だけ次の枠までの長さを変える。
+    /// 台ごとの、フレームの長さを調整できるかどうか。true = このツールが間隔を決める台、false = ゲーム自身の時計で進む台
+    /// trueの台はフレームの始まりに`Rollback::glide_ppm_with`の値だけ次のフレームまでの長さを変える。
     glide: [bool; 2],
     glide_params: GlideParams,
-    /// 寄せる判定に渡す往復（µs）。`None`は片道の2倍。
+    /// 長さの調整に渡す往復の時間（µs）。`None`なら片道の2倍。
     glide_rtt_us: Option<u32>,
-    /// `Some(j)`なら寄せる判定の往復を本物と同じ作りにする。
-    /// 往復は1秒に1回のPONG（往復 = 片道の2倍 + 両向きの揺れ0〜j ms）の直近8個の中央値（`liveness::median_ms`。3個に満たない間は渡さない）。
+    /// `Some(j)`なら往復の時間を本物と同じように測って渡す。`glide_rtt_us`は使わない。
+    /// 1秒に1回のPONGの往復（片道の2倍 + 両方向の揺れ0〜j ms）を最近の`RTT_WINDOW`個ためて中央値を取る（`liveness::median_ms`）。数が足りない間は「測れていない」になる。
     pong_jitter_ms: Option<u64>,
-    /// `Some(off)`なら台0を「ゲーム自身の時計」にする。
-    /// 時計は`off` µsから数え始める。周期は時計の大きさで59.987〜60.015 fpsに変わる。
-    /// 429.5秒で0に戻る。その直後の枠は7.46 msで来る（`game_period_us`）。`period_us[0]`は使わない。
+    /// `Some(off)`なら台0をゲーム自身の時計で進める（`game_period_us`）。時計は`off` µsから始まる。`period_us[0]`は使わない。
     game_clock_offset_us: Option<u64>,
-    /// マッチの途中のCtrl＋数字の押下。
-    /// 空でなければ`delays`はseg 0のDだけを使い、segの始まりのDは前のsegの最後の予定の値になる（`judge`もそれで見る）。
+    /// マッチの途中の押下。空でなければ`delays`は最初の値だけを使う。
+    /// 2マッチ目からの始まりのDは前のマッチの最後の予定の値になる。
     presses: Vec<PressAt>,
-    /// segごとの推奨値のペア（`Rollback::set_recommend`。`flat_recs` / `rtt_recs`で作る）。
-    /// seg `k`に入った直後・押下より前に両台へ渡す。空なら渡さない。
+    /// マッチごとのDの推奨値（`Rollback::set_recommend`）。マッチに入った直後、押下より前に両方の台へ渡す。空なら渡さない。
     rec_seq: Vec<Recommend>,
-    /// マッチの途中で替える実行のsegごとの始まりのDの手書きの期待値。`None`なら前のsegの最後の予定の値。
-    /// 読み込みの間の押下やautoが始まりのDを直に替える実行では手で書く。
+    /// `presses`があるときの、マッチごとの始まりのDの期待値。`None`なら前のマッチの最後の予定の値とみなす。
+    /// 読み込み中の押下やautoが始まりのDを直接変える実行では手で書く。
     expect_heads: Option<Vec<u8>>,
 }
 
-/// `PressAt::frame`がこの値ならそのsegの読み込みに入った直後（`begin_seg`の後・最初の取得の前）に押す。
+/// `PressAt::frame`がこの値なら、`begin_seg`の後、最初の取得の前に押す。
 const LOAD_PRESS: u32 = u32::MAX;
 
-/// rollbackのモードの台`i`の設定（台 0 = ホスト・サイド2P、台 1 = ゲスト・サイド1P）。
+/// 台`i`のrollbackの設定。
 fn rb_cfg(i: usize, delay: u8, ahead: u8) -> Config {
     Config::rollback(SEATS[i], delay, ahead).with_role(ROLES[i])
 }
@@ -501,48 +500,50 @@ struct Node {
     phase: Phase,
     next_slot_us: u64,
     ran: bool,
-    /// 時刻合わせの待ちを返された枠。この枠はもう試さない。
+    /// このフレームで時刻合わせの待ちを返されたかどうか。返されたら次のフレームまで`input_point`を呼ばない。
     sync_skip: bool,
-    /// 時刻合わせの待ちを返された数と、最後の待ちから走らせた更新の数。
+    /// `sync_steps`: 時刻合わせの待ちを返された数 / `since_sync`: 最後の待ちの後に更新した数
     sync_steps: u32,
-    /// そのうち、segの始まりの300フレームを過ぎてからの数。
+    /// `sync_steps`のうち、マッチの始まりの300フレームより後の数。
     sync_steps_steady: u32,
     since_sync: u32,
-    /// 台ごとの時刻合わせの待ちの最悪: 直近`RECENT_UPDATES`更新の中の時刻合わせの待ちの数の最大（segをまたいで取る）。数を出すだけで合否は付けない。
+    /// `worst_recent_waits`: 最近`RECENT_UPDATES`回の更新の中にあった時刻合わせの待ちの数の最大。マッチをまたいで数える。表示するだけで合否には使わない。
     updates_run: u32,
     recent_waits: Vec<u32>,
     worst_recent_waits: u32,
-    /// 格子を寄せた枠の数・1フレームの長さの変化の最大（ppmの絶対値）・寄せた量の絶対値の合計 / 正味の合計（µs）。
+    /// フレームの長さの調整の記録。ppmは変えた量の絶対値、stepは前のフレームとの差、steadyはマッチの始まりの300フレームより後だけの値。
+    /// `glide_abs_us`は変えた時間の絶対値の合計、`glide_net_us`は符号つきの合計（µs）。
     glide_frames: u32,
     glide_max_ppm: i32,
-    /// そのうちsegの始まりの300フレームを過ぎてからの最大・前の枠との差の最大・前の枠の値。
     glide_max_ppm_steady: i32,
     glide_max_step_ppm: i32,
     glide_max_step_ppm_steady: i32,
     glide_prev_ppm: i32,
     glide_abs_us: u64,
     glide_net_us: i64,
-    /// 寄せる判定の往復の作り: 直近のPONGの往復（ms）・次のPONGの時刻（ms）・揺れの乱数。
+    /// 往復の時間の測定（`pong_jitter_ms`）: 最近のPONGの往復（ms）・次のPONGの時刻（ms）・揺れの乱数
     rtt_hist: Vec<u32>,
     next_pong_ms: u64,
     pong_rng: Rng,
-    /// 寄せる判定を呼んだ数と、そのとき「寄せてよい」だった数。
+    /// 長さの調整を計算した数と、そのうち往復の時間が調整してよい範囲だった数（`Rollback::glide_on`）。
     glide_calls: u32,
     gate_open: u32,
-    /// ゲーム自身の時計の台: 前の枠の時計（折り返しの周期の中のµs）・折り返した時刻（simのµs）。
+    /// ゲーム自身の時計で進む台: 前のフレームでの時計の値（µs）と、時計が0に戻った時刻（偽のネットワークの時計。µs）
     game_prev_m: u64,
     wrap_times_us: Vec<u64>,
     wait_times_us: Vec<u64>,
-    /// 前の枠の始まりの`sync_steps`（待ちの直後の枠かを見る）と、寄せ幅が1枠に5,000 ppmを越えて変わった数・そのうち前の枠で待ちがあった数。
+    /// `big_steps`: 調整の量が1フレームで5,000 ppmを超えて変わった数
+    /// `big_steps_after_wait`: そのうち直前のフレームに時刻合わせの待ちがあった数
+    /// `big_steps_other`: 待ちがなく、マッチの始まりの3フレームでもなかった数
     steps_at_prev_slot: u32,
     big_steps: u32,
     big_steps_after_wait: u32,
     big_steps_other: u32,
     last_send: u64,
     stalls: u32,
-    /// ゲストがD未定で取得を断られた回（`CaptureError::NoDelay`）。ホストでは0のはず。
+    /// Dが未定で取得を断られた数（`CaptureError::NoDelay`）。ホストでは0のはず。
     no_delay: u32,
-    /// 更新を走らせた枠ごとの (segの番号, 更新したフレーム, 更新後の N − F)。時刻合わせの効きを見る。
+    /// 更新したフレームごとの（マッチの番号, フレーム, その後の N − F）。
     ahead_log: Vec<(u32, u32, u32)>,
     prev_front: u32,
     resim_reports: u32,
@@ -554,7 +555,7 @@ struct Outcome {
     nodes: Vec<Node>,
     sent: u32,
     dropped: u32,
-    /// ネットワークへ出たINPUTのlatが取り決めと違った例。
+    /// 送ったINPUTのlatが取り決めと違っていた例。
     wire: Vec<String>,
     prev_replies: u32,
     other_seg: [u32; 2],
@@ -569,11 +570,11 @@ struct Net<'f> {
     seq: higanr_core::seal::Seq,
     sent: u32,
     dropped: u32,
-    /// rollbackの両端の実行ならtrue。
-    /// ネットワークへ出るINPUTのlatを取り決めと比べる。
-    /// ホストは全部のINPUTに載せ、frame 0の値はsegごとに1つで同じFには同じ値。ゲストは載せないか要求 {seq ≥ 1, x}。
+    /// 送ったINPUTのlatを取り決めと比べるかどうか。両方の台がrollbackのときだけtrue。
+    /// - ホスト: 全部のINPUTに載せる。同じマッチの同じフレームのlatはいつも同じ値
+    /// - ゲスト: 載せないか、番号が1以上の要求を載せる
     check_lat: bool,
-    /// マッチの途中の押下の無い実行ならsegごとのD（frame 0の値をこれと比べる）。
+    /// マッチごとの始まりのD。ホストのlatのうちフレーム0の値と比べる。マッチの途中の押下がある実行では`None`。
     delays: Option<&'f [u8]>,
     seen_sched: std::collections::HashMap<(u16, u32), u8>,
     wire: Vec<String>,
@@ -673,13 +674,13 @@ fn monitor(n: &mut Node, what: &str) {
 
 const MAX_MS: u64 = 120_000;
 
-/// ゲーム自身の時計が0に戻る周期（µs）= 2^32カウント ÷ 10 MHz（実測で429.506秒）。
+/// ゲーム自身の時計が0に戻る周期（µs）。10 MHzのカウンタの2^32カウント。
 const GAME_CLOCK_WRAP_US: u64 = 429_496_730;
-/// 折り返した直後の枠が来るまでの長さ（µs。実測7.46 ms。ふつうの16.67 msより9.2 ms短い）。
+/// 時計が0に戻った直後の1フレームの長さ（µs。実測）。普通の16.67 msより短い。
 const GAME_WRAP_SLOT_US: u64 = 7_460;
 
-/// ゲーム自身の時計が`m` µs（折り返しの周期の中）のときの1周期（µs）。
-/// 実測の表: 32秒まで60.000 fps（表に無いのでウィンドウと同じとする）、32〜64秒0.0166664、64〜128秒0.0166702、128秒から折り返しまで0.0166626。
+/// ゲーム自身の時計が`m` µsのときの1フレームの長さ（µs）。時計の値によって変わる（実測）。
+/// 32秒までは測っていないので、ウィンドウモードと同じ60.000 fpsとみなした。
 fn game_period_us(m: u64) -> u64 {
     match m / 1_000_000 {
         0..=31 => 16_667,
@@ -689,11 +690,11 @@ fn game_period_us(m: u64) -> u64 {
     }
 }
 
-/// 台ごとの時刻合わせの待ちの数の最大を数える期間（更新の数。60更新 = 約1秒）。
+/// `Node::worst_recent_waits`が見る更新の数。約1秒。
 const RECENT_UPDATES: u32 = 60;
 
 fn run(sc: &Scenario, fate: &mut dyn FnMut(&SendInfo) -> Fate) -> Outcome {
-    // rollbackのモードは台0がホスト・台1がゲスト（取り違えるとホストのlatをゲストが載せるなどでINPUTが全部捨てられる）。
+    // 役が逆だとゲストがホストのlatを載せることになり、INPUTが全部捨てられる。
     for (i, c) in sc.cfg.iter().enumerate() {
         if c.mode() == Mode::Rollback {
             assert_eq!(c.role(), ROLES[i], "台 {i} の役");
@@ -795,7 +796,7 @@ fn run(sc: &Scenario, fate: &mut dyn FnMut(&SendInfo) -> Fate) -> Outcome {
             {
                 net.send(t, to, &p, Kind::PrevReply);
             }
-            // 正しい相手のINPUTはlatの取り決めで捨てられない（捨てられたら模型の送信元が取り決めを破っている）。
+            // 台どうしのINPUTは取り決めを守っているので、latを理由に捨てられることはない。
             if matches!(outcome, RecvOutcome::GuestLat | RecvOutcome::BadLat) {
                 nodes[to]
                     .violations
@@ -804,7 +805,7 @@ fn run(sc: &Scenario, fate: &mut dyn FnMut(&SendInfo) -> Fate) -> Outcome {
         }
 
         #[allow(clippy::needless_range_loop)]
-        // nodes[i]を借りたままnetへ送るので添字のまま書く。
+        // `nodes[i]`を借りたまま`net`へ送るので添字で回す。
         for i in 0..2 {
             let n = &mut nodes[i];
             let mut new_slot = false;
@@ -845,7 +846,7 @@ fn run(sc: &Scenario, fate: &mut dyn FnMut(&SendInfo) -> Fate) -> Outcome {
                         let waited_before = n.sync_steps != n.steps_at_prev_slot;
                         n.steps_at_prev_slot = n.sync_steps;
                         if sc.glide[i] {
-                            // 枠の始まりで1回: 本物のdllも始まりに1回だけ要求を読んで格子を動かす。
+                            // 本物のDLLもフレームの始まりに1回だけ計算する。
                             let rtt_us = match sc.pong_jitter_ms {
                                 Some(j) => {
                                     if t >= n.next_pong_ms {
@@ -904,9 +905,8 @@ fn run(sc: &Scenario, fate: &mut dyn FnMut(&SendInfo) -> Fate) -> Outcome {
                 n.ran = false;
                 n.sync_skip = false;
             }
-            // 取得は枠の始まりに1回。
-            // ゲストはsegのDを知るまで断られる。そのため知るまでは毎ms試す（本物のdllはD未定の間は入力を読まずに待つ）。
-            // D未定の間も相手へ4 msごとにワード0個のINPUTを送り直す。
+            // 取得はフレームの始まりに1回だけする。ただしDが未定のゲストは断られるので、決まるまで1 msごとに試す。本物のDLLはその間入力を読まずに待つ。
+            // その間も入力ワード0個のINPUTを`RESEND_MS`ごとに送る。
             if matches!(n.phase, Phase::Play)
                 && !n.rb.captured()
                 && (new_slot || !n.rb.delay_known())
@@ -992,12 +992,12 @@ fn run(sc: &Scenario, fate: &mut dyn FnMut(&SendInfo) -> Fate) -> Outcome {
                     && sc.presses.is_empty()
                     && let Some(&d) = sc.delays.get(n.seg_idx as usize)
                 {
-                    // ホストはマッチの終わり（`begin_seg`の前）にDを押す。今のsegの残りでは届かない予定になり、次のsegの始まりのDになる。
+                    // `begin_seg`の前に押すと、今のマッチではもう使われず次のマッチの始まりのDになる。
                     n.rb.press_delay(d);
                 }
                 n.rb.begin_seg(next);
                 if n.seg_idx < sc.segs {
-                    // 選択の間（読み込みの間）: 推奨値が替わり、人が押す（`LOAD_PRESS`）。ホストの押下は次のsegの始まりのDになる。
+                    // 読み込み中。推奨値を渡してから`LOAD_PRESS`の押下をする。ホストが押した値はこのマッチの始まりのDになる。
                     if let Some(&r) = sc.rec_seq.get(n.seg_idx as usize) {
                         n.rb.set_recommend(Some(r));
                     }
@@ -1046,7 +1046,7 @@ fn check_after(n: &mut Node, before: (u32, u32), after: After) {
         let (f1, n1) = (n.rb.front(), n.rb.frame());
         let mut bad = from != f0 || f1 < f0;
         if !n.rb.scene_ended() {
-            // 通常の進め直し: 確定の分だけFが進み、残りの N − F が予測の回数。Nが戻ることもある（境目）。
+            // Fは確定した数だけ進み、残りの N − F が予測の数になる。Nは場面の境目に当たると戻ることがある。
             bad |= confirmed != f1 - f0 || predicted != n1 - f1;
         }
         bad |= n1 > n0;
@@ -1089,7 +1089,7 @@ fn jitter(seed: u64, max: u64) -> impl FnMut(&SendInfo) -> Fate {
     move |_| Fate::Delay(r.below(max + 1))
 }
 
-/// ロス20%・入れ替え10%・重複5%・小さな揺らぎ（`lockstep.rs`の模型と同じ割合）。
+/// 20%を捨て、10%を大きく遅らせ、5%を重ねる。残りも0〜2 ms揺らす（`lockstep.rs`の検査と同じ割合）。
 fn lossy(seed: u64) -> impl FnMut(&SendInfo) -> Fate {
     let mut r = Rng::new(seed);
     move |_| {
@@ -1106,7 +1106,7 @@ fn lossy(seed: u64) -> impl FnMut(&SendInfo) -> Fate {
     }
 }
 
-/// 決め打ち: 60通に1回、続けて12通を落とす（バースト）。台0 → 台1の向きだけ2通おきに15 ms遅らせる。
+/// 60通ごとに約12通を続けて捨てる。台0から台1へは2通に1通を15 ms遅らせる。
 fn burst_loss() -> impl FnMut(&SendInfo) -> Fate {
     let mut count = 0u32;
     move |info| {
@@ -1161,7 +1161,14 @@ impl Totals {
     }
 }
 
-/// 出口の ①〜⑤。落ちたら`Err`に理由を返す（否定の検査が「落ちること」を検証するためassertにしない）。
+/// 1回の実行が合格かどうかを調べる。合わなければ理由を返す。壊した実行が不合格になることも検査するのでassertにしない。
+///
+/// エラーの文の番号:
+/// - ①: 両方の台の確定した（マッチ, フレーム, p1, p2）の列が参照と同じ
+/// - ②: 30フレームごとの確定した状態（CHECKの値）が参照と同じ
+/// - ③: Fが戻らず、N − F がRを超えない
+/// - ⑤: 更新・コピー・巻き戻しの数が式どおり。偽のゲームが数えた数・`stats()`・参照のマッチの長さを比べる
+/// - ⑥: DとINPUTのlatが取り決めどおり
 fn judge(label: &str, sc: &Scenario, out: &Outcome, rf: &RefRun) -> Result<(), String> {
     let e = |m: String| Err(format!("[{label}] {m}"));
     if !out.finished {
@@ -1174,7 +1181,6 @@ fn judge(label: &str, sc: &Scenario, out: &Outcome, rf: &RefRun) -> Result<(), S
         if let Some(v) = n.violations.first() {
             return e(format!("台 {i}: ③ 不変条件 {v}"));
         }
-        // ①
         if n.game.confirmed != rf.confirmed {
             let k = n
                 .game
@@ -1189,7 +1195,6 @@ fn judge(label: &str, sc: &Scenario, out: &Outcome, rf: &RefRun) -> Result<(), S
                 k.map(|k| (n.game.confirmed[k], rf.confirmed[k]))
             ));
         }
-        // ②
         if n.game.checks != rf.checks {
             let k = n
                 .game
@@ -1213,7 +1218,6 @@ fn judge(label: &str, sc: &Scenario, out: &Outcome, rf: &RefRun) -> Result<(), S
         if n.game.bad_restore != 0 {
             return e(format!("台 {i}: 書き戻しのフレームがコピーと違う"));
         }
-        // ⑤ 式
         let s = n.rb.stats();
         if s.faults != 0 {
             return e(format!("台 {i}: 内部の食い違い {}", s.faults));
@@ -1226,14 +1230,13 @@ fn judge(label: &str, sc: &Scenario, out: &Outcome, rf: &RefRun) -> Result<(), S
             ));
         }
         let l: u32 = rf.seg_len.iter().sum();
-        // (F1) 全フレームは確定として1回ずつ（入力の地点か進め直しの中で）。
+        // どのフレームも確定した入力で1回だけ更新する。`input_point`の中か進め直しの中のどちらか。
         if s.live_confirmed + s.resim_confirmed_ticks != l {
             return e(format!(
                 "台 {i}: ⑤ 確定の更新 {} + {} != 参照の確定フレーム数 {l}",
                 s.live_confirmed, s.resim_confirmed_ticks
             ));
         }
-        // (F2) ゲームの側が数えた更新の数と、ステートマシンが数えた更新の数を比べる。
         let live = s.live_confirmed + s.live_unconfirmed_real + s.live_predicted;
         if n.game.tick_counts != [live, s.resim_confirmed_ticks, s.resim_predicted_ticks] {
             return e(format!(
@@ -1242,7 +1245,7 @@ fn judge(label: &str, sc: &Scenario, out: &Outcome, rf: &RefRun) -> Result<(), S
                 [live, s.resim_confirmed_ticks, s.resim_predicted_ticks]
             ));
         }
-        // (F3) 確定していない状態の上の更新は進め直しで確定するか、境目より先で捨てたかのどちらか。
+        // 確定していない更新は、進め直しで確定するか、場面の境目より先なので捨てるかのどちらか。
         let unconf = s.live_unconfirmed_real + s.live_predicted;
         if unconf != s.resim_confirmed_ticks + s.discarded_ticks {
             return e(format!(
@@ -1250,14 +1253,14 @@ fn judge(label: &str, sc: &Scenario, out: &Outcome, rf: &RefRun) -> Result<(), S
                 s.resim_confirmed_ticks, s.discarded_ticks
             ));
         }
-        // (F3b)予測のtickが立てた待ちは必ず3つのどれかで解ける。
+        // 予測の更新で始まった境目の待ちは、場面が終わる・要求が消える・予測のまま待ち直す、のどれかで終わる。
         if s.holds_set != s.holds_ended + s.holds_released + s.holds_rearmed {
             return e(format!(
                 "台 {i}: ⑤ 待ちの数 {} != 場面の終わり {} + 消えた {} + 立て直し {}",
                 s.holds_set, s.holds_ended, s.holds_released, s.holds_rearmed
             ));
         }
-        // (F4) コピーと書き戻し。
+        // 巻き戻しは進め直しごとに1回。コピーは、`input_point`で確定した更新の後と進め直しの中で1回ずつ。
         if n.game.restores != s.resims || s.restores != s.resims {
             return e(format!(
                 "台 {i}: ⑤ 書き戻し {} (状態機械 {}) != 進め直し {}",
@@ -1274,7 +1277,6 @@ fn judge(label: &str, sc: &Scenario, out: &Outcome, rf: &RefRun) -> Result<(), S
                 n.game.saves, s.saves, s.live_confirmed, s.resims
             ));
         }
-        // (F5) 時刻合わせの待ち: ステートマシンの数と呼び出し側が`Wait::Sync`を受けた数が同じ。使わない設定では0。
         if s.waits_sync != n.sync_steps {
             return e(format!(
                 "台 {i}: ⑤ 時刻合わせの待ち {} != 呼び手が受けた数 {}",
@@ -1293,7 +1295,7 @@ fn judge(label: &str, sc: &Scenario, out: &Outcome, rf: &RefRun) -> Result<(), S
                 s.scenes_ended, sc.segs
             ));
         }
-        // (F6) segごとのD: 両者ともseg kのDが`delays[k]`になる。D未定で待つのはゲストだけ（ホストは自分で決める）。
+        // マッチごとの始まりのDは両方の台で同じ。Dが未定で待つのはゲストだけ。
         if sc.cfg[i].mode() == Mode::Rollback {
             assert!(
                 (sc.segs as usize) < SEG_D_LOG,
@@ -1311,7 +1313,6 @@ fn judge(label: &str, sc: &Scenario, out: &Outcome, rf: &RefRun) -> Result<(), S
                     .map(|k| (k as u16, sc.delays[k]))
                     .collect()
             } else {
-                // マッチの途中で替えた実行: segの始まりのDはホストの前のsegの最後の予定の値（無ければ前のsegの始まりのD）。
                 match &sc.expect_heads {
                     Some(v) => {
                         assert_eq!(v.len(), sc.segs as usize, "手書きの始まりの D の数");
@@ -1346,7 +1347,7 @@ fn judge(label: &str, sc: &Scenario, out: &Outcome, rf: &RefRun) -> Result<(), S
     Ok(())
 }
 
-/// マッチの途中でDを替えた実行のsegごとの始まりのD（seg k + 1 の始まりはホストの記録したseg kの最後の予定の値）。
+/// マッチの途中でDを変えた実行の、マッチごとの始まりのD。ホストが記録した前のマッチの最後の予定の値を引き継ぐ。予定がなければ前の始まりのDのまま。
 fn expected_seg_starts(host: &Stats, d0: u8, segs: u32) -> Vec<(u16, u8)> {
     assert!(
         (host.d_switches as usize) <= D_SWITCH_LOG,
@@ -1390,11 +1391,12 @@ fn schedules_of(s: &Stats, segs: u32) -> Vec<SegSched> {
         .collect()
 }
 
-/// 予定から台`node`のseg `seg`のapply_frame `a`のワードを直接組む（ステートマシンの取得の作りとは別の式）。
-/// aがsegの始まりのDより小さければ穴埋めの0。
-/// そうでなければapply_frame（c + D(c)）が初めてa以上になる取得のフレームcを探す。
-/// ちょうどaならその取得のワード。越えていれば（Dを上げた境目の隙間）1つ手前のapply_frameのワード。
-/// Dを下げた後の取得は、そのapply_frameがもっと前の取得で先に届いているので選ばれない。
+/// 台`node`がマッチ`seg`のフレーム`a`で使う入力ワードを、Dの予定（`sched`）から直接計算する。ステートマシンとは別の求め方にして、同じ誤りを見逃さないようにする。
+/// - `a`がマッチの始まりのDより小さい: まだ入力がないので0
+/// - 取得のフレームcを0から順に見て`c + D(c)`が初めて`a`以上になった所で、ちょうど`a`: cの入力ワード
+/// - その所で`a`を越えていた: Dを上げてできた隙間なので1つ前のフレームと同じ入力ワード
+///
+/// Dを下げた直後の取得は、同じフレームの入力がもっと前の取得で決まっているので選ばれない。
 fn word_at(node: usize, seg: u16, a: u32, sched: &SegSched) -> u16 {
     let (d0, sw) = sched;
     let d_of = |c: u32| {
@@ -1418,8 +1420,7 @@ fn word_at(node: usize, seg: u16, a: u32, sched: &SegSched) -> u16 {
     }
 }
 
-/// マッチの途中でDを替えた実行の参照: 両台の記録した予定から各台のワードの列を`word_at`で組み、偽のゲームをネットワークなしで回す。
-/// 期待値の式はステートマシンの取得の作りと別に書いた。
+/// マッチの途中でDを変えた実行の参照。両方の台が記録した予定から`word_at`で入力を組み、偽のゲームだけを回す。
 fn reference_from_schedules(scheds: &[Vec<SegSched>; 2], segs: u32, life: u8) -> RefRun {
     let mut g = [
         FakeGame::with_life(Sabotage::None, life),
@@ -1510,7 +1511,7 @@ fn clean_network_matches_delay_reference() {
         expect_ok(&format!("clean D={d} R={r}"), &sc, &out, &rf, &mut tot);
     }
     eprintln!("clean: {tot:?}");
-    // 綺麗なネットワークでも D < 片道 + 揺れ のときは予測が起きる（式の検査が空振りにならない）。
+    // 乱れがなくても、Dが片道の時間に足りなければ予測が起きる。起きていなければ数の式の検査が何も見ていない。
     assert!(
         tot.stats.resims > 0,
         "進め直しが 1 回も起きていない: {tot:?}"
@@ -1561,7 +1562,7 @@ fn jitter_loss_reorder_match_delay_reference() {
         );
     }
     eprintln!("jitter/loss: {tot:?}");
-    // 網羅: この乱れの下で機構の全部の経路を通っている（通っていなければ検査が空振り）。
+    // 乱れの下で全部の経路を通ったかどうか。
     let s = &tot.stats;
     assert!(
         s.resims > 0 && s.stall_rewinds > 0,
@@ -1585,7 +1586,6 @@ fn jitter_loss_reorder_match_delay_reference() {
         "待ちの種類が足りない: {tot:?}"
     );
     assert!(s.live_predicted > 0 && s.live_confirmed > 0, "{tot:?}");
-    // 読み込みの長さの違う実行が含まれるので時刻合わせの待ちも通っている。
     assert!(s.waits_sync > 0, "時刻合わせの待ちが 1 度も無い: {tot:?}");
     assert!(tot.paused_ticks > 0, "{tot:?}");
     assert!(
@@ -1630,11 +1630,10 @@ fn rollback_and_delay_mode_peers_refuse_each_others_inputs() {
             rbs.config().role() == Role::Host,
             "swap={swap}: rollback のホストだけが lat を載せる"
         );
-        // delay方式の端が受けたときの結果: lat付き（ホストのrollback）はBadLat。lat無し（ゲストのrollback）は普通に受理される（その向きは下で検査する）。
+        // ホストのINPUTにはlatが付いている。ゲストのINPUTはlatがなく、delay方式の台も受け取るのでここでは見ない。
         if from_rb.lat.is_some() {
             assert_eq!(dl.on_input(&from_rb), RecvOutcome::BadLat, "swap={swap}");
         }
-        // rollbackの端: delay方式のINPUTはlatが無い。ゲストならBadLat、ホストなら普通に受理される。
         let got = rbs.on_input(&from_dl);
         if rbs.config().role() == Role::Guest {
             assert_eq!(got, RecvOutcome::BadLat, "swap={swap}");
@@ -1673,7 +1672,7 @@ fn delay_mode_machine_equals_lockstep() {
 
 // ---------------------------------------------------------------- segごとのD
 
-/// ホストのsegの最初の`k`通（前のsegのバックアップの返信は数えない）を落とす。ほかは普通に届く。
+/// マッチごとにホストの最初の`k`通を捨てる。前のマッチのINPUTの再送は数えない。
 fn drop_first_host_inputs(k: u32) -> impl FnMut(&SendInfo) -> Fate {
     move |i| {
         if i.from == 0 && i.nth < k && !matches!(i.kind, Kind::PrevReply) {
@@ -1684,7 +1683,7 @@ fn drop_first_host_inputs(k: u32) -> impl FnMut(&SendInfo) -> Fate {
     }
 }
 
-/// ホストのsegの最初の1通だけを`delay` ms遅らせる（後のINPUTに追い越される）か、`dup` ms後にもう1通足す。
+/// マッチごとにホストの最初の1通だけを`delay` ms遅らせるか、`dup` ms後にもう1通届ける。
 fn disturb_first_host_input(delay: Option<u64>, dup: Option<u64>) -> impl FnMut(&SendInfo) -> Fate {
     move |i| {
         if i.from == 0 && i.nth == 0 && !matches!(i.kind, Kind::PrevReply) {
@@ -1744,7 +1743,7 @@ fn d_changes_between_matches_and_both_sides_match_the_reference() {
         }
     }
     eprintln!("seg ごとの D: {tot:?} 前の seg のバックアップの返信 {prev_replies}");
-    // 網羅: ゲストがD未定で待った・予測と進め直しが起きた・前のsegのバックアップの返信にlatが載った。
+    // Dが未定のゲストの待ち・進め直し・前のマッチのINPUTの再送を全部通ったかどうか。
     assert!(tot.no_delay > 0, "ゲストが D を待った例が無い: {tot:?}");
     assert!(tot.stats.resims > 0, "{tot:?}");
     assert!(
@@ -1785,7 +1784,7 @@ fn the_guest_waits_for_the_hosts_d_and_the_gates_drop_what_breaks_the_agreement(
         Some(LatChange { frame: 0, delay: 1 }),
         "seg 0 の INPUT にも lat"
     );
-    // ホストはDを2に押す。ゲストのワードをまだ受けていない（ガードが閉じている）ので予定は出さず、次のsegの始まりのDとして持つ。
+    // ゲストの入力をまだ受けていないので途中の変更は送らず、次のマッチの始まりのDにする。
     assert_eq!(host.press_delay(200), DelayPress::Refused);
     assert_eq!(host.press_delay(wire_max_delay() + 1), DelayPress::Refused);
     assert_eq!(host.press_delay(2), DelayPress::Held);
@@ -1828,7 +1827,7 @@ fn the_guest_waits_for_the_hosts_d_and_the_gates_drop_what_breaks_the_agreement(
         "最初の語は apply_frame D"
     );
     assert_eq!(h.lat, Some(LatChange { frame: 0, delay: 2 }));
-    // 取り決めを破るINPUTはゲストがDを知らないままでも捨ててDを採らない。
+    // 取り決めを破ったINPUTは捨て、そのDも使わない。
     let with_lat = |lat: Option<LatChange>| Input { lat, ..h };
     for (what, inp, want) in [
         ("lat なし", with_lat(None), RecvOutcome::BadLat),
@@ -1879,10 +1878,10 @@ fn the_guest_waits_for_the_hosts_d_and_the_gates_drop_what_breaks_the_agreement(
     );
     assert!(matches!(guest.on_input(&h), RecvOutcome::Accepted { .. }));
     assert_eq!(guest.seg_delay(), 2);
-    // Dを知った後のsegの途中の予定の扱い:
-    // 知っている予定より大きいFは置き換える。
-    // 同じFで違う値は捨てる。
-    // 小さいFは古い便なのでlatだけ無視して受ける。
+    // Dが決まった後に届いた途中の予定:
+    // - 知っている予定より後のフレーム: 新しい予定にする
+    // - 同じフレームで違う値: INPUTごと捨てる
+    // - 前のフレーム: 古いパケットなのでlatだけを無視する
     assert!(matches!(
         guest.on_input(&with_lat(Some(LatChange {
             frame: 50,
@@ -1919,12 +1918,11 @@ fn a_new_seg_input_arriving_before_the_guests_begin_seg_is_dropped_then_adopted(
     let delays = [1u8, 2, 0];
     let rf = reference_seq(&delays);
     let mut tot = Totals::default();
-    // 裏: 乱れ無しなら、ゲストのOtherSegは起きない。
     let sc = Scenario::rollback_seq(&delays, 8);
     let out = run(&sc, &mut clean);
     assert_eq!(out.other_seg, [0, 0], "乱れ無しで OtherSeg が起きている");
     expect_ok("clean", &sc, &out, &rf, &mut tot);
-    // 本番: ホストのseg 0のINPUTを遅らせ、ホストは読み込みを待たずにseg 1へ入る。
+    // ホストのマッチ0のINPUTを遅らせ、ホストだけ読み込みを待たずにマッチ1へ入れる。
     for ahead in [8u8, 2] {
         let mut sc = Scenario::rollback_seq(&delays, ahead);
         sc.load_ms = [0, 300];
@@ -1953,7 +1951,7 @@ fn a_guest_leaving_a_seg_with_d_unknown_keeps_an_empty_prev_and_adopts_the_next_
     host.begin_seg(1);
     guest.begin_seg(1);
     assert!(!guest.delay_known());
-    // seg 1の最初の取得の前（選択の間と同じ）の押下はそのsegの始まりのDをこの場で替える。
+    // マッチの最初の取得の前に押すと、そのマッチの始まりのDがその場で変わる。
     assert_eq!(host.press_delay(0), DelayPress::Scheduled { frame: 0 });
     assert_eq!(host.seg_delay(), 0);
     host.begin_seg(2);
@@ -1991,7 +1989,7 @@ fn wire_max_delay() -> u8 {
     higanr_core::frame::MAX_DELAY
 }
 
-/// ホストのワード`0x40 + f`（取得のフレームf）。
+/// ホストがフレーム`f`で取る入力ワード。
 fn hw(f: u32) -> u16 {
     0x4000 | f as u16
 }
@@ -2027,7 +2025,7 @@ fn the_host_press_switches_lead_frames_ahead_and_fills_or_drops_its_own_words() 
     for f in 4..=f1 + 2 {
         step(&mut host, f);
     }
-    // apply_frameの表（手で数えた）: f < F1 は f + 1、F1は F1 + 3。その間の F1 + 1・F1 + 2 は直前の入力ワードで埋める。
+    // フレーム`f1`の取得からDが1から3になり、その入力はフレーム f1 + 3 で使う。間の f1 + 1 と f1 + 2 は直前の入力ワードで埋める。
     let inp = host.build_input();
     let at = |a: u32| inp.words[(a - inp.base) as usize];
     assert_eq!(inp.base, f1 + 2 - 10, "ack は 10 フレーム遅れ");
@@ -2040,8 +2038,7 @@ fn the_host_press_switches_lead_frames_ahead_and_fills_or_drops_its_own_words() 
     assert_eq!(at(f1 + 5), hw(f1 + 2));
     assert_eq!(host.stats().d_filled, 2);
     assert_eq!(host.cur_delay(), 3);
-    // フレーム F1 + 3 の取得の前に ← ← で1へ。
-    // 2回目の押下は1回目の予定が届く前に来る。届いていない予定は効かずに消える。F2 + 1 までは今のD 3のまま。
+    // Dを1まで2回に分けて下げる。2回目は1回目の予定の前に押すので1回目の予定は使われずに消え、f2 + 1 の手前まではDが3のまま。
     let next = f1 + 3;
     let f2 = next + SWITCH_LEAD;
     assert_eq!(host.press_delay(2), DelayPress::Scheduled { frame: f2 });
@@ -2062,7 +2059,6 @@ fn the_host_press_switches_lead_frames_ahead_and_fills_or_drops_its_own_words() 
     );
     let inp = host.build_input();
     let at = |a: u32| inp.words[(a - inp.base) as usize];
-    // 取得 F2 − 1・F2はD 3。F2 + 1・F2 + 2 は捨てる。
     assert_eq!(at(f2 + 2), hw(f2 - 1), "F2 の手前で D が動いた");
     assert_eq!(
         at(f2 + 3),
@@ -2083,12 +2079,12 @@ fn the_host_press_switches_lead_frames_ahead_and_fills_or_drops_its_own_words() 
     assert_eq!(host.seg_delay(), 1);
     host.begin_seg(2);
     assert_eq!(host.seg_delay(), 1, "押さなければ前の seg の D のまま");
-    // seg 2の最初の取得の前の押下はそのsegの始まりのDをこの場で替える。
+    // マッチの最初の取得の前に押すと始まりのDがその場で変わる。
     assert_eq!(host.press_delay(0), DelayPress::Scheduled { frame: 0 });
     assert_eq!(host.seg_delay(), 0);
     host.begin_seg(3);
     assert_eq!(host.seg_delay(), 0);
-    // ゲストの押下は要求で、ゲスト自身のDは替わらない（Dはホストの予定で決まる）。
+    // ゲストの押下はホストへの要求。ホストの予定が届くまでゲストのDは変わらない。
     let mut guest = Rollback::new(rb_cfg(1, 1, 8));
     assert_eq!(guest.press_delay(2), DelayPress::Asked { seq: 1 });
     assert_eq!(
@@ -2108,7 +2104,7 @@ fn the_host_press_switches_lead_frames_ahead_and_fills_or_drops_its_own_words() 
 
 // ---------------------------------------------------------------- マッチの途中のD
 
-/// マッチの途中の押下: seg 0で1 → 2（ホスト）→ 0（ゲストの要求）→ 2（ホスト）、seg 1で → 1（ゲスト）→ 0（ホスト）。
+/// 2台が交互にDを変える。マッチ0では2（ホスト）・0（ゲスト）・2（ホスト）、マッチ1では1（ゲスト）・0（ホスト）の順。
 fn mid_match_presses() -> Vec<PressAt> {
     let p = |node, seg, frame, x| PressAt {
         node,
@@ -2125,7 +2121,7 @@ fn mid_match_presses() -> Vec<PressAt> {
     ]
 }
 
-/// マッチの途中で替える実行（場面の始まりのライフを上げてsegを400フレーム前後にする）。
+/// ライフを増やして1マッチを400フレーム前後にし、途中でDを変える時間を作る。
 fn mid_match_scenario(ahead: u8, presses: Vec<PressAt>) -> Scenario {
     let mut sc = Scenario::rollback(1, ahead, 3);
     sc.life = 30;
@@ -2150,7 +2146,7 @@ fn run_mid(
     out
 }
 
-/// 予定の便（ホストのlatが F > 0）だけを最初の`k`通落とす。
+/// ホストの途中の予定（latのフレームが1以上）を載せたパケットだけを、最初の`k`通捨てる。
 fn drop_first_schedules(k: u32) -> impl FnMut(&SendInfo) -> Fate {
     let mut n = 0;
     move |i| {
@@ -2164,7 +2160,7 @@ fn drop_first_schedules(k: u32) -> impl FnMut(&SendInfo) -> Fate {
     }
 }
 
-/// 予定の便を1通おきに`ms`遅らせる（後の便に追い越され、古いFの便が後から着く）か、全部重ねる。
+/// ホストの途中の予定を載せたパケットを、1通おきに`delay_ms`遅らせるか、全部`dup_ms`後にもう1通届ける。遅らせると古い予定が新しい予定の後に届く。
 fn disturb_schedules(delay_ms: Option<u64>, dup_ms: Option<u64>) -> impl FnMut(&SendInfo) -> Fate {
     let mut n = 0u32;
     move |i| {
@@ -2183,7 +2179,7 @@ fn disturb_schedules(delay_ms: Option<u64>, dup_ms: Option<u64>) -> impl FnMut(&
     }
 }
 
-/// ゲストの要求の便（ゲストのlat）だけを最初の`k`通落とす（`u32::MAX`なら全部）。
+/// ゲストの要求を載せたパケットだけを最初の`k`通捨てる。
 fn drop_first_wishes(k: u32) -> impl FnMut(&SendInfo) -> Fate {
     let mut n = 0;
     move |i| {
@@ -2251,8 +2247,7 @@ fn d_changes_mid_match_by_both_sides_match_the_schedule_reference() {
             dups += h.wish_dup;
         }
     }
-    // ゲストがRいっぱい先にいるネットワーク（時刻合わせを切り、ゲストが400 ms先に始める。R 16・片道50 ms）の場合。
-    // 予定が届くときゲストはFを過ぎて取っているので、受けた後のゲストの取得から替える。
+    // ゲストをRの上限近くまで先に行かせる。予定が届いたときにはゲストがそのフレームを過ぎているので、届いた後の取得からDが変わる。
     for seed in [None, Some(3u64)] {
         let mut sc = mid_match_scenario(16, mid_match_presses());
         sc.cfg = [
@@ -2277,7 +2272,7 @@ fn d_changes_mid_match_by_both_sides_match_the_schedule_reference() {
     eprintln!(
         "試合の途中の D: {tot:?} 遅れて替えた {late} 埋めた {filled} 捨てた {dropped} ゲストの要求からの予定 {by_guest} 要求の重ね {dups}"
     );
-    // 網羅: 上げた・下げた・遅れて替えた・ゲストの要求が予定になった・同じ要求の重ねを捨てた。
+    // 上げる・下げる・遅れて変える・ゲストの要求が予定になる・同じ要求がまた届く、を全部通ったかどうか。
     assert_eq!(same_frame_runs, 2);
     assert!(late > 0, "ゲストが遅れて替えた例が無い");
     assert!(
@@ -2344,7 +2339,7 @@ fn a_guest_wish_is_clamped_by_the_host_and_expires_without_its_value() {
         out.nodes[0].rb.auto_on(),
         "ゲストの auto でホストの旗が立たない"
     );
-    // 要求を1回取った分 + 旗が立った後のsegの始まり（seg 1・2）の最初の取得ごと（推奨値が無いので何も出さない）。
+    // ゲストの要求で1回、その後は2マッチ目から始まりごとに1回。推奨値がないのでDは変わらない。
     assert_eq!(h.d_auto, 1 + (sc.segs - 1), "{h:?}");
     assert_eq!(
         h.d_switches,
@@ -2357,7 +2352,7 @@ fn a_guest_wish_is_clamped_by_the_host_and_expires_without_its_value() {
         out.nodes[0].rb.cur_delay(),
         "D が食い違う"
     );
-    // 取得1回に1通以上送るのでゲストが要求を諦めるまでに WISH_FRAMES − 1通以上。諦めた後はゲストがlatを載せない（数が上限の数倍で止まる）。
+    // ゲストは要求を諦めるまで取得のたびに1通以上送る。諦めた後は載せない。
     let lim = u32::from(higanr_core::lockstep::WISH_FRAMES);
     assert!(with_lat >= lim - 1 && with_lat < 4 * lim, "{with_lat}");
 }
@@ -2434,7 +2429,7 @@ fn a_guest_auto_wish_is_not_a_value_and_a_huge_net_schedule_does_not_overflow() 
         }),
         "auto の要求は lat の delay の欄に AUTO"
     );
-    // ネットワークから来るFが上限の手前: 足し算であふれず、予定は受け入れる。
+    // 上限に近いフレームの予定が届いても足し算であふれない。
     let mut host = Rollback::new(rb_cfg(0, 1, 8));
     host.capture(0x21).unwrap();
     let mut inp = host.build_input();
@@ -2534,16 +2529,15 @@ fn flat_recs(v: &[u8]) -> Vec<Recommend> {
     v.iter().map(|&r| Recommend::flat(r)).collect()
 }
 
-/// segごとの往復（ms）からrollbackの推奨値のペアを作る（本物の`link::Connected::recommend_pair_now`と同じ式）。
+/// マッチごとの往復の時間（ms）から推奨値を作る。式は本物の`link::Connected::recommend_pair_now`と同じ。
 fn rtt_recs(v: &[u32]) -> Vec<Recommend> {
     v.iter()
         .map(|&ms| Recommend::from_rtt(Mode::Rollback, Some(ms)).expect("往復は測れている"))
         .collect()
 }
 
-/// ホスト1台だけでsegの始まりを順に通し、各segの始まりのDを返す。
-/// `presses`は`(seg, x)`で、そのsegの読み込みの間に押す（seg 0は最初の取得の前）。
-/// ネットワークは要らない。
+/// ホスト1台だけでマッチの始まりを順に通し、始まりのDの列を返す。
+/// `presses`は（マッチの番号, 押す値）。そのマッチの最初の取得の前に押す。
 fn host_heads(d0: u8, recs: &[Recommend], presses: &[(usize, u8)]) -> (Vec<u8>, Rollback) {
     let mut host = Rollback::new(rb_cfg(0, d0, 8));
     let mut heads = Vec::new();
@@ -2563,7 +2557,7 @@ fn host_heads(d0: u8, recs: &[Recommend], presses: &[(usize, u8)]) -> (Vec<u8>, 
 
 #[test]
 fn the_auto_head_d_does_not_flicker_when_the_rtt_wanders_around_a_boundary() {
-    // rollbackの推奨値の1と2の境目（100 msで1・101 msで2。「−5 ms」の側は105 msで1・106 msで2）の上で揺れる往復。
+    // 推奨値が1と2で切り替わる境目の前後。普通は100 msまでが1、101 msからが2。上げるときは5 ms引いて決めるので105 msまでが1、106 msからが2。
     let rtts = [100u32, 101, 105, 106, 100, 101, 100, 95];
     let mut sc = Scenario::rollback(1, 8, rtts.len() as u32);
     sc.life = 30;
@@ -2592,7 +2586,7 @@ fn the_auto_head_d_does_not_flicker_when_the_rtt_wanders_around_a_boundary() {
         assert_eq!(g.d_auto_held, 0, "[{name}] ゲストは見直さない");
         assert!(out.nodes[0].rb.auto_on(), "[{name}] 旗は立ったまま");
     }
-    // 対照（規則なし）: 同じ往復から素の推奨値だけでDを決めると境目の往復でDがマッチごとに揺れる。
+    // 比較: 変わりにくくする規則がないとDがマッチごとに変わる。
     let raw_heads: Vec<u8> = rtt_recs(&rtts).iter().map(|r| r.raw).collect();
     let flips = raw_heads.windows(2).filter(|w| w[0] != w[1]).count();
     let held_flips = heads.windows(2).filter(|w| w[0] != w[1]).count();
@@ -2604,7 +2598,7 @@ fn the_auto_head_d_does_not_flicker_when_the_rtt_wanders_around_a_boundary() {
 
 #[test]
 fn the_host_head_uses_the_press_at_once_then_holds_and_a_number_lowers_the_flag() {
-    // 往復101 ms: 素2・「−5 ms」の側1。今1から9で2（すぐ）、次の始まりは100 ms（素1）が1回目なので2のまま、2回目で1。
+    // 101 msの推奨値は2。autoを押したときはすぐ2になる。下げるのは低い値が2回続いたときなので、100 msの1回目は2のまま、2回目で1になる。
     let rtt = [101u32, 100, 100, 101, 100, 100];
     let (heads, host) = host_heads(1, &rtt_recs(&rtt), &[(0, higanr_core::delay_pick::AUTO)]);
     assert_eq!(
@@ -2617,9 +2611,11 @@ fn the_host_head_uses_the_press_at_once_then_holds_and_a_number_lowers_the_flag(
         s.d_auto_held, 2,
         "据え置いたのは seg 1（素 1 が低い 1 回目）と seg 3（素 2 を上げの余裕で）: {s:?}"
     );
-    // 数字で旗が降りる: D 3から9（往復167 ms: 素3）、seg 1の始まりは100 msの低い1回目で3のまま。
-    // seg 2の読み込みの間にホストが3を押して旗を降ろすと、その後は100 msが何回続いても3のまま。
-    // seg 4の読み込みの間の9は素の推奨値（100 msで1）をすぐ使う。
+    // 数字を押すとautoが無効になる場合:
+    // - マッチ0: autoを押す。167 msの推奨値は3
+    // - マッチ1: 100 msの1回目なので3のまま
+    // - マッチ2: 3を押すとautoが無効になる。その後は100 msが続いても3のまま
+    // - マッチ4: もう一度autoを押すと100 msの推奨値の1をすぐ使う
     let rtt = [167u32, 100, 100, 100, 100];
     let (heads, host) = host_heads(
         3,
@@ -2666,7 +2662,11 @@ fn prefill_and_prediction_read_the_seg_head_d_after_a_mid_seg_switch() {
     feed(&mut host, 5, 1, &words);
     host.post_present(&mut g);
     assert_eq!(host.front(), 21);
-    // 確定の行（サイド1P: p1 = 自分）: frame 0は穴埋め、1〜12は取得 f − 1 の入力ワード（D 1）、13〜19は埋めた入力ワード（取得11）、20は取得12（D 8の最初の入力ワード）、p2は相手の入力ワード。
+    // 台のサイドは1Pなのでp1が自分の入力:
+    // - フレーム0: 入力がないので0
+    // - 1〜12: Dが1の間の取得（フレーム − 1）
+    // - 13〜19: Dを8に上げた隙間。取得11の入力ワードで埋める
+    // - 20: Dが8になって最初の取得（12）
     let want: Vec<(u32, u16, u16)> = (0..=20u32)
         .map(|f| match f {
             0 => (0, 0, 0),
@@ -2743,7 +2743,7 @@ fn judge_catches_a_single_wrong_word() {
 
 // ---------------------------------------------------------------- 台本で決めた小さな実行（状態機械の単体）
 
-/// 入力ワードで境目を決めるウィンドウ。`gate(frame, p2)`が真のとき要求が立つ。更新の種類と (frame, p1, p2)を記録する。
+/// 場面の境目を`gate(frame, p2)`で決める`Window`。更新の種類と入力を記録する。
 struct Script<G: Fn(u32, u16) -> bool> {
     gate: G,
     log: Vec<(TickKind, u32, u16, u16)>,
@@ -2967,15 +2967,14 @@ fn outputs_during_resim_are_rolled_back() {
         assert_eq!(rb.front(), rb.frame());
     }
     assert_eq!((g.depth, g.max_depth), (0, 1));
-    // 入力の地点で鳴ったSEだけが残る（進め直しの中の15回は全部捨てられる）。
+    // 進め直しの中で鳴った15回は捨てられ、`input_point`で鳴った分だけが残る。
     assert_eq!(g.se, 12);
     assert_eq!(rb.stats().resims, 5);
 }
 
 // ---------------------------------------------------------------- 時刻合わせ
 
-/// 更新を走らせた枠のうちsegの始めの`warm`フレームと終わりの`tail`フレームを除いた N − F の (中央値, 最大値, 枠の数)。
-/// 始めを除くのは揃うまでの間を「揃った後」に混ぜないため。
+/// 更新したフレームの N − F の（中央値, 最大値, 数）。マッチの始めの`warm`フレームと終わりの`tail`フレームは除く。始めは2台がまだそろっていないため。
 fn ahead_stats(n: &Node, rf: &RefRun, warm: u32, tail: u32) -> (u32, u32, usize) {
     let mut v: Vec<u32> = n
         .ahead_log
@@ -2991,8 +2990,8 @@ fn ahead_stats(n: &Node, rf: &RefRun, warm: u32, tail: u32) -> (u32, u32, usize)
     )
 }
 
-/// 読み込みの長さの違う2台（台0が30 ms・台1が250 ms）で`segs`個のsegを回す。台0が先にsegに入る。
-/// ネットワークは綺麗で片道は`ow` ms。`sync`は両端の時刻合わせ。
+/// 読み込みの長さが違う2台で`segs`マッチを回す。台0が先に始まる。ネットワークに乱れはない。
+/// `sync`: 時刻合わせを使うかどうか / `ow`: 片道の時間（ms）
 fn uneven_load_run(sync: bool, d: u8, r: u8, ow: u64, segs: u32) -> (Scenario, Outcome, RefRun) {
     let rf = reference(d, segs);
     let cfg = |i| rb_cfg(i, d, r).with_time_sync(sync);
@@ -3004,7 +3003,7 @@ fn uneven_load_run(sync: bool, d: u8, r: u8, ow: u64, segs: u32) -> (Scenario, O
     (sc, out, rf)
 }
 
-/// `uneven_load_run`の、両端が格子を寄せられるバージョン（b-spin同士。往復の判定は片道の2倍）。
+/// `uneven_load_run`と同じ条件で、両方の台がフレームの長さを調整する。
 fn uneven_load_run_glide(d: u8, r: u8, ow: u64, segs: u32) -> (Scenario, Outcome, RefRun) {
     let rf = reference(d, segs);
     let mut sc = Scenario::new([rb_cfg(0, d, r), rb_cfg(1, d, r)], segs);
@@ -3016,8 +3015,7 @@ fn uneven_load_run_glide(d: u8, r: u8, ow: u64, segs: u32) -> (Scenario, Outcome
     (sc, out, rf)
 }
 
-/// 揃った後（segの始まりの50フレームを除く）の先の側の N − F の中央値の上限。
-/// 片道ぶんのフレーム数 + 時刻合わせの閾値の残り（L < 1.5フレーム）+ 端数の1。
+/// 2台がそろった後の、先に始まった台の N − F の中央値の上限。片道のフレーム数に、時刻合わせが残すずれ（1.5フレーム未満）と端数の分を足した値。
 fn shrunk_bound(ow: u64) -> u32 {
     ow.div_ceil(FRAME_MS) as u32 + 2
 }
@@ -3052,8 +3050,7 @@ fn time_sync_shrinks_the_lead_of_the_early_starter() {
                 s1.waits_sync,
                 s0.waits_sync
             );
-            // 後ろの側は先の側より1を超えて先へ進まない。
-            // 片道が1フレームより長ければ揃っていても両者が予測し、先の側が0まで縮み後ろの側が1残ることがある。
+            // 片道が1フレームより長いと、そろっていても両方が予測する。先の台が0まで縮み、後ろの台に1残ることがある。
             assert!(
                 back.0 <= lead.0 + 1,
                 "後ろの側 {back:?} が先の側 {lead:?} より先"
@@ -3178,8 +3175,7 @@ fn time_sync_waits_one_frame_at_a_time_with_spacing() {
     let s = out.nodes[0].rb.stats();
     let back = out.nodes[1].rb.stats().waits_sync;
     assert!(s.waits_sync >= 8, "大きい差なのに待ちが少ない {s:?}");
-    // 片道が1フレームを大きく越えるネットワーク（RTT 40 ms）では揃った後に後ろの側が1回待つことがある。
-    // 先の側の待ちの1割に満たなければ符号の取り違えではない。
+    // 片道が1フレームより長いので、そろった後に後ろの台が待つこともある。先の台の1割に満たなければ、進みと遅れの符号の取り違えではない。
     assert!(
         back * 10 < s.waits_sync,
         "後ろの側の待ち {back} が先の側 {} に近い",
@@ -3197,7 +3193,7 @@ fn time_sync_is_off_in_delay_mode() {
             .with_time_sync(false)
             .time_sync()
     );
-    // 両端がdelay方式（読み込みの長さが違っても待たない）。
+    // 読み込みの長さが違っても待たない。
     let rf = reference(2, 3);
     let mut sc = Scenario::new([c, Config::delay_mode(SEATS[1], 2).with_time_sync(true)], 3);
     sc.start_ms = [30, 250];
@@ -3210,10 +3206,10 @@ fn time_sync_is_off_in_delay_mode() {
 
 // ---------------------------------------------------------------- 時刻合わせ: 時計のずれ（片方の周期が速い）
 
-/// 長いseg用のライフ（segが数千フレーム続く）。
+/// 1マッチを数千フレーム続けるためのライフ。
 const DRIFT_LIFE: u8 = 200;
 
-/// 台0の周期が台1より短い（台0が先へずれる）実行。`start_ms[1]`が台0から見た最初のずれ（台0が先）。
+/// 台0の1フレームが台1より短く、台0が先へずれていく実行。`start_ms[0]`が0なら`start_ms[1]`が、最初に台0が先にいる時間になる。
 fn drift_run(
     sync: bool,
     d: u8,
@@ -3243,17 +3239,17 @@ fn predicted_share(n: &Node) -> (u32, u32) {
     )
 }
 
-/// 周期（µs）のペア: 台0が速い。
-/// `fast`は1分で約98 msずれる誇張。
-/// `real`は花映塚のフルスクリーン（ゲーム自身の時計60.0146 fps）とウィンドウ（60.000 fps）の差（実測で1分に約14.6 ms）に近い4 µsの差。
-/// `same`は同じ速さ。
+/// 台0と台1の1フレームの長さ（µs）。
+/// - `fast`: 差を大きくしたもの。台0が1分に約98 ms先へずれる
+/// - `real`: ゲーム自身の時計のフルスクリーン（60.0146 fps）とウィンドウモード（60.000 fps）の差に近い。実測では1分に約14.6 msずれる
+/// - `same`: 差なし
 const PERIODS: [(&str, [u64; 2]); 3] = [
     ("fast", [16_640, 16_667]),
     ("real", [16_663, 16_667]),
     ("same", [16_667, 16_667]),
 ];
 
-/// 定数（`SYNC_ALPHA` / `SYNC_THRESHOLD` / `SYNC_BIAS` / `SYNC_UNIT`）を選び直すための表。
+/// `SYNC_ALPHA`・`SYNC_THRESHOLD`・`SYNC_BIAS`・`SYNC_UNIT`を選び直すときの表。
 /// `cargo test --release -p higanr_core --test rollback_sim sweep_ -- --ignored --nocapture`
 #[test]
 #[ignore = "定数を選び直すときの表。値は assert しない"]
@@ -3371,19 +3367,18 @@ fn sweep_jitter_for_d(d: u8) {
     }
 }
 
-// ---------------------------------------------------------------- 格子の寄せ
+// ---------------------------------------------------------------- フレームの長さの調整
 
 #[derive(Default, Debug, Clone)]
 struct GlideAgg {
     runs: u32,
     pred: [(u32, u32); 2],
-    /// 台ごとの時刻合わせの待ち（`Wait::Sync`）の数と、60更新の中の最大。
+    /// 時刻合わせの待ちの数。`waits_steady`はマッチの始まりの300フレームより後の数、`worst`は60更新の中の最大。配列はどれも台ごとの値。
     waits: [u32; 2],
-    /// そのうちsegの始まりの300フレームを過ぎてからの待ち。
     waits_steady: [u32; 2],
     worst: [u32; 2],
     resims: [u32; 2],
-    /// 台ごとの格子を寄せた枠の数・変化の最大（ppm）・寄せた量の絶対値の合計（µs）・正味（µs）。
+    /// ここから下は`Node`の同じ名前の値の合計か最大。
     glide_frames: [u32; 2],
     glide_max_ppm: [i32; 2],
     glide_max_ppm_steady: [i32; 2],
@@ -3391,12 +3386,11 @@ struct GlideAgg {
     glide_max_step_ppm_steady: [i32; 2],
     glide_abs_us: [u64; 2],
     glide_net_us: [i64; 2],
-    /// 台ごとの見積もり（`Stats::sync_lead_*`）のサンプルの数と合計（平均が2Lの偏りを見るため）。
+    /// 時刻合わせの見積もりの数と合計（`Stats::sync_samples`・`sync_lead_sum`）。平均の偏りを見る。
     lead_n: [u64; 2],
     lead_sum: [i64; 2],
     updates: u32,
     unfinished: u32,
-    /// 寄せる判定を呼んだ数・「寄せてよい」だった数・寄せ幅が1枠に5,000 ppmを越えて変わった数・そのうち前の枠で待ちがあった数。
     glide_calls: [u32; 2],
     gate_open: [u32; 2],
     big_steps: [u32; 2],
@@ -3414,7 +3408,7 @@ impl GlideAgg {
         f64::from(self.waits[0] + self.waits[1]) / node_min.max(1e-9)
     }
 
-    /// 見積もりの平均（平均 = 「先にいるフレーム数の2倍」の値。サンプルごとの平均の平均）。
+    /// 見積もりの平均を2L（先にいるフレーム数の2倍）で返す。`lead_sum`はLの合計。
     fn mean_avg(&self, i: usize) -> f64 {
         2.0 * self.lead_sum[i] as f64 / self.lead_n[i].max(1) as f64 / f64::from(SYNC_UNIT)
     }
@@ -3456,7 +3450,7 @@ impl GlideAgg {
     }
 }
 
-/// D・片道・時計・揺れ・寄せられる台の組み合わせで最初の位相5つ × seed（揺れが0なら1つ）の実行を`segs` segずつ回して集計する。
+/// 台0が先に始まる時間5通り × 乱数のseed 3通り（揺れがなければ1通り）を回して集計する。`ow`: 片道の時間（ms） / `jmax`: 揺れの上限（ms）
 fn glide_sweep(
     d: u8,
     ow: u64,
@@ -3520,8 +3514,14 @@ fn glide_sweep(
     agg
 }
 
-/// 格子を寄せる形の表。環境変数`GLIDE_SEGS`（既定4）・`GLIDE_ONLY`（`d1`のようにDを絞る）で変えられる。
+/// フレームの長さの調整の定数を選び直すときの表。
 /// `cargo test --release -p higanr_core --test rollback_sim glide_table -- --ignored --nocapture`
+///
+/// 環境変数で条件を変えられる:
+/// - `GLIDE_SEGS`: 1回の実行のマッチの数（既定4）
+/// - `GLIDE_ONLY`・`GLIDE_P`・`GLIDE_COMBO`: D（`d1`など）・時計の差（`PERIODS`の名前）・台の組み合わせを絞る
+/// - `GLIDE_OW`・`GLIDE_JIT`: 片道の時間と揺れの上限（ms。カンマ区切り）
+/// - `GLIDE_GAIN`・`GLIDE_MAX`・`GLIDE_SLEW`・`GLIDE_DEAD`・`GLIDE_RTT_ON`・`GLIDE_RTT_OFF`: `GlideParams`の値
 #[test]
 #[ignore = "格子を寄せる形の表。値は assert しない"]
 fn glide_table() {
@@ -3529,7 +3529,6 @@ fn glide_table() {
         .ok()
         .and_then(|v| v.parse().ok())
         .unwrap_or(4);
-    // 定数を掃くための上書き（1/256単位は SYNC_UNIT = 256 のまま）。
     let env_i32 = |k: &str, d: i32| -> i32 {
         std::env::var(k)
             .ok()
@@ -3587,9 +3586,8 @@ fn glide_table() {
     }
 }
 
-/// 台0をゲーム自身の時計（429.5秒の折り返し・時計の大きさで変わる周期）、台1をb-spin（60.000 fps）にした実行。
-/// 折り返しが実行の120秒目に来るよう時計を`GAME_CLOCK_WRAP_US − 120 秒`から数え始め、`segs`個のseg（各98秒前後）を回す。
-/// `glide`は寄せられる台（台0はゲーム自身の時計なので`[false, false]`か`[false, true]`）。
+/// 台0をゲーム自身の時計、台1を60.000 fpsで回す。実行を始めて120秒で台0の時計が0に戻る。1マッチは98秒前後。
+/// `glide[0]`はfalseにすること。ゲーム自身の時計で進む台は長さを調整できない。
 fn game_clock_run(
     d: u8,
     ow: u64,
@@ -3670,7 +3668,7 @@ fn glide_follows_the_game_clock_across_period_reversals_and_the_wrap() {
         late(&base, 1)
     );
     assert_eq!(late(&on, 1), 0, "寄せられる側が止まった");
-    // ゲーム自身の側の待ちは全部、折り返しの30秒以内（segの始まりを除く）。
+    // マッチの始まりを除くと、ゲーム自身の時計の台が待つのは時計が0に戻ってから30秒の間だけ。
     let near: Vec<u32> = wraps
         .iter()
         .map(|&t0| {
@@ -3705,7 +3703,7 @@ fn glide_replaces_the_drift_stops_without_more_prediction() {
     for ow in [3u64, 7] {
         for jmax in [0u64, 4] {
             if (ow, jmax) == (3, 4) {
-                continue; // 実行時間（debugの検査）のため片道3 msは揺れなしだけ
+                continue; // 実行時間を短くするため、片道3 msは揺れなしだけにする
             }
             let base = glide_sweep(1, ow, PERIODS[1].1, jmax, [false, false], &p, 1);
             assert!(
@@ -3726,7 +3724,7 @@ fn glide_replaces_the_drift_stops_without_more_prediction() {
                     a.pct(0),
                     a.pct(1)
                 );
-                #[allow(clippy::needless_range_loop)] // 台の添字で2つの集計とgを取得する
+                #[allow(clippy::needless_range_loop)] // 台の番号で`a`と`g`の両方を引く
                 for i in 0..2 {
                     assert!(
                         a.glide_max_step_ppm[i] <= p.slew_ppm,
@@ -3758,7 +3756,7 @@ fn glide_replaces_the_drift_stops_without_more_prediction() {
 fn glide_stays_off_on_a_long_link_and_at_d0_and_works_just_inside_the_gate() {
     let p = GlideParams::DEFAULT;
     let per = PERIODS[1].1;
-    // 往復36 ms（片道18 ms・揺れなし）: 寄せられる台でも寄せず、寄せない形と全く同じ数。
+    // 往復36 msは調整してよい範囲の外。調整しない実行と同じ数になる。
     let off = glide_sweep(1, 18, per, 0, [false, false], &p, 1);
     let on = glide_sweep(1, 18, per, 0, [true, true], &p, 1);
     assert_eq!(on.glide_frames, [0, 0], "{}", on.text());
@@ -3767,7 +3765,7 @@ fn glide_stays_off_on_a_long_link_and_at_d0_and_works_just_inside_the_gate() {
         (off.pred, off.waits, off.resims),
         "往復が長いネットワークで数が変わった"
     );
-    // 往復32 ms（片道16 ms）: 寄せて、先の側の予測が大きく減る。
+    // 往復32 msは範囲の中。先の台の予測が大きく減る。
     let off = glide_sweep(1, 16, per, 0, [false, false], &p, 1);
     let on = glide_sweep(1, 16, per, 0, [true, true], &p, 1);
     assert!(
@@ -3782,14 +3780,15 @@ fn glide_stays_off_on_a_long_link_and_at_d0_and_works_just_inside_the_gate() {
         on.pct(0),
         on.pct(1)
     );
-    // D = 0: 寄せない（今の形と同じ数）。
+    // Dが0なら調整しない。
     let off = glide_sweep(0, 7, per, 4, [false, false], &p, 1);
     let on = glide_sweep(0, 7, per, 4, [true, true], &p, 1);
     assert_eq!(on.glide_frames, [0, 0], "{}", on.text());
     assert_eq!((on.pred, on.waits), (off.pred, off.waits));
 }
 
-/// 台0が`start` ms先に始まる（最初の位相差）4通りの実行の各台の (予測した更新, 生きた更新, 待ち)の合計。
+/// 台0が先に始まる時間を4通りに変えて回した合計。
+/// 戻り値:（台ごとの（予測した更新の数, `input_point`で更新した数）, 台ごとの待ちの数, 実行の数）
 fn drift_totals(
     sync: bool,
     d: u8,

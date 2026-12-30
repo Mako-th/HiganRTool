@@ -1,10 +1,12 @@
-//! 試合中の観戦者からホストへの上りの太さの測り（中継役を選ぶ値`note_uplink`を作る）。
-//! ホストは中継役が足りない間だけ、直接の観戦者に1人ずつ番（SPECTATE_MEASURE）を渡す。
-//! 番を受けた観戦者は、2通のペア（SPECTATE_PAIR。1,200 Bちょうど）を`PAIR_GAP_MS`ごとに`MEASURE_PAIRS`ペア送る。
-//! ホストはペアの2通の到着の差からそのペアの太さを出す（packet pair。差は経路のいちばん細い所の太さで決まる）。
-//! 使えるペアの中央値を見積もりにする。
-//! どれも受信スレッドで走り、確保しない。
-//! ホストの時刻は`poll`がms、`on_pair`がµs（別の時計でよい。µsはペアの2通の差にだけ使う）。
+//! 対戦中に観戦者からホストへの上りの太さを測る。ホストが中継役を選ぶときに使う（`note_uplink`）。
+//! 測るのは中継役が足りない間だけ。直接の観戦者を1人ずつ順に測る。
+//! 1. ホストが1人にMEASUREを送る
+//! 2. 受けた観戦者は1,200 BのPAIRを2通続けて送る。これを1ペアとして`PAIR_GAP_MS`ごとに`MEASURE_PAIRS`ペア送る
+//! 3. ホストは2通の到着の間隔からペアごとの太さを出す（packet pair）。間隔は経路のいちばん細い所の太さで決まる
+//! 4. 使えるペアの太さの中央値を見積もりにする
+//!
+//! 受信スレッドで走り、確保しない。
+//! ホストの時刻の単位は`poll`がms、`on_pair`がµs。µsは2通の間隔を出すのにだけ使うのでmsと別の時計でよい。
 
 use super::tree::before;
 use super::*;
@@ -12,45 +14,44 @@ use crate::host_pick::MIN_WIDTH_US;
 use crate::spectate_rate::{FULL_PPM, RELAY_MIN_BPS};
 use crate::wire::SpectatePair;
 
-/// 1回の番で観戦者が送るペアの数。
+/// 1回の測定で観戦者が送るペアの数。
 pub const MEASURE_PAIRS: u8 = 10;
-/// PAIR 1通の長さ（B。封じた全体）。経路MTUを割らない上限いっぱいにしてペアの2通の差を太さに比べて大きくする。
+/// PAIR 1通の長さ（B。暗号化した全体）。長いほど2通の間隔が広がって測りやすいので経路のMTUを越えない上限にした。
 pub const PAIR_LEN: usize = MAX_DATAGRAM;
-/// 観戦者がペアを送る間隔（ms）。
-/// ペアどうしを離し、前のペアの後ろに次のペアが詰まらないようにする。
-/// 細い回線で詰まってもペアの2通は続けて並ぶので、差は変わらない。
+/// 観戦者がペアを送る間隔（ms）。前のペアがまだ送り終わらないうちに次を送らないように空ける。
+/// 細い回線でペアどうしが詰まってもペアの2通は続けて並ぶので間隔は変わらない。
 pub const PAIR_GAP_MS: u32 = 100;
-/// ホストがMEASUREを再送する間隔（ms。最初のPAIRが来るまで）と、送る回数の上限（最初の1通を含む）。
+/// 最初のPAIRが来るまでホストがMEASUREを再送する間隔（ms）と送る回数の上限（最初の1通を含む）。
 pub const MEASURE_RESEND_MS: u32 = 300;
 pub const MEASURE_SENDS: u8 = 3;
-/// 番を渡してからこの時間で締める（ms）。
+/// MEASUREを送ってから測定を締めるまでの時間（ms）。
 pub const MEASURE_CLOSE_MS: u32 = 2_000;
-// 最後のMEASUREで始めた観戦者のペアも片道の分を残して締めの前に送り終える。
+// 最後に再送したMEASUREで始めた観戦者も、締める前に全部のペアを送り終える。最後のペアが届くまでの時間も残る。
 const _: () = assert!(
     (MEASURE_SENDS as u32 - 1) * MEASURE_RESEND_MS + (MEASURE_PAIRS as u32 - 1) * PAIR_GAP_MS
         < MEASURE_CLOSE_MS
 );
-/// 見積もりに要る使えるペアの数の下限。
+/// 見積もりを出すのに要るペアの数の下限。使えるペアだけを数える。
 pub const MEASURE_MIN_PAIRS: usize = 3;
-/// 測れなかった観戦者に番をもう1回回すまでの時間（ms）と、1人（観戦者の枠）の番の回数の上限。
+/// 測れなかった観戦者をもう一度測るまでの時間（ms）と1人を測る回数の上限。観戦者も前の測定からこの時間が経たない測定は断る。
 pub const MEASURE_RETRY_MS: u32 = 30_000;
 pub const MEASURE_ROUNDS: u8 = 2;
-/// 1ペアの見積もりの上限（B/s）。ペアの2通が`MIN_WIDTH_US`で届いた太さ（1.2 MB/s。約9.6 Mbps）。
-/// これより太い同士の順は付かないが、中継に要る太さを大きく越える。
+/// 1ペアから出す太さの上限（B/s。約1.2 MB/s = 約9.6 Mbps）。2通の間隔を`MIN_WIDTH_US`とみなしたときの値。
+/// これより太い観戦者どうしは比べられないが中継に要る太さは十分に越えている。
 pub const PAIR_CAP: u32 = (PAIR_LEN as u64 * 1_000_000 / MIN_WIDTH_US) as u32;
 const _: () = assert!(PAIR_CAP > RELAY_MIN_BPS);
 
-/// 1ペアの2通の到着（µs）。
+/// 1ペアの2通が届いた時刻（µs）。
 #[derive(Debug, Clone, Copy, Default)]
 struct Arrival {
     first: Option<u64>,
     second: Option<u64>,
-    /// 2通目が1通目より先に着いた（順番が入れ替わったペアは使わない）。
+    /// 2通目が1通目より先に届いたかどうか。間隔が出せないので使わない。
     reversed: bool,
 }
 
 impl Arrival {
-    /// 使えるペアの太さ（B/s）。片方だけ・順番が逆のペアはNone。
+    /// このペアから出した太さ（B/s）。片方しか届いていないか順が逆なら`None`。
     fn bps(&self) -> Option<u32> {
         let (Some(f), Some(s)) = (self.first, self.second) else {
             return None;
@@ -63,7 +64,7 @@ impl Arrival {
     }
 }
 
-/// いま番を持っている観戦者の測り。
+/// 測っている途中の観戦者1人分。
 #[derive(Debug, Clone, Copy)]
 struct Turn {
     slot: usize,
@@ -74,12 +75,12 @@ struct Turn {
     started: u32,
     sends: u8,
     last_send: u32,
-    /// PAIRを1通でも受けた（MEASUREの再送をやめる）。
+    /// PAIRを1通でも受けたかどうか。受けたらMEASUREは再送しない。
     heard: bool,
     arrivals: [Arrival; MEASURE_PAIRS as usize],
 }
 
-/// ホストの測りの状態（ホストに1つ。観戦者の枠には回数と時刻だけ）。
+/// ホストの側の測定の状態。1人ずつ測るのでホストに1つだけ持つ。
 pub(super) struct Meter {
     turn: Option<Turn>,
     last_turn: u16,
@@ -96,7 +97,7 @@ impl Meter {
     }
 }
 
-/// 使えるペアの太さの中央値（偶数個なら小さい方。中継役を太く見誤らない）。
+/// 中央値。偶数個なら小さい方を取り、太く見誤って中継役にするのを避ける。
 fn median(vals: &mut [u32]) -> Option<u32> {
     vals.sort_unstable();
     let mid = vals.len().checked_sub(1)? / 2;
@@ -104,37 +105,32 @@ fn median(vals: &mut [u32]) -> Option<u32> {
 }
 
 impl SpectateHost {
-    /// **検査のためだけ**: 使えるペアが2ペア以上そろった番の見積もりを、この値（B/s）にする。
-    /// loopbackでは皆の太さが同じなので、実機のテストで片方を太く見せるために使う。
+    /// **検査のためだけ**: 使えるペアが2つ以上あれば測った値の代わりにこの値（B/s）を使う。
+    /// loopbackではみんな同じ太さになるので実機のテストで片方を太く見せるときに使う。
     #[doc(hidden)]
     pub fn set_fake_uplink(&mut self, bps: Option<u32>) {
         self.meter.fake = bps;
     }
 
-    /// `set_fake_uplink`で置いた値。
+    /// `set_fake_uplink`で設定した値。
     #[doc(hidden)]
     pub fn fake_uplink(&self) -> Option<u32> {
         self.meter.fake
     }
 
-    /// 送信元`addr`の観戦者の上りの見積もり（B/s。0はまだ分からない）。
+    /// 送信元`addr`の観戦者の上りの見積もり（B/s）。0ならまだ測れていない。
     pub fn uplink_of(&self, addr: SocketAddr) -> Option<u32> {
-        self.slots
-            .iter()
-            .flatten()
-            .find(|w| w.addr == addr)
-            .map(|w| w.uplink)
+        self.watching(addr).map(|w| w.uplink)
     }
 
-    /// いま測りの番を持っている観戦者。
+    /// 今測っている観戦者の送信元。
     pub fn measuring(&self) -> Option<SocketAddr> {
         self.meter.turn.as_ref().map(|t| t.addr)
     }
 
-    /// 測りのペアPAIRの1通（`wire::peek_type`が`SpectatePair`のもの）。
-    /// `now_us`は受信スレッドが読んだ時刻（µs）。
-    /// 番を持つ観戦者の送信元から来たものだけをその観戦者の鍵で開く（ほかは開かずに捨てる）。
-    /// 番のペアとして受けたらtrue。
+    /// 測定のPAIRを1通受ける。`wire::peek_type`が`SpectatePair`のパケットを渡す。戻り値: 測定に使ったかどうか。
+    /// `now_us`は受信スレッドがパケットを読んだ時刻（µs）。
+    /// 測っている観戦者の送信元から来たものだけを開く。ほかは復号せずに捨てる。
     pub fn on_pair(&mut self, from: SocketAddr, bytes: &[u8], now_us: u64) -> bool {
         let Some((slot, nonce, public, turn)) = self
             .meter
@@ -172,7 +168,7 @@ impl SpectateHost {
             self.counts.pairs_dropped += 1;
             return false;
         };
-        // ペアの同じ位置のPAIRが重複して届いたら最初の1通だけ使う。
+        // 同じPAIRが重複して届いたら最初の1通だけを使う。
         let fresh = if p.second {
             a.second.is_none()
         } else {
@@ -195,39 +191,40 @@ impl SpectateHost {
         true
     }
 
-    /// 測ってよいかどうか。次が全部揃ったとき: 元のホスト・中継役（と中継役に向くと分かった直接の観戦者）が`RELAYS`人に満たない・観戦者への送信を絞っていない。
-    /// 送信を絞っている間（対戦の往復が延びている間）はペアの1,200 Bを相手へのパケットの前に並べない。
+    /// 新しく測り始めてよいかどうか。元のホストで中継役（なれる人を含む）が`RELAYS`人に足りず、観戦の送信を絞っていないとき。
+    /// 絞っているのは対戦の往復が延びているとき。測定の1,200 Bのパケットを対戦のパケットの前に並ばせない。
     fn may_measure(&self) -> bool {
         if self.tree.is_relay() || self.throttle.level_ppm() < FULL_PPM || self.throttle.paused() {
             return false;
         }
-        let relays = (0..SLOT_CAP)
-            .filter(|&i| self.is_representative(i))
-            .filter_map(|i| self.slots.get(i).and_then(Option::as_ref))
-            .filter(|w| w.relay_role || Self::fit_for_relay(w))
+        let relays = self
+            .reps()
+            .filter(|(_, w)| w.relay_role || Self::fit_for_relay(w))
             .count();
         relays < RELAYS
     }
 
-    /// 番を渡す観戦者（枠の順で最初の人）。次が全部揃っている人。
-    /// 中継を許可している・ネットワーク種別のフラグが届く側・ACKを返している・中継役でない・ACKが「紹介しないで」でない（「紹介しないで」の人はペアを送らないので番が空振りする）・上りがまだ分からない・番の回数が上限の内（2回目は測れなかった番から`MEASURE_RETRY_MS`の後）。
+    /// 次に測る観戦者。次の全部を満たす人のうち枠の順で最初の人:
+    /// - ACKを返していて中継を許可している
+    /// - ほかの観戦者からの通信が届く種類のネットワークにいる
+    /// - まだ中継役でなく、「紹介しないで」とも言っていない。言っている人はPAIRを送らないので測っても無駄になる
+    /// - 上りがまだ分からず、測った回数が`MEASURE_ROUNDS`より少ない。2回目は前に測れなかったときから`MEASURE_RETRY_MS`後
     fn measure_candidate(&self, now: u32) -> Option<usize> {
-        (0..SLOT_CAP).find(|&i| {
-            self.is_representative(i)
-                && self.slots.get(i).and_then(Option::as_ref).is_some_and(|w| {
-                    w.acked
-                        && w.tree.relay_public.is_some()
-                        && w.tree.nat.reachable() == Some(true)
-                        && !w.relay_role
-                        && !w.relay.no_intro
-                        && w.uplink == 0
-                        && w.measure_rounds < MEASURE_ROUNDS
-                        && (w.measure_rounds == 0 || !before(now, w.measure_after))
-                })
-        })
+        self.reps()
+            .find(|(_, w)| {
+                w.acked
+                    && w.tree.relay_public.is_some()
+                    && w.tree.nat.reachable() == Some(true)
+                    && !w.relay_role
+                    && !w.relay.no_intro
+                    && w.uplink == 0
+                    && w.measure_rounds < MEASURE_ROUNDS
+                    && (w.measure_rounds == 0 || !before(now, w.measure_after))
+            })
+            .map(|(i, _)| i)
     }
 
-    /// `poll`の測りの処理。番を持つ観戦者がいればMEASUREの再送と締めの処理をする。いなければ測ってよいときに次の1人へ番を渡す。
+    /// `poll`の中の測定の処理。測っている人がいれば続きをする。いなければ次の人を始める。
     pub(super) fn measure_poll<O: Outlet>(&mut self, now: u32, out: &mut O) {
         if self.meter.turn.is_some() {
             self.tend_turn(now, out);
@@ -272,10 +269,10 @@ impl SpectateHost {
         self.counts.measures += 1;
     }
 
-    /// 番を持つ観戦者の測りの処理。
-    /// 抜けた（枠が別の人になった）ら捨てる。
-    /// 全部のペアがそろったか`MEASURE_CLOSE_MS`経ったら締める。
-    /// まだPAIRが来なければMEASUREを再送する。
+    /// 測っている途中の処理。
+    /// - その観戦者が抜けた: 結果を捨てる
+    /// - 全部のペアがそろったか`MEASURE_CLOSE_MS`経った: 締めて見積もりを出す
+    /// - まだPAIRが1通も来ない: MEASUREを再送する
     fn tend_turn<O: Outlet>(&mut self, now: u32, out: &mut O) {
         let Some(t) = self.meter.turn else {
             return;
@@ -345,11 +342,13 @@ impl SpectateHost {
 
 // ============================ 観戦者 ============================
 
-/// 観戦者の測り（受けた番と送ったペア）。
+/// 観戦者の側の測定の状態。
 #[derive(Debug, Clone, Copy)]
 pub(super) struct WatchMeter {
-    /// 最後に受けた番の番号（0はまだ無い。同じ番号の再送は無視する）。
+    /// 最後に始めた測定の番号。0はまだない。同じ番号のMEASUREは再送なので無視する。
     turn: u16,
+    /// 最後の測定を始めた時刻。
+    taken: Option<u32>,
     sent: u8,
     next_at: u32,
     active: bool,
@@ -359,6 +358,7 @@ impl WatchMeter {
     pub(super) fn new() -> WatchMeter {
         WatchMeter {
             turn: 0,
+            taken: None,
             sent: 0,
             next_at: 0,
             active: false,
@@ -367,17 +367,24 @@ impl WatchMeter {
 }
 
 impl Watcher {
-    /// 元のホストのMEASURE: 測れる（`measurable`）ときだけ新しい番号の番を始める（前の番は捨てる）。
+    /// 元のホストからのMEASUREを受けて測定を始める。測ってよいとき（`measurable`）だけ。
+    /// 前の測定から`MEASURE_RETRY_MS`経っていなければ断る。
+    /// 小さなMEASURE 1通で24,000 Bを送ることになるので改造したホストに続けて送らされないようにする。
     pub(super) fn on_measure(&mut self, turn: u16, now: u32) {
         if turn == self.meter.turn {
             return;
         }
-        if !self.measurable() {
+        let soon = self
+            .meter
+            .taken
+            .is_some_and(|t| elapsed(now, t) < MEASURE_RETRY_MS);
+        if soon || !self.measurable() {
             self.tree.counts.measures_ignored += 1;
             return;
         }
         self.meter = WatchMeter {
             turn,
+            taken: Some(now),
             sent: 0,
             next_at: now,
             active: true,
@@ -385,9 +392,9 @@ impl Watcher {
         self.tree.counts.measures_taken += 1;
     }
 
-    /// `poll`の測りの処理。番の間は`PAIR_GAP_MS`ごとにペア（2通を続けて）を元のホストへ送る。
-    /// 遅れて呼ばれても1回に1ペアだけ送る。
-    /// 測れなくなったら（子ができた・親を替えた）やめる。
+    /// `poll`の中の測定の処理。測定の間は`PAIR_GAP_MS`ごとに元のホストへ1ペア（続けて2通）を送る。
+    /// 呼ばれるのが遅れても1回に1ペアだけ送る。
+    /// 途中で測れなくなったらやめる（子ができた・親を替えた）。
     pub(super) fn send_pairs<O: Outlet>(&mut self, now: u32, out: &mut O) {
         let m = self.meter;
         if !m.active || before(now, m.next_at) {

@@ -1,6 +1,11 @@
-//! 自動保存のリプレイのファイル名のテンプレート（`HiganRTool.ini`の`[replay] name`）。
-//! 解析・展開・使えない文字の置き換え・長さ・重複時の名前を決める（pure。ファイルには触らない）。
-//! キャラ・ラウンド数・勝者は書き終えたリプレイのバイト列から読む（`read_file_facts`）。
+//! 自動保存のリプレイのファイル名をテンプレート（`HiganRTool.ini`の`[replay] name`）から作る。
+//! 1. `Template::parse`: テンプレートを文字の部分と置き換え（`{num}`など）に分ける
+//! 2. `read_file_facts`: 書き終えたリプレイから値を読む。キャラは入力の記録から、ほかは印（HGRT）から
+//! 3. `Template::expand`: 値を当てはめて名前にする。使えない文字は`-`に置き換える
+//! 4. `candidate_file`: 同じ名前のファイルがあるときに試す`_2`などの付いた名前を作る
+//!
+//! `number_in`はその逆で、フォルダにあるファイルの名前から`{num}`の番号を読む。次に使う番号を決めるのに使う。
+//! 長さの上限は`replay_name_limit`が決める。ファイルには触らない。
 
 #![forbid(unsafe_code)]
 
@@ -10,15 +15,15 @@ use crate::replay_detail::{RoundRec, SyncKind, Winner};
 use crate::replay_name_limit::{NameLimit, is_cut_length};
 use crate::vault::is_reserved_stem;
 
-/// 既定のテンプレート。予約の名前（`th9_udNNNN`）と同じになるので名前は変えない。
+/// 既定のテンプレート。保存の前に確保しておく名前（`th9_udNNNN`）と同じになるのでこのときは名前を変えない。
 pub const DEFAULT_TEMPLATE: &str = "th9_ud{num}";
-/// 重複のときに`_2`〜`_N`を試す上限。
+/// 同じ名前のファイルがあるときに試す`_2`〜`_N`の上限。
 pub const DUP_LIMIT: u32 = 999;
 pub(crate) const EXT: &str = ".rpy";
-/// 枠9はMatch（`replay_decode`）。
+/// Matchの記録が入る枠（`replay_decode`）。
 const MATCH_SLOT: u8 = 9;
 
-/// キャラID（0〜15。リプレイの面の構造体`+0x06`）の英語名。番号の並びは`TH09_Technical_Reference.md` §14.2のCharacter ID。
+/// キャラの英語名。添字はゲームのキャラID（0〜15。リプレイのブロックの先頭の構造体の`+0x06`）。
 const CHARACTERS: [&str; 16] = [
     "Reimu", "Marisa", "Sakuya", "Youmu", "Reisen", "Cirno", "Lyrica", "Mystia", "Tewi", "Yuuka",
     "Aya", "Medicine", "Komachi", "Eiki", "Merlin", "Lunasa",
@@ -28,13 +33,13 @@ pub fn character_name(id: u8) -> Option<&'static str> {
     CHARACTERS.get(usize::from(id)).copied()
 }
 
-/// Windowsのファイル名に使えない文字（`\ / : * ? " < > |`と制御文字）。名前ではこの文字を`-`に置き換える。
-/// 使える文字を並べる方式にすると日本語や記号が全部断られる。そのため使えない文字の一覧で決める。
+/// Windowsのファイル名に使えない文字か制御文字かどうか。
+/// 使える文字を並べる方式にすると日本語や記号が全部使えなくなるので使えない文字を並べて決める。
 fn is_forbidden_char(c: char) -> bool {
     c.is_control() || matches!(c, '\\' | '/' | ':' | '*' | '?' | '"' | '<' | '>' | '|')
 }
 
-/// 名前の1文字。使えない文字は`-`にする（テンプレートの文字と`{1Pname}`などの値に同じ式を使う）。
+/// 使えない文字なら`-`に置き換える。テンプレートの文字と`{1Pname}`などの値の両方に使う。
 fn usable_char(c: char) -> char {
     if is_forbidden_char(c) { '-' } else { c }
 }
@@ -43,11 +48,11 @@ fn usable_char(c: char) -> char {
 pub enum NameError {
     UnknownPlaceholder(String),
     Unclosed,
-    /// 対応する`{`の無い`}`。`{num}}`のような書き間違いを名前に入れないため断る。
+    /// 対応する`{`のない`}`。`{num}}`のような書き間違いを名前に入れないため断る。
     StrayClose,
     Empty,
     Reserved,
-    /// 展開に要る値をリプレイから読み取れない（置き換えの名前）。名前は変えない。
+    /// この置き換えの値をリプレイから読めない。このときはファイルの名前を変えない。
     Unreadable(&'static str),
 }
 
@@ -92,57 +97,43 @@ enum Placeholder {
     Result,
 }
 
+/// 置き換えの名前（ログに書く形）。読むときは大文字・小文字を区別しない。
+const PLACEHOLDERS: [(&str, Placeholder); 18] = [
+    ("num", Placeholder::Num),
+    ("date", Placeholder::Date),
+    ("1Pchara", Placeholder::Chara(Side::P1)),
+    ("2Pchara", Placeholder::Chara(Side::P2)),
+    ("1Pname", Placeholder::Name(Side::P1)),
+    ("2Pname", Placeholder::Name(Side::P2)),
+    ("round", Placeholder::Round),
+    ("winner", Placeholder::Winner),
+    ("wins", Placeholder::Wins),
+    ("time", Placeholder::Time),
+    ("length", Placeholder::Length),
+    ("rlengths", Placeholder::RLengths),
+    ("rlifes", Placeholder::RLifes),
+    ("sync", Placeholder::Sync),
+    ("delay", Placeholder::Delay),
+    ("ping", Placeholder::Ping),
+    ("side", Placeholder::SeatSide),
+    ("result", Placeholder::Result),
+];
+
 impl Placeholder {
     fn parse(inner: &str) -> Option<Placeholder> {
-        [
-            ("num", Placeholder::Num),
-            ("date", Placeholder::Date),
-            ("1pchara", Placeholder::Chara(Side::P1)),
-            ("2pchara", Placeholder::Chara(Side::P2)),
-            ("1pname", Placeholder::Name(Side::P1)),
-            ("2pname", Placeholder::Name(Side::P2)),
-            ("round", Placeholder::Round),
-            ("winner", Placeholder::Winner),
-            ("wins", Placeholder::Wins),
-            ("time", Placeholder::Time),
-            ("length", Placeholder::Length),
-            ("rlengths", Placeholder::RLengths),
-            ("rlifes", Placeholder::RLifes),
-            ("sync", Placeholder::Sync),
-            ("delay", Placeholder::Delay),
-            ("ping", Placeholder::Ping),
-            ("side", Placeholder::SeatSide),
-            ("result", Placeholder::Result),
-        ]
-        .into_iter()
-        .find(|(n, _)| inner.eq_ignore_ascii_case(n))
-        .map(|(_, p)| p)
+        let found = PLACEHOLDERS
+            .iter()
+            .find(|(n, _)| inner.eq_ignore_ascii_case(n));
+        found.map(|&(_, p)| p)
     }
 
+    /// `Placeholder`の値は`parse`からしか生まれないので表に必ずある。
     fn name(self) -> &'static str {
-        match self {
-            Placeholder::Num => "num",
-            Placeholder::Date => "date",
-            Placeholder::Chara(Side::P1) => "1Pchara",
-            Placeholder::Chara(Side::P2) => "2Pchara",
-            Placeholder::Name(Side::P1) => "1Pname",
-            Placeholder::Name(Side::P2) => "2Pname",
-            Placeholder::Round => "round",
-            Placeholder::Winner => "winner",
-            Placeholder::Wins => "wins",
-            Placeholder::Time => "time",
-            Placeholder::Length => "length",
-            Placeholder::RLengths => "rlengths",
-            Placeholder::RLifes => "rlifes",
-            Placeholder::Sync => "sync",
-            Placeholder::Delay => "delay",
-            Placeholder::Ping => "ping",
-            Placeholder::SeatSide => "side",
-            Placeholder::Result => "result",
-        }
+        let found = PLACEHOLDERS.iter().find(|&&(_, p)| p == self);
+        found.map_or("", |&(n, _)| n)
     }
 
-    /// 書き終えたリプレイを読まないと決まらないもの。
+    /// 書き終えたリプレイを読まないと値が決まらないかどうか。
     fn needs_file(self) -> bool {
         !matches!(
             self,
@@ -184,14 +175,14 @@ pub struct FileFacts {
 /// 印から取る値。サイドごとの値は1P・2Pの順に並べ直してある。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MarkFacts {
-    /// 1P・2Pの名前（観戦の印は1P・2Pの名前、対戦の印は自分と相手をサイドで並べたもの）。
+    /// 1P・2Pの名前。対戦の印は自分と相手の名前なのでサイドの順に並べ替えてある。
     pub names: [String; 2],
     /// ラウンドごとの記録（先頭から）。
     pub rounds: Vec<RoundRec>,
     pub sync: Option<SyncKind>,
     pub lat: u8,
     pub ping_ms: u32,
-    /// 通信の要約のpingの中央値。
+    /// 通信の要約のpingの中央値。`{ping}`は`ping_ms`よりこちらを優先する。
     pub ping_median_ms: Option<u32>,
     /// 自分のサイド。観戦の印は`None`。
     pub seat: Option<Side>,
@@ -220,7 +211,7 @@ fn strip_ext(s: &str) -> &str {
     }
 }
 
-/// 予約の名前の判定に使う形。上付きの¹²³を数字に直す。`COM¹`などはWindowsでCOM1などと同じ予約の名前になる（推定。未確認）。
+/// 上付きの¹²³を数字に直す。`COM¹`などはWindowsでCOM1などと同じ予約名になるため（推定。未確認）。
 fn reserved_form(stem: &str) -> String {
     stem.chars()
         .map(|c| match c {
@@ -232,7 +223,7 @@ fn reserved_form(stem: &str) -> String {
         .collect()
 }
 
-/// 名前（`.rpy`を除く）の最初の`.`の前がWindowsの予約の名前なら`Reserved`。
+/// 名前（`.rpy`を除く）がWindowsの予約名なら断る。予約名かどうかは最初の`.`の前だけで決まる。
 pub(crate) fn check_reserved(name: &str) -> Result<(), NameError> {
     let stem_end = name.find('.').unwrap_or(name.len());
     if is_reserved_stem(&reserved_form(name[..stem_end].trim_end_matches(' '))) {
@@ -287,22 +278,23 @@ impl Template {
         })
     }
 
-    /// `{num}`を含むか。
+    /// `{num}`を含むかどうか。
     pub fn has_num(&self) -> bool {
         self.holes().any(|h| h == Placeholder::Num)
     }
 
-    /// 展開にリプレイの中身（キャラ・ラウンド数・勝者）が要るかどうか。要らなければ読まない。
+    /// 値を当てはめるのにリプレイの中身が要るかどうか。番号・日付・時刻だけのテンプレートなら読まなくてよい。
     pub fn needs_file(&self) -> bool {
         self.holes().any(Placeholder::needs_file)
     }
 
-    /// 展開した名前（`.rpy`を除く）。長さは見ない（`replay_name_limit::fit`が保存先に合わせて切る）。予約の名前はここで見る。
+    /// 値を当てはめた名前（`.rpy`を除く）。Windowsの予約名になったら断る。
+    /// 長さは見ない。保存先に合わせて`replay_name_limit::fit`が切る。
     pub fn expand(&self, f: &Facts) -> Result<String, NameError> {
         self.expand_spans(f).map(|(name, _)| name)
     }
 
-    /// `expand`と同じ名前と、そのうち`{1Pname}`・`{2Pname}`が入った範囲。
+    /// `expand`と同じ名前と、その中で`{1Pname}`・`{2Pname}`が入った範囲。範囲は本ログで名前を伏せるのに使う（`mask_spans`）。
     pub fn expand_spans(&self, f: &Facts) -> Result<(String, Vec<NameSpan>), NameError> {
         let mut out = String::new();
         let mut len = 0;
@@ -327,7 +319,7 @@ impl Template {
         Ok((out, spans))
     }
 
-    /// 既定の`th9_ud{num}`（大文字小文字違いも）かどうか。予約の名前と同じになるので付け替えない。
+    /// 既定の`th9_ud{num}`かどうか（大文字・小文字は区別しない）。保存の前に確保した名前と同じになるので名前を変えなくてよい。
     pub fn is_default(&self) -> bool {
         matches!(
             self.pieces.as_slice(),
@@ -335,16 +327,19 @@ impl Template {
         )
     }
 
-    /// 既存のファイル名`file_name`がこのテンプレートで作られた名前ならその`{num}`。
-    /// `{num}`は4桁の数字。ほかの置き換えは`expand`が作る形（`shape_lens`。名前は使えない文字以外の1文字以上）に当てる。
-    /// 文字の部分は大文字小文字を区別せずに当てる。長さで切られた名前は当たらない（`number_in_within`）。
-    /// `{num}`が2回あれば同じ番号でなければ外れ。重複で付く`_2`などの末尾も許す。
-    /// 当たり方が複数あって番号が割れるとき、または試す回数が上限を越えたときは`None`（別の番号に読み違えるより数えない）。
+    /// 既にあるファイルの名前がこのテンプレートで作られたものなら`{num}`の番号を返す。
+    /// - 文字の部分: 大文字・小文字を区別せずに比べる
+    /// - `{num}`: 4桁の数字。2回あれば同じ番号でなければならない
+    /// - ほかの置き換え: `expand`が作る形（`shape_lens`）だけを認める
+    /// - 末尾の`_2`など: 同じ名前を避けるために付いたものかもしれないので除いた形でも試す
+    ///
+    /// 当てはめ方によって番号が変わるときと試す回数が上限を超えたときは`None`。誤った番号を返すより数えない方がよいため。
+    /// 長さの上限で切られた名前は読めない（`number_in_within`なら読める）。
     pub fn number_in(&self, file_name: &str) -> Option<u16> {
         self.number_in_within(file_name, None)
     }
 
-    /// `number_in`と同じ。`limit`があればその上限の長さで切られた名前は`{num}`より後ろが欠けていても番号を読む。
+    /// `number_in`と同じ。`limit`を渡すとその上限で切られて`{num}`より後ろが欠けた名前からも番号を読む。
     pub fn number_in_within(&self, file_name: &str, limit: Option<&NameLimit>) -> Option<u16> {
         if !self.has_num() {
             return None;
@@ -379,8 +374,8 @@ impl Template {
         None
     }
 
-    /// 起動の直後にフォルダの既存の名前から次の予約の番号の下限（当たった最大の `{num}` + 1）を求める。
-    /// `limit`はそのフォルダの名前の上限（`number_in_within`）。`{num}`を含まないテンプレートや当たる名前が無いときは`None`。
+    /// フォルダにある名前から次に使う番号の下限（見つかった最大の`{num}` + 1）を求める。起動した後にそのフォルダを最初に使うときに呼ぶ。
+    /// `limit`はそのフォルダの名前の上限（`number_in_within`）。番号が1つも見つからなければ`None`。
     pub fn next_floor<S: AsRef<str>>(&self, names: &[S], limit: Option<&NameLimit>) -> Option<u16> {
         names
             .iter()
@@ -390,22 +385,23 @@ impl Template {
     }
 }
 
-/// 逆引き1回の上限（置き換えの長さを試す回数）。置き換えが多いテンプレートで指数的に増えないよう上限を越えたら外れとする。
+/// 1回の照合で置き換えの長さを試す回数の上限。置き換えが多いテンプレートでは組み合わせが指数的に増えるため。
 const MATCH_BUDGET: u32 = 20_000;
 
 enum Run {
     Found(u16),
     NoMatch,
-    /// 番号が割れた、または試す回数が上限を越えた。
+    /// 当てはめ方によって番号が変わったか、試す回数が上限を超えた。
     Failed,
 }
 
+/// ファイル名をテンプレートに先頭から当てはめて`{num}`の番号を読む。
 struct Matcher<'a> {
     pieces: &'a [Piece],
     budget: u32,
     found: Option<u16>,
     failed: bool,
-    /// 名前が後ろで切られている。`{num}`を読んだ後は途中で尽きても当たりにする。
+    /// 長さの上限で切られた名前として扱うかどうか。trueなら`{num}`を読んだ後は途中で終わってもよい。
     cut: bool,
 }
 
@@ -420,7 +416,7 @@ impl<'a> Matcher<'a> {
         }
     }
 
-    /// 当たり方を全部たどり、番号が1つに決まるかを見る。
+    /// 当てはめ方を全部試し、番号が1つに決まるかを見る。
     fn run(&mut self, s: &str, cut: bool) -> Run {
         self.budget = MATCH_BUDGET;
         self.found = None;
@@ -434,6 +430,7 @@ impl<'a> Matcher<'a> {
         }
     }
 
+    /// テンプレートの`pi`番目から後ろを`s`に当てはめる。`num`はそこまでに読んだ番号。最後まで合えば`found`に入れる。
     fn go(&mut self, pi: usize, s: &str, num: Option<u16>) {
         let piece = match self.pieces.get(pi) {
             Some(p) if !(self.cut && s.is_empty()) => p,
@@ -447,7 +444,7 @@ impl<'a> Matcher<'a> {
                 return;
             }
         };
-        // 切られた名前の最後の欠片。`{num}`を読んだ後なら残りを全部この欠片の頭として当てる。
+        // 切られた名前では`{num}`の後の部分が途中で終わりうる。そのときは残りの文字を全部この部分の先頭とみなす。
         let cut_tail = self.cut && num.is_some();
         match piece {
             Piece::Lit(l) => {
@@ -576,7 +573,7 @@ fn lifes_lens(s: &str) -> Vec<usize> {
     versus_lens(s, life_lens)
 }
 
-/// `-`でつないだ区間の並び（`{rlengths}`・`{rlifes}`）の、1区間以上の長さ。
+/// `-`でつないだ並び（`{rlengths}`・`{rlifes}`）として読める長さを全部`out`に足す。
 fn joined_lens(s: &str, pos: usize, item: fn(&str) -> Vec<usize>, out: &mut Vec<usize>) {
     for l in item(&s[pos..]) {
         let end = pos + l;
@@ -587,8 +584,8 @@ fn joined_lens(s: &str, pos: usize, item: fn(&str) -> Vec<usize>, out: &mut Vec<
     }
 }
 
-/// 置き換え`h`が`s`の先頭に当たる長さ（バイト）の全部。形は`hole_text`が作る値と合わせる。
-/// 名前は使えない文字以外の1文字以上なら何でも当たる。
+/// 置き換え`h`の値として`s`の先頭から読める長さ（バイト）を全部返す。形は`hole_text`が作る値に合わせる。
+/// 名前は使えない文字を含まない1文字以上なら何でもよい。
 fn shape_lens(h: Placeholder, s: &str) -> Vec<usize> {
     match h {
         Placeholder::Num => Vec::new(),
@@ -655,7 +652,7 @@ fn hole_text(h: Placeholder, f: &Facts) -> Result<String, NameError> {
     let unreadable = NameError::Unreadable(h.name());
     let file = || f.file.as_ref().ok_or(unreadable.clone());
     let mark = || file()?.mark.as_ref().ok_or(unreadable.clone());
-    // ラウンドの記録が要る置き換え。1件も無ければ読み取れなかったものとする。
+    // ラウンドの記録。1件もなければ読めなかったものとする。
     let rounds = || {
         let m = mark()?;
         if m.rounds.is_empty() {
@@ -728,7 +725,7 @@ fn hole_text(h: Placeholder, f: &Facts) -> Result<String, NameError> {
 }
 
 /// `base`の`k`番目の候補のファイル名。1番目は`<base>.rpy`、2番目からは`<base>_<k>.rpy`。
-/// `base`の末尾が空白か`.`でも`.rpy`が付くので、Windowsは末尾の空白と`.`を落とさない。
+/// Windowsは名前の末尾の空白と`.`を削るが、`.rpy`が付くので`base`の末尾にあっても残る。
 pub fn candidate_file(base: &str, k: u32) -> String {
     if k <= 1 {
         format!("{base}{EXT}")
@@ -745,9 +742,9 @@ pub struct NameSpan {
     pub end: usize,
 }
 
-/// 本ログ用にファイル名`file_name`のうち展開時に名前が入った範囲を`<1P の名前>`・`<2P の名前>`に置き換える。
-/// `kept`は上限で切った後に残った文字数。切られた範囲は残った分だけを置き換える。
-/// 範囲は展開した名前の先頭からの位置なので、後ろに付く`_2`や`.rpy`は動かさない。
+/// 本ログに出すファイル名の中のプレイヤー名を`<1P の名前>`・`<2P の名前>`に置き換えて伏せる。
+/// `spans`は`expand_spans`が返した範囲。名前の先頭からの位置なので後ろに`_2`や`.rpy`が付いていてもよい。
+/// `kept`は長さの上限で切った後に残った文字数。切られた範囲は残った分だけを置き換える。
 pub fn mask_spans(file_name: &str, spans: &[NameSpan], kept: usize) -> String {
     let chars: Vec<char> = file_name.chars().collect();
     let mut out = String::new();
@@ -776,7 +773,7 @@ pub fn mask_spans(file_name: &str, spans: &[NameSpan], kept: usize) -> String {
     out
 }
 
-/// 印の結果とサイドから求めるマッチの勝者（引き分け・途中終了は決まらない）。
+/// 印の結果とサイドからマッチの勝者を求める。引き分けと途中終了は`Undecided`。
 fn winner_of(result: MatchResult, side: Side) -> MatchWinner {
     let mine = match side {
         Side::P1 => MatchWinner::P1,
@@ -793,8 +790,9 @@ fn winner_of(result: MatchResult, side: Side) -> MatchWinner {
     }
 }
 
-/// 書き終えたリプレイ（HGRTの印を足した後）から展開に要る値を読む。キャラは枠9の面の構造体から読み、ほかは印から読む。
-/// ラウンドの記録が1件も無い印は数えられなかったものとして`rounds`を`None`にする。
+/// 書き終えたリプレイから名前に使う値を読む。印（HGRT）を足した後に呼ぶ。
+/// キャラは枠9（なければ最後の枠）のブロックから、ほかは印から読む。
+/// 印にラウンドの記録が1件もなければ数えられなかったものとして`rounds`を`None`にする。
 pub fn read_file_facts(file: &[u8]) -> FileFacts {
     let chars = decode_inputs(file).ok().and_then(|r| {
         let st = r
@@ -964,7 +962,6 @@ mod tests {
         }
     }
 
-    /// `\ / : * ? " < > |`と制御文字は`-`になる。テンプレートの文字と`{1Pname}`の値のどちらも。
     #[test]
     fn windows_forbidden_characters_and_controls_become_a_hyphen() {
         let f = facts(None);
@@ -1059,7 +1056,7 @@ mod tests {
             number_in("{1Pname}{num}", &format!("{}0007.rpy", "日".repeat(30))),
             Some(7)
         );
-        // 2つの`{1Pname}`の切り方は1通りだけ番号が1になる。
+        // `{2Pname}`は1文字以上なので末尾の`0002`は`{num}`にならず、番号は1に決まる。
         assert_eq!(
             number_in("{1Pname}{num}{2Pname}", "日0001本0002.rpy"),
             Some(1)
@@ -1067,7 +1064,7 @@ mod tests {
         assert_eq!(number_in("{num}", "日0001.rpy"), None);
     }
 
-    /// `expand`は使えない文字を`-`にする。そのため使えない文字を含む名前はこのテンプレートで作られたものではない。
+    /// `expand`は使えない文字を`-`に置き換えるので使えない文字を含む名前はこのテンプレートで作られたものではない。
     #[test]
     fn a_name_with_a_forbidden_character_is_not_read_back() {
         assert_eq!(number_in("{1Pname}{num}", "a-b0007.rpy"), Some(7));
@@ -1150,7 +1147,7 @@ mod tests {
     fn matching_many_placeholders_stays_bounded() {
         let t = Template::parse(&"{1Pname}".repeat(15)).unwrap();
         assert_eq!(t.number_in(&format!("{}.rpy", "z".repeat(60))), None);
-        // 名前の切り方が何通りもあり（どれも番号は7）、試す回数の上限を越えたら数えない。
+        // 名前の切り方が何通りもあり（どれも番号は7）、試す回数の上限を超えるので数えない。
         let t = Template::parse(&format!("{}{{num}}", "{1Pname}".repeat(15))).unwrap();
         assert_eq!(t.number_in(&format!("{}0007.rpy", "z".repeat(20))), None);
         let t = Template::parse(&format!("{}{{num}}", "{1Pname}".repeat(2))).unwrap();
@@ -1364,7 +1361,6 @@ mod tests {
         "length", "rlengths", "rlifes", "sync", "delay", "ping", "side", "result",
     ];
 
-    /// 1つの置き換えを含むテンプレートで作った名前を`number_in`が読み戻せる。
     #[test]
     fn every_placeholder_is_read_back_from_what_expand_makes() {
         let marks = sample_marks();
@@ -1728,7 +1724,7 @@ mod tests {
             mask_spans("aAl-ce-0007-Bobb.rpy", &spans, 16),
             "a<1P の名前>-0007-<2P の名前>b.rpy"
         );
-        // 名前を含まないテンプレートに範囲は無い。
+        // 名前を含まないテンプレートに範囲はない。
         assert!(names_template("th9_ud{num}", "a", "b").1.is_empty());
         // 展開の結果は`expand`と同じ。
         let t = Template::parse("a{1Pname}-{num}").unwrap();
@@ -1736,7 +1732,6 @@ mod tests {
         assert_eq!(t.expand(&f), t.expand_spans(&f).map(|(n, _)| n));
     }
 
-    /// 同じ名前がテンプレートの別の部分に重なっても入った位置で伏せる。
     #[test]
     fn mask_spans_keeps_text_equal_to_a_name_outside_the_spans() {
         let (name, spans) = names_template("Bob{1Pname}Bob", "Bob", "Bob");
@@ -1758,7 +1753,7 @@ mod tests {
             "x<1P の名前><2P の名前>_3.rpy"
         );
         assert_eq!(mask_spans("x.rpy", &spans, 1), "x.rpy");
-        // 範囲が無ければそのまま。
+        // 範囲がなければそのまま。
         assert_eq!(mask_spans("th9_ud0001.rpy", &[], 10), "th9_ud0001.rpy");
     }
 

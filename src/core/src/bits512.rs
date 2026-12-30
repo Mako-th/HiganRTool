@@ -1,6 +1,7 @@
-//! 512ビットの固定長ビット集合（観戦者へ送るホストの送信ウィンドウ`spectate::SEND_WINDOW`とACKの受け取れた範囲`sack`の表）。
-//! `Copy`で確保せず、添字は`get`で範囲を見る（ゲームスレッドから呼ぶ部品がパニックしない）。
+//! 512ビットの固定長のビット集合。観戦者への送信で記録ごとに届いたかどうかを表す。
+//! 大きさはホストの送信ウィンドウ（`spectate::SEND_WINDOW`）と同じ。ACKの`sack`（受け取れた範囲）もこの形で持つ。
 //! ビットiはワード`i / 64`の下位から`i % 64`番目。
+//! ゲームスレッドから呼ぶので確保しない。範囲の外の番号を渡してもパニックしない。
 
 /// ワードの数。
 pub const WORDS: usize = 8;
@@ -96,7 +97,7 @@ impl Bits512 {
         n
     }
 
-    /// 右へ`n`ビット詰める（番号が`n`小さくなる。512以上なら空）。
+    /// 全部の番号を`n`小さくする。0より小さくなったビットは捨てる。
     pub fn shr(&mut self, n: u32) {
         let (ws, bs) = ((n / 64) as usize, n % 64);
         let src = self.0;
@@ -111,7 +112,7 @@ impl Bits512 {
         }
     }
 
-    /// 左へ`n`ビット送る（番号が`n`大きくなる。512を越えた分は捨てる）。
+    /// 全部の番号を`n`大きくする。512以上になったビットは捨てる。
     pub fn shl(&mut self, n: u32) {
         let (ws, bs) = ((n / 64) as usize, n % 64);
         let src = self.0;
@@ -142,7 +143,7 @@ impl Bits512 {
         self.zip(o, |a, b| a | b)
     }
 
-    /// `self`のうち`o`に無いもの。
+    /// `self`のうち`o`にないもの。
     pub fn andn(&self, o: &Bits512) -> Bits512 {
         self.zip(o, |a, b| a & !b)
     }
@@ -155,7 +156,7 @@ impl Bits512 {
         r
     }
 
-    /// ワイヤの形: バイトjがビット8j〜8j+7（下位から）。後ろの0のバイトは載せない。`out`に書いて載せた長さを返す。
+    /// ワイヤの形を`out`に書き、載せる長さを返す。バイトjがビット8j〜8j+7（下位から）。後ろの0のバイトは長さに含めない。
     pub fn to_wire(&self, out: &mut [u8; BYTES]) -> usize {
         for (w, dst) in self.0.iter().zip(out.as_chunks_mut::<8>().0.iter_mut()) {
             *dst = w.to_le_bytes();

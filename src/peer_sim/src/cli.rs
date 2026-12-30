@@ -1,4 +1,4 @@
-//! 起動の引数。外部のクレートを使わず手で読む（引数は十数個で形も単純なため）。
+//! 起動の引数を読む。引数の説明は`USAGE`。形が単純なので外部のクレートは使わない。
 
 use std::net::SocketAddr;
 use std::path::PathBuf;
@@ -10,6 +10,7 @@ use higanr_core::candidate::Candidates;
 use higanr_core::code;
 use higanr_core::frame::MAX_DELAY;
 use higanr_core::handshake::{ModeWish, Name};
+use higanr_core::input_model::MATCH_SEND_MASK;
 use higanr_core::rollback;
 use higanr_core::seal::{Ephemeral, KeySeed};
 use higanr_core::wire::{Mode, Seat};
@@ -18,7 +19,6 @@ use crate::fault::{self, FaultConfig};
 use crate::shape::{self, Dir};
 use crate::sim::{self, LatStep, SimConfig};
 use crate::stun_fake;
-use crate::stun_probe;
 use crate::watch::WatchConfig;
 use higanr_core::guard::{self, Scope};
 use higanr_core::pacing::DEFAULT_FPS;
@@ -63,14 +63,14 @@ peer_sim —— 偽の対戦相手（HiganRTool のプロトコルだけを話�
   --load-ms N        seg に入る前の読み込みの長さ ms（既定 0）
   --follow           相手（dll）の試合の長さに付いていく（--segs・--frames と一緒に使わない。
                      相手の BYE(終了) か 60 秒の沈黙まで続ける）
-  --mask N           送る語に掛けるマスク（既定 0xFFFF。本物の花映塚を相手にするときは 0xC4 =
-                     Shift・左右だけ。Z・X・Esc・上下はメニューのカーソルを動かす・決める）
+  --mask N           送る語に掛けるマスク（既定は dll が送るのと同じ範囲 = Z・X・Shift・Esc・方向・Ctrl。本物の
+                     花映塚を相手にするときは 0xC4 = Shift・左右だけ。Z・X・Esc・上下はメニューのカーソルを動かす・決める）
   --life N           自分の SELECT の初期ライフ 1〜10（既定 10。dll が相手の席へ書く）
   --lat S:F:N        ホストのとき、seg S のフレーム F の取得の前に delay を N に（何度でも。
                      --follow の seg の番号は相手と同じ数え方 —— 試合・再戦ごとに 1 つ進む）
   --fps N            1 秒のフレーム数 1〜1000（既定 60。試合と選択の 1 フレームの枠と、台本の wait の単位）。
                      dll の [pacing] mode = b / fps = N で速く回す回に揃える。--follow の試合は dll に付いていく
-  --mode delay|rollback  望むモード（既定 delay）。両者が rollback を望んだときだけ rollback で試合をする
+  --mode delay|rollback  望むモード（既定 delay）。どちらかが rollback を望めば rollback で試合をする
                      （相手の語が届いていないフレームを予測で進め、届いた語で進め直す）。rollback は
                      --lat と一緒に使わない（--follow とは使える。付いていく側は予測せず、相手が取った
                      フレームまでを使う）
@@ -141,7 +141,7 @@ peer_sim —— 偽の対戦相手（HiganRTool のプロトコルだけを話�
                      LAN の相手の dll は LAN のアドレスから送るので、127.0.0.1 に立てて --scope lan を書けば足りる
                      （LAN のアドレスに受信ソケットを開くとファイアウォールの確かめが出うる）
 
-観戦用のコードの候補を書き換える（走らせない。開発用。観戦者の dll を --shape の中継越しに繋ぐ。README の「観戦用のコードの書き換え」）:
+観戦用のコードの候補を書き換える（走らせない。開発用。観戦者の dll を --shape の中継越しに繋ぐ。README の「観戦」）:
   --rewrite-spectate-code IN OUT --candidate ADDR [--scope S] [--overwrite]
                      ホストの dll が書いた観戦用のコード（IN。spectate_code.txt の中身）の候補を ADDR 1 つに置き換え、検算を
                      付け直して OUT に書く（session・秘密・名前・期限・種別はそのまま。秘密は出力に出さない）。ADDR は中継の
@@ -156,17 +156,11 @@ peer_sim —— 偽の対戦相手（HiganRTool のプロトコルだけを話�
                      読まずに運ぶ。送り元が違うものは捨てて数える。アドレスは 4 つとも別々の loopback（127.0.0.0/8 か [::1]。
                      --scope は受けない）。--max-sec（1〜7200。既定 1800）で自分で終わり、10 秒ごとと終わりに、向きごとの
                      通数・落とした・遅らせた・重ねた・捨てた（送り元違い）を 1 行出す
-  乱れ               上の「わざと壊す」の --drop --delay --dup --delay-max --one-way-ms --fault-seed --drop-every
-                     --drop-run --drop-after を、そのまま書くと両方向に、--a2b- / --b2a- を先頭に付けると（例 --a2b-drop 5）
-                     その向きだけに掛ける。同じ項目は向き指定が勝つ。乱数は向きごとに別の列（--fault-seed を書けば
+  乱れ               上の「わざと壊す」の --drop --delay --dup --delay-max --one-way-ms --jitter-ms --jitter-shape
+                     --fault-seed --drop-every --drop-run --drop-after を、そのまま書くと両方向に、--a2b- / --b2a- を
+                     先頭に付けると（例 --a2b-drop 5）その向きだけに掛ける。同じ項目は向き指定が勝つ。
+                     乱数は向きごとに別の列（--fault-seed を書けば
                      A→B はその値、B→A はそれを混ぜた値。--b2a-fault-seed で別に決められる）
-
-ルーターの見え方を測る（走らせない。開発用）:
-  --stun-probe A B   1 つの受信ソケットから STUN の 2 か所（A と B。名前:ポート か IP:ポート。別々のサーバー）へ Binding を
-                     問い合わせ、見えたアドレス 2 行と「ポートが同じ（宛先に依らない割り当て）/ 違う（宛先ごとに変わる
-                     割り当て）」の 1 行を出して終わる。外の STUN サーバーへ問い合わせるので、**--scope internet と
-                     --bind（自分の LAN のアドレス。ポート 0 でも可）だけと一緒に書く**（ほかの引数は受けない。
-                     外へ出る通信なので、この道具は loopback だけで使う）
 
 記録:
   --log-dir DIR     記録の置き場（既定は exe と同じフォルダの logs\\）。回ごとに別名で、上書きしない
@@ -179,34 +173,32 @@ peer_sim —— 偽の対戦相手（HiganRTool のプロトコルだけを話�
 pub struct Cli {
     pub bind: SocketAddr,
     pub sim: SimConfig,
-    /// 選択の台本のファイル（`--menu`。読むのはexeの`main.rs`）。
+    /// 選択の台本のファイル（`--menu`）。中身は`main.rs`が読む。
     pub menu: Option<PathBuf>,
     pub log_dir: Option<PathBuf>,
     /// 1秒のフレーム数（`--fps`）。
     pub fps: u64,
-    /// 接続の手順を作り直して待ち続ける長さ（ms。`--wait-sec` × 1000）。Noneなら`Link::set_retry_window`を呼ばない
-    /// （10秒の時間切れでやめる）。
+    /// 接続の手順が時間切れ（10秒）になっても作り直して待ち続ける長さ（ms。`--wait-sec`）。`None`なら10秒でやめる。
     pub wait_ms: Option<u32>,
     pub scope: Scope,
-    /// 観戦のポート（`--spectate-host`。読んで開くのはexeの`main.rs`）。
+    /// 観戦者を受ける設定（`--spectate-host`）。ソケットは`main.rs`が開く。
     pub spectate: Option<SpectateCli>,
-    /// 望むモードとD（`--mode` / `--rb-delay`）。
+    /// 望む同期方式とrollbackのときのディレイ（`--mode`・`--rb-delay`）。
     pub mode: ModeWish,
-    /// rollbackに決まったときのR（`--rb-ahead`）。
+    /// rollbackで予測して先へ進める上限（フレーム数。`--rb-ahead`）。
     pub ahead: u8,
-    /// rollbackに決まったときの時刻合わせ（`--rb-sync on|off`）。
+    /// rollbackの時刻合わせを使うかどうか（`--rb-sync`）。
     pub time_sync: bool,
 }
 
-/// `--spectate-host`の値（観戦者を受けるポートと、観戦用のコードのsession・秘密の乱数・配信側の鍵の種）。
+/// 観戦者を受けるポートと、観戦用のコードのsession・秘密の乱数・配信する側の鍵の種。`--spectate-`で始まる引数から作る。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SpectateCli {
     pub bind: SocketAddr,
     pub session_id: u32,
     pub secret: Secret,
-    /// 配信側の使い捨ての鍵の種。
-    /// `parse`は走るたびに新しい種を設定する（`--spectate-fixed-key`のときだけ`keys::spectate_host_seed`）。
-    /// 観戦用のコードの公開鍵はこの種の公開鍵。
+    /// 観戦者へ配信する側の使い捨ての鍵の種。観戦用のコードに載せる公開鍵もこの種から作る。
+    /// 走るたびに新しく作る。`--spectate-fixed-key`のときだけ秘密の乱数とsessionから決める（`keys::spectate_host_seed`）。
     pub key_seed: KeySeed,
 }
 
@@ -225,7 +217,7 @@ pub struct RewriteCli {
     pub output: PathBuf,
     pub candidate: SocketAddr,
     pub scope: Scope,
-    /// 出力先が既にあっても書く。
+    /// 出力先が既にあっても上書きするかどうか。
     pub overwrite: bool,
 }
 
@@ -239,43 +231,40 @@ pub enum Parsed {
     /// `--compare-spectate WATCH_CSV PLAYER [EVENTS_CSV]`（観戦者の列と対戦する2人の列の突き合わせ）。
     CompareSpectate(PathBuf, PathBuf, Option<PathBuf>),
     Help,
-    /// `--compare DLL_CSV PEER_LOG`（走らせずに2つの記録を突き合わせる）。
+    /// `--compare DLL_CSV PEER_LOG`（DLLの記録とpeer_simの記録を突き合わせる）。
     Compare(PathBuf, PathBuf),
-    /// `--compare2 A_CSV B_CSV`（2台のdllの記録どうしを突き合わせる）。
+    /// `--compare2 A_CSV B_CSV`（2台のDLLの記録どうしを突き合わせる）。
     Compare2(PathBuf, PathBuf),
-    /// `--stun-probe A B`（2か所のSTUNへ1つの受信ソケットから問い合わせて見え方を比べる）。
-    StunProbe(Box<stun_probe::Args>),
     /// `--stun-fake ADDR`（偽のSTUNの応答役を起動して待つ。LANの検証で使う）。
     StunFake(Box<stun_fake::Args>),
     /// `--shape ...`（遅延とロスを揺らすUDPの中継）。
     Shape(Box<shape::Args>),
 }
 
-/// 付いていく形の既定の打ち切り（ms。30分）。
+/// `--follow`のときの打ち切りの既定（ms。30分）。
 pub const FOLLOW_MAX_MS: u64 = 30 * 60 * 1_000;
 
 /// `--wait-sec`の上限（秒。1時間）。
-/// dllが待つ30分（`netplay::HANDSHAKE_RETRY_MS` = 接続コードの期限）より長く取れる。そのためdllの側を何度起動し直してもpeer_simの側が先に諦めずに済む。
-/// 下限1は、0を「待たない」と読ませず断るため。
+/// DLLが待つ30分（`netplay::HANDSHAKE_RETRY_MS`）より長くした。DLLの側を何度起動し直してもpeer_simが先に諦めないようにするため。
+/// 下限は1。0を「待たない」の意味で書いたものは断る。
 pub const MAX_WAIT_SEC: u32 = 3_600;
 
-/// 既定のsession_id（`"HGRT"`のリトルエンディアン。両者が引数を省いたときに同じ値になればよい）。
+/// 既定のsession_id（`"HGRT"`のASCII。両者が引数を省いたときに同じ値になればよい）。
 pub const DEFAULT_SESSION: u32 = 0x4847_5254;
 
-/// 既定の秘密の乱数（`"peer_sim default"`の16 B）。両者が引数を省いたときに同じ値になればよい。
-/// 秘密として守る値ではない。本物の秘密の乱数は接続を始める側のdllがOSの乱数で生成する。
+/// 既定の秘密の乱数（16 B）。両者が引数を省いたときに同じ値になればよく、秘密として守る値ではない。
+/// 本物の秘密の乱数は接続を始める側のDLLがOSの乱数で作る。
 pub const DEFAULT_SECRET: Secret = Secret(*b"peer_sim default");
 
-/// 観戦用のコードの既定のsession_id（`"SPEC"`のASCII）。
-/// 対戦の`DEFAULT_SESSION`と別の値にする。同じ値だと観戦者が対戦の鍵を作れてしまう。
-/// 検査の既定。本物の値はdllが生成する。
+/// 観戦用のコードの既定のsession_id（`"SPEC"`のASCII）。本物の値はDLLが作る。
+/// 対戦の`DEFAULT_SESSION`と別の値にする。同じだと観戦者が対戦の鍵を作れてしまう。
 pub const DEFAULT_SPECTATE_SESSION: u32 = 0x5350_4543;
 
-/// 観戦用のコードの既定の秘密の乱数（`"peer_sim watcher"`の16 B。`DEFAULT_SECRET`と別の値。守る値ではない）。
+/// 観戦用のコードの既定の秘密の乱数（16 B）。`DEFAULT_SECRET`と別の値にする。守る値ではない。
 pub const DEFAULT_SPECTATE_SECRET: Secret = Secret(*b"peer_sim watcher");
 
-/// 観戦者の既定の「ホストが黙った」の長さ（ms）。
-/// ホストの生存確認（ping）の間隔（`spectate::HEARTBEAT_MS` = 1秒）の10回ぶんで、ホストが観戦者を外す`SILENT_MS`と同じ。
+/// 観戦の記録が届き始めた後、何も届かなくなってから「ホストが黙った」で終えるまでの既定の長さ（ms）。
+/// ホストの生存確認（1秒ごと。`spectate::HEARTBEAT_MS`）の10回分。ホストが黙った観戦者を外す`SILENT_MS`と同じ値。
 pub const DEFAULT_SILENT_END_MS: u32 = 10_000;
 
 pub const DEFAULT_WATCH_MAX_MS: u32 = 30 * 60 * 1_000;
@@ -307,6 +296,15 @@ fn pct(s: &str, what: &str) -> Result<u8, String> {
     Ok(v)
 }
 
+/// `--scope`の値を読む。2回書いてあれば断る。
+fn set_scope(slot: &mut Option<Scope>, v: &str) -> Result<(), String> {
+    if slot.is_some() {
+        return Err("--scope は 1 回だけ".to_string());
+    }
+    *slot = Some(Scope::parse(v).ok_or_else(|| format!("--scope の値 {v:?} は {}", Scope::NAMES))?);
+    Ok(())
+}
+
 fn lat_step(s: &str) -> Result<LatStep, String> {
     let parts: Vec<&str> = s.split(':').collect();
     let [seg, frame, delay] = parts.as_slice() else {
@@ -323,9 +321,8 @@ fn lat_step(s: &str) -> Result<LatStep, String> {
     })
 }
 
-/// 引数（プログラム名を除く）を読む。
-/// 宛先と受信ソケットがネットワークの範囲（`--scope`）の外ならここで断る。
-/// `--code`の有効期限は今の時刻（UNIX秒）で見る。
+/// 引数（プログラム名を除く）を読む。宛先か受信ソケットが`--scope`の範囲の外なら断る。
+/// `default_nonce`は`--nonce`を省いたときのrole_nonce。
 pub fn parse(args: &[String], default_nonce: u64) -> Result<Parsed, String> {
     let now = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -333,6 +330,7 @@ pub fn parse(args: &[String], default_nonce: u64) -> Result<Parsed, String> {
     parse_at(args, default_nonce, now)
 }
 
+/// 今の時刻を渡せる`parse`。`now_unix`（UNIX秒）で接続コードの有効期限を調べる。
 pub fn parse_at(args: &[String], default_nonce: u64, now_unix: u64) -> Result<Parsed, String> {
     let mut bind = None;
     let mut peers: Vec<SocketAddr> = Vec::new();
@@ -341,14 +339,15 @@ pub fn parse_at(args: &[String], default_nonce: u64, now_unix: u64) -> Result<Pa
     let mut secret = DEFAULT_SECRET;
     let mut code: Option<String> = None;
     let mut stun = None;
-    // --codeと一緒に使えない引数を見たか。
+    // `--code`と一緒に使えない引数があったかどうか。
     let mut explicit_link = false;
     let mut role_nonce = default_nonce;
     let mut latency: u8 = 2;
     let mut host_seat = Seat::P1;
     let mut seed: u64 = 1;
     let mut follow = false;
-    let mut word_mask: u16 = 0xFFFF;
+    // DLLが送るビットだけにする。ほかのビットを送ってもDLLは除いて使うので、両者の入力が食い違ってCHECKが合わなくなる。
+    let mut word_mask: u16 = MATCH_SEND_MASK;
     let mut life: u8 = 10;
     let mut segs: Option<u32> = None;
     let mut frames: Option<u32> = None;
@@ -412,9 +411,6 @@ pub fn parse_at(args: &[String], default_nonce: u64, now_unix: u64) -> Result<Pa
             _ => Err("--compare2 は 2 つの dll の _net_frames.csv だけを取る".to_string()),
         };
     }
-    if args.iter().any(|a| a == "--stun-probe") {
-        return parse_stun_probe(args);
-    }
     if args.iter().any(|a| a == "--stun-fake") {
         return parse_stun_fake(args);
     }
@@ -460,15 +456,7 @@ pub fn parse_at(args: &[String], default_nonce: u64, now_unix: u64) -> Result<Pa
                 code = Some(v.to_string());
             }
             "--stun" => stun = Some(addr(v, k)?),
-            "--scope" => {
-                if scope.is_some() {
-                    return Err("--scope は 1 回だけ".to_string());
-                }
-                scope = Some(
-                    Scope::parse(v)
-                        .ok_or_else(|| format!("--scope の値 {v:?} は {}", Scope::NAMES))?,
-                );
-            }
+            "--scope" => set_scope(&mut scope, v)?,
             "--spectate-host" => {
                 if spectate_host.replace(addr(v, k)?).is_some() {
                     return Err("--spectate-host は 1 回だけ".to_string());
@@ -534,29 +522,12 @@ pub fn parse_at(args: &[String], default_nonce: u64, now_unix: u64) -> Result<Pa
                 }
             }
             "--lat" => lat_script.push(lat_step(v)?),
-            "--drop" => fault.drop_pct = pct(v, k)?,
-            "--delay" => fault.delay_pct = pct(v, k)?,
-            "--dup" => fault.dup_pct = pct(v, k)?,
-            "--delay-max" => fault.delay_max_ms = num_in(v, k)?,
-            // 範囲は`fault.validate()`が見る（上限`fault::MAX_ONE_WAY_MS`）。
-            "--one-way-ms" => fault.one_way_ms = num_in(v, k)?,
-            // 範囲は`fault.validate()`が見る（上限`fault::MAX_JITTER_MS`）。
-            "--jitter-ms" => fault.jitter_ms = num_in(v, k)?,
-            "--jitter-shape" => {
-                fault.jitter_shape = fault::JitterShape::parse(v).ok_or_else(|| {
-                    format!("--jitter-shape の値 {v:?} は {}", fault::JitterShape::NAMES)
-                })?
-            }
             "--fps" => {
                 fps = num(v, k)?;
                 sim::check_fps(fps).map_err(|e| format!("--fps: {e}"))?;
             }
-            "--fault-seed" => fault.seed = num(v, k)?,
             // 今のバージョンと同じ数は`fault.validate()`が断る。
             "--proto-ver" => fault.claim_ver = Some(num_in(v, k)?),
-            "--drop-every" => fault.drop_every = num_in(v, k)?,
-            "--drop-run" => fault.drop_run = num_in(v, k)?,
-            "--drop-after" => fault.drop_after = num(v, k)?,
             "--log-dir" => log_dir = Some(PathBuf::from(v)),
             "--menu" => {
                 if menu.is_some() {
@@ -572,7 +543,14 @@ pub fn parse_at(args: &[String], default_nonce: u64, now_unix: u64) -> Result<Pa
                 }
                 wait_sec = Some(w);
             }
-            _ => return Err(format!("知らない引数 {k}")),
+            // 残りは壊し方の引数。`--shape`と同じ表（`FAULT_KEYS`）で読む。
+            _ => {
+                let key = k
+                    .strip_prefix("--")
+                    .filter(|key| FAULT_KEYS.contains(key))
+                    .ok_or_else(|| format!("知らない引数 {k}"))?;
+                set_fault(&mut fault, key, v)?;
+            }
         }
     }
     let bind = bind.ok_or("--bind が要る")?;
@@ -622,7 +600,7 @@ pub fn parse_at(args: &[String], default_nonce: u64, now_unix: u64) -> Result<Pa
                 bind: sb,
                 session_id: sid,
                 secret: ssec,
-                // 既定は走るたびに新しい種（起動し直しで同じ鍵・番号0から数え直しにならない）。固定は明示したときだけ。
+                // 起動し直したときに同じ鍵のまま通し番号が0に戻らないよう、走るたびに新しい種にする。固定は明示したときだけ。
                 key_seed: if spectate_fixed_key {
                     crate::keys::spectate_host_seed(&ssec, sid)
                 } else {
@@ -646,7 +624,7 @@ pub fn parse_at(args: &[String], default_nonce: u64, now_unix: u64) -> Result<Pa
     if segs == 0 || frames == 0 {
         return Err("--segs と --frames は 1 以上".to_string());
     }
-    // rollbackの引数は書いたつもりで効かない形を断る（`sim::run_opts`も同じ組み合わせを断る）。
+    // 書いても効かないrollbackの引数は断る。`sim::run_opts`も同じ組み合わせを断る。
     let mode_wish = match mode {
         Mode::Rollback => {
             if !lat_script.is_empty() {
@@ -667,9 +645,9 @@ pub fn parse_at(args: &[String], default_nonce: u64, now_unix: u64) -> Result<Pa
             ModeWish::DELAY
         }
     };
-    // 既定の打ち切りはマッチのフレームの3倍の時間 ＋ 60秒（接続・読み込み・終わりの待ちの分）。
-    // マッチの時間はペース（`--fps`）で決まる。付いていく形はマッチの長さが分からないので`FOLLOW_MAX_MS`。
-    // `--wait-sec`を書いたら既定にその分を足す。接続できるのが待つ長さの終わり近くでも、マッチの分が残るようにするため。
+    // 打ち切りの既定はマッチの時間の3倍に60秒を足した長さ。60秒は接続・読み込み・終わりの待ちの分。
+    // `--follow`ではマッチの長さが分からないので`FOLLOW_MAX_MS`にする。
+    // `--wait-sec`の分も足す。待つ時間の終わり近くで接続できてもマッチの時間が残る。
     let play_ms = u64::from(segs) * u64::from(frames) * 1_000 / fps;
     let wait_ms = wait_sec.map(|w| u64::from(w) * 1_000);
     let max_ms = match max_sec {
@@ -678,8 +656,7 @@ pub fn parse_at(args: &[String], default_nonce: u64, now_unix: u64) -> Result<Pa
         None => play_ms * 3 + 60_000 + wait_ms.unwrap_or(0),
     };
     // 待つ長さが打ち切りより長ければ断る。
-    // 黙って打ち切りで切ると、「長く待つ」つもりの実行が、10秒で手で合わせ損ねた実行と同じ「打ち切り」の終わり方になる。
-    // そうするとどちらの引数が効いたのかが記録から分からなくなるため。
+    // 黙って打ち切ると、待つ長さと打ち切りのどちらが効いて終わったのかが記録から分からない。
     if let (Some(w), Some(m)) = (wait_sec, max_sec)
         && w > m
     {
@@ -723,7 +700,7 @@ pub fn parse_at(args: &[String], default_nonce: u64, now_unix: u64) -> Result<Pa
     })))
 }
 
-/// 観戦用の接続コードを書く（`--spectate-host`を開いたとき起動時に1行出す）。
+/// 観戦用の接続コードを作る。`--spectate-host`のときに`main.rs`が起動時に表示する。
 /// 候補は観戦のポートのアドレス1つ。有効期限は接続コードの既定（`code::DEFAULT_TTL_SECS`）。
 pub fn spectate_code(s: &SpectateCli, name: &str, now_unix: u64) -> Result<String, String> {
     let candidates = Candidates::from_addrs(&[s.bind])
@@ -738,13 +715,13 @@ pub fn spectate_code(s: &SpectateCli, name: &str, now_unix: u64) -> Result<Strin
             candidates,
             expires: now_unix.saturating_add(code::DEFAULT_TTL_SECS),
         },
-        // 観戦の配信側の公開鍵（`s.key_seed`の公開鍵。配信側のセッションが使う秘密鍵とペアになる）。
+        // 配信側のセッションが使う秘密鍵とペアになる公開鍵。
         &Ephemeral::from_seed(&s.key_seed).public(),
     )
     .map_err(|e| format!("観戦用の接続コードを書けない: {e:?}"))
 }
 
-/// `--watch`（観戦者の役）の形。書いたつもりの引数が黙って使われないよう、知らない引数は断る。
+/// `--watch`（観戦者の役）の引数を読む。書いた引数が黙って無視されないよう、使わない引数は断る。
 fn parse_watch(args: &[String], default_nonce: u64, now_unix: u64) -> Result<Parsed, String> {
     let mut bind = None;
     let mut peers: Vec<SocketAddr> = Vec::new();
@@ -758,7 +735,7 @@ fn parse_watch(args: &[String], default_nonce: u64, now_unix: u64) -> Result<Par
     let mut silent_ms: u32 = DEFAULT_SILENT_END_MS;
     let mut max_ms: u32 = DEFAULT_WATCH_MAX_MS;
     let mut log_dir = None;
-    // --codeと一緒に使えない引数を見たか。
+    // `--code`と一緒に使えない引数があったかどうか。
     let mut explicit_link = false;
     let mut it = args.iter();
     while let Some(k) = it.next() {
@@ -792,15 +769,7 @@ fn parse_watch(args: &[String], default_nonce: u64, now_unix: u64) -> Result<Par
             }
             "--name" => name = v.to_string(),
             "--nonce" => nonce = num(v, k)?,
-            "--scope" => {
-                if scope.is_some() {
-                    return Err("--scope は 1 回だけ".to_string());
-                }
-                scope = Some(
-                    Scope::parse(v)
-                        .ok_or_else(|| format!("--scope の値 {v:?} は {}", Scope::NAMES))?,
-                );
-            }
+            "--scope" => set_scope(&mut scope, v)?,
             "--start-after-ms" => start_after_ms = num_in(v, k)?,
             "--silent-sec" => {
                 let s: u32 = num_in(v, k)?;
@@ -829,7 +798,7 @@ fn parse_watch(args: &[String], default_nonce: u64, now_unix: u64) -> Result<Par
         if explicit_link {
             return Err("--code は --peer・--session・--secret と一緒に使わない".to_string());
         }
-        // 観戦用のコードだけを読む（対戦用のコードは`WrongSide`で断る。取り違えを通さない）。
+        // 観戦用のコードだけを読む。対戦用のコードは`WrongSide`で断る。
         let s = code::read_spectate(text, now_unix)
             .map_err(|e| format!("--code の観戦用の接続コードが読めない: {e:?}"))?;
         let c = s.code;
@@ -840,8 +809,8 @@ fn parse_watch(args: &[String], default_nonce: u64, now_unix: u64) -> Result<Par
             s.host_public,
         )
     } else {
-        // コードを使わない経路（配信側が`--spectate-fixed-key`の検査）: 配信側と同じ式で公開鍵を作る（`keys::spectate_host_public`）。
-        // 配信側が既定（走るたびの種）だとこの公開鍵は合わない。そのため観戦者が流れを開けない。
+        // コードがなければ配信側と同じ式でホストの公開鍵を作る。合うのは配信側が`--spectate-fixed-key`で走っているときだけ。
+        // 配信側が既定（走るたびに新しい種）だと鍵が合わず、観戦者は記録を復号できない。
         let session_id = session_id.unwrap_or(DEFAULT_SPECTATE_SESSION);
         let secret = secret.unwrap_or(DEFAULT_SPECTATE_SECRET);
         (
@@ -877,9 +846,7 @@ fn parse_watch(args: &[String], default_nonce: u64, now_unix: u64) -> Result<Par
     })))
 }
 
-/// `--rewrite-spectate-code IN OUT --candidate ADDR [--scope S] [--overwrite]`の形。
-/// 走らせる引数は受けない（書いたつもりの引数が黙って使われないのを避ける）。
-/// コードの読み書きとガードは`spectate_code::rewrite`、ファイルの読み書きは`main.rs`が担う。
+/// `--rewrite-spectate-code IN OUT`の引数を読む。書いた引数が黙って無視されないよう、使わない引数は断る。
 fn parse_rewrite(args: &[String]) -> Result<Parsed, String> {
     let mut files: Vec<PathBuf> = Vec::new();
     let mut candidate: Option<SocketAddr> = None;
@@ -904,13 +871,7 @@ fn parse_rewrite(args: &[String]) -> Result<Parsed, String> {
             }
             "--scope" => {
                 let v = it.next().ok_or("--scope の後に値が要る")?;
-                if scope.is_some() {
-                    return Err("--scope は 1 回だけ".to_string());
-                }
-                scope = Some(
-                    Scope::parse(v)
-                        .ok_or_else(|| format!("--scope の値 {v:?} は {}", Scope::NAMES))?,
-                );
+                set_scope(&mut scope, v)?;
             }
             other => {
                 return Err(format!(
@@ -937,80 +898,8 @@ fn parse_rewrite(args: &[String]) -> Result<Parsed, String> {
     })))
 }
 
-/// `--stun-probe A B`の形（`--bind`と`--scope internet`だけと一緒に書ける）。
-/// 外のSTUNサーバーへ問い合わせるツールなので、範囲を広げたことを引数に書かせる（既定のloopbackのままでは動かさない）。
-/// 走らせる引数（--peerなど）は受けない（書いたつもりの引数が黙って使われないのを避ける）。
-fn parse_stun_probe(args: &[String]) -> Result<Parsed, String> {
-    let mut bind = None;
-    let mut scope: Option<Scope> = None;
-    let mut targets: Option<(String, String)> = None;
-    let mut it = args.iter();
-    while let Some(k) = it.next() {
-        match k.as_str() {
-            "--help" | "-h" => return Ok(Parsed::Help),
-            "--bind" => {
-                let v = it.next().ok_or("--bind の後に値が要る")?;
-                if bind.replace(addr(v, k)?).is_some() {
-                    return Err("--bind は 1 回だけ".to_string());
-                }
-            }
-            "--scope" => {
-                let v = it.next().ok_or("--scope の後に値が要る")?;
-                if scope.is_some() {
-                    return Err("--scope は 1 回だけ".to_string());
-                }
-                scope = Some(
-                    Scope::parse(v)
-                        .ok_or_else(|| format!("--scope の値 {v:?} は {}", Scope::NAMES))?,
-                );
-            }
-            "--stun-probe" => {
-                let (Some(a), Some(b)) = (it.next(), it.next()) else {
-                    return Err(
-                        "--stun-probe の後に宛先が 2 つ要る（--stun-probe A B）".to_string()
-                    );
-                };
-                if targets.replace((a.clone(), b.clone())).is_some() {
-                    return Err("--stun-probe は 1 回だけ".to_string());
-                }
-            }
-            other => {
-                return Err(format!(
-                    "--stun-probe は --bind と --scope internet だけと一緒に書ける（{other} は使えない）"
-                ));
-            }
-        }
-    }
-    if scope != Some(Scope::Internet) {
-        return Err(format!(
-            "--stun-probe は --scope internet と一緒にだけ書ける（外の STUN サーバーへ問い合わせる道具。範囲を広げたことを引数に書く。今の範囲: {}）",
-            scope.map_or("書いていない（既定 loopback）", Scope::name)
-        ));
-    }
-    let bind = bind.ok_or(
-        "--bind が要る（自分の受信ソケット。--stun-probe の問い合わせをこの受信ソケットから出す）",
-    )?;
-    guard::check_bind(bind, Scope::Internet, "受信ソケット")?;
-    let (a, b) = targets.ok_or("--stun-probe の宛先が要る")?;
-    if a == b {
-        return Err(format!(
-            "--stun-probe の宛先 2 つが同じ {a:?}（別々の STUN サーバーを書く）"
-        ));
-    }
-    Ok(Parsed::StunProbe(Box::new(stun_probe::Args {
-        bind,
-        scope: Scope::Internet,
-        targets: [
-            stun_probe::Target::parse(&a, Scope::Internet)?,
-            stun_probe::Target::parse(&b, Scope::Internet)?,
-        ],
-    })))
-}
-
-/// `--stun-fake ADDR`の形（`--scope`と`--max-sec`だけと一緒に書ける）。
-/// 範囲は`--scope lan`と書いたときだけ広がる（既定のloopbackは今までの偽のSTUNと同じ）。
-/// 受信ソケットは範囲のガードを通す（外のアドレス・未指定アドレスは断る）。
-/// 走らせる引数（--peerなど）は受けない（書いたつもりの引数が黙って使われないのを避ける）。
+/// `--stun-fake ADDR`（偽のSTUNサーバー）の引数を読む。一緒に書けるのは`--scope`と`--max-sec`だけ。ほかの引数は断る。
+/// 受信ソケットのアドレスも`--scope`の範囲（既定はloopback）の外なら断る。未指定のアドレス（`0.0.0.0`・`[::]`）はどの範囲でも断る。
 fn parse_stun_fake(args: &[String]) -> Result<Parsed, String> {
     let mut bind = None;
     let mut scope: Option<Scope> = None;
@@ -1029,13 +918,7 @@ fn parse_stun_fake(args: &[String]) -> Result<Parsed, String> {
             }
             "--scope" => {
                 let v = it.next().ok_or("--scope の後に値が要る")?;
-                if scope.is_some() {
-                    return Err("--scope は 1 回だけ".to_string());
-                }
-                scope = Some(
-                    Scope::parse(v)
-                        .ok_or_else(|| format!("--scope の値 {v:?} は {}", Scope::NAMES))?,
-                );
+                set_scope(&mut scope, v)?;
             }
             "--max-sec" => {
                 let v = it.next().ok_or("--max-sec の後に値が要る")?;
@@ -1065,7 +948,8 @@ fn parse_stun_fake(args: &[String]) -> Result<Parsed, String> {
     })))
 }
 
-const SHAPE_FAULT_KEYS: [&str; 11] = [
+/// 壊し方の引数の名前（`--`を除く）。値は`set_fault`が読む。
+const FAULT_KEYS: [&str; 11] = [
     "drop",
     "delay",
     "dup",
@@ -1079,8 +963,8 @@ const SHAPE_FAULT_KEYS: [&str; 11] = [
     "drop-after",
 ];
 
-/// B→Aの乱数のseedをA→Bと別の列にするための混ぜ値（`--b2a-fault-seed`を書かなかったとき）。値に意味は無い。
-/// 両方向が同じseedだと同じ通番に同じ結果が出て「両方向が同時に落ちる」形に偏るため。
+/// `--b2a-fault-seed`を省いたときにB→AのseedをA→Bと変えるための値。数に意味はない。
+/// seedが同じだと同じ通番に同じ結果が出て、両方向が同時に落ちる形に偏る。
 const B2A_SEED_MIX: u64 = 0x5DEE_CE66_D1CE_4E5B;
 
 fn set_fault(cfg: &mut FaultConfig, key: &str, v: &str) -> Result<(), String> {
@@ -1090,6 +974,7 @@ fn set_fault(cfg: &mut FaultConfig, key: &str, v: &str) -> Result<(), String> {
         "delay" => cfg.delay_pct = pct(v, &k)?,
         "dup" => cfg.dup_pct = pct(v, &k)?,
         "delay-max" => cfg.delay_max_ms = num_in(v, &k)?,
+        // 上限は`FaultConfig::validate`が調べる（`MAX_ONE_WAY_MS`・`MAX_JITTER_MS`）。
         "one-way-ms" => cfg.one_way_ms = num_in(v, &k)?,
         "jitter-ms" => cfg.jitter_ms = num_in(v, &k)?,
         "jitter-shape" => {
@@ -1105,9 +990,8 @@ fn set_fault(cfg: &mut FaultConfig, key: &str, v: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// `--shape`（遅延とロスを揺らす中継。`shape`）の形。`--scope`は受けない（loopbackだけ）。
-/// 書いたつもりの引数が黙って使われないよう、知らない引数は断る。
-/// 乱れは書き順に依らず「両方向の指定 → 向きごとの指定」の順に適用する。
+/// `--shape`（遅延とロスを揺らす中継）の引数を読む。loopbackだけで動くので`--scope`は受けない。使わない引数は断る。
+/// 乱れは書いた順によらず、両方向の指定の後に向きごとの指定を適用する。
 fn parse_shape(args: &[String]) -> Result<Parsed, String> {
     let mut a = None;
     let mut b = None;
@@ -1152,7 +1036,7 @@ fn parse_shape(args: &[String]) -> Result<Parsed, String> {
                 } else {
                     (None, other.strip_prefix("--").unwrap_or(other))
                 };
-                if !SHAPE_FAULT_KEYS.contains(&key) {
+                if !FAULT_KEYS.contains(&key) {
                     return Err(format!(
                         "--shape は --a --b --via-a --via-b --max-sec と乱れ（--drop --delay --dup --delay-max --one-way-ms --jitter-ms --jitter-shape --fault-seed --drop-every --drop-run --drop-after。先頭に --a2b- / --b2a- を付けると向きごと）だけと一緒に書ける（{other} は使えない）"
                     ));
@@ -1192,7 +1076,7 @@ fn parse_shape(args: &[String]) -> Result<Parsed, String> {
         b2a,
         max_sec: max_sec.unwrap_or(shape::DEFAULT_MAX_SEC),
     };
-    // アドレスのガード（loopbackだけ）・重なり・乱れの範囲・秒数は`Args::check`が見る（走らせるときにも見る）。
+    // アドレス・乱れ・秒数は`Args::check`が調べる。走らせるときにももう一度調べる。
     args.check()?;
     Ok(Parsed::Shape(Box::new(args)))
 }
@@ -1257,10 +1141,12 @@ mod tests {
         );
         assert_eq!((c.sim.fault.drop_every, c.sim.fault.drop_run), (7, 3));
         assert_eq!(c.sim.max_ms, 5_000);
+        let c = run_of("--bind [::1]:1 --peer [::1]:2 --fault-seed 5 --drop-after 900");
+        assert_eq!((c.sim.fault.seed, c.sim.fault.drop_after), (5, 900));
         assert!(!c.sim.follow);
         assert_eq!(
             (c.sim.word_mask, c.sim.life, c.sim.poll_ms),
-            (0xFFFF, 10, 1)
+            (MATCH_SEND_MASK, 10, 1)
         );
         let c = run_of(
             "--bind 127.0.0.1:7001 --follow --peer 127.0.0.1:7002 --load-ms 5 --mask 0xC4 --life 1",
@@ -1518,7 +1404,7 @@ mod tests {
 
     #[test]
     fn non_loopback_bind_and_peer_are_refused() {
-        // (引数, 理由の文に出るはずの語)。範囲の外は範囲の名前を、意味の無いアドレスは「どの範囲でも」を言う。
+        // (引数, 理由の文に出るはずの語)。範囲の外は範囲の名前を、意味のないアドレスは「どの範囲でも」を言う。
         const OUT: &str = "scope = loopback";
         const NEVER: &str = "どのネットワークの範囲でも";
         for (s, why) in [
@@ -1635,72 +1521,6 @@ mod tests {
     }
 
     #[test]
-    fn stun_probe_needs_internet_scope_and_two_destinations() {
-        let probe = |s: &str| match parse(&args(s), 1) {
-            Ok(Parsed::StunProbe(a)) => Ok(*a),
-            Ok(other) => panic!("{other:?}"),
-            Err(e) => Err(e),
-        };
-        let a = probe(
-            "--scope internet --bind 192.168.0.5:0 --stun-probe stun.cloudflare.com:3478 203.0.113.9:19302",
-        )
-        .unwrap();
-        assert_eq!(a.bind, "192.168.0.5:0".parse().unwrap());
-        assert_eq!(a.scope, Scope::Internet);
-        assert_eq!(
-            a.targets,
-            [
-                stun_probe::Target::Name {
-                    host: "stun.cloudflare.com".to_string(),
-                    port: 3478
-                },
-                stun_probe::Target::Addr("203.0.113.9:19302".parse().unwrap())
-            ]
-        );
-        assert!(
-            probe("--stun-probe a.example:1 b.example:2 --bind 127.0.0.1:0 --scope internet")
-                .is_ok()
-        );
-        for s in [
-            "--bind 127.0.0.1:0 --stun-probe a.example:1 b.example:2",
-            "--scope lan --bind 127.0.0.1:0 --stun-probe a.example:1 b.example:2",
-            "--scope loopback --bind 127.0.0.1:0 --stun-probe 127.0.0.1:1 127.0.0.1:2",
-        ] {
-            let e = probe(s).unwrap_err();
-            assert!(e.contains("--scope internet"), "{s}: {e}");
-        }
-        for s in [
-            "--scope internet --bind 127.0.0.1:0 --stun-probe a.example:1",
-            "--scope internet --bind 127.0.0.1:0 --stun-probe",
-            "--scope internet --bind 127.0.0.1:0 --stun-probe a.example:1 a.example:1",
-            "--scope internet --bind 127.0.0.1:0 --stun-probe a.example:1 b.example:2 c.example:3",
-            "--scope internet --stun-probe a.example:1 b.example:2",
-            "--scope internet --bind 0.0.0.0:0 --stun-probe a.example:1 b.example:2",
-            "--scope internet --bind localhost:0 --stun-probe a.example:1 b.example:2",
-            "--scope internet --bind 127.0.0.1:0 --stun-probe a.example:0 b.example:2",
-            "--scope internet --bind 127.0.0.1:0 --stun-probe 224.0.0.1:3478 b.example:2",
-            "--scope internet --bind 127.0.0.1:0 --stun-probe a_b.example:1 b.example:2",
-            "--scope internet --bind 127.0.0.1:0 --peer 127.0.0.1:2 --stun-probe a.example:1 b.example:2",
-            "--scope internet --bind 127.0.0.1:0 --stun 127.0.0.1:3 --stun-probe a.example:1 b.example:2",
-            "--scope internet --scope internet --bind 127.0.0.1:0 --stun-probe a.example:1 b.example:2",
-        ] {
-            assert!(probe(s).is_err(), "{s} を通した");
-        }
-        assert!(matches!(
-            parse(
-                &args("--bind 127.0.0.1:1 --peer 127.0.0.1:2 --scope internet"),
-                1
-            ),
-            Ok(Parsed::Run(_))
-        ));
-        assert_eq!(
-            parse(&args("--help --stun-probe a.example:1 b.example:2"), 1),
-            Ok(Parsed::Help),
-            "--help"
-        );
-    }
-
-    #[test]
     fn rewrite_takes_two_files_a_candidate_and_stays_in_scope() {
         let ok = match parse(
             &args("--rewrite-spectate-code in.txt out.txt --candidate 127.0.0.1:47022"),
@@ -1756,6 +1576,9 @@ mod tests {
             "--bind 127.0.0.1:1 --peer 127.0.0.1:2 --host-seat 3",
             "--bind 127.0.0.1:1 --peer 127.0.0.1:2 --segs 0",
             "--bind 127.0.0.1:1 --peer 127.0.0.1:2 --what 1",
+            // 向きごとの指定は`--shape`だけ。
+            "--bind 127.0.0.1:1 --peer 127.0.0.1:2 --a2b-drop 5",
+            "--bind 127.0.0.1:1 --peer 127.0.0.1:2 drop 5",
             "--bind 127.0.0.1:1 --peer 127.0.0.1:2 --seed",
             "--bind 127.0.0.1:1 --peer 127.0.0.1:2 --follow --segs 3",
             "--bind 127.0.0.1:1 --peer 127.0.0.1:2 --follow --frames 10",

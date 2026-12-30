@@ -1,8 +1,9 @@
-//! フックを書くWin32の層（unsafeはここと`stub.rs`・`win.rs`に閉じ込める。1つずつ`// SAFETY:`）。
+//! フックを書くためのWin32の呼び出し。`hook::HookEnv`と`detour::DetourEnv`の本物。
+//! スレッドの一覧・停止と再開・EIPの読み取り・コードの読み書き・トランポリンのページ・時計を受け持つ。
+//! どの順に呼ぶかと何があれば書かないかは`hook.rs`と`detour.rs`が決める。
 //!
-//! `hook::HookEnv`の本物: 自分のプロセスのスレッドの一覧（ToolHelp）、停止と再開、EIPの読み取り（`GetThreadContext`）、コードの読み直し（ヒープを使わない）、保護の一時的な変更とrel32の書き込みと命令キャッシュのフラッシュ、時計。
-//! 手順と判定（どの順に呼ぶか・何があれば書かないか）は`hook.rs`にだけ書く。
-//! **書く先は自分のプロセスのコードだけ**（他のプロセスのメモリに書くAPIは使わない）。書くのは`hook.rs`が期待バイト列の照合を通した4バイトだけ。ゲームのファイル・設定には触らない。
+//! 書くのは自分のプロセスのコードのうち呼び手が期待するバイト列と照合した範囲だけ。
+//! ほかのプロセスのメモリに書くAPIは使わない。ゲームのファイルと設定にも触らない。
 
 #[cfg(not(target_arch = "x86"))]
 compile_error!("hook_win.rs は 32 ビット（i686）専用（EIP・32 ビットのアドレスを前提にしている）");
@@ -36,8 +37,8 @@ use crate::stub;
 use crate::ticks::CopyRow;
 use crate::win::read_own_into;
 
-/// `THREADENTRY32`のうち所有プロセスのIDまで（`th32OwnerProcessID`の終わり）が埋まっているかの境目。
-/// ToolHelpは`dwSize`に書いた大きさを返す。足りなければその行を読まない。
+/// `THREADENTRY32`の先頭からプロセスID（`th32OwnerProcessID`）の終わりまでのバイト数。
+/// ToolHelpは埋めた大きさを`dwSize`に返す。これより小さい行はプロセスIDが入っていないので読まない。
 const THREADENTRY_OWNER_END: u32 = 16;
 
 pub struct RealHook {
@@ -46,16 +47,16 @@ pub struct RealHook {
 }
 
 impl RealHook {
-    /// 呼んだスレッド（読み取りのスレッド）を「自分」とする。止めるのは自分以外の全部。
+    /// 呼んだスレッドを「自分」とする。止めるのは自分以外の全部のスレッド。
     pub fn new() -> Self {
-        // SAFETY: どちらも引数の無い問い合わせ。
+        // SAFETY: どちらも引数のない問い合わせ。
         let (pid, me) = unsafe { (GetCurrentProcessId(), GetCurrentThreadId()) };
         RealHook { pid, me }
     }
 }
 
 fn last_error() -> u32 {
-    // SAFETY: 引数の無い呼び出し。直前のWin32の呼び出しの結果を指す。
+    // SAFETY: 引数のない呼び出し。直前のWin32の呼び出しの結果を指す。
     unsafe { GetLastError() }
 }
 
@@ -93,9 +94,8 @@ impl HookEnv for RealHook {
                 };
                 if h.is_null() {
                     let code = last_error();
-                    // 一覧を取った後に終わったスレッドはERROR_INVALID_PARAMETERで開けない。
-                    // もう居ないので止めなくてよい。
-                    // それ以外（権限など）で開けないスレッドは止められないので書かない。
+                    // 一覧を取った後に終わったスレッドはERROR_INVALID_PARAMETERで開けない。止める必要がないので飛ばす。
+                    // ほかの理由（権限など）で開けないスレッドは止められないので書くのをやめる。
                     if code != ERROR_INVALID_PARAMETER {
                         failure = Some(code);
                         break;
@@ -135,7 +135,7 @@ impl HookEnv for RealHook {
     }
 
     fn eip(&mut self, t: ThreadRef) -> Option<u32> {
-        // 制御レジスタ（EIP・ESPなど）だけを求める。x86のCONTEXTは固定長でスタックに確保する。
+        // EIPを含む制御レジスタだけを求める。CONTEXTは固定長でスタックに置くのでヒープを使わない。
         let mut ctx = CONTEXT {
             ContextFlags: CONTEXT_CONTROL_X86,
             ..Default::default()
@@ -158,7 +158,7 @@ impl HookEnv for RealHook {
         // SAFETY: アドレスと長さと新しい保護を渡し、元の保護を`old`に受け取るだけ。
         // アドレスが確保されていなければ失敗して0が返る（そのときは何も書かない）。
         // 範囲がページの境をまたいでも全部のページに効く。
-        // `old`は先頭のページのもの（0x0043112E〜0x00431131と検査の領域はどちらも1ページの中）。
+        // `old`は先頭のページのもの。ページの境をまたぐ地点はない前提（またいでもゲームのコードのページの保護はどれも同じ）。
         let ok =
             unsafe { VirtualProtect(at as *const c_void, len, PAGE_EXECUTE_READWRITE, &mut old) };
         if ok == 0 {
@@ -166,9 +166,9 @@ impl HookEnv for RealHook {
         }
         for (i, &b) in bytes.iter().enumerate() {
             // SAFETY: 直前のVirtualProtectで`[addr, addr + len)`を書き込み可能な保護にした。
-            // 呼び出し元（`hook::attempt_while_stopped`）は次を検証してから呼ぶ: 自分以外のスレッドを全部止めた・どのEIPもこの命令の5バイトに無い・止めたまま読み直した5バイトが期待どおり。
-            // 書くのはcallのrel32の4バイトだけ。オペコードは変えない。
-            // DllMainから書く呼び出し元（`window_win`・`calib_guard_win`）は別の前提。主スレッドがまだ走っていない間に書く。
+            // 書くのは照合した範囲の中だけ（callのrel32か、inline detourで差し替える命令）。
+            // `hook::attempt_while_stopped`は次を検証してから呼ぶ: 自分以外のスレッドを全部止めた・どのEIPも書き換える命令の中にない・止めたまま読み直したバイト列が期待どおり。
+            // DllMainから書く呼び手（`startup_patch`を使うものなど）は別の前提。主スレッドがまだ走っていない間に書く。
             unsafe { core::ptr::write_volatile(at.add(i), b) };
         }
         let mut dummy: u32 = 0;
@@ -192,7 +192,7 @@ impl HookEnv for RealHook {
     }
 
     fn set_copy_table(&mut self, rows: &[CopyRow]) {
-        // stub側で表を検査する。通らなければstubが件数0のままにする。
+        // `stub`が表を検査し、通らなければ0行（コピーしない）のままにする。
         // どちらになったかは計測の始まりで読み返してログに書く（`RecordEnv::copy_table`）。
         let _ = stub::set_copy_table(rows);
     }
@@ -218,7 +218,7 @@ impl HookEnv for RealHook {
     }
 
     fn now_ms(&self) -> u64 {
-        // SAFETY: 引数の無い問い合わせ。
+        // SAFETY: 引数のない問い合わせ。
         unsafe { GetTickCount64() }
     }
 
@@ -250,11 +250,11 @@ impl DetourEnv for RealHook {
         let at = addr as usize as *mut u8;
         for (i, &b) in bytes.iter().enumerate() {
             // SAFETY: `addr`はいま`alloc_trampoline`が確保した読み書き可能なページの先頭。
-            // `bytes`はその長さに収まる（確保したlenは`盗んだ長さ + 5`）。
+            // `bytes`は確保した長さ（元の命令の長さ + 5）に収まる。
             unsafe { core::ptr::write_volatile(at.add(i), b) };
         }
         let mut old: u32 = 0;
-        // SAFETY: いま確保したページを、盗んだ命令を実行できる保護（実行 ＋ 読み）にする。
+        // SAFETY: いま確保したページを、元の命令を実行できる保護（実行 ＋ 読み）にする。
         let ok = unsafe {
             VirtualProtect(
                 at as *const c_void,
@@ -349,7 +349,7 @@ mod tests {
         }
 
         fn call(&self) {
-            // SAFETY: `at`はPAGE_EXECUTE_READのページに書いた`call rel32; ret`で、飛び先は引数も戻り値も無い`extern "C" fn()`。
+            // SAFETY: `at`はPAGE_EXECUTE_READのページに書いた`call rel32; ret`で、飛び先は引数も戻り値もない`extern "C" fn()`。
             // スタックはcall / retで釣り合う。
             // 入口へ差し替えた後の領域はここで呼ばない。
             // 入口はesiをon_tickのthisとして読むので`call_with_regs`で呼ぶ。
@@ -380,7 +380,7 @@ mod tests {
 
     impl Drop for Region {
         fn drop(&mut self) {
-            // SAFETY: `with_call_to`で確保したページを1回だけ返す。このページへ飛ぶcallは検査の中にしか無い。
+            // SAFETY: `with_call_to`で確保したページを1回だけ返す。このページへ飛ぶcallは検査の中にしかない。
             unsafe { VirtualFree(self.base, 0, MEM_RELEASE) };
         }
     }
@@ -552,7 +552,7 @@ mod tests {
         let (tx, rx) = std::sync::mpsc::channel::<u32>();
         let stop_w = stop.clone();
         let worker = std::thread::spawn(move || {
-            // SAFETY: 引数の無い問い合わせ。
+            // SAFETY: 引数のない問い合わせ。
             tx.send(unsafe { GetCurrentThreadId() }).unwrap();
             while !stop_w.load(Ordering::Relaxed) {
                 core::hint::spin_loop();
@@ -616,7 +616,7 @@ mod tests {
 
     #[test]
     fn real_install_detour_redirects_through_draw_entry() {
-        use crate::detour::{DetourOutcome, install_detour};
+        use crate::detour::install_detour;
         use crate::draw;
         let _g = REAL_HOOK_TESTS.lock().unwrap_or_else(|e| e.into_inner());
 
@@ -664,7 +664,7 @@ mod tests {
         let calls0 = draw::draw_calls();
         let seq0 = draw::draw_next_seq();
         let r = install_detour(&mut env, &def, &[]);
-        assert_eq!(r.outcome, DetourOutcome::Written, "{r:?}");
+        assert!(r.written(), "{r:?}");
         assert_eq!(
             draw::DRAW_TRAMPOLINE.load(Ordering::SeqCst),
             r.trampoline.unwrap(),

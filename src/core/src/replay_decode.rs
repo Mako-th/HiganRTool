@@ -1,17 +1,20 @@
-//! リプレイ（`.rpy`）の暗号化・圧縮の部分を復号・展開する。
-//! マッチ（ステージの枠）ごと・フレームごとの1P / 2P（と3本目）の入力ワードを取り出す。
+//! リプレイ（`.rpy`）を復号・展開し、1フレームごとの1P / 2Pの入力を取り出す。書き直すときに使う暗号化と圧縮もここにある。
+//! 平文の部分（`T9RP`・`comp_size`・USERチャンク）だけを読むのは`replay.rs`。
 //!
-//! `replay.rs`は平文の部分（`T9RP`・`comp_size`・USERチャンク）だけを読む。こちらは`+0x18`から`comp_size`の手前を読む。
-//! 形の根拠はゲーム本体の読み込み・圧縮の逆アセンブル（コードはコピーしていない）。
-//! 復号は`0x0042060B`〜`0x00420631`、チェックサムは`0x0042063B`〜`0x0042064E`、展開は`0x00420694`〜`0x004206A8`、圧縮（展開の逆）は`0x00434020`。
-//! 圧縮の終わりはフラグ0と13 bitの0を書く。
-//! 8 bitにそろわなかった端数のビットは書かずに捨てる（`0x0043421B`〜`0x00434248`）。
-//! そのため展開側は終わりの印の位置の13 bitが足りなくても0として読む。
-//! 3本目の配列Cは`InputManager[2] + 0x2C`（1Pと2Pを合わせたワード）で、実データでは`A | B`と一致する。
-//! 読み出して`p3`として持つだけ。一致は強制しない。
-//! どんなバイト列を渡されてもパニックしない（添字は`get`・足し算は`checked_*`・出力の大きさに上限）。ヒープを使う（ゲームスレッドの外で呼ぶ）。
+//! 読む手順（`decode_inputs`）。2〜4はゲームの読み込みと同じ:
+//! 1. ヘッダを調べる（先頭の`T9RP`・バージョン・`comp_size`）
+//! 2. `+0x18`から`comp_size`の手前までを復号する（`0x0042060B`〜`0x00420631`）
+//! 3. チェックサムを照合する（`0x0042063B`〜`0x0042064E`）
+//! 4. `+0xC0`から後ろをLZSSで展開する（`0x00420694`〜`0x004206A8`）
+//! 5. 枠（ステージ）ごとのブロックから入力を読む
+//!
+//! ゲームの圧縮（`0x00434020`）は最後に終わりの印（フラグ0と13 bitの0）を書き、8 bitにそろわなかった端数のビットを捨てる（`0x0043421B`〜`0x00434248`）。
+//! そのため展開では終わりの印の13 bitが足りなくても0とみなす。
+//!
+//! どんなバイト列を渡されてもパニックしない（添字は`get`・足し算は`checked_*`・出力の大きさに上限）。
+//! ヒープを使うのでゲームのスレッドの外で呼ぶ。
 
-use crate::replay::{MAGIC, MIN_COMP_SIZE};
+use crate::replay::{COMP_SIZE_OFFSET, MAGIC, MIN_COMP_SIZE, read_u32};
 
 /// 復号の始まり（`+0x18`。`0x0042061B lea 0x18(%esi),%eax`）。
 pub const ENC_START: usize = 0x18;
@@ -23,35 +26,37 @@ pub const KEY_STEP: u8 = 7;
 pub const CHECKSUM_OFFSET: usize = 0x10;
 /// チェックサムの初期値（`0x0042063B mov $0x3f000318,%edi`）。
 pub const CHECKSUM_SEED: u32 = 0x3F00_0318;
-/// LZSSの入力の始まりで、展開後の本体（`image`の`0xC0`以降）の始まり（`0x0042069B lea 0xc0(%ebx)`）。
+/// 圧縮された本体の始まり。展開した本体も`image`の同じ位置から始まる（`0x0042069B lea 0xc0(%ebx)`）。
 pub const BODY_START: usize = 0xC0;
-/// `comp_size`（`+0x0C`）の位置。
-const COMP_SIZE_OFFSET: usize = 0x0C;
 /// LZSSの入力の長さの位置（`+0x18`。`0x00420697 mov 0x18(%edi),%edx`）。
-const LZSS_LEN_OFFSET: usize = 0x18;
+pub(crate) const LZSS_LEN_OFFSET: usize = 0x18;
 /// 展開後の長さの位置（`+0x1C`。`0x00420694 mov 0x1c(%edi),%eax`）。
-const DECOMP_SIZE_OFFSET: usize = 0x1C;
+pub(crate) const DECOMP_SIZE_OFFSET: usize = 0x1C;
 /// バージョン（`+0x04`。`0x004205FD cmpw $0x2,0x4(%esi)`）。
 const VERSION_OFFSET: usize = 0x04;
 /// `+0x06`は0でなければならない（`0x00420604`〜`0x00420609`）。
 const RESERVED_OFFSET: usize = 0x06;
 
-/// 展開後の長さの上限。
-/// 実物は1本で高々数百KB（1,455本の平均で約170 KB）なので桁違いに大きいヘッダの値は壊れているとして展開しない。
-/// 確保の爆発を避ける安全側の値。
+/// 展開後の長さの上限。実物は大きくても数百KBなのでこれを超えるヘッダは壊れているとみなして展開しない。
+/// 壊れた値のまま大量のメモリを確保しないため。
 pub const MAX_DECOMP_SIZE: u32 = 64 << 20;
 
-/// 配列A・B・C・Dのポインタ表の位置（各10本のu32）。
+/// 配列A〜Dのポインタ表の位置。1つの表はu32が10本（枠ごとに1本）。0 = その枠は使っていない。
 const ARRAY_TABLE: [usize; 4] = [0x20, 0x48, 0x70, 0x98];
-/// ポインタの本数（枠の数）。
+/// 枠の数。1つの枠に1つのステージの記録が入る。
 pub const SLOTS: usize = 10;
-/// 配列の名前（`ARRAY_TABLE`と同じ順。A = 1P、B = 2P、C = `InputManager[2]`、D = FPS表）。
+/// 配列の名前（`ARRAY_TABLE`と同じ順）。
+/// - A: 1Pの入力
+/// - B: 2Pの入力
+/// - C: ゲームが1Pと2Pを合わせた入力（`InputManager[2]`）
+/// - D: FPSの記録
 const ARRAY_NAMES: [char; 4] = ['A', 'B', 'C', 'D'];
-/// 最初のブロックが始まる位置（実物の1,455本すべてでここ）。
+/// 最初のブロックの位置。調べた実物のリプレイは全部ここから始まる。
 pub const BLOCKS_START: usize = 0x1EC;
-/// A / B / Cのブロックの先頭の構造体の長さ。その後ろに1フレームにつきu16。
+/// A / B / Cのブロックの先頭の構造体の長さ。その後ろに入力が1フレームにつきu16で1つ並ぶ。
 pub const STAGE_HEADER_LEN: usize = 0x20;
-/// 1つのチャンクのフレーム数（`cmpl $0xe0e,0x10(%ecx)` = 3598）。Dは30フレームに1バイト。チャンクごとに切り捨てる。
+/// 1つのチャンク（ゲームが記録を区切る単位）のフレーム数（`cmpl $0xe0e,0x10(%ecx)` = 3598）。
+/// Dの記録はチャンクごとに30フレームに満たない端数を切り捨てる。
 pub const CHUNK_FRAMES: usize = 3598;
 /// D（FPS表）は何フレームに1バイトか（`0x0042033A mov $0x1e,%ecx`）。
 pub const FPS_EVERY: usize = 30;
@@ -64,9 +69,9 @@ const GAME_MODE_OFFSET: usize = 0x1E4;
 /// 展開（LZSS）で読めなかった理由。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LzssError {
-    /// フラグ・リテラル・長さ・（0でない）位置の途中でデータが尽きた。
+    /// リテラル・長さ・（0でない）位置の途中でデータが尽きた。フラグが読めないときは`MissingTerminator`。
     Truncated,
-    /// 終わりの印（フラグ0と位置0）が無いまま尽きた。
+    /// 終わりの印（フラグ0と位置0）がないまま尽きた。
     MissingTerminator,
     /// 終わりの印の後に読まれないビットが残っている（ゲームの書き方は端数を捨てるので残らない）。
     TrailingBits { bits: usize },
@@ -77,7 +82,7 @@ pub enum LzssError {
 /// 復号・展開・配列の読み出しができなかった理由。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DecodeError {
-    /// 長さが`0x18`未満（ヘッダすら無い）。
+    /// 長さが`0x18`未満（ヘッダすらない）。
     TooShort { len: usize },
     /// 先頭4バイトが`T9RP`でない。
     BadMagic,
@@ -106,7 +111,7 @@ pub enum DecodeError {
         ptr: u32,
         len: usize,
     },
-    /// 2つのポインタが同じ位置を指す（ブロックの境目が決まらない）。
+    /// 2つのポインタが同じ位置を指す（ブロックの境目が決まらない）。空のDどうしは除く。
     SharedPointer { ptr: u32 },
     /// A・B・Cのどれかだけが0の枠（3本そろって書かれるはず）。
     MissingArray { slot: u8 },
@@ -116,10 +121,10 @@ pub enum DecodeError {
     FrameCountMismatch { slot: u8 },
 }
 
-/// サイド（1P / 2P）の面ごとの情報（ブロックの先頭の構造体）。
+/// サイド（1P / 2P）のステージごとの情報（ブロックの先頭の構造体）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SideInfo {
-    /// `+0x00`（u32。開始時の累計。内部値）。
+    /// `+0x00`（u32）。ステージの始まりのスコアの累計。ゲーム内部の値。画面に出る値はこの10倍。
     pub score: u32,
     /// `+0x06`（キャラID）。
     pub character: u8,
@@ -129,12 +134,13 @@ pub struct SideInfo {
     pub cpu_level: u16,
 }
 
-/// 1つの枠（ステージ）の入力。Matchは枠9だけを使う（実測1,358本）。ラウンドの区切りはファイルに無いので区切らない。
+/// 1つの枠（ステージ）の入力。Matchは枠9だけを使う。
+/// ラウンドの区切りはファイルにないので全部のラウンドの入力が続けて並ぶ。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StageInputs {
     /// 枠の番号（0〜9）。
     pub slot: u8,
-    /// 開始時の乱数の状態（Aの`+0x04`。ゲームが書き戻すのはAのもの）。
+    /// 開始時の乱数の状態（Aの`+0x04`）。BとCにも同じ値があるが、ゲームが書き戻すのはAの値。
     pub rng_seed: u16,
     pub p1: SideInfo,
     pub p2: SideInfo,
@@ -144,7 +150,7 @@ pub struct StageInputs {
     pub p2_inputs: Vec<u16>,
     /// C: `InputManager[2] + 0x2C`（実データでは`A | B`）。
     pub p3_inputs: Vec<u16>,
-    /// D: FPSの記録（30フレームに1バイト）。無ければ空。
+    /// D: FPSの記録（30フレームに1バイト）。なければ空。
     pub fps: Vec<u8>,
     /// Dの長さがフレーム数から決まる長さ（`expected_fps_len`）と同じかどうか。
     pub fps_len_ok: bool,
@@ -155,7 +161,7 @@ impl StageInputs {
         self.p1_inputs.len()
     }
 
-    /// `C != (A | B)`のフレームの数（実データでは0。0でなくても読み出しは通す）。
+    /// `C != (A | B)`のフレームの数。実データでは0。0でなくても読み込みは断らない。
     pub fn p3_not_or_count(&self) -> usize {
         self.p1_inputs
             .iter()
@@ -179,12 +185,7 @@ fn u16_at(b: &[u8], off: usize) -> Option<u16> {
     Some(u16::from_le_bytes([s[0], s[1]]))
 }
 
-fn u32_at(b: &[u8], off: usize) -> Option<u32> {
-    let s = b.get(off..off.checked_add(4)?)?;
-    Some(u32::from_le_bytes([s[0], s[1], s[2], s[3]]))
-}
-
-/// 復号（その場で）。鍵は1バイトごとに`KEY_STEP`を足す。
+/// その場で復号する。鍵は1バイトごとに`KEY_STEP`を足す。
 /// 鍵もバイトもu8で回る（`0x00420620`〜`0x00420625`）。
 pub fn decrypt_in_place(buf: &mut [u8], key: u8) {
     let mut k = key;
@@ -213,7 +214,7 @@ pub fn checksum(decrypted: &[u8], comp_size: usize) -> Option<u32> {
     )
 }
 
-/// LZSSの履歴の大きさ（`1 << 13`。`0x004341B6 and $0x1fff`）。
+/// LZSSの履歴（直前に展開したデータを残すリングバッファ）の大きさ（`1 << 13`。`0x004341B6 and $0x1fff`）。
 const HISTORY_SIZE: usize = 1 << 13;
 const HISTORY_MASK: usize = HISTORY_SIZE - 1;
 /// 書き込み位置の初期値（`0x0043406D movl $0x1,-0x14(%ebp)`。位置0は終わりの印に使うので空ける）。
@@ -221,6 +222,7 @@ pub const LZSS_INITIAL_WRITE: usize = 1;
 /// 一致の長さのビット幅と足す値（4 bit ＋ 3。長さは3〜18）。
 const LEN_BITS: u32 = 4;
 const LEN_MIN: usize = 3;
+const LEN_MAX: usize = LEN_MIN + (1 << LEN_BITS) - 1;
 const INDEX_BITS: u32 = 13;
 
 struct Bits<'a> {
@@ -249,9 +251,12 @@ impl Bits<'_> {
     }
 }
 
-/// LZSSを展開する。出力が`limit`バイトを超えたら断る。
-/// ゲームの書き方は端数を捨てるので終わりの印の13 bitは足りなくてもよい。
-/// 印が無い、または印の後にビットが残っていれば断る。
+/// LZSSを展開する。`data`は上位ビットから読むビット列で、次の2つが並ぶ:
+/// - フラグ1 → 8 bit: そのままの1バイト（リテラル）
+/// - フラグ0 → 位置13 bit → 長さ4 bit: 履歴のその位置から「長さ + 3」バイトをコピーする（一致）
+///
+/// フラグ0で位置が0なら終わりの印。ゲームの圧縮は端数を捨てるので印の13 bitは足りなくてもよい。
+/// 印がない・印の後にビットが残っている・出力が`limit`バイトを超えるときは断る。
 pub fn unlzss(data: &[u8], limit: usize) -> Result<Vec<u8>, LzssError> {
     let mut bits = Bits { data, pos: 0 };
     let mut history = vec![0u8; HISTORY_SIZE];
@@ -304,9 +309,107 @@ pub fn unlzss(data: &[u8], limit: usize) -> Result<Vec<u8>, LzssError> {
     }
 }
 
-/// 復号・展開した本体（`image`）。
-/// `image[..0x18]`は生のヘッダ。`image[0x18..0xC0]`は復号したヘッダ。`image[0xC0..]`は展開した本体。
-/// USERチャンクは含まない。
+/// 上位ビットから書くビット列。バイトにそろった分だけ出し、端数は捨てる（`0x0043421B`〜）。
+struct BitWriter {
+    out: Vec<u8>,
+    cur: u8,
+    n: u32,
+}
+
+impl BitWriter {
+    fn put(&mut self, bit: bool) {
+        self.cur = (self.cur << 1) | u8::from(bit);
+        self.n += 1;
+        if self.n == 8 {
+            self.out.push(self.cur);
+            self.cur = 0;
+            self.n = 0;
+        }
+    }
+
+    fn put_bits(&mut self, value: u32, width: u32) {
+        for i in (0..width).rev() {
+            self.put((value >> i) & 1 == 1);
+        }
+    }
+}
+
+/// `unlzss`の逆。ゲームの圧縮（`0x00434020`）と同じ形式で書く。
+/// 履歴の次の位置は一致に使わない:
+/// - 位置0: 終わりの印と区別できない
+/// - まだ書いていない位置: ゲームの展開は履歴を0で埋めないので何が入っているか分からない。ゲーム自身の圧縮もそこを指さない。指したリプレイはゲームの一覧で読めない枠になった
+pub fn lzss_compress(data: &[u8]) -> Vec<u8> {
+    let mut w = BitWriter {
+        out: Vec::new(),
+        cur: 0,
+        n: 0,
+    };
+    let mut history = vec![0u8; HISTORY_SIZE];
+    let mut filled = vec![false; HISTORY_SIZE];
+    let mut write = LZSS_INITIAL_WRITE;
+    let mut i = 0usize;
+    while i < data.len() {
+        // 履歴の全部の位置から一番長い一致を探す。
+        let mut best_len = 0usize;
+        let mut best_pos = 0usize;
+        let max = LEN_MAX.min(data.len() - i);
+        if max >= LEN_MIN {
+            for pos in 1..HISTORY_SIZE {
+                let mut len = 0usize;
+                while len < max {
+                    let q = (pos + len) & HISTORY_MASK;
+                    // `q`がこの一致で先に書く位置なら書いた後の値（元のデータ）と比べる。
+                    let back = (q + HISTORY_SIZE - write) & HISTORY_MASK;
+                    let src = if back < len {
+                        data[i + back]
+                    } else if filled[q] {
+                        history[q]
+                    } else {
+                        break;
+                    };
+                    if src != data[i + len] {
+                        break;
+                    }
+                    len += 1;
+                }
+                if len > best_len {
+                    best_len = len;
+                    best_pos = pos;
+                    if len == max {
+                        break;
+                    }
+                }
+            }
+        }
+        if best_len >= LEN_MIN {
+            w.put(false);
+            w.put_bits(best_pos as u32, INDEX_BITS);
+            w.put_bits((best_len - LEN_MIN) as u32, LEN_BITS);
+            for k in 0..best_len {
+                history[write] = data[i + k];
+                filled[write] = true;
+                write = (write + 1) & HISTORY_MASK;
+            }
+            i += best_len;
+        } else {
+            w.put(true);
+            w.put_bits(u32::from(data[i]), 8);
+            history[write] = data[i];
+            filled[write] = true;
+            write = (write + 1) & HISTORY_MASK;
+            i += 1;
+        }
+    }
+    // 終わりの印: フラグ0と13 bitの0。端数は書かない。
+    w.put(false);
+    w.put_bits(0, INDEX_BITS);
+    w.out
+}
+
+/// 復号・展開した本体（`image`）を作る。USERチャンクは含まない。
+/// - `image[..0x18]`: 元のままのヘッダ
+/// - `image[0x18..0xC0]`: 復号したヘッダ
+/// - `image[0xC0..]`: 展開した本体
 pub fn decode_image(file: &[u8]) -> Result<Vec<u8>, DecodeError> {
     let len = file.len();
     if len < ENC_START {
@@ -325,7 +428,7 @@ pub fn decode_image(file: &[u8]) -> Result<Vec<u8>, DecodeError> {
     if reserved != 0 {
         return Err(DecodeError::BadReserved { value: reserved });
     }
-    let comp_size = u32_at(file, COMP_SIZE_OFFSET).ok_or(DecodeError::TooShort { len })?;
+    let comp_size = read_u32(file, COMP_SIZE_OFFSET).ok_or(DecodeError::TooShort { len })?;
     let comp = comp_size as usize;
     if comp_size < MIN_COMP_SIZE || comp > len {
         return Err(DecodeError::CompSizeOutOfRange { comp_size, len });
@@ -340,12 +443,12 @@ pub fn decode_image(file: &[u8]) -> Result<Vec<u8>, DecodeError> {
         decrypt_in_place(enc, key);
     }
     let computed = checksum(&buf, comp).ok_or(DecodeError::TooShort { len })?;
-    let stored = u32_at(&buf, CHECKSUM_OFFSET).ok_or(DecodeError::TooShort { len })?;
+    let stored = read_u32(&buf, CHECKSUM_OFFSET).ok_or(DecodeError::TooShort { len })?;
     if computed != stored {
         return Err(DecodeError::ChecksumMismatch { stored, computed });
     }
 
-    let lzss_len = u32_at(&buf, LZSS_LEN_OFFSET).ok_or(DecodeError::TooShort { len })?;
+    let lzss_len = read_u32(&buf, LZSS_LEN_OFFSET).ok_or(DecodeError::TooShort { len })?;
     let expected_lzss = comp_size - MIN_COMP_SIZE;
     if lzss_len != expected_lzss {
         return Err(DecodeError::LzssLenField {
@@ -353,7 +456,7 @@ pub fn decode_image(file: &[u8]) -> Result<Vec<u8>, DecodeError> {
             expected: expected_lzss,
         });
     }
-    let decomp = u32_at(&buf, DECOMP_SIZE_OFFSET).ok_or(DecodeError::TooShort { len })?;
+    let decomp = read_u32(&buf, DECOMP_SIZE_OFFSET).ok_or(DecodeError::TooShort { len })?;
     if decomp > MAX_DECOMP_SIZE {
         return Err(DecodeError::DecompSizeTooLarge { size: decomp });
     }
@@ -373,14 +476,14 @@ pub fn decode_image(file: &[u8]) -> Result<Vec<u8>, DecodeError> {
     Ok(image)
 }
 
-/// 30フレームに1バイトのDの長さ（チャンクごとに切り捨て）。
+/// `frames`フレームのDの長さ（バイト）。チャンクごとに端数を切り捨てる。
 pub fn expected_fps_len(frames: usize) -> usize {
     (frames / CHUNK_FRAMES) * (CHUNK_FRAMES / FPS_EVERY) + (frames % CHUNK_FRAMES) / FPS_EVERY
 }
 
 fn side_info(block: &[u8]) -> Option<SideInfo> {
     Some(SideInfo {
-        score: u32_at(block, 0x00)?,
+        score: read_u32(block, 0x00)?,
         character: *block.get(0x06)?,
         human_cpu: *block.get(0x07)?,
         cpu_level: u16_at(block, 0x0A)?,
@@ -398,19 +501,20 @@ fn words(block: &[u8]) -> Option<Vec<u16>> {
     )
 }
 
-/// 展開した本体から枠ごとの入力を読む。ブロックは隙間なく並ぶ。そのため各ブロックの終わりは「次に大きいポインタ」（最後は本体の終わり）。
+/// 展開した本体から枠ごとの入力を読む。
+/// ブロックは隙間なく並ぶのでブロックの終わりは次に大きいポインタ（最後のブロックは本体の終わり）とする。
 pub fn read_inputs(image: &[u8]) -> Result<ReplayInputs, DecodeError> {
     if image.len() < BLOCKS_START {
         return Err(DecodeError::ImageTooShort { len: image.len() });
     }
-    // ポインタを全部集める。
+    // ポインタを全部集め、指す範囲を調べる。
     // A・B・Cのブロックは必ず0x20バイト以上あるので本体の中を指す。
-    // Dは30フレーム未満だと空になりうる。そのため本体の終わりを指してもよく、空のDどうしは同じ位置を指しうる。
+    // Dは30フレーム未満だと空になる。空のDは本体の終わりを指すことも、ほかの空のDと同じ位置を指すこともある。
     let mut ptrs = [[0u32; SLOTS]; 4];
     let mut starts: Vec<(u32, usize)> = Vec::new();
     for (ai, base) in ARRAY_TABLE.iter().enumerate() {
         for (slot, cell) in ptrs[ai].iter_mut().enumerate() {
-            let p = u32_at(image, base + 4 * slot)
+            let p = read_u32(image, base + 4 * slot)
                 .ok_or(DecodeError::ImageTooShort { len: image.len() })?;
             if p == 0 {
                 continue;
@@ -443,7 +547,7 @@ pub fn read_inputs(image: &[u8]) -> Result<ReplayInputs, DecodeError> {
         if p == 0 {
             return None;
         }
-        // 同じ位置を指すDが後ろの枠にあればこのDは空（ファイルの中の並びは枠の順）。
+        // 同じ位置を指すDが後ろの枠にあればこのDは空。ブロックはファイルの中で枠の順に並ぶため。
         if ai == 3 && ((slot + 1)..SLOTS).any(|s2| ptrs[3][s2] == p) {
             return image.get(p as usize..p as usize);
         }
@@ -624,9 +728,70 @@ mod tests {
         assert_eq!(unlzss(&[0b0000_0001], 10), Err(LzssError::Truncated));
     }
 
+    /// 履歴を`fill`で埋めて展開する。ゲームの展開は履歴を0で埋めないので埋める値を変えても結果が同じかを見る。
+    /// 圧縮の側の誤りを見逃さないよう定数は共有しない。
+    fn unlzss_with_fill(data: &[u8], fill: u8) -> Vec<u8> {
+        let bit = |p: usize| (data[p / 8] >> (7 - p % 8)) & 1;
+        let take = |p: &mut usize, n: usize| {
+            let mut v = 0usize;
+            for _ in 0..n {
+                v = (v << 1) | usize::from(bit(*p));
+                *p += 1;
+            }
+            v
+        };
+        let mut history = vec![fill; 8192];
+        let mut write = 1;
+        let mut out = Vec::new();
+        let mut p = 0usize;
+        while p + 14 <= data.len() * 8 {
+            if take(&mut p, 1) == 1 {
+                let b = take(&mut p, 8) as u8;
+                out.push(b);
+                history[write] = b;
+                write = (write + 1) % 8192;
+                continue;
+            }
+            let mut from = take(&mut p, 13);
+            if from == 0 {
+                break;
+            }
+            for _ in 0..take(&mut p, 4) + 3 {
+                let b = history[from];
+                out.push(b);
+                history[write] = b;
+                write = (write + 1) % 8192;
+                from = (from + 1) % 8192;
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn compress_never_reads_unwritten_history() {
+        // 先頭が0の並びだと0のまま書いていない履歴の位置に一致してしまう。
+        let mut data = vec![0x77u8, 0x61, 0x50, 0x01];
+        data.extend(std::iter::repeat_n(0u8, 40));
+        data.extend((0..3000u32).map(|i| (i % 13) as u8));
+        data.extend(std::iter::repeat_n(0u8, 100));
+        let c = lzss_compress(&data);
+        assert_eq!(unlzss_with_fill(&c, 0x00), data);
+        assert_eq!(
+            unlzss_with_fill(&c, 0xAA),
+            data,
+            "書いていない履歴の位置を指す一致がある"
+        );
+    }
+
+    #[test]
+    fn compress_ends_with_dropped_partial_byte() {
+        // 空は14 bitで1バイト、リテラル1つは 9 + 14 = 23 bitで2バイト。
+        assert_eq!(lzss_compress(&[]), vec![0x00]);
+        assert_eq!(lzss_compress(&[0xFF]), vec![0xFF, 0x80]);
+    }
+
     #[test]
     fn lzss_round_trips_including_window_wrap() {
-        use crate::replay_build::lzss_compress;
         let mut rng = XorShift(0xC0FF_EE11);
         let mut cases: Vec<Vec<u8>> = vec![
             vec![],
@@ -719,7 +884,7 @@ mod tests {
 
     #[test]
     fn hand_assembled_file_decodes() {
-        // 本体（`0xC0`以降）: 0x1EC − 0xC0 = 0x12Cバイトのヘッダ部 ＋ A・B・C各 0x20 + 6 ＋ D は無し。
+        // 本体（`0xC0`以降）: 0x1EC − 0xC0 = 0x12Cバイトのヘッダ部 ＋ A・B・C各 0x20 + 6 ＋ D はなし。
         let a_ptr = 0x1ECu32;
         let blk = 0x20 + 6;
         let mut body = vec![0u8; 0x12C];
@@ -977,7 +1142,8 @@ mod tests {
 
     #[test]
     fn random_bytes_never_panic() {
-        // 半分は正しい形の合成リプレイを何バイトか壊したもの。奥まで届いた本数が0でないことも見る（全部が入口で断られると測れていない）。
+        // 半分は正しい形の合成リプレイを何バイトか壊したもの。
+        // 全部が入口で断られると奥の処理を調べたことにならないので奥まで届いた本数も見る。
         let mut rng = XorShift(0x9E37_79B9);
         let (mut ok, mut reached_lzss, mut reached_arrays) = (0u32, 0u32, 0u32);
         let base = build_replay(&sample_spec(200));

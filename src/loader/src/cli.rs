@@ -1,7 +1,9 @@
-//! コマンドラインの読み取り（pure）。使い方の全文は`USAGE`。
-//! `--game`なしのときは覚えているth09.exeの場所を使う。無いか使えないときだけウィンドウで選ばせる（`--choose-game`なら常にウィンドウ）。
-//! `--ini` / `--script`はDLLが読む場所を環境変数で子へ渡す（同じPCの2つのゲームに別々のポートと台本を持たせる）。
-//! 自己検査（`--selftest`・`--selftest-target`）は配布ビルド（feature `dist`）には含めない。
+//! コマンドラインの引数を読む。使い方の全文は`USAGE`。
+//! - `--game`なし: 覚えているth09.exeの場所を使う。ないか使えなければウィンドウで選んでもらう。`--choose-game`ならいつも選んでもらう
+//! - `--game`あり: 指定したth09.exeを使う。`--ini`・`--script`などの開発用の引数はこのときだけ使える
+//! - `--selftest`・`--selftest-target`: 自己検査。配布ビルド（feature `dist`）にはない
+//!
+//! `--ini`と`--script`の場所は環境変数で花映塚のプロセスへ渡し、DLLが読む。同じPCの2つの花映塚に別々のポートと台本を持たせるため。
 
 use std::ffi::OsString;
 use std::path::PathBuf;
@@ -13,27 +15,47 @@ use crate::ui_lang::by_lang;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum GameSource {
-    /// iniの`[loader] game`は読み書きしない。
+    /// `--game`で指定した場所。iniの`[loader] game`は読み書きしない。
     Path(PathBuf),
-    /// `--game`なし。`choose`なら覚えた場所があってもウィンドウを出す。
+    /// `--game`なし。覚えている場所を使う。`choose`がtrueなら覚えていてもウィンドウで選び直してもらう。
     Remembered { choose: bool },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LaunchArgs {
+    pub game: GameSource,
+    pub dll: Option<PathBuf>,
+    pub ini: Option<PathBuf>,
+    pub script: Option<PathBuf>,
+    /// 同じPCの2つ目の花映塚として起動するかどうか。ゲームの二重起動の判定を通すため起動前にプロセスのメモリを1か所書き換える（`launch::SECOND_INSTANCE`）。
+    pub second: bool,
+    pub no_clipboard: bool,
+    /// 接続コードのウィンドウが開いた直後に選ぶ同期方式。人が`0`〜`8`か`delay`と打ったのと同じ処理を通る。ウィンドウを開かない起動では使わない。
+    pub choose: Option<Pick>,
+    /// 花映塚のウィンドウを前面に出さないかどうか。`--script`があればfalseでも前面に出さない。
+    pub background: bool,
+}
+
+impl LaunchArgs {
+    /// 開発用の引数があるかどうか。あれば更新を確認しない。
+    pub fn has_dev_args(&self) -> bool {
+        self.ini.is_some()
+            || self.script.is_some()
+            || self.second
+            || self.no_clipboard
+            || self.choose.is_some()
+            || self.background
+    }
+
+    /// 花映塚のウィンドウを前面に出さずに起動するかどうか。
+    pub fn launches_in_background(&self) -> bool {
+        self.background || self.script.is_some()
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Command {
-    Launch {
-        game: GameSource,
-        dll: Option<PathBuf>,
-        ini: Option<PathBuf>,
-        script: Option<PathBuf>,
-        /// 起動前にプロセスのメモリを1か所書き換える（`launch::SECOND_INSTANCE`）。
-        second: bool,
-        no_clipboard: bool,
-        /// ウィンドウが開いた直後に`0`〜`8`か`delay`と打ったのと同じ経路で対戦の形を選ぶ。ウィンドウを開かない実行には効かない。
-        choose: Option<Pick>,
-        /// `--script`を指定したときはこれを指定しなくても同じ動作になる。
-        background: bool,
-    },
+    Launch(LaunchArgs),
     #[cfg(not(feature = "dist"))]
     SelfTest {
         dll: Option<PathBuf>,
@@ -45,7 +67,7 @@ pub enum Command {
     Help,
 }
 
-/// 自己検査の行。配布ビルドの使い方には出さない（`concat!`は展開したマクロの文字列も受ける）。
+/// 使い方のうち自己検査の行。配布ビルドでは空にする。`concat!`に渡せるように定数でなくマクロにする。
 #[cfg(not(feature = "dist"))]
 macro_rules! selftest_usage_ja {
     () => {
@@ -129,7 +151,7 @@ pub fn parse(args: &[OsString], lang: Lang) -> Result<Command, String> {
     let mut script: Option<PathBuf> = None;
     #[cfg(not(feature = "dist"))]
     let mut selftest = false;
-    // 配布ビルドには自己検査の引数が無い（下の分岐は常に「なし」になる）。
+    // 配布ビルドに自己検査の引数はない。下の分岐を共通にするため値だけを置く。
     #[cfg(feature = "dist")]
     let selftest = false;
     let mut second = false;
@@ -215,7 +237,7 @@ pub fn parse(args: &[OsString], lang: Lang) -> Result<Command, String> {
     if help {
         return Ok(Command::Help);
     }
-    // 自己検査とそのターゲットにはこれらのオプションの渡し先が無い。黙って捨てずエラーにする。
+    // これらの引数は`--game`で起動するときしか使い道がない。黙って捨てずに誤りにする。
     if game.is_none()
         && (ini.is_some()
             || script.is_some()
@@ -234,7 +256,7 @@ pub fn parse(args: &[OsString], lang: Lang) -> Result<Command, String> {
         return Err(choose_game_conflict(lang));
     }
     match (game, selftest, target) {
-        (game, false, None) => Ok(Command::Launch {
+        (game, false, None) => Ok(Command::Launch(LaunchArgs {
             game: match game {
                 Some(g) => GameSource::Path(g),
                 None => GameSource::Remembered {
@@ -248,7 +270,7 @@ pub fn parse(args: &[OsString], lang: Lang) -> Result<Command, String> {
             no_clipboard,
             choose,
             background,
-        }),
+        })),
         #[cfg(not(feature = "dist"))]
         (None, true, None) => Ok(Command::SelfTest { dll }),
         #[cfg(not(feature = "dist"))]
@@ -284,7 +306,7 @@ fn only_one_of(lang: Lang) -> String {
     .to_string()
 }
 
-// 配布ビルドでは`selftest`が常にfalse・`target`が常にNoneなので、実際にはここへ来ない。
+// 配布ビルドでは`selftest`がいつもfalseで`target`がいつもNoneなので実際にはここへ来ない。
 #[cfg(feature = "dist")]
 fn only_one_of(lang: Lang) -> String {
     match lang {
@@ -292,11 +314,6 @@ fn only_one_of(lang: Lang) -> String {
         Lang::En => "Invalid combination of arguments",
     }
     .to_string()
-}
-
-/// 起動したウィンドウを前面にしないかどうか。`--script`か`--background`ならしない。台本の無い普通の起動は前面に出す。
-pub fn launches_in_background(background: bool, script: Option<&PathBuf>) -> bool {
-    background || script.is_some()
 }
 
 fn twice(lang: Lang, name: &str) -> String {
@@ -323,7 +340,7 @@ mod tests {
     fn parses_the_three_forms_and_rejects_mixtures() {
         assert_eq!(
             p(&["--game", "C:\\g\\a.exe"]),
-            Ok(Command::Launch {
+            Ok(Command::Launch(LaunchArgs {
                 game: GameSource::Path("C:\\g\\a.exe".into()),
                 dll: None,
                 ini: None,
@@ -332,11 +349,11 @@ mod tests {
                 no_clipboard: false,
                 choose: None,
                 background: false,
-            })
+            }))
         );
         assert_eq!(
             p(&["--dll", "d.dll", "--game", "a.exe"]),
-            Ok(Command::Launch {
+            Ok(Command::Launch(LaunchArgs {
                 game: GameSource::Path("a.exe".into()),
                 dll: Some("d.dll".into()),
                 ini: None,
@@ -345,7 +362,7 @@ mod tests {
                 no_clipboard: false,
                 choose: None,
                 background: false,
-            })
+            }))
         );
         #[cfg(not(feature = "dist"))]
         {
@@ -360,7 +377,7 @@ mod tests {
         assert_eq!(p(&["-h"]), Ok(Command::Help));
         assert_eq!(
             p(&[]),
-            Ok(Command::Launch {
+            Ok(Command::Launch(LaunchArgs {
                 game: GameSource::Remembered { choose: false },
                 dll: None,
                 ini: None,
@@ -369,13 +386,13 @@ mod tests {
                 no_clipboard: false,
                 choose: None,
                 background: false,
-            })
+            }))
         );
         assert!(p(&["--game"]).is_err());
         assert!(p(&["--game", "a.exe", "--selftest"]).is_err());
         assert!(p(&["--game", "a.exe", "--game", "b.exe"]).is_err());
         assert!(p(&["--selftest-target", "x.dll", "--dll", "y.dll"]).is_err());
-        assert!(p(&["--vpatch"]).is_err());
+        assert!(p(&["--no-such-option"]).is_err());
     }
 
     #[test]
@@ -389,7 +406,7 @@ mod tests {
                 "--ini",
                 "C:\\s\\two_host.ini"
             ]),
-            Ok(Command::Launch {
+            Ok(Command::Launch(LaunchArgs {
                 game: GameSource::Path("a.exe".into()),
                 dll: None,
                 ini: Some("C:\\s\\two_host.ini".into()),
@@ -398,11 +415,11 @@ mod tests {
                 no_clipboard: false,
                 choose: None,
                 background: false,
-            })
+            }))
         );
         assert_eq!(
             p(&["--game", "a.exe", "--ini", "x.ini"]),
-            Ok(Command::Launch {
+            Ok(Command::Launch(LaunchArgs {
                 game: GameSource::Path("a.exe".into()),
                 dll: None,
                 ini: Some("x.ini".into()),
@@ -411,7 +428,7 @@ mod tests {
                 no_clipboard: false,
                 choose: None,
                 background: false,
-            })
+            }))
         );
         assert!(p(&["--game", "a.exe", "--ini"]).is_err());
         assert!(p(&["--game", "a.exe", "--ini", "a", "--ini", "b"]).is_err());
@@ -425,7 +442,7 @@ mod tests {
     fn second_goes_with_game_only() {
         assert_eq!(
             p(&["--game", "a.exe", "--second"]),
-            Ok(Command::Launch {
+            Ok(Command::Launch(LaunchArgs {
                 game: GameSource::Path("a.exe".into()),
                 dll: None,
                 ini: None,
@@ -434,7 +451,7 @@ mod tests {
                 no_clipboard: false,
                 choose: None,
                 background: false,
-            })
+            }))
         );
         assert!(p(&["--game", "a.exe", "--second", "--second"]).is_err());
         assert!(p(&["--selftest", "--second"]).is_err());
@@ -444,7 +461,7 @@ mod tests {
     #[test]
     fn no_clipboard_goes_with_game_only_and_defaults_off() {
         let launch = |args: &[&str]| match p(args) {
-            Ok(Command::Launch { no_clipboard, .. }) => Some(no_clipboard),
+            Ok(Command::Launch(LaunchArgs { no_clipboard, .. })) => Some(no_clipboard),
             _ => None,
         };
         assert_eq!(launch(&["--game", "a.exe", "--no-clipboard"]), Some(true));
@@ -459,7 +476,7 @@ mod tests {
     #[test]
     fn choose_is_the_same_reading_as_the_typed_pick() {
         let choose = |args: &[&str]| match p(args) {
-            Ok(Command::Launch { choose, .. }) => Some(choose),
+            Ok(Command::Launch(LaunchArgs { choose, .. })) => Some(choose),
             _ => None,
         };
         assert_eq!(choose(&["--game", "a.exe"]), Some(None));
@@ -501,9 +518,7 @@ mod tests {
     #[test]
     fn background_and_script_pick_the_quiet_start() {
         let bg = |args: &[&str]| match p(args) {
-            Ok(Command::Launch {
-                background, script, ..
-            }) => Some(launches_in_background(background, script.as_ref())),
+            Ok(Command::Launch(a)) => Some(a.launches_in_background()),
             _ => None,
         };
         assert_eq!(bg(&["--game", "a.exe", "--script", "s.txt"]), Some(true));
@@ -525,7 +540,7 @@ mod tests {
     #[test]
     fn choose_game_goes_with_the_remembered_form_only() {
         let src = |args: &[&str]| match p(args) {
-            Ok(Command::Launch { game, .. }) => Some(game),
+            Ok(Command::Launch(LaunchArgs { game, .. })) => Some(game),
             _ => None,
         };
         assert_eq!(

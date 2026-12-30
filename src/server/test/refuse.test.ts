@@ -1,14 +1,14 @@
-// 観戦の断りの検査: 入口（index.ts）→ ルーム（room.ts）をローカルのworkerdの上で本物のWebSocketで叩く。
-// 断りは観戦用のルーム（名の先頭`w.`）のhostが送り、来る観戦者（guest）を4403で閉じる。hostは残す。
+// 観戦を断る動きの検査。入口（index.ts）からルーム（room.ts）までを、ローカルのworkerdの上で本物のWebSocketを使って通す。
+// 観戦用のルーム（名前が`w.`で始まる）のhostが断ると、来た観戦者（guest）を4403で閉じる。hostは残す。
 import { evictDurableObject, runDurableObjectAlarm, runInDurableObject } from "cloudflare:test";
 import { describe, expect, it } from "vitest";
 import { Close, newRandomRoomName, spectateRoomName } from "../src/rules";
 import { Client, connect, fakeCode, freshRoom, sleep, stubFor, ticketFor } from "./helpers";
 
-/** 観戦用のルームの名 → その名のチケット（hostになるのに要る）。 */
+/** 観戦用のルーム名 → そのルームのチケット（hostになるのに要る）。 */
 const tickets = new Map<string, string>();
 
-/** 観戦用のルームの名（割り当ての名から導く。実際の観戦用のルームと同じ形）。 */
+/** 観戦用のルーム名を作る。実際と同じく割り当てのルーム名から計算する。 */
 async function watchRoom(): Promise<string> {
   const w = await spectateRoomName(newRandomRoomName());
   tickets.set(w, await ticketFor(w));

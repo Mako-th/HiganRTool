@@ -1,49 +1,45 @@
-//! 2台の突き合わせ（`peer_sim --compare2 A.csv B.csv`）。同じPCで本物の花映塚を2つ走らせたときの両方のdllの`_net_frames.csv`を比べる。
-//! 使ったフレームの列 (seg, frame, 1P, 2P)が同じかを見る。両者の余裕と待ちの分布（p50 / p95 / p99 / max）と待ちを1 msの枠で数えた表を出す。分布の書き方は`compare.rs`と同じ。
-//! 一致の決まり: 短い方の全部の行について長い方の同じ番目の行と (seg, frame, 1P, 2P)が同じ（`same_key`）。どちらかが0行なら比べられていないので食い違いとする。
-//! 長い方の余りは「最後に一致した行の delay + 1」行まで許す。
-//! lockstepでは相手の入力ワードがdelayフレーム先まで届いている。BYEの後に受けた側が使い切ると、その分だけ先へ進みうる。この説明は推定。本物どうしの実測の余りはまだ無い。
-//! delayは一致の条件に入れない。違う行の数だけ別の1行で出す（`Outcome2::delay_only`）。
-//! delayは書き出す時点の今のD（`netplay/rollback.rs`の`cur_delay()`）なのでマッチの途中でDを替えると両台で違いうる。
-//! 読むだけのツール（ファイルは`main.rs`が読む）。
+//! 本物の花映塚2台の記録（DLLの`_net_frames.csv`）どうしを突き合わせる（`peer_sim --compare2 A.csv B.csv`）。
+//! 両者が同じ入力ワードを同じ順で使ったかを調べる。両者の余裕と待ちの時間の分布、待ちを1 msごとに数えた表も出す。
+//!
+//! 一致の条件（全部を満たすとき）:
+//! - どちらも1行以上ある。0行は比べられていないので食い違いにする
+//! - 短い方の全部の行が長い方の同じ番目の行と同じ。比べるのはseg・frame・1P・2P（`same_key`）
+//! - 長い方の余りは「最後に一致した行のディレイ + 1」行まで
+//!
+//! 余りを許すのは、lockstepでは相手の入力ワードがディレイのフレーム数だけ先まで届いているため。
+//! BYEの後に受けた側が使い切るとその分だけ先へ進みうる（推定。本物どうしの余りの実測はまだない）。
+//! ディレイの違いは条件に入れず行数だけを出す（`Outcome2::delay_only`）。
+//! ファイルは`main.rs`が読む。ここは文字列を返すだけ。
 
-use std::collections::BTreeMap;
 use std::fmt::Write as _;
 
-use crate::compare::{DllRow, Row, dist, row_text, same_key, verdict};
+use crate::compare::{
+    DllRow, Row, delay_changes, dist, head_wait_line, margin_lines, matched_prefix, row_text,
+    seg_line, verdict, wait_line,
+};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Outcome2 {
     pub a_rows: usize,
     pub b_rows: usize,
-    /// 先頭から続けて一致した行の数（delayは入らない）。
+    /// 先頭から続けて一致した行の数。ディレイの違いは見ない。
     pub matched: usize,
-    /// 先頭から一致した行のうちdelayだけが違った行の数（一致の判定には入れない）。
+    /// 先頭から一致した行のうちディレイだけが違った行の数。一致の判定には入れない。
     pub delay_only: usize,
-    /// 最初に食い違った番目とそこの両者の行（片方が尽きていればNone）。
+    /// 最初に食い違った行の番号（0から）と両者の行。行が尽きた側は`None`。
     pub first_diff: Option<(usize, Option<Row>, Option<Row>)>,
+    /// 長い方の余りの行数。
     pub tail: usize,
-    /// 余りを許す上限（最後に一致した行の両台のdelayの大きい方 + 1。一致が0行なら0）。
+    /// 余りを許す上限。最後に一致した行の両者のディレイの大きい方に1を足した数。一致が0行なら0。
     pub tail_limit: usize,
     pub ok: bool,
 }
 
 pub fn compare2(a: &[DllRow], b: &[DllRow]) -> Outcome2 {
-    let matched = a
-        .iter()
-        .zip(b)
-        .take_while(|(x, y)| same_key(&x.row, &y.row))
-        .count();
-    // 一致の後ろは数えない（そこは一致と言っていない行）。
-    let delay_only = a
-        .iter()
-        .zip(b)
-        .take(matched)
-        .filter(|(x, y)| x.row.delay != y.row.delay)
-        .count();
+    let (matched, delay_only) = matched_prefix(a.iter().map(|r| &r.row), b.iter().map(|r| &r.row));
     let short = a.len().min(b.len());
     let tail = a.len().max(b.len()) - short;
-    // 最後に一致した行のdelayは途中の切替で両台が違いうるので大きい方 + 1。
+    // マッチの途中でディレイを変えると最後に一致した行のディレイが両者で違うことがある。
     let tail_limit = matched.checked_sub(1).map_or(0, |i| {
         let d = |rows: &[DllRow]| rows.get(i).map_or(0, |r| usize::from(r.row.delay));
         d(a).max(d(b)) + 1
@@ -71,7 +67,11 @@ pub fn compare2(a: &[DllRow], b: &[DllRow]) -> Outcome2 {
 /// 待ちを数える枠の数（0 / 1 ms未満 / 1〜15 msの1 msごと / 16 ms以上）。
 const WAIT_BINS: usize = 18;
 
-/// 待ち（µs）を枠に分ける。0は待たなかった。1は1 ms未満。k + 1 はk ms以上 k + 1 ms未満（k = 1〜15）。17は16 ms以上。
+/// 待ち（µs）を数える枠の番号。
+/// - 0: 待たなかった
+/// - 1: 1 ms未満
+/// - 2〜16: 1 msごと。番号nは n − 1 ms以上 n ms未満
+/// - 17: 16 ms以上
 fn wait_bin(us: u64) -> usize {
     match us {
         0 => 0,
@@ -110,34 +110,13 @@ fn wait_table(rows: &[DllRow]) -> String {
 }
 
 fn side(s: &mut String, label: &str, rows: &[DllRow]) {
-    let mut margins: Vec<u64> = rows.iter().filter_map(|d| d.margin_us).collect();
-    let unknown = rows.len() - margins.len();
-    let _ = writeln!(
-        s,
-        "{label} の余裕（相手の語が揃ってから使うまで。{} フレームのうち {} 件。分からない {} 件は seg の始まりの穴埋め）: {}",
-        rows.len(),
-        margins.len(),
-        unknown,
-        dist(&mut margins)
-    );
-    let mut by_delay: BTreeMap<u8, Vec<u64>> = BTreeMap::new();
-    for d in rows {
-        if let Some(m) = d.margin_us {
-            by_delay.entry(d.row.delay).or_default().push(m);
-        }
-    }
-    for (k, v) in by_delay.iter_mut() {
-        let _ = writeln!(s, "  delay {k}（{} 件）: {}", v.len(), dist(v));
-    }
-    let mut waits: Vec<u64> = rows.iter().map(|d| d.wait_us).collect();
-    let mut long: Vec<u64> = waits.iter().copied().filter(|&w| w >= 1_000).collect();
-    let _ = writeln!(
-        s,
-        "{label} の待ち（使った tick で、取得の後に相手の入力ワードを待った時間。{} フレームのうち 1 ms 以上 {} 件）: {}",
-        rows.len(),
-        long.len(),
-        dist(&mut waits)
-    );
+    margin_lines(s, label, rows);
+    wait_line(s, label, rows);
+    let mut long: Vec<u64> = rows
+        .iter()
+        .map(|d| d.wait_us)
+        .filter(|&w| w >= 1_000)
+        .collect();
     let _ = writeln!(
         s,
         "  1 ms 以上の待ちだけ（{} 件）: {}",
@@ -150,18 +129,10 @@ fn side(s: &mut String, label: &str, rows: &[DllRow]) {
         rows.len(),
         wait_table(rows)
     );
-    let mut heads: Vec<u64> = rows.iter().map(|d| d.head_wait_us).collect();
-    let head_long = heads.iter().filter(|&&w| w >= 1_000).count();
-    let _ = writeln!(
-        s,
-        "{label} の先頭の待ち（使った tick の先頭で、入力を読む前に相手の入力ワードを待った時間。列の無い古いログは 0。{} フレームのうち 1 ms 以上 {} 件）: {}",
-        rows.len(),
-        head_long,
-        dist(&mut heads)
-    );
+    head_wait_line(s, label, rows);
 }
 
-/// `a_name` / `b_name`は表示に使う名前。
+/// 突き合わせの文と一致したかどうかを返す。`a_name`と`b_name`は表示に使う名前。
 pub fn report2(a: &[DllRow], b: &[DllRow], a_name: &str, b_name: &str) -> (String, bool) {
     let o = compare2(a, b);
     let mut s = String::new();
@@ -192,22 +163,8 @@ pub fn report2(a: &[DllRow], b: &[DllRow], a_name: &str, b_name: &str) -> (Strin
             row_text(y)
         );
     }
-    let segs: BTreeMap<u16, usize> = a.iter().fold(BTreeMap::new(), |mut m, d| {
-        *m.entry(d.row.seg).or_insert(0) += 1;
-        m
-    });
-    let _ = writeln!(
-        s,
-        "seg ごとのフレーム（A）: {}",
-        segs.iter()
-            .map(|(k, v)| format!("{k}:{v}"))
-            .collect::<Vec<_>>()
-            .join(" ")
-    );
-    let changes = a
-        .windows(2)
-        .filter(|w| matches!(w, [x, y] if x.row.delay != y.row.delay))
-        .count();
+    seg_line(&mut s, "A", a);
+    let changes = delay_changes(a).len();
     let _ = writeln!(
         s,
         "delay（A）: 最初 {} / 変わり目 {} 個",

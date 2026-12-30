@@ -1,10 +1,9 @@
-//! 本ログの名前と本ログの中の「起動の区切り」の行。DLLが書き、ローダーが読む。
-//!
-//! 本ログは日ごとの1ファイル（`dll_YYYYMMDD.log`）に起動のたびに追記する。そのため1つの実行の範囲は区切りの行で見分ける。
+//! 本ログのファイル名と、本ログの中で起動ごとの範囲を分ける区切りの行。DLLが書き、ローダーが読む。
+//! 本ログは1日に1つのファイル（`dll_YYYYMMDD.log`）。起動するたびに追記する。1回分を取り出すには区切りの行を探す。
 
 #![forbid(unsafe_code)]
 
-/// 本ログと隣のファイルの名前の先頭。
+/// DLLが書くログのファイル名の先頭。本ログにも、本ログと一緒に書くCSVなどにも付く。
 pub const LOG_PREFIX: &str = "dll_";
 
 /// 起動の区切りの行の先頭。
@@ -13,13 +12,13 @@ pub const RUN_HEADER_PREFIX: &str = "==== 起動 pid ";
 const RUN_HEADER_SUFFIX: &str = " ====";
 const SEP: &str = " / ";
 
-/// 区切りの行: `==== 起動 pid <PID> / <時刻> / <回ごとの名前の元> ====`。
-/// 回ごとの名前の元は隣のファイル（`<元>_net_frames.csv.gz`など）の名前の先頭。
+/// 区切りの行を作る。形は`==== 起動 pid <PID> / <時刻> / <stem> ====`。
+/// `stem`はその起動で書くCSVなどのファイル名の先頭（`<stem>_net_frames.csv.gz`など）。
 pub fn run_header(pid: u32, time: &str, stem: &str) -> String {
     format!("{RUN_HEADER_PREFIX}{pid}{SEP}{time}{SEP}{stem}{RUN_HEADER_SUFFIX}")
 }
 
-/// 日ごとの本ログの名前（`dll_YYYYMMDD.log`）かどうか。
+/// 1日に1つの本ログの名前（`dll_YYYYMMDD.log`）かどうか。
 pub fn is_daily_log_name(name: &str) -> bool {
     let Some(rest) = name
         .strip_prefix(LOG_PREFIX)
@@ -30,7 +29,7 @@ pub fn is_daily_log_name(name: &str) -> bool {
     rest.len() == 8 && rest.bytes().all(|b| b.is_ascii_digit())
 }
 
-/// 区切りの行から（PID, 回ごとの名前の元）。形が違えばNone。
+/// 区切りの行から（PID, `stem`）を取り出す。形が違えば`None`。
 fn parse_header(line: &str) -> Option<(u32, &str)> {
     let body = line
         .strip_prefix(RUN_HEADER_PREFIX)?
@@ -42,18 +41,19 @@ fn parse_header(line: &str) -> Option<(u32, &str)> {
     Some((pid, stem))
 }
 
-/// 1行（改行を除く）が区切りの行ならそのPID。大きな本ログを行ごとに読む側が全体を持たずに区切りを探すのに使う。
+/// 区切りの行ならそのPID。`line`は改行を除いた1行。大きな本ログを全部メモリに載せずに1行ずつ調べるときに使う。
 pub fn header_pid(line: &str) -> Option<u32> {
     parse_header(line).map(|(p, _)| p)
 }
 
-/// `pid`の実行の範囲: そのPIDの最後の区切りの行から次の区切りの行（どのPIDでも）の手前まで。
+/// 本ログのうち1回の起動の範囲。`text`は区切りの行から次の区切りの行（PIDは問わない）の手前まで。
 #[derive(Debug, PartialEq, Eq)]
 pub struct RunSection<'a> {
     pub stem: &'a str,
     pub text: &'a str,
 }
 
+/// `pid`の最後の起動の範囲を探す。同じPIDが前の起動でも使われていることがあるので最後のものを選ぶ。
 pub fn last_run_section(text: &str, pid: u32) -> Option<RunSection<'_>> {
     let mut headers: Vec<(usize, u32, &str)> = Vec::new();
     let mut at = 0;
@@ -109,7 +109,7 @@ mod tests {
     #[test]
     fn only_a_whole_line_header_with_the_same_pid_counts() {
         let h = run_header(12, "t", "dll_x");
-        // PIDの前方一致（12と123）・行の途中・CRLF・形の崩れ。
+        // PIDの一部だけが同じ行（12と123）・行の途中の区切り・CRLF・形の崩れた区切り。
         let text = format!(
             "{}\nx\n{}\r\ny\r\n前置き {h}\n==== 起動 pid 12 / t ====\n",
             run_header(123, "t", "dll_long"),

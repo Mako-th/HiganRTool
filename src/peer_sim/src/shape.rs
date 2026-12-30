@@ -1,8 +1,15 @@
-//! 遅延とロスを揺らすUDPの中継（`peer_sim --shape`）。同じPCの本物の花映塚2台（dll同士）の間に挟み、向きごとに「落とす・遅らせる・重ねる・一定の遅れ」を掛ける。ロールバックと観戦を本物2台の間でローカルに検証する土台。
-//! peer_sim自身の乱れ（`fault`）は自分が送る入力ワードにしか掛からない。巻き戻しの正しさは本物どうしの間でしか見えないので中継は運ぶだけに徹する。
-//! ポートを2つ開く。`via_a`でaから受けたものを`via_b`からbへ送り（A→B）、`via_b`でbから受けたものを`via_a`からaへ送る（B→A）。dllの`peer`を中継のポートに向ければdllには相手が中継に見える。
-//! 中身は読まずにそのまま運ぶ（書き換えれば認証タグで捨てられる）。送信元が受けたポートの向きの相手（a / b）と違うものは捨てて数える（`route`。知らない送信元を中継すると別人の入力ワードが見える）。
-//! 乱れは向きごとに別の`Faults`（別の乱数の列）で決める（決め方は`sim.rs`の`Tx::send`と同じ）。ガードはloopbackだけ。開く前（`Args::check`）と送る直前に見る。
+//! 遅延とロスを揺らすUDPの中継（`peer_sim --shape`）。同じPCの本物の花映塚2台（AとB）の間に挟み、rollbackと観戦を検証する。
+//! peer_simの送信を壊す`fault`とは別に要る。巻き戻しが正しいかは本物どうしの間でしか見えないため。
+//!
+//! ポートを2つ開く:
+//! - `via_a`: Aから受けたものを`via_b`からBへ送る（A→B）。Aのiniの`peer`に書く
+//! - `via_b`: Bから受けたものを`via_a`からAへ送る（B→A）。Bのiniの`peer`に書く
+//!
+//! 守ること:
+//! - 中身は読まずにそのまま運ぶ。書き換えると認証タグが合わずに捨てられる
+//! - 送信元がその向きの相手でなければ捨てて数える（`route`）。運ぶと別人の入力ワードが混ざる
+//! - 乱れは向きごとに別の乱数で決める（`Faults`）
+//! - loopbackだけで動かす。開く前（`Args::check`）と送る直前に調べる
 
 use std::net::{SocketAddr, UdpSocket};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -10,17 +17,17 @@ use std::time::{Duration, Instant};
 
 use higanr_core::guard::{self, Scope};
 
-use crate::fault::{Fate, FaultConfig, Faults};
+use crate::fault::{FaultConfig, Faults, JitterShape, take_due};
 
 /// `Args::max_sec`の既定（30分）。
 pub const DEFAULT_MAX_SEC: u32 = 1_800;
 
-/// `--max-sec`の上限（2時間。落とし忘れて受信ソケットが残らないための上限）。
+/// `--max-sec`の上限（2時間）。止め忘れても受信ソケットが残り続けないようにする。
 pub const MAX_MAX_SEC: u32 = 7_200;
 
 pub const REPORT_EVERY_SEC: u64 = 10;
 
-/// 運ぶ向き。`AtoB`はaから受けてbへ（受けるポートは`via_a`で出すポートは`via_b`）。
+/// 運ぶ向き。`AtoB`はAから`via_a`で受けて`via_b`からBへ送る。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Dir {
     AtoB,
@@ -52,7 +59,7 @@ impl Dir {
     }
 }
 
-/// 本物の2台の受信ソケット（それぞれのゲームが送り出すアドレス。dllのiniの`bind`）。
+/// 本物の2台が通信に使うアドレス（DLLのiniの`bind`）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Ends {
     pub a: SocketAddr,
@@ -72,31 +79,34 @@ impl Ends {
     }
 }
 
-/// 受けた1通の行き先の判断。`arrived`は着いたポートが受ける向き。
-/// 送信元がその向きの送信元と同じときだけその向きで運ぶ。
-/// 食い違うもの（aが`via_b`へ送った・知らない相手）は`None`（捨てて数える）。
+/// 受けた1通を運ぶ向き。`arrived`は届いたポートの向き、`from`は送信元。
+/// 送信元がその向きの相手でなければ`None`（Aが`via_b`へ送った・知らない相手）。呼び手は捨てて数える。
 pub fn route(ends: &Ends, arrived: Dir, from: SocketAddr) -> Option<Dir> {
     (from == ends.source(arrived)).then_some(arrived)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct LaneCounts {
-    /// 受けて運ぶことにした通数（送信元違いは含まない）。
+    /// 運ぶことにした通数。送信元が違ったものは含まない。
     pub received: u64,
     pub dropped: u64,
-    /// 運命が「遅らせる」だった通数（一定の遅れだけの通は数えない）。
+    /// 割合の指定で遅らせた通数。一定の遅れだけのものは含まない。
     pub delayed: u64,
     pub dupped: u64,
-    /// 実際に送り出したコピーの数（重ねた分を含む）。
+    /// 送り出したコピーの数。重ねた分を含む。
     pub emitted: u64,
+    /// 送信元が違って捨てた通数。
     pub foreign: u64,
     pub send_errors: u64,
+    /// 揺らぎの遅れを足したコピーの数。
     pub jittered: u64,
 }
 
+/// 片方の向きの乱れと、遅らせている途中のコピー。
 #[derive(Debug, Clone)]
 pub struct Lane {
     faults: Faults,
+    /// （送る時刻ms, 中身）。
     pending: Vec<(u32, Vec<u8>)>,
     emitted: u64,
     foreign: u64,
@@ -114,23 +124,14 @@ impl Lane {
         }
     }
 
-    /// 受けた1通に運命を決める。いますぐ出すコピーを`out`に足す。一定の遅れは運命を決めた後で、届けるコピーの全部へ足す。
+    /// 受けた1通をどう壊すかを決める。すぐ送るコピーは`out`に足す。遅らせるコピーは後で`due`が出す。
     pub fn accept(&mut self, now: u32, bytes: &[u8], out: &mut Vec<Vec<u8>>) {
-        let lag = self.faults.one_way_ms();
-        match self.faults.decide() {
-            Fate::Deliver => self.after(now, lag, bytes, out),
-            Fate::Drop => {}
-            Fate::Delay(ms) => self.after(now, lag.saturating_add(ms), bytes, out),
-            Fate::Dup(ms) => {
-                self.after(now, lag, bytes, out);
-                self.after(now, lag.saturating_add(ms), bytes, out);
-            }
+        for after_ms in self.faults.copies().into_iter().flatten() {
+            self.after(now, after_ms, bytes, out);
         }
     }
 
     fn after(&mut self, now: u32, after_ms: u32, bytes: &[u8], out: &mut Vec<Vec<u8>>) {
-        // 揺らぎはコピー1通ごとに別に生成する。
-        let after_ms = after_ms.saturating_add(self.faults.jitter());
         if after_ms == 0 {
             self.emitted += 1;
             out.push(bytes.to_vec());
@@ -140,18 +141,11 @@ impl Lane {
         }
     }
 
+    /// 送る時刻になったコピーを`out`に足す。
     pub fn due(&mut self, now: u32, out: &mut Vec<Vec<u8>>) {
-        let emitted = &mut self.emitted;
-        self.pending.retain(|(at, b)| {
-            // 差で比べる（u32のmsの折り返しでも正しい）。
-            if (now.wrapping_sub(*at) as i32) >= 0 {
-                *emitted += 1;
-                out.push(b.clone());
-                false
-            } else {
-                true
-            }
-        });
+        let due = take_due(&mut self.pending, now);
+        self.emitted += due.len() as u64;
+        out.extend(due);
     }
 
     pub fn note_foreign(&mut self) {
@@ -181,7 +175,7 @@ impl Lane {
 pub struct Args {
     pub a: SocketAddr,
     pub b: SocketAddr,
-    /// A向けのポート（Aのiniの`peer`に書くアドレス）。
+    /// A向けのポート。Aのiniの`peer`に書くアドレス。
     pub via_a: SocketAddr,
     pub via_b: SocketAddr,
     pub a2b: FaultConfig,
@@ -204,8 +198,8 @@ impl Args {
         }
     }
 
-    /// 開く前の検査。次が全部成り立つこと。
-    /// 4つのアドレスが全部loopback・互いに違う（同じアドレスだと自分へ送り返すループができる）・乱れの設定が読める・秒数が範囲の中。
+    /// 開く前に設定を調べる。4つのアドレスが全部loopbackで互いに違うこと、乱れの設定、秒数の範囲。
+    /// 同じアドレスがあると自分へ送り返すループができる。
     pub fn check(&self) -> Result<(), String> {
         guard::check_peer(self.a, Scope::Loopback).map_err(|e| format!("--a: {e}"))?;
         guard::check_peer(self.b, Scope::Loopback).map_err(|e| format!("--b: {e}"))?;
@@ -258,11 +252,15 @@ pub fn describe(cfg: &FaultConfig) -> String {
         ("決め打ちの落とし 続ける通数", u64::from(cfg.drop_run)),
         ("これを越えたら全部落とす通番", cfg.drop_after),
     ];
-    let set: Vec<String> = items
+    let mut set: Vec<String> = items
         .iter()
         .filter(|(_, v)| *v != 0)
         .map(|(k, v)| format!("{k} {v}"))
         .collect();
+    // 分布が違うと同じ幅でも遅れ方が変わる。
+    if cfg.jitter_ms != 0 && cfg.jitter_shape == JitterShape::Spiky {
+        set.push("揺らぎの分布 spiky".to_string());
+    }
     if set.is_empty() {
         format!("なし（seed {}）", cfg.seed)
     } else {
@@ -307,7 +305,8 @@ pub fn run(
     run_with_sockets(args, sock_a, sock_b, stop, on_line)
 }
 
-/// 開いたポートで走らせる（検査用）。`sock_a`はA向けのポート。`sock_b`はB向けのポート。`stop`が立つか`max_sec`で終わる。
+/// 開いたソケットで走らせる。検査はこれを直接呼ぶ。`sock_a`は`via_a`、`sock_b`は`via_b`のソケット。
+/// `stop`がtrueになるか`max_sec`秒が過ぎたら終わる。
 pub fn run_with_sockets(
     args: &Args,
     sock_a: UdpSocket,
@@ -338,19 +337,21 @@ pub fn run_with_sockets(
         let now = elapsed_ms as u32;
         for dir in Dir::ALL {
             let (rx, tx) = socks[dir.idx()];
-            // 受け続ける相手がいても遅らせたコピーを出す番が回るように。
+            // 1回に受ける数を限る。受け続ける相手がいても遅らせたコピーを送る番が回る。
             for _ in 0..256 {
                 match rx.recv_from(&mut buf) {
                     Ok((n, from)) => match route(&ends, dir, from) {
                         Some(d) => {
                             out.clear();
-                            lanes[d.idx()].accept(now, &buf[..n], &mut out);
+                            // 周回の始めの時刻から数えると、このスレッドが止められていた分だけ遅れが短くなる。
+                            let at = t0.elapsed().as_millis() as u32;
+                            lanes[d.idx()].accept(at, &buf[..n], &mut out);
                             send_all(&mut lanes[d.idx()], tx, ends.dest(d), &out);
                         }
                         None => lanes[dir.idx()].note_foreign(),
                     },
                     Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
-                    // 相手のポートが閉じていたときのICMPの跳ね返り（Windowsの10054）や大きすぎる1通は読み捨てる。
+                    // 相手のポートが閉じていたときのエラー（ICMPの通知。Windowsの10054）と大きすぎる1通は無視する。
                     Err(_) => {}
                 }
             }
@@ -602,6 +603,15 @@ mod tests {
         });
         assert_eq!(s, "落とす% 2・一定の遅れms 30（seed 9）");
         assert_eq!(describe(&FaultConfig::default()), "なし（seed 0）");
+        let spiky = FaultConfig {
+            jitter_ms: 40,
+            jitter_shape: JitterShape::Spiky,
+            ..FaultConfig::default()
+        };
+        assert_eq!(
+            describe(&spiky),
+            "揺らぎの幅ms 40・揺らぎの分布 spiky（seed 0）"
+        );
     }
 
     #[test]
@@ -707,8 +717,9 @@ mod tests {
         let t = Instant::now();
         rig.b.send_to(b"b-to-a\x00\xff", rig.via_b).unwrap();
         let (bytes, from) = recv(&rig.a).expect("B→A が着かない");
+        // 中継の時刻はミリ秒未満を切り捨てるので1 msまで短くなる。
         assert!(
-            t.elapsed() >= Duration::from_millis(60),
+            t.elapsed() >= Duration::from_millis(59),
             "一定の遅れが効かない"
         );
         assert_eq!(bytes, b"b-to-a\x00\xff");

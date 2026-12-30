@@ -1,14 +1,16 @@
-//! 観戦のリングバッファ: ゲームのスレッド（書き手1本）が、使うことが確定した入力のワード・止める地点のSELECTの結果・選択の画面で入った押下（`wire::Record`）を書く。
-//! 受信スレッド（読み手1本。`spectate_host.rs`）がそれを取り出して`SpectateHost::push`する。
+//! 観戦者へ送る記録（`wire::Record`）を対戦のホストのゲームのスレッドから受信スレッドへ渡すリングバッファ。
+//! 記録は使うことが確定した入力ワード・選択の画面で入った押下・止める地点で揃ったSELECTなど。
+//! 書くのはゲームのスレッドだけ、読むのは受信スレッド（`spectate_host.rs`）だけ。読んだ記録は`SpectateHost::push`へ渡る。
 //!
-//! - 書き手は確保・ロック待ち・ブロッキングI/O・パニックしうる添字を持たない。
-//!   枠は固定長のアトミック変数の配列。枠を`Relaxed`で書いてから書いた数を`Release`で進め、読み手は書いた数を`Acquire`で読んでから枠を読む。
-//! - 溢れても対戦は止めない。書けなかった記録は捨ててカウントし、次の`Seg`まで捨て続ける（途中が欠けた列を観戦者へ渡さない）。
-//!   次に書けた`Seg`には`after_gap`のフラグが付く。読み手は`Record::End(Cancelled)`を挟んで「ここで切れた」を観戦者に知らせる。
-//! - 1枠9ワード（36 B）。`Record::Name`が最長。ほかの記録は先頭の5ワード（`BASE_WORDS`）だけを書く。ワードの割り付けはリングバッファの中だけの形で、ワイヤの形とは無関係。
+//! 守る前提:
+//! - 書く側は確保・ロック待ち・ブロッキングI/O・パニックしうる添字を使わない
+//! - 書く側は枠を`Relaxed`で書いてから書いた数を`Release`で進める。読む側は書いた数を`Acquire`で読んでから枠を読む
+//! - 溢れても対戦は止めない。次の`Seg`（マッチの始まり）まで記録を捨てる。途中が欠けた列を観戦者へ渡さないため
+//! - 溢れた後の最初の`Seg`には`after_gap`のフラグを付ける。読む側はその前に`Record::End(Cancelled)`を挟み、記録が途切れたことを観戦者に知らせる
 //!
-//! `RING_LEN` = 4096記録は、受信スレッドが1秒止まっても溢れない見積もり: 書くのは1 tickに1〜2記録（60 tick/秒で1秒に最大120記録ほど）。
-//! 受信スレッドはPING・INPUTのたび（約4 ms〜16 ms）と、観戦者がいる間は1 msの待ちの上限ごとにリングバッファを空にする（見積もりで、測っていない）。
+//! `RING_LEN`は受信スレッドが1秒止まっても溢れない数にした（見積もり。測っていない）。
+//! - 書く数: 1 tickに1〜2記録。1秒に最大120ほど
+//! - 読む間隔: パケットを受けるたび（相手のINPUTは約16 msごと）。何も届かなければ`net_udp::RECV_POLL`（50 ms）ごと
 #![forbid(unsafe_code)]
 
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
@@ -16,13 +18,14 @@ use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use higanr_core::wire::{ByeReason, CheckKind, Record, Seat, Select, Step, StepKind, WatchCheck};
 
 pub const RING_LEN: usize = 4096;
-/// 1枠のワード数（名前の記録が使う 1 + 8ワード）。
+/// 1枠のワード数。最も長い`Record::Name`が使う数（種類など1ワード ＋ 名前8ワード）。この詰め方はプロセスの中だけで使い、通信の形式とは関係ない。
 pub(crate) const WORDS: usize = 9;
-/// 名前の記録以外が使うワード数（`Record::Select`の5ワード）。書き手はこの数だけ書く。
+/// 名前以外の記録で書くワード数。その中で最も長い`Record::Select`に合わせた。
 const BASE_WORDS: usize = 5;
-/// ワード0のbit 8: 溢れの後の最初の記録（`Seg`）。
+/// ワード0のbit 8。溢れた後の最初の`Seg`に付ける。
 const FLAG_AFTER_GAP: u32 = 1 << 8;
 
+// 記録の種類。ワード0の下位8 bitに入れる。
 const K_SEG: u32 = 1;
 const K_SELECT: u32 = 2;
 const K_STEP: u32 = 3;
@@ -31,10 +34,10 @@ const K_FRAME: u32 = 5;
 const K_END: u32 = 6;
 const K_NAME: u32 = 7;
 const K_STATS: u32 = 8;
-/// 照合の記録。値の作り方はワード0のbit 12〜15（bit 8・9は溢れのフラグと受け渡しの飛びのフラグが使う）。
+/// 照合の記録。値の作り方（`CheckKind`）はワード0のbit 12〜15に入れる。bit 8〜10はこのリングと`WatchFeed`のフラグが使う。
 const K_CHECK: u32 = 9;
 
-/// 記録をワードに詰める（`unpack`の逆）。戻り値の2つ目は書くワードの数。
+/// 記録をワードに詰める。戻り値は（ワードの列, 書くワードの数）。元に戻すのは`unpack`。
 pub(crate) fn pack(rec: &Record) -> ([u32; WORDS], usize) {
     let mut w = [0u32; WORDS];
     match rec {
@@ -108,8 +111,7 @@ fn seat_of(v: u32) -> Option<Seat> {
     }
 }
 
-/// リングバッファのワードからSTEPの種類を復元する。形式の切替（`StepKind::Format`）は観戦のストリームに積まない（`NetPlay::menu_tick`・`wire::decode`）。
-/// そのためリングバッファの中にあっても読まない（`None` = 読み手がカウントする異常）。
+/// STEPの種類を元に戻す。同期方式の切替（`StepKind::Format`）は観戦者へ送らない記録なので入っていても`None`にする。
 fn kind_of(v: u32) -> Option<StepKind> {
     u8::try_from(v)
         .ok()
@@ -125,7 +127,7 @@ fn half(v: u32, shift: u32) -> u16 {
     (v >> shift) as u16
 }
 
-/// ワードから記録を復元する。リングバッファの中の値は`pack`しか作らないので`None`は起きないはず（読み手がカウントする）。
+/// ワードを記録に戻す。戻せなければ`None`。中身は`pack`が作った値だけなので起きないはず。起きたら読む側が`bad`に数える。
 pub(crate) fn unpack(w: &[u32; WORDS]) -> Option<Record> {
     let kind = w[0] & 0xFF;
     Some(match kind {
@@ -200,21 +202,21 @@ pub(crate) fn unpack(w: &[u32; WORDS]) -> Option<Record> {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Popped {
     pub rec: Record,
-    /// 直前に溢れて記録を捨てた（この記録は溢れの後の最初の`Seg`）。
+    /// この記録の直前で溢れて記録を捨てたかどうか。trueになるのは溢れた後の最初の`Seg`だけ。
     pub after_gap: bool,
 }
 
-/// カウント（ログ用）。
+/// ログに出す数。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct RingCounts {
     pub pushed: u32,
-    /// リングバッファが埋まっていて捨てた記録。
+    /// 満杯で書けなかった記録の数。
     pub dropped_full: u32,
-    /// 溢れの後に次の`Seg`まで捨てた記録。
+    /// 溢れた後に次の`Seg`が来るまでに捨てた記録の数。
     pub dropped_gap: u32,
-    /// 溢れた回数（欠けの数）。
+    /// 溢れた回数。
     pub gaps: u32,
-    /// 読み手が復元できなかった枠（起きないはず）。
+    /// 記録に戻せなかった枠の数。起きないはず。
     pub bad: u32,
 }
 
@@ -222,7 +224,7 @@ pub struct SpectateRing {
     cells: Box<[[AtomicU32; WORDS]]>,
     written: AtomicU32,
     read: AtomicU32,
-    /// 溢れて次の`Seg`まで捨てている（書き手だけが書く）。
+    /// 溢れた後で次の`Seg`を待っているかどうか。trueの間は`Seg`以外を捨てる。書くのは書く側だけ。
     gap: AtomicBool,
     pushed: AtomicU32,
     dropped_full: AtomicU32,
@@ -232,12 +234,12 @@ pub struct SpectateRing {
 }
 
 impl SpectateRing {
-    /// 確保は起動時のこの1回だけ。
+    /// 確保するのは作るときの1回だけ。
     pub fn new() -> Self {
         Self::with_len(RING_LEN)
     }
 
-    /// 枠の数を指定して作る（検査の小さいリングバッファ。0は1に上げる）。
+    /// 枠の数を指定して作る。0なら1にする。
     pub fn with_len(len: usize) -> Self {
         Self {
             cells: (0..len.max(1))
@@ -254,7 +256,7 @@ impl SpectateRing {
         }
     }
 
-    /// 書き手（ゲームのスレッド）: 記録を1つ書く。書けたらtrue。確保しない・待たない。溢れたら記録を捨てて`gap`を立て、次の`Seg`まで捨てる。
+    /// 記録を1つ書く。ゲームのスレッドだけが呼ぶ。確保も待ちもしない。戻り値: 書けたかどうか。
     pub fn push(&self, rec: Record) -> bool {
         let is_seg = matches!(rec, Record::Seg { .. });
         let gap = self.gap.load(Ordering::Relaxed);
@@ -288,7 +290,7 @@ impl SpectateRing {
         true
     }
 
-    /// 読み手（受信スレッド）: 1つ取り出す。無ければNone。読み手は1本だけ。
+    /// 記録を1つ取り出す。受信スレッドだけが呼ぶ。空なら`None`。
     pub fn pop(&self) -> Option<Popped> {
         loop {
             let r = self.read.load(Ordering::Relaxed);
@@ -301,7 +303,7 @@ impl SpectateRing {
             for (dst, src) in words.iter_mut().zip(cell.iter()) {
                 *dst = src.load(Ordering::Relaxed);
             }
-            // 枠を読み終えてから読んだ数を進める（書き手はそれを見てから上書きする）。
+            // 枠を読み終えてから進める。書く側は進んだのを見てその枠を上書きする。
             self.read.store(r.wrapping_add(1), Ordering::Release);
             match unpack(&words) {
                 Some(rec) => {
@@ -315,7 +317,6 @@ impl SpectateRing {
         }
     }
 
-    /// カウント。
     pub fn counts(&self) -> RingCounts {
         let l = |a: &AtomicU32| a.load(Ordering::Relaxed);
         RingCounts {
@@ -334,7 +335,7 @@ impl Default for SpectateRing {
     }
 }
 
-/// カウンタを1進める。同じカウンタを進めるのは1本のスレッドだけなので、読んでから書く形で足りる（`fetch_add`の排他命令を使わない）。
+/// カウンタを1進める。1つのカウンタを進めるスレッドは1本だけなので排他の命令（`fetch_add`）は要らない。
 fn bump(a: &AtomicU32) {
     a.store(a.load(Ordering::Relaxed).wrapping_add(1), Ordering::Relaxed);
 }
@@ -487,7 +488,7 @@ mod tests {
             assert!(ring.push(frame));
             assert_eq!(ring.pop().map(|p| p.rec), Some(frame));
         }
-        // 短い名前の枠に長い名前の残りが混ざらない。
+        // 長い名前を入れた枠に短い名前を書いても前の名前の残りが混ざらない。
         let short = Record::name(Seat::P1, b"a");
         assert!(ring.push(short));
         assert_eq!(ring.pop().map(|p| p.rec), Some(short));
@@ -506,7 +507,7 @@ mod tests {
         for n in 0..4 {
             assert!(ring.push(f(n)));
         }
-        // 満杯。捨てて次のSegまで捨て続ける（読み手が空けてもSegでない記録は入れない）。
+        // 満杯。次のSegまで捨て続ける。読む側が枠を空けてもSeg以外は書かない。
         assert!(!ring.push(f(4)));
         assert_eq!(ring.pop().map(|p| p.rec), Some(Record::Seg { seg: 0 }));
         assert!(!ring.push(f(5)), "溢れの後の Seg でない記録を入れた");

@@ -1,8 +1,11 @@
-//! rollbackのモードのマッチの経路（`netplay/rollback.rs`）の検査（pure）。
-//! `NetPlay`を2つ、仮のネットワーク（片道の遅れ）と偽のゲーム（`netplay::fake::FakeGame`は場面と自分の語、`rollback_testkit::FakeGame`は世界の状態とコピー）で接続する。
-//! 走査の包みのフックとPresentの後のフックを交互に回す。
-//! 世界の状態はfeedされた語の並びだけで決まる。
-//! だから両者の最後の状態が「確定した行」から手で組んだ参照と一致すれば、予測の入力ワードが確定に混ざっておらず進め直しが正しい。
+//! rollback方式のマッチ（`netplay/rollback.rs`）の検査。
+//! `NetPlay`を2つ、片道の遅れを付けた仮のネットワークで接続し、走査のフックとPresentの後のフックを交互に呼ぶ。
+//! 偽のゲームは2つを組み合わせる:
+//! - `netplay::fake::FakeGame`: 場面と自分の入力
+//! - `rollback_testkit::FakeGame`: ゲームの状態とそのコピー
+//!
+//! ゲームの状態はfeedされた入力ワードの並びだけで決まる。
+//! 最後の状態が、確定した入力から計算した状態と一致すれば、予測の入力は確定に混ざっておらず進め直しも正しい。
 #![forbid(unsafe_code)]
 
 use super::fake::{FRAME_US, FakeGame as ScriptGame, FakeNet, local_word};
@@ -34,10 +37,10 @@ struct Side {
     st: PlayState,
     mem: Mem,
     rows: Vec<FrameRec>,
-    /// 場面の境目が確定したときに偽のゲームが立てる次の要求（既定 10 = 再戦。6 = リプレイを保存して終了）。
+    /// 場面の境目が確定したときに偽のゲームが出す次の要求。10 = 再戦（既定）、6 = リプレイを保存して終了。
     boundary_req: u32,
     quits: Vec<usize>,
-    /// `Some`なら毎フレームの走査の後に`hud_facts`を呼び（本物の呼び手`script_win::ui_hud_tick`と同じ）、戻り値を順に溜める。
+    /// `Some`なら毎フレーム走査の後に`hud_facts`を呼び、戻り値を順にためる。本物では`script_win::ui_hud_tick`が呼ぶ。
     hud_log: Option<Vec<Option<crate::net_ui::HudFacts>>>,
 }
 
@@ -52,7 +55,7 @@ fn pair(
     pair_with_ring(wish_a, wish_b, check, ahead, one_way_frames, lat_plan, None)
 }
 
-/// `pair`にホスト（A）へ観戦のリングバッファを付ける関数（接続する前に設定する。リングバッファの最初の記録は接続したtickの`Seg { 0 }`）。
+/// `pair`でホスト（A）に観戦のリングバッファを付ける。接続する前に付けるので、最初の記録は接続したtickの`Seg { 0 }`になる。
 fn pair_with_ring(
     wish_a: ModeWish,
     wish_b: ModeWish,
@@ -126,8 +129,9 @@ fn pair_with_ring(
     (a, b, clock)
 }
 
-/// 1フレーム（走査の包みのフック → do_frameの鳴らしと描画 → Presentの後のフック）。フックが走査を呼ばなかったら走査が普通に走る（`on_input`）。
-/// 場面の境目が確定していたら偽のゲームに次の要求（`boundary_req`）を立てる。`take_save_quit`は本物の呼び手と同じく入力の地点の後に取る。
+/// 1フレーム進める。走査のフック → do_frameの音と描画 → Presentの後のフックの順に呼ぶ。
+/// フックが走査を呼ばなければ普段の走査として`on_input`を呼ぶ。場面の境目が確定していたら、その前に次の要求（`boundary_req`）を出す。
+/// `take_save_quit`は本物の呼び手と同じく入力の地点の後に取る。
 fn frame(s: &mut Side) -> RbScan {
     let Side {
         np,
@@ -209,8 +213,8 @@ fn drain_ring(ring: &crate::spectate_ring::SpectateRing) -> Vec<higanr_core::wir
     v
 }
 
-/// 検査のツール: 記録の列をホストの`SpectateHost` → 観戦者の`Watcher`へメモリの上で順に渡し、観戦者が受けた記録の列を返す。
-/// 観戦者は先に入っておく（遅れて入ると今のマッチの始まりから流れる）。時刻は1記録ごとに1 ms進める。
+/// 記録の列をホストの`SpectateHost`から観戦者の`Watcher`へメモリの上で渡し、観戦者が受けた列を返す。
+/// 観戦者は先に入っておく。遅れて入ると今のマッチの始まりからしか受け取れない。時刻は1記録ごとに1 ms進める。
 fn through_core(recs: &[higanr_core::wire::Record]) -> Vec<higanr_core::wire::Record> {
     use higanr_core::auth::Secret;
     use higanr_core::link::Outlet;
@@ -272,9 +276,8 @@ fn through_core(recs: &[higanr_core::wire::Record]) -> Vec<higanr_core::wire::Re
     got
 }
 
-/// rollbackと観戦の組み合わせ。ホストがリングバッファへ積む列は対戦する側の確定した列と一致する（予測の入力ワードが混ざらない）。
-/// マッチの境目の並び（`Frame(seg k の最後)`の後に`Seg(k + 1)`）が崩れず、観戦者の組み立てを通しても変わらない。
-/// 片道1・3・6フレーム × 境目のframe 2通りで、再戦を1回跨ぐ。
+/// ホストが観戦者へ送る列は確定した入力と一致し、予測の入力が混ざらない。
+/// マッチの境目の並び（最後の`Frame` → 次の`Seg`）は、観戦者が受けた後も変わらない。
 #[test]
 fn a_rollback_hosts_spectate_ring_holds_exactly_the_confirmed_rows_across_a_rematch() {
     use crate::spectate_testkit::fold;
@@ -415,7 +418,7 @@ fn save_and_quit_at_a_rollback_boundary_closes_both_and_asks_once() {
     assert_eq!(a.rows, b.rows);
 }
 
-/// 参照: マッチ0のframe fの (1P, 2P)。1PはB（サイドP1）、2PはA（サイドP2）の語。D = `d`。
+/// マッチ0のframe `f`で使われるはずの(1P, 2P)。1PはB、2PはAの入力ワード。`d`はディレイ。
 fn ref_row(d: u32, f: u32) -> (u16, u16) {
     let w = |seed: u64| {
         if f < d {
@@ -494,7 +497,7 @@ fn two_rollback_sides_confirm_the_same_rows_and_reach_the_same_state() {
     assert_eq!(a.rows, b.rows, "両者の確定の列が違う");
 }
 
-/// rollbackでも試合の語のCtrl（`0x0100`）は両サイド・両側の確定の行に残り、Enter（`0x1000`）は落ちる。
+/// 試合中の入力ワードのCtrl（`0x0100`）は確定した入力に残り、Enter（`0x1000`）は除かれる。
 #[test]
 fn ctrl_in_the_match_word_reaches_both_seats_in_the_confirmed_rows_of_both_sides() {
     let (mut a, mut b, clock) = rollback_pair(CheckSource::InputDigest, 12, 3);
@@ -519,7 +522,57 @@ fn ctrl_in_the_match_word_reaches_both_seats_in_the_confirmed_rows_of_both_sides
     assert_eq!(a.rows, b.rows, "両者の確定の列が違う");
 }
 
-/// リプレイの印の通信の要約: rollbackのモードの接続は形式・何マッチ目・止まった数（入力の地点が待った数）・進め直しの数を渡す。
+/// 両者がEnterを押し続け、途中からAだけにメニューが出る。
+#[test]
+fn enter_reaches_both_sides_as_decide_only_from_the_side_whose_end_menu_or_pause_is_up() {
+    use higanr_core::end_pick::View;
+    use higanr_core::input_model::keys::{ENTER, Z};
+    const OPEN: u32 = 60;
+    let end = View {
+        shown: true,
+        ..View::default()
+    };
+    let paused = View {
+        paused: true,
+        ..View::default()
+    };
+    for view in [end, paused] {
+        let (mut a, mut b, clock) = rollback_pair(CheckSource::InputDigest, 12, 3);
+        for s in [&mut a, &mut b] {
+            s.g.local_or = ENTER;
+        }
+        run(&mut a, &mut b, &clock, OPEN);
+        a.g.view = Some(view);
+        run(&mut a, &mut b, &clock, OPEN);
+        settle(&mut a, &mut b, &clock, 60);
+        let mut added = 0;
+        for (who, s) in [("A", &a), ("B", &b)] {
+            assert_eq!(s.rows.len() as u32, 2 * OPEN, "{who}: 確定した行の数");
+            for r in &s.rows {
+                let (p1, p2) = ref_row(1, r.frame);
+                // ディレイが1なので、取った入力ワードは次のフレームで使う。
+                let z = if r.frame > OPEN { Z } else { 0 };
+                added += u32::from(p2 & z != z);
+                assert_eq!(
+                    (r.p1, r.p2),
+                    (p1, p2 | z),
+                    "{who}: {view:?} frame {}",
+                    r.frame
+                );
+            }
+            assert_eq!(s.np.phase(), Phase::Lockstep, "{who}: {:?}", s.np.end());
+            assert_eq!(s.g.local_reads, u64::from(2 * OPEN), "{who}: 取得の回数");
+            assert!(
+                s.st.stats().resim_confirmed_ticks > 50,
+                "{who}: 進め直しが少ない"
+            );
+        }
+        assert!(added > 20, "元からZを押しているフレームばかり: {added}");
+        assert_eq!(a.rows, b.rows, "両者の確定の列が違う");
+    }
+}
+
+/// リプレイの印に書く通信の要約。rollbackの接続では同期方式・何マッチ目か・止まった数（入力の地点が待った数）・進め直しの数を渡す。
 #[test]
 fn the_replay_mark_view_reports_the_rollback_state_and_totals() {
     let (mut a, mut b, clock) = rollback_pair(CheckSource::InputDigest, 12, 3);
@@ -529,7 +582,7 @@ fn the_replay_mark_view_reports_the_rollback_state_and_totals() {
         let v = crate::replay_save::NetView::of(&s.np).expect("つながっていた接続");
         assert_eq!((v.rollback, v.rb_ready), (true, s.np.rollback_ready()));
         assert!(v.rb_ready, "試合の最中");
-        // この部品は開始のフックを通さずLockstepにする（本物は`on_match_start`が数える）ので数は入れ物の値のまま。
+        // この検査は開始のフックを通さずにLockstepにするので、マッチの数は初期値のまま。本物では`on_match_start`が数える。
         assert_eq!(v.match_no, s.np.stats().segs_started);
         assert_eq!(
             v.totals.stalls,
@@ -604,10 +657,9 @@ fn the_game_check_reads_the_confirmed_state_at_the_head_of_the_tick() {
     }
 }
 
-/// rollbackのホストが観戦の流れへ積む照合は確定した値（対戦のCHECKと同じ値。予測で進めた状態の値ではない）。
-/// ゲームの値の作り方は、送ったCHECKのうち約1秒ごとのもの。
-/// ダイジェストの作り方は、確定した行のマッチのframe 0からのダイジェスト。
-/// 片道3フレームで巻き戻しが起きる形。
+/// rollbackのホストが観戦者へ送る照合の値は確定した値で、予測で進めた状態の値ではない。片道3フレームで巻き戻しを起こす。
+/// - `CheckSource::Game`: 対戦で送ったCHECKのうち約1秒ごとのもの
+/// - `CheckSource::InputDigest`: 確定した入力のダイジェスト。マッチのframe 0から数える
 #[test]
 fn a_rollback_hosts_watch_checks_are_the_confirmed_values() {
     use crate::spectate_testkit::fold;
@@ -664,7 +716,7 @@ fn a_rollback_hosts_watch_checks_are_the_confirmed_values() {
             rb.resims > 0,
             "{source:?}: 戻しが起きていない（予測の値と区別できない）"
         );
-        // 観戦者がこの流れを使うと照合が全部合う（rollbackのホストは確定の後に積むので自分の値が先にできる順）。
+        // 観戦者がこの列を使うと照合が全部合う。rollbackのホストは確定した後に送るので、観戦者の側では自分の値が先にできる。
         let s = watch_through(&recs);
         assert_eq!(s.played as usize, f.frames.len(), "{source:?}");
         assert_eq!(
@@ -676,8 +728,8 @@ fn a_rollback_hosts_watch_checks_are_the_confirmed_values() {
     }
 }
 
-/// 検査のツール: 記録の列を観戦者（`WatchPlay`）に試合の中から使わせ、集計を返す。
-/// 観戦者のゲームの値は検査のrollbackのゲーム（`rollback_testkit`）と同じ作り（使った行の`chain`・frame 0は種の値・抽選回数はフレームの数・ライフ0）。
+/// 記録の列を、マッチの場面にいる観戦者（`WatchPlay`）に使わせて集計を返す。
+/// 観戦者のゲームの値は`rollback_testkit`と同じ作り方にする。乱数の状態は使った行の`chain`（frame 0は種の値）、抽選回数はフレームの数、ライフは0。
 fn watch_through(recs: &[higanr_core::wire::Record]) -> crate::spectate_watch::WatchStats {
     use crate::spectate_watch::{WatchConfig, WatchPlay, WatchSlot};
     struct W {
@@ -755,7 +807,7 @@ fn latency_switches_are_refused_in_the_rollback_mode() {
     assert_eq!(a.rows, b.rows);
 }
 
-/// 遅れの量を両者が変える: Ctrl+数字を両者が押すとDがマッチの途中で替わり、両者の確定の列が一致する。押下があった証拠（両者の`digit_presses`）を隣に並べる。
+/// 両者がCtrl+数字でディレイを変える。マッチの途中で変わり、確定した入力は両者で一致する。押下があったことは両者の`digit_presses`で見る。
 #[test]
 fn both_sides_pick_d_with_digit_keys_and_it_switches_in_the_same_match() {
     use higanr_core::delay_pick;
@@ -883,7 +935,7 @@ fn the_input_count_phrase_names_every_reason() {
     };
     assert_eq!(
         s.input_text(),
-        "INPUT の受信ソケット: 受理 11 / 前の seg 22（控えを返した 33） / 別の seg で捨てた 44 / ほかの理由で捨てた 55（うち lat の取り決め違い BadLat 66 ・ホストが切替つきを受けた GuestLat 77）"
+        "INPUT の受信ソケット: 受理 11 / 前の seg 22（保存した入力を再送した 33） / 別の seg で捨てた 44 / ほかの理由で捨てた 55（うち lat の取り決め違い BadLat 66 ・ホストが切替つきを受けた GuestLat 77）"
     );
     assert!(
         NetSnapshot::default()
@@ -892,9 +944,12 @@ fn the_input_count_phrase_names_every_reason() {
     );
 }
 
-/// マッチの途中の切替: ホストがCtrl+数字を押しても、ゲストが押しても、Dがそのマッチのうちに替わり、両台が同じフレームで替える。
-/// ウィンドウの側へ渡す穴埋めのD（`PlayState`のhint）はマッチの始まりのD。確定した行に添えるDは今のD。次のマッチの始まりのDは前のマッチの最後の値。
-/// ホストが2を押して1 → 2、ゲストが1を押して2 → 1。どちらも4 tick押し続け、ちょうど1回の押下。
+/// ホストが押してもゲストが押しても、ディレイはそのマッチのうちに変わり、両者が同じフレームで変える。
+/// - `PlayState`に渡す始まりのフレームの判定用のディレイ（`hint`）: マッチの始まりの値
+/// - 確定した入力に付けるディレイ: 今の値
+/// - 次のマッチの始まりのディレイ: 前のマッチの最後の値
+///
+/// ホストが2を押して1 → 2、ゲストが1を押して2 → 1になる。どちらも4 tick押し続けて1回の押下として数える。
 #[test]
 fn a_host_press_and_a_guest_wish_switch_d_mid_match_on_both_sides() {
     let (mut a, mut b, clock) = rollback_pair(CheckSource::InputDigest, 12, 3);
@@ -1204,7 +1259,7 @@ fn a_new_connection_clears_the_previous_connections_fault() {
 #[test]
 fn delay_mode_connections_never_touch_the_game_through_the_rollback_hooks() {
     let (mut a, mut b, _clock) = pair(
-        ModeWish::rollback(1),
+        ModeWish::DELAY,
         ModeWish::DELAY,
         CheckSource::InputDigest,
         12,
@@ -1253,7 +1308,7 @@ fn a_stalled_side_waits_for_words_within_the_budget_and_still_agrees() {
     for s in [&a, &b] {
         assert!(s.net.waits > 0, "止まっている間に待っていない");
         assert!(s.np.stats().stalls > 0, "{:?}", s.np.stats());
-        // 内訳はrollbackの待ちの種類。和がstallの数と同じで、delay方式の「相手の入力待ち」は0。
+        // 内訳はrollbackの待ちの種類ごと。足すと`stalls`と同じになる。delay方式の相手の入力待ち（`stalls_peer`）は0。
         let st = s.np.stats();
         assert_eq!(st.stalls_split_sum(), st.stalls, "{st:?}");
         assert_eq!(st.stalls_peer, 0, "{st:?}");
@@ -1273,9 +1328,8 @@ fn a_stalled_side_waits_for_words_within_the_budget_and_still_agrees() {
     }
 }
 
-/// 再接続: 実行の間ずっと生きるコピーの担当（`PlayState`）とゲームのメモリを、終わった1本目の接続から新しい2本目へそのまま渡す。
-/// そのとき1本目の後に確保の向け先が閉じ、2本目がframe 0から確定する。
-/// コピーの担当のカウンタは、2本目でも0に戻らない。
+/// 再接続したとき、`PlayState`とゲームのメモリは前の接続のものをそのまま使う。
+/// 1本目の後にゲームの確保の向け先が元に戻り、2本目がframe 0から確定する。`PlayState`のカウンタは0に戻らない。
 #[test]
 fn a_second_connection_reuses_the_play_state_left_by_the_first() {
     let (mut a, mut b, clock) = rollback_pair(CheckSource::InputDigest, 12, 3);
@@ -1296,7 +1350,7 @@ fn a_second_connection_reuses_the_play_state_left_by_the_first() {
         );
     }
     let resim1 = a.st.stats().resim_confirmed_ticks;
-    // 2本目: ネットワークとセッションは新しく、コピーの担当とゲームのメモリは1本目のものを続けて使う（本物では静的）。
+    // 2本目の接続。ネットワークとセッションは新しく、`PlayState`とゲームのメモリは1本目のものを使う（本物では静的変数）。
     let (mut a2, mut b2, clock2) = rollback_pair(CheckSource::InputDigest, 12, 3);
     core::mem::swap(&mut a2.st, &mut a.st);
     core::mem::swap(&mut a2.mem, &mut a.mem);
@@ -1670,7 +1724,7 @@ fn the_guest_follows_the_hosts_auto_flag_in_a_rollback_match_without_flicker() {
     );
 }
 
-/// 往復がほぼ0の回線（片道0フレーム）で測れたウィンドウの最大が小さいときautoはD 0を選び、片道3フレームの回線では1を選ぶ（両者へ揃う）。
+/// 往復がほぼ0の回線（片道0フレーム）ではautoがディレイ0を選び、片道3フレームの回線では1を選ぶ。選んだ値は両者でそろう。
 #[test]
 fn auto_picks_d_zero_only_on_a_fast_link() {
     use higanr_core::delay_pick::AUTO;
@@ -1769,19 +1823,21 @@ fn a_pair_that_connected_in_delay_runs_rollback_after_the_format_switch() {
 
 type FeedRow = (u32, u16, u16, u16);
 
-/// 予測なしの対照の結果。
+/// 予測なしで進めた結果。検査ではこれと比べる。
 struct EndRef {
     /// (frame, p1, p2, `[2]`)の列。
     feeds: Vec<FeedRow>,
-    /// 閉じた (frame, 項目)・決まった (項目, frame)・音の数（カーソル・決定・とりやめの順）。
+    /// メニューが閉じた(frame, 項目)。
     closed: Option<(u32, u8)>,
+    /// 決定した(項目, frame)。
     decided: Option<(u8, u32)>,
+    /// 鳴らした音の数。順にカーソル・決定・キャンセル。
     se: [u32; 3],
-    /// 確定のtickごとの表示（続けて同じものは1つにまとめる）。
+    /// 確定したtickごとの表示。同じ表示が続いたら1つにまとめる。
     shows: Vec<higanr_core::end_pick::Show>,
 }
 
-/// 予測なしの対照: 確定した行を1つずつステートマシンと終わりのメニューのモデルに通す。メニューはframe `open_at`の後に出る（偽のゲームと同じ）。
+/// 確定した入力を1フレームずつ`EndPick`とメニューのモデルに通し、予測なしの結果を作る。メニューは偽のゲームと同じくframe `open_at`の後に出る。
 fn end_pick_reference(rows: &[(u32, u16, u16)], open_at: u32) -> EndRef {
     use higanr_core::end_pick::model::EndMenu;
     use higanr_core::end_pick::{EndPick, View};
@@ -1824,19 +1880,22 @@ fn end_pick_reference(rows: &[(u32, u16, u16)], open_at: u32) -> EndRef {
     r
 }
 
-/// rollbackのモードの2台で R = 1〜16・片道2 / 5フレームのどれでも、確定したtickにfeedした (frame, p1, p2, `[2]`)の列が予測なしの対照と一致し、2台で同じになる。
-/// 予測のtick（後で進め直した走査）はメニューのキーを差し込まない。
-/// 予測の走査が閉じたメニューも、確定と同じtick・同じ項目になる。
-#[test]
-fn the_end_menu_pick_feeds_the_same_words_as_a_run_without_prediction_for_every_ahead() {
+/// 決定の検査の集計。
+#[derive(Default)]
+struct EndPickTally {
+    cells: u32,
+    items: [u32; 3],
+    resims: u64,
+    sounds: [u32; 3],
+}
+
+/// `aheads`のそれぞれ（R）と片道2・5フレームの組み合わせを1つずつ見る。
+fn end_menu_pick_cells(aheads: [u8; 2]) -> EndPickTally {
     use higanr_core::end_pick::Se;
     use higanr_core::end_pick::{MENU_KEYS, Note};
     const OPEN_AT: u32 = 30;
-    let mut cells = 0;
-    let mut items = [0u32; 3];
-    let mut resims = 0u64;
-    let mut sounds = [0u32; 3];
-    for ahead in 1..=16u8 {
+    let mut t = EndPickTally::default();
+    for ahead in aheads {
         for one_way in [2u64, 5] {
             let ctx = format!("R {ahead}・片道 {one_way} フレーム");
             let (mut a, mut b, clock) = rollback_pair(CheckSource::InputDigest, ahead, one_way);
@@ -1880,7 +1939,7 @@ fn the_end_menu_pick_feeds_the_same_words_as_a_run_without_prediction_for_every_
                     want.iter().any(|r| r.3 & MENU_KEYS != 0 && r.0 > OPEN_AT),
                     "{ctx}: 差し込みが起きていない（検査の前提）"
                 );
-                // 同じtickを後で走査し直したなら前の走査は予測のtick。メニューの間はメニューのキーを差し込まない。
+                // 同じtickを後でもう一度走査していれば、前の走査は予測だった。予測のtickではメニューのキーを差し込まない。
                 for (i, &(t, _, _, w2)) in s.mem.feeds.iter().enumerate() {
                     let later = s.mem.feeds[i + 1..].iter().any(|r| r.0 == t);
                     if later && t > OPEN_AT && t <= close_f {
@@ -1905,7 +1964,7 @@ fn the_end_menu_pick_feeds_the_same_words_as_a_run_without_prediction_for_every_
                         .any(|sh| matches!(sh.paint, higanr_core::end_pick::Paint::Decided(_))),
                     "{ctx}: 決定の後の点滅を出していない"
                 );
-                // 縁取りは自分のサイドの分も確定のtickの表示だけ（予測のtickの表示を出さない）。
+                // 縁取りは自分のサイドの分も確定したtickの表示だけを出す。予測のtickの表示は出さない。
                 let none = higanr_core::end_pick::Show::NONE;
                 let mut want_shows = shows.iter().filter(|sh| **sh != none);
                 for sh in s.mem.end_shows.iter().filter(|sh| **sh != none) {
@@ -1914,7 +1973,7 @@ fn the_end_menu_pick_feeds_the_same_words_as_a_run_without_prediction_for_every_
                         "{ctx}: 確定の tick の表示の列に無い {sh:?}"
                     );
                 }
-                // 音は確定のtickでだけ積む（進め直しの回の音は近い同じ音とまとめられうるので対照の数を越えないことだけ見る）。
+                // 音は確定したtickでだけ鳴らす。進め直しの音は近い時刻の同じ音とまとめられることがあるので、予測なしの数を超えないことだけを見る。
                 for kind in [Se::Cursor, Se::Decide, Se::Cancel] {
                     let id = crate::th09_addr::end_menu_se(kind).0;
                     let want = se[kind as usize];
@@ -1923,20 +1982,41 @@ fn the_end_menu_pick_feeds_the_same_words_as_a_run_without_prediction_for_every_
                         played <= want && (want == 0 || played > 0),
                         "{ctx}: {kind:?} の音 {played} / 対照 {want}"
                     );
-                    sounds[kind as usize] += want;
+                    t.sounds[kind as usize] += want;
                 }
                 closes.push((close_f, item));
-                resims += u64::from(s.st.stats().resim_confirmed_ticks);
+                t.resims += u64::from(s.st.stats().resim_confirmed_ticks);
             }
             assert_eq!(closes[0], closes[1], "{ctx}: 2 台で閉じ方が違う");
             let seg0 = |s: &Side| -> Vec<FrameRec> {
                 s.rows.iter().filter(|r| r.seg == 0).copied().collect()
             };
             assert_eq!(seg0(&a), seg0(&b), "{ctx}: seg 0 の確定の行");
-            items[usize::from(closes[0].1)] += 1;
-            cells += 1;
+            t.items[usize::from(closes[0].1)] += 1;
+            t.cells += 1;
         }
     }
+    t
+}
+
+/// Rが1〜16、片道が2か5フレームのどれでも、確定したtickにfeedした(frame, p1, p2, `[2]`)の列が予測なしの結果と一致し、2台で同じになる。
+/// 予測のtickではメニューのキーを差し込まない。予測で閉じたメニューも、確定したときと同じtick・同じ項目で閉じる。
+#[test]
+fn the_end_menu_pick_feeds_the_same_words_as_a_run_without_prediction_for_every_ahead() {
+    use higanr_core::end_pick::Se;
+    // 1スレッドでは40秒を超えるので8スレッドに分ける。組み合わせは互いに独立。Rの1〜16を2つずつ渡す。
+    let tallies: Vec<EndPickTally> = std::thread::scope(|sc| {
+        let hs: Vec<_> = (1..=8u8)
+            .map(|r| sc.spawn(move || end_menu_pick_cells([r, 17 - r])))
+            .collect();
+        hs.into_iter()
+            .map(|h| h.join().expect("組の検査が落ちた（上のパニックの文）"))
+            .collect()
+    });
+    let cells: u32 = tallies.iter().map(|t| t.cells).sum();
+    let resims: u64 = tallies.iter().map(|t| t.resims).sum();
+    let items: [u32; 3] = std::array::from_fn(|i| tallies.iter().map(|t| t.items[i]).sum());
+    let sounds: [u32; 3] = std::array::from_fn(|i| tallies.iter().map(|t| t.sounds[i]).sum());
     assert_eq!(cells, 32);
     assert!(resims > 1_000, "進め直しが少ない（検査の前提）: {resims}");
     assert!(

@@ -1,16 +1,11 @@
-//! パッドの十字キー（POV）を足す入口のWin32の層（unsafeはここに閉じ込める。1つずつ`// SAFETY:`）。
+//! パッドの十字キーを足す処理（`pad_extra.rs`）のうちWin32とゲームのメモリに触る部分。デバイスは読むだけでOSへ入力を送るAPIは使わない。
+//! - 入口（`pad_entry`）: 元の`0x0042B410`を呼び、戻り値に十字キーの方向を足す。ゲームのスレッドで走る
+//! - デバイスの読み（`RealPadIo`）: ゲームが使っているDirectInputのデバイスの`GetDeviceState`かwinmmの`joyGetPosEx`
+//! - 設置（`on_attach`）: `DllMain`から呼ぶ
+//! - スレッド（`pad_thread`）: 1秒ごとにハットの有無を調べ直し、集計の行を本ログへ頼む
 //!
-//! (1) ゲームが呼ぶ入口`pad_entry`。元の`0x0042B410`を呼んで戻り値に十字キーの方向を足す。
-//! (2) デバイスの本物の読み取り。ゲームのメモリの2ワード・DirectInputの`GetDeviceState`・winmmの`joyGetPosEx`を使う。
-//! (3) `DllMain`からの設置と別スレッド。別スレッドはハットの有無を再取得し、カウンタの行の書き込みを頼む。
-//! 行は`main_log::push`で本ログの書き手に頼む。
-//! 判断は`pad_extra.rs`。POVの値の読み方は`higanr_core::pad_dirs`。
-//! **OSへ入力を注ぎ込むAPIは使わない**（読むだけ）。
-//!
-//! 設置を`DllMain`の中で行うのは次の理由による。
-//! ローダーはゲームを`CREATE_SUSPENDED`で作り`LoadLibraryW`が戻るまで主スレッドを走らせない（`src/loader/src/launch.rs`）。
-//! そのためこの時点ではゲームのコードをまだ誰も実行していない。
-//! 別のスレッドから後で書くと読み取りのスレッド（`win.rs`）の設置と互いのスレッドを止め合う恐れがある（`hook::run_attempts`はどちらも自分以外の全スレッドを止める）。
+//! `DllMain`の中で設置するのはゲームのコードがまだ動いていないため。ローダーはゲームを`CREATE_SUSPENDED`で作り、`LoadLibraryW`が戻るまで主スレッドを走らせない（`src/loader/src/launch.rs`）。
+//! 後で別のスレッドから書くと`win.rs`の設置と互いのスレッドを止め合うおそれがある（`hook::run_attempts`は自分以外の全スレッドを止める）。
 
 #[cfg(not(target_arch = "x86"))]
 compile_error!(
@@ -18,7 +13,6 @@ compile_error!(
 );
 
 use core::ffi::c_void;
-use std::io::ErrorKind;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::Path;
 
@@ -30,6 +24,8 @@ use windows_sys::Win32::System::Threading::CreateThread;
 
 use crate::hook_win::RealHook;
 use crate::main_log;
+use crate::menu_watch::MemRead;
+use crate::menu_watch_win::OwnProcess;
 use crate::net_config::{INI_FILE, locate};
 use crate::pad_extra::{
     InstallReport, LogPlan, PadIo, PadState, attach_lines, counts_line, finish, install,
@@ -40,32 +36,32 @@ use crate::th09_addr::{
 };
 use crate::win::module_path;
 
-/// 元の`0x0042B410`と入口の型。
-/// MSVCの`__fastcall`はRustの`extern "fastcall"`と同じ約束。ecx = サイド、edx = デバイス番号、スタックに1ワードで、呼ばれた側が`ret 4`で戻る。
-/// 呼び出し元4か所は`push %esi`の後でスタックを調整せず、`0x0042B497`ほか4つの出口が`ret 4`。
+/// 元の`0x0042B410`と入口の型。MSVCの`__fastcall`とRustの`extern "fastcall"`は同じ呼び出し規約。
+/// ecx = サイド、edx = デバイス番号、スタックの1ワード = 今の入力のビット（この関数がORで足す元の値）。戻り値は足した後のビット。
+/// スタックの1ワードは呼ばれた側が`ret 4`で戻す。呼び出し元4か所は`push %esi`の後でスタックを調整せず、4つの出口（`0x0042B497`など）は全部`ret 4`になっている。
 pub type PadFn = unsafe extern "fastcall" fn(u32, u32, u32) -> u32;
 
-/// `joyGetPosEx`の`dwFlags`: 全部のフィールドを返させる。ゲームと同じ値（`0x0042B60F movl $0xff,-0x34(%ebp)`）。windows-sysには全部を合わせた定数が無いので自分で書く。
+/// `joyGetPosEx`の`dwFlags`。全部のフィールドを返させる。ゲームと同じ値（`0x0042B60F movl $0xff,-0x34(%ebp)`）。windows-sysに定数がないので自分で書く。
 const JOY_RETURNALL: u32 = 0xFF;
 
-/// カウンタとフラグ（ゲームのスレッドとハットの再取得のスレッドが共有する）。
+/// 設定と集計。ゲームのスレッドと`pad_thread`が使う。
 static STATE: PadState = PadState::new();
 
-/// 書き込めた呼び出しの数（0 = 入口は働かない）。別スレッドがハットの有無を再取得するかの判断に使う。
+/// 書けたcallの数。0なら入口は呼ばれないので`pad_thread`はすぐ終わる。
 static INSTALLED: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
 
-/// iniの`PovMode`を、設置（`attach_inner`）が別スレッドへ渡す数。0 = 切る・1 = 既定・2 = always。
+/// iniの`PovMode`。`attach_inner`から`pad_thread`へ渡す。0 = 無効、1 = 有効（既定）、2 = ハットの有無を調べない（`always`）
 static MODE: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
 
-/// ゲームから呼ばれる入口。4つの呼び出しのrel32がここへ向く。引数は元の`0x0042B410`と同じ。
+/// ゲームの4つのcallが呼ぶ入口。引数は元の`0x0042B410`と同じ。
 pub extern "fastcall" fn pad_entry(seat: u32, dev: u32, acc: u32) -> u32 {
-    // SAFETY: `on_attach`は表`PAD_SITES`の`pad_fn_head` / `pad_fn_ret`の行がth09.exeの実バイトと一致したときだけ入口を呼び出しに向ける。
+    // SAFETY: callがこの入口へ向くのは`on_attach`が`PAD_SITES`の全部の行（`pad_fn_head`と`pad_fn_ret`を含む）をth09.exeのバイト列と照合して一致した後だけ。
     // そのため`PAD_READ_FN`が指す場所に元の関数がある。
     let orig: PadFn = unsafe { core::mem::transmute::<usize, PadFn>(PAD_READ_FN as usize) };
     entry_with(&STATE, &RealPadIo, orig, seat, dev, acc)
 }
 
-/// 元の関数を呼んでから十字キーを足す。足す側（`finish`）のパニックは受けて元の戻り値のまま返す（FFIの境界を越えさせない）。
+/// 元の関数を呼んでから十字キーを足す。`finish`がパニックしたら元の戻り値を返す。パニックをゲームのコードへ伝えないため。
 pub(crate) fn entry_with(
     state: &PadState,
     io: &dyn PadIo,
@@ -74,7 +70,7 @@ pub(crate) fn entry_with(
     dev: u32,
     acc: u32,
 ) -> u32 {
-    // SAFETY: `orig`は元の`0x0042B410`（検査では同じ約束の偽物）。引数は呼び出し元から受けた値をそのまま渡す。
+    // SAFETY: `orig`は元の`0x0042B410`（検査では同じ呼び出し規約の偽の関数）。引数は呼び出し元から受け取った値をそのまま渡す。
     let ret = unsafe { orig(seat, dev, acc) };
     catch_unwind(AssertUnwindSafe(|| finish(state, io, ret, dev))).unwrap_or(ret)
 }
@@ -84,8 +80,8 @@ pub struct RealPadIo;
 impl PadIo for RealPadIo {
     fn slots(&self) -> [u32; 2] {
         let read = |addr: u32| -> u32 {
-            // SAFETY: `PAD_DEVICE_SLOTS` / `PAD_DEVICE_SLOT_1`はth09.exeの .data（コミット済みで読み取り可能なページ）の4バイトのワード。
-            // 表の照合が合った呼び出しからだけ来る。ゲームのスレッドが書くワードなのでvolatile。
+            // SAFETY: 読むのはth09.exeの .data（コミット済みで読み取り可能なページ）にある4バイトのワード。ここへ来るのは照合が通ったcallからだけ。
+            // ゲームのスレッドが書くワードなのでvolatileで読む。
             unsafe { core::ptr::read_volatile(addr as usize as *const u32) }
         };
         [read(PAD_DEVICE_SLOTS), read(PAD_DEVICE_SLOT_1)]
@@ -96,8 +92,7 @@ impl PadIo for RealPadIo {
             return None;
         }
         // SAFETY: `device`は`slots`が返したIDirectInputDevice8へのポインタで0でない。
-        // ゲームが同じ呼び出しの直前に同じポインタでPollとGetDeviceStateを呼んでいる（`0x0042B453`・`0x0042B4BF`）。
-        // ゲームのスレッドは1本なので今は生きている。
+        // ゲームは直前に同じポインタでPollとGetDeviceStateを呼んでいる（`0x0042B453`・`0x0042B4BF`）。ゲームのスレッドは1本なのでまだ解放されていない。
         // `GetDeviceState`の位置`DI_GET_DEVICE_STATE_OFFSET`（`0x24`）はゲームが呼ぶ位置と同じ。
         unsafe { dinput_pov0_of(device as usize as *mut c_void) }
     }
@@ -110,7 +105,7 @@ impl PadIo for RealPadIo {
 /// IDirectInputDevice8::GetDeviceStateの型（COMはx86ではstdcall）。
 type GetDeviceStateFn = unsafe extern "system" fn(*mut c_void, u32, *mut c_void) -> i32;
 
-/// 4バイトに揃えた`DIJOYSTATE2`の領域（ゲームのスタックの領域も4バイト境界）。
+/// `DIJOYSTATE2`を受け取る領域。ゲームのスタックの領域と同じく4バイト揃え。
 #[repr(C, align(4))]
 struct Dij2([u8; pad_dirs::DIJOYSTATE2_LEN]);
 
@@ -145,8 +140,7 @@ unsafe fn dinput_pov0_of(device: *mut c_void) -> Option<u32> {
     pad_dirs::dinput_pov0(&st.0)
 }
 
-/// `joyGetPosEx`に渡す構造体。`dwSize`は0x34。`dwFlags`は全部のフィールド。
-/// どちらもゲームと同じ値（`0x0042B608 movl $0x34,-0x38(%ebp)`・`0x0042B60F movl $0xff,-0x34(%ebp)`）。
+/// `joyGetPosEx`に渡す構造体。`dwSize`（0x34）と`dwFlags`はゲームと同じ値（`0x0042B608 movl $0x34,-0x38(%ebp)`・`0x0042B60F movl $0xff,-0x34(%ebp)`）。
 fn new_joyinfo() -> JOYINFOEX {
     JOYINFOEX {
         dwSize: core::mem::size_of::<JOYINFOEX>() as u32,
@@ -163,7 +157,7 @@ fn winmm_pov_of(joy_id: u32) -> Option<u32> {
     (r == 0).then_some(info.dwPOV)
 }
 
-/// `joyGetDevCapsW`の`wCaps`（接続されていない・取得できないなら`None`）。ハットの有無を調べるために使う（ゲームのスレッドでは呼ばない）。
+/// `joyGetDevCapsW`の`wCaps`。接続されていないか取得できなければ`None`。ゲームのスレッドでは呼ばない。
 fn winmm_caps(joy_id: u32) -> Option<u32> {
     let mut caps = JOYCAPSW::default();
     // SAFETY: `caps`は書き込み可能なJOYCAPSW。その大きさを渡している。
@@ -179,10 +173,8 @@ fn winmm_caps(joy_id: u32) -> Option<u32> {
 
 // ---- DllMainからの設置 ----
 
-/// `DllMain`（`DLL_PROCESS_ATTACH`）から呼ぶ。
-/// iniを読む。切られていなければ6行を照合して4つの呼び出しを入口へ向ける。
-/// どちらの場合もログとハットの再取得の別スレッドを作る。
-/// パニックは受けて何も書かない扱いにする。
+/// `DllMain`（`DLL_PROCESS_ATTACH`）から呼ぶ。iniを読み、無効でなければ4つのcallを入口へ向ける。無効でも`pad_thread`を作る。
+/// パニックしたら本ログに1行残して戻る。それまでに書いたcallはそのまま働く。
 pub fn on_attach(module: HMODULE) {
     let r = catch_unwind(AssertUnwindSafe(|| attach_inner(module)));
     if r.is_err() {
@@ -192,17 +184,17 @@ pub fn on_attach(module: HMODULE) {
     }
 }
 
-/// 本ログへ1行頼む（ファイルを開かない・書かない）。失敗と異常の行。
+/// 失敗と異常の行を本ログへ頼む。`DllMain`の中からも呼ぶのでここではファイルを開かず書かない。
 fn push_summary(line: &str) {
     main_log::push(line);
 }
 
-/// 詳細のときだけ書く行。
+/// 詳細なログにだけ書く行を頼む。
 fn push_detail_summary(line: &str) {
     main_log::push_detail(line);
 }
 
-/// 設置の行。`problem`（iniの誤りなど）のときは簡潔にも残す。
+/// 設定と設置の結果の行を頼む。`problem`（iniの誤りか設置の失敗）なら簡潔なログにも残す。
 fn push_setting_line(problem: bool, line: &str) {
     main_log::push_when(problem, line);
 }
@@ -232,7 +224,7 @@ fn attach_inner(module: HMODULE) {
         STATE.set_winmm_gate(0, true);
         STATE.set_winmm_gate(1, true);
     }
-    // 入口は書き込む前に有効にする（書いた瞬間から呼ばれうる）。書き込めなかったら下で戻す。
+    // callを書いた瞬間から入口が呼ばれうるので先に有効にする。1つも書けなければ下で戻す。
     STATE.enable();
     let mut env = RealHook::new();
     let entry_fn: extern "fastcall" fn(u32, u32, u32) -> u32 = pad_entry;
@@ -242,7 +234,7 @@ fn attach_inner(module: HMODULE) {
     if report.written == 0 {
         STATE.disable();
     }
-    // 全部書き込めてiniも読み取れたときは詳細だけ。書き込めなかった・iniが誤りのときは簡潔にも残す。
+    // 全部書けてiniも読めたときは詳細なログだけに書く。書けなかったかiniに誤りがあれば簡潔なログにも残す。
     for l in &attach_lines(&settings_text, &report) {
         push_setting_line(ini_problem || !report.complete(), l);
     }
@@ -254,13 +246,14 @@ fn attach_inner(module: HMODULE) {
     start_thread(module);
 }
 
-/// iniの`[pad]`を読む。無い・読み取れない・誤りの場合は既定（有効）にして理由を返す文に書く。戻り値の3つ目は「iniが読み取れない・誤り」（iniが無いだけはfalse）。
+/// iniの`[pad]`を読む。iniがないとき・読めないとき・誤りがあるときは既定（有効）にする。
+/// 戻り値: （設定, 設定の出どころか既定にした理由, iniを読めないか誤りがあるかどうか）。iniがないだけなら3つ目はfalse
 fn load_settings(dll_dir: Option<&Path>) -> (PadSettings, String, bool) {
     let env_value = std::env::var_os(ini::PATH_ENV);
     load_settings_with(env_value.as_deref(), dll_dir)
 }
 
-/// `load_settings`の本体（環境変数の値を引数に取る。検査が環境を触らずに済む）。
+/// `load_settings`の本体。検査が環境変数を変えずに済むよう値を引数で受け取る。
 fn load_settings_with(
     env_value: Option<&std::ffi::OsStr>,
     dll_dir: Option<&Path>,
@@ -275,9 +268,9 @@ fn load_settings_with(
             );
         }
     };
-    let text = match std::fs::read_to_string(&loc.path) {
-        Ok(t) => t,
-        Err(e) if e.kind() == ErrorKind::NotFound => {
+    let ini = match crate::script_win::read_ini_cleaned(&loc, None) {
+        Ok(Some(c)) => c,
+        Ok(None) => {
             return (
                 PadSettings::default(),
                 format!("{} が無いので既定", loc.text()),
@@ -287,13 +280,20 @@ fn load_settings_with(
         Err(e) => {
             return (
                 PadSettings::default(),
-                format!("{} 読み取り不能（{e}）。既定値を使います", loc.text()),
+                format!("{e}。既定値を使います"),
                 true,
             );
         }
     };
-    match pad_dirs::settings_from_text(&text) {
-        Ok(s) => (s, loc.text(), false),
+    let ignored: Vec<String> = ini
+        .notes
+        .iter()
+        .filter(|n| n.section == pad_dirs::SECTION)
+        .map(|n| n.log_text())
+        .collect();
+    match pad_dirs::settings_from_text(&ini.text) {
+        Ok(s) if ignored.is_empty() => (s, loc.text(), false),
+        Ok(s) => (s, format!("{}。{}", loc.text(), ignored.join("")), true),
         Err(e) => (
             PadSettings::default(),
             format!(
@@ -305,11 +305,11 @@ fn load_settings_with(
     }
 }
 
-// ---- 別スレッド（ハットの有無の再取得とカウンタの行の依頼）----
+// ---- ハットの有無を調べ直して集計の行を頼むスレッド ----
 
 fn start_thread(module: HMODULE) {
-    // SAFETY: `pad_thread`はLPTHREAD_START_ROUTINEの形。引数は自分のDLLのハンドル。このDLLは自分を解放しない。
-    // スレッドの属性は既定。ローダーロックが外れてから走る。
+    // SAFETY: `pad_thread`はLPTHREAD_START_ROUTINEの形。引数はこのDLLのハンドルでDLLは自分を解放しない。
+    // スレッドの属性は既定。スレッドが動き出すのはローダーロックが外れてから。
     let h = unsafe {
         CreateThread(
             core::ptr::null(),
@@ -336,13 +336,36 @@ extern "system" fn pad_thread(_param: *mut c_void) -> u32 {
     0
 }
 
-/// ハットの再取得の間隔（ミリ秒）。接続し直したパッドを拾うためなので速くする理由が無い。
+/// ハットの有無を調べ直す間隔（ミリ秒）。接続し直したパッドに気付ければよいので短くしない。
 const REFRESH_MS: u64 = 1000;
 
-/// ハットの有無を再取得してフラグを更新する。
-/// カウンタの行を本ログへ頼む（初めて経路が使われた・初めて方向を足した・初めて読み取れなかった。それぞれ高々1回）。
+/// ハットの有無を調べて`winmm_gate`を更新し、`wCaps`を返す。マッチ中は調べずに`last`を返し、`winmm_gate`も変えない。
+/// `joyGetDevCapsW`が返るまでゲームのスレッドの`joyGetPosEx`も待たされるため。接続していないデバイスを調べるのに10 msほどかかるPCがある。
+fn refresh(
+    state: &PadState,
+    mode: PovMode,
+    in_match: bool,
+    last: [Option<u32>; 2],
+    caps_of: &mut dyn FnMut(u32) -> Option<u32>,
+) -> [Option<u32>; 2] {
+    if in_match {
+        return last;
+    }
+    let caps = [caps_of(0), caps_of(1)];
+    for (dev, c) in caps.iter().enumerate() {
+        state.set_winmm_gate(dev, pad_dirs::winmm_may_read(mode, *c));
+    }
+    caps
+}
+
+/// マッチ中かどうか。読めないときはfalseにして調べ続ける。
+fn in_match(read: &mut dyn FnMut(u32) -> Option<u32>) -> bool {
+    crate::rollback_play::match_scene_with(read).unwrap_or(false)
+}
+
+/// 1秒ごとにハットの有無を調べ、`LogPlan`が決めた行を本ログへ頼む。
 fn run_thread() {
-    // 設置を断った・1つも書き込めなかった実行は再取得するものが無い（設置の結果は`attach_inner`が本ログへ頼んである）。
+    // 1つも書けなかった（無効を含む）なら調べるものがない。設置の結果は`attach_inner`が頼んである。
     if INSTALLED.load(core::sync::atomic::Ordering::Acquire) == 0 {
         return;
     }
@@ -352,15 +375,14 @@ fn run_thread() {
         _ => PovMode::Auto,
     };
     let mut plan = LogPlan::default();
+    let mut caps = [None; 2];
     loop {
-        let caps = [winmm_caps(0), winmm_caps(1)];
-        for (dev, c) in caps.iter().enumerate() {
-            STATE.set_winmm_gate(dev, pad_dirs::winmm_may_read(mode, *c));
-        }
+        let playing = in_match(&mut |a| OwnProcess.u32_at(a));
+        caps = refresh(&STATE, mode, playing, caps, &mut winmm_caps);
         let gate = [STATE.winmm_gate(0), STATE.winmm_gate(1)];
         let counts = STATE.counts();
         for l in plan.lines(caps, &counts, STATE.skipped(), gate) {
-            // 読み取れなかった回数が出ているときだけ簡潔にも残す。
+            // 読めなかったことがあるときは簡潔なログにも残す。
             if counts.failed > 0 {
                 push_summary(&l);
             } else {
@@ -371,7 +393,7 @@ fn run_thread() {
     }
 }
 
-/// 読み取りのスレッド（`win.rs`）が終わるときに最後のカウンタの1行を頼む。設置を断った・1つも書き込めなかった実行は頼まない。
+/// 最後の集計を本ログへ頼む。`win.rs`の読み取りのスレッドが終わるときに呼ぶ。callを1つも書けなかった実行では頼まない。
 pub fn push_final_counts() {
     if INSTALLED.load(core::sync::atomic::Ordering::Acquire) == 0 {
         return;
@@ -390,10 +412,10 @@ pub fn push_final_counts() {
 mod tests {
     //! 本物のWin32を検査のプロセス自身に当てる（花映塚は使わない）。
     use core::cell::Cell;
-    use std::path::PathBuf;
 
     use super::*;
     use crate::pad_extra::PadState;
+    use crate::test_dir::temp_dir;
     use higanr_core::pad_dirs::{DIR_LEFT, DIR_UP};
 
     #[test]
@@ -425,6 +447,43 @@ mod tests {
             if pos.is_some() {
                 assert!(caps.is_some(), "{id} 番: 位置は取れたのに caps が引けない");
             }
+        }
+    }
+
+    #[test]
+    fn a_match_keeps_the_last_answer_without_asking_winmm() {
+        let hat = Some(pad_dirs::JOYCAPS_HASPOV);
+        let s = PadState::new();
+        let asked = Cell::new(0u32);
+        let step = |playing: bool, last, now: [Option<u32>; 2]| {
+            let caps = refresh(&s, PovMode::Auto, playing, last, &mut |id| {
+                asked.set(asked.get() + 1);
+                now[id as usize]
+            });
+            (caps, [s.winmm_gate(0), s.winmm_gate(1)], asked.take())
+        };
+        let menu = step(false, [None; 2], [hat, None]);
+        assert_eq!(menu, ([hat, None], [true, false], 2));
+        // 試合中に0番が抜けて1番が挿されても前回のまま。
+        let playing = step(true, menu.0, [None, hat]);
+        assert_eq!(playing, ([hat, None], [true, false], 0));
+        let after = step(false, playing.0, [None, hat]);
+        assert_eq!(after, ([None, hat], [false, true], 2));
+    }
+
+    #[test]
+    fn asking_stops_only_while_the_match_scene_is_running() {
+        use crate::rollback_play::SUP_FIELDS;
+        for (cur, req, want) in [
+            (Some(2), Some(2), true),
+            (Some(2), Some(1), false),
+            (Some(1), Some(2), false),
+            (Some(1), Some(1), false),
+            (None, Some(2), false),
+            (Some(2), None, false),
+        ] {
+            let got = in_match(&mut |a| if a == SUP_FIELDS[0] { cur } else { req });
+            assert_eq!(got, want, "{cur:?} {req:?}");
         }
     }
 
@@ -606,7 +665,7 @@ mod tests {
             0xC2, 0x04, 0x00, // ret 4
             0x90, 0x90, 0x90,
         ];
-        // 呼び出し元: ゲームと同じ形。呼んだ後でスタックが元の高さかチェックし、ずれていればeaxに印を書いて戻す。
+        // 呼び出し元。ゲームと同じ形で呼び、戻った後にスタックの高さが元と違えばeaxを`0x0BAD0000`にする。
         let acc: u32 = 0x0000_1303;
         let seat: u32 = 1;
         let dev: u32 = 1;
@@ -729,13 +788,6 @@ mod tests {
         );
     }
 
-    fn temp_dir(tag: &str) -> PathBuf {
-        let d = std::env::temp_dir().join(format!("pad_ini_{tag}_{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&d);
-        std::fs::create_dir_all(&d).unwrap();
-        d
-    }
-
     #[test]
     fn settings_come_from_the_ini_next_to_the_dll_or_the_env_path() {
         let d = temp_dir("a");
@@ -760,13 +812,24 @@ mod tests {
         let (s, why, problem) = load_settings_with(Some(std::ffi::OsStr::new("rel.ini")), Some(&d));
         assert_eq!(s, PadSettings::default());
         assert!(why.contains("絶対パス") && problem, "{why}");
+        // ほかの行に誤りがあってもShift_JISで保存されていても`[pad]`は捨てない。
+        for other in ["broken line\n", "[window]\nsize = ???\n"] {
+            std::fs::write(d.join(INI_FILE), format!("{other}[pad]\npov = 0\n")).unwrap();
+            let (s, why, problem) = load_settings_with(None, Some(&d));
+            assert_eq!((s.pov, problem), (PovMode::Off, false), "{other:?}: {why}");
+        }
+        let mut sjis = b"; \x90\xdd\x92\xe8\n".to_vec();
+        sjis.extend_from_slice(b"[pad]\npov = 0\n");
+        std::fs::write(d.join(INI_FILE), sjis).unwrap();
+        let (s, why, problem) = load_settings_with(None, Some(&d));
+        assert_eq!((s.pov, problem), (PovMode::Off, false), "{why}");
         // 読み取れて有効なときも誤りではない。
         std::fs::write(d.join(INI_FILE), "[pad]\npov = 1\n").unwrap();
         assert!(!load_settings_with(None, Some(&d)).2);
         let _ = std::fs::remove_dir_all(&d);
     }
 
-    /// 配線の検査（読みそのものは上の検査）。
+    /// iniに誤りがあると設定の行が簡潔なログにも残る。呼び出しの形をソースの文字で調べる。
     #[test]
     fn an_ini_problem_reaches_every_setup_line_as_a_brief_line() {
         let src = include_str!("pad_extra_win.rs");
